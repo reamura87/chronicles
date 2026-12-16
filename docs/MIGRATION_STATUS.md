@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 12 — Persistent settlement and population foundation.
+Stage 15 — Shared world event ledger foundation.
 
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
@@ -104,13 +104,38 @@ All dimensions use explicit stored values on a documented 0–100 scale (obligat
 
 The schema deliberately does not implement the illustrative coefficients in `NPC_SYSTEM.md`; appraisal, attribution, memory, traits, social-network propagation, romantic eligibility, unions, households, and inheritance remain separate migration work.
 
+## Stage 15 — Shared world event ledger foundation
+
+The Rust core now stores deduplicated world-level factual event records keyed by
+stable `EventId` values. Each record has a closed `WorldFactKind`, unique
+participants, optional settlement location, occurrence date, and optional
+descriptive severity. Event IDs cannot be reused; participants and locations
+must exist when the record is created; future-dated events and invalid severity
+are rejected. Events are stored once in `WorldState`, queried in stable ID
+order, and retained as historical facts even if a participant is later removed.
+
+The simulation exposes an explicit record command and emits a lightweight
+`WorldFactRecorded` notification containing only the stable event ID. This
+separates the shared fact from future observer-specific memory or interpretation.
+No social interaction generation, appraisal, salience formula, retention class,
+truth/provenance model, memory decay, consolidation, or relationship update is
+implemented here. The legacy NPC design marks those coefficients as
+illustrative or those mechanisms as proposed; they remain separate work.
+
+Older saves without the world-event map remain loadable. The event-kind enum is
+the currently supported closed set; adding a category requires an explicit
+domain migration rather than accepting arbitrary strings.
+
 ## Not yet migrated
 - [x] Persistent physical condition records and explicit resolution state
 - [x] Explicit condition severity progression with validated command/event
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
 - [x] Date-based life-course scheduler, engine commands/events, deterministic due processing, and stale-event cancellation
 - [ ] Per-era/per-individual mortality, fertility, illness, recovery, and lifespan configuration
-- [x] Persistent sparse directed social relationship records and observer-specific impressions\n- [ ] Relationship learning/update rules, appraisal attribution, memory, decay, social networks, and derived labels\n- [ ] Family unions, households, obligations, and inheritance
+- [x] Persistent sparse directed social relationship records and observer-specific impressions
+- [x] Shared world-level factual event records with stable IDs and deduplication
+- [ ] Relationship learning/update rules, appraisal attribution, memory, decay, social networks, and derived labels
+- [ ] Family unions, households, obligations, and inheritance
 - [x] Persistent directed kinship parentage graph (biological, adoptive, foster)
 - [x] Persistent food, water, and sleep satisfaction state with explicit command/event transitions
 - [ ] Autonomous need decay, calibrated urgency curves, affordances, and need-driven NPC behavior
