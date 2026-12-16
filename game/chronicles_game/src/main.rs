@@ -154,7 +154,7 @@ fn setup_scene(
                 ..default()
             },
             TextColor(Color::srgb(0.96, 0.94, 0.82)),
-            Transform::from_xyz(position[0], 1.75, position[2]),
+            Transform::from_xyz(resident.position[0], 1.75, resident.position[2]),
         ));
     }
 
