@@ -1126,3 +1126,139 @@ mod kinship_tests {
         assert!(world.parentage.is_empty());
     }
 }
+
+#[cfg(test)]
+mod social_relationship_tests {
+    use super::*;
+
+    fn date(year: i64) -> GameDate {
+        GameDate::new(year, 1, 1).unwrap()
+    }
+
+    fn character(id: &str) -> Character {
+        Character {
+            id: CharacterId::from(id),
+            name: id.into(),
+            birth_date: date(1),
+            home_village: None,
+        }
+    }
+
+    fn relationship() -> SocialRelationship {
+        SocialRelationship {
+            trust: TrustBeta { alpha: 2, beta: 2 },
+            affection: 0,
+            fear: 0,
+            resentment: 0,
+            dependence: 0,
+            respect: 0,
+            perceived_power: 0,
+            familiarity: 0,
+            obligation_balance: 0,
+            romantic_interest: 0,
+            rationalization: 0,
+            believed_reciprocity: 0,
+            bond_strength: 0,
+            last_interaction: None,
+            impression: None,
+        }
+    }
+
+    #[test]
+    fn social_relationships_are_sparse_directed_and_deterministically_listed() {
+        let mut world = WorldState { date: Some(date(10)), ..Default::default() };
+        for id in ["chr_a", "chr_b", "chr_c"] {
+            world.add_character(character(id)).unwrap();
+        }
+        let a = CharacterId::from("chr_a");
+        let b = CharacterId::from("chr_b");
+        let c = CharacterId::from("chr_c");
+        world.set_social_relationship(&a, &c, relationship()).unwrap();
+        world.set_social_relationship(&a, &b, relationship()).unwrap();
+
+        assert!(world.social_relationship(&b, &a).unwrap().is_none());
+        assert!(world.social_relationship(&c, &a).unwrap().is_none());
+        let targets = world.social_relationships_of(&a).unwrap();
+        assert_eq!(targets.iter().map(|(id, _)| id.0.as_str()).collect::<Vec<_>>(), vec!["chr_b", "chr_c"]);
+        assert!(world.social_relationships_of(&b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn social_relationship_replacement_returns_previous_record() {
+        let mut world = WorldState { date: Some(date(10)), ..Default::default() };
+        world.add_character(character("chr_a")).unwrap();
+        world.add_character(character("chr_b")).unwrap();
+        let a = CharacterId::from("chr_a");
+        let b = CharacterId::from("chr_b");
+        let first = relationship();
+        world.set_social_relationship(&a, &b, first.clone()).unwrap();
+        let mut second = first.clone();
+        second.affection = 75;
+        assert_eq!(world.set_social_relationship(&a, &b, second.clone()).unwrap(), Some(first));
+        assert_eq!(world.social_relationship(&a, &b).unwrap(), Some(&second));
+    }
+
+    #[test]
+    fn invalid_social_relationship_records_are_rejected_without_storage() {
+        let mut world = WorldState { date: Some(date(10)), ..Default::default() };
+        world.add_character(character("chr_a")).unwrap();
+        world.add_character(character("chr_b")).unwrap();
+        let a = CharacterId::from("chr_a");
+        let b = CharacterId::from("chr_b");
+
+        assert_eq!(
+            world.set_social_relationship(&a, &a, relationship()),
+            Err(WorldError::SocialRelationshipSelfReference),
+        );
+        let mut invalid = relationship();
+        invalid.trust.alpha = 0;
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::InvalidTrustBetaParameters),
+        );
+        let mut invalid = relationship();
+        invalid.affection = 101;
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::InvalidSocialRelationshipDimensions),
+        );
+        let mut invalid = relationship();
+        invalid.obligation_balance = 101;
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::InvalidSocialRelationshipDimensions),
+        );
+        let mut invalid = relationship();
+        invalid.last_interaction = Some(date(11));
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::SocialRelationshipInteractionAfterWorldDate),
+        );
+        assert!(world.social_relationship(&a, &b).unwrap().is_none());
+    }
+
+    #[test]
+    fn removing_character_cleans_up_incoming_and_outgoing_social_relationships() {
+        let mut world = WorldState { date: Some(date(10)), ..Default::default() };
+        for id in ["chr_a", "chr_b", "chr_c"] {
+            world.add_character(character(id)).unwrap();
+        }
+        let a = CharacterId::from("chr_a");
+        let b = CharacterId::from("chr_b");
+        let c = CharacterId::from("chr_c");
+        world.set_social_relationship(&a, &b, relationship()).unwrap();
+        world.set_social_relationship(&b, &c, relationship()).unwrap();
+        world.set_social_relationship(&c, &a, relationship()).unwrap();
+        world.remove_character(&b).unwrap();
+        assert!(world.social_relationships_of(&a).unwrap().is_empty());
+        assert!(world.social_relationships_of(&c).unwrap().is_empty());
+        assert!(world.social_relationships_of(&a).unwrap().is_empty());
+        assert!(world.social_relationships.is_empty());
+    }
+
+    #[test]
+    fn legacy_world_saves_without_social_relationships_still_deserialize() {
+        let world: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
+        assert!(world.social_relationships.is_empty());
+    }
+}
