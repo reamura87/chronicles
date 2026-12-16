@@ -74,6 +74,20 @@ impl SimulationEngine {
                 self.world.add_character(character)?;
                 self.events.push_back(WorldEvent::CharacterAdded { character: id });
             }
+            SimulationCommand::BirthCharacter(character) => {
+                let id = character.id.clone();
+                let date = self.date();
+                self.world.birth_character(character)?;
+                self.events.push_back(WorldEvent::CharacterBorn { character: id, date });
+            }
+            SimulationCommand::SetCharacterHealth { character, health } => {
+                self.world.set_character_health(&character, health)?;
+                self.events.push_back(WorldEvent::CharacterHealthChanged { character, health });
+            }
+            SimulationCommand::KillCharacter(id) => {
+                let date = self.world.kill_character(&id)?;
+                self.events.push_back(WorldEvent::CharacterDied { character: id, date });
+            }
             SimulationCommand::RemoveCharacter(id) => {
                 self.world.remove_character(&id)?;
                 self.events.push_back(WorldEvent::CharacterRemoved { character: id });
@@ -214,6 +228,69 @@ mod tests {
             engine.execute(SimulationCommand::RemoveCharacter(id)),
             Err(SimulationError::World(WorldError::CharacterNotFound(_)))
         ));
+    }
+
+    #[test]
+    fn birth_command_adds_character_and_emits_birth_event() {
+        let mut engine = create_engine();
+        let id = CharacterId::from("chr_baby");
+        let character = Character {
+            birth_date: engine.date(),
+            ..sample_character("chr_baby")
+        };
+
+        engine.execute(SimulationCommand::BirthCharacter(character)).unwrap();
+
+        assert!(engine.world().character(&id).is_ok());
+        assert!(engine.drain_events().contains(&WorldEvent::CharacterBorn {
+            character: id,
+            date: GameDate::new(2026, 1, 1).unwrap(),
+        }));
+    }
+
+    #[test]
+    fn birth_command_rejects_non_current_birth_date() {
+        let mut engine = create_engine();
+        let mut character = sample_character("chr_future");
+        character.birth_date = GameDate::new(2026, 1, 2).unwrap();
+
+        assert!(engine.execute(SimulationCommand::BirthCharacter(character)).is_err());
+        assert!(engine.drain_events().is_empty());
+    }
+
+    #[test]
+    fn health_command_updates_character_and_emits_event() {
+        let mut engine = create_engine();
+        let id = CharacterId::from("chr_health");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_health"))).unwrap();
+        engine.drain_events();
+
+        engine.execute(SimulationCommand::SetCharacterHealth {
+            character: id.clone(),
+            health: 65,
+        }).unwrap();
+
+        assert_eq!(engine.world().character_life(&id).unwrap().health, 65);
+        assert!(engine.drain_events().contains(&WorldEvent::CharacterHealthChanged {
+            character: id,
+            health: 65,
+        }));
+    }
+
+    #[test]
+    fn kill_command_records_death_and_emits_event() {
+        let mut engine = create_engine();
+        let id = CharacterId::from("chr_dead");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_dead"))).unwrap();
+        engine.drain_events();
+
+        engine.execute(SimulationCommand::KillCharacter(id.clone())).unwrap();
+
+        assert!(!engine.world().character_life(&id).unwrap().is_alive());
+        assert!(engine.drain_events().contains(&WorldEvent::CharacterDied {
+            character: id,
+            date: GameDate::new(2026, 1, 1).unwrap(),
+        }));
     }
 
     #[test]
