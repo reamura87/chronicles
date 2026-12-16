@@ -100,6 +100,12 @@ impl SimulationEngine {
                 self.world.add_parentage(&parent, &child, kind)?;
                 self.events.push_back(WorldEvent::ParentageRecorded { parent, child, kind });
             }
+            SimulationCommand::SetSocialRelationship { observer, target, relationship } => {
+                let previous = self.world.set_social_relationship(&observer, &target, relationship.clone())?;
+                self.events.push_back(WorldEvent::SocialRelationshipChanged {
+                    observer, target, previous, relationship,
+                });
+            }
             SimulationCommand::AddCharacter(character) => {
                 let id = character.id.clone();
                 self.world.add_character(character)?;
@@ -268,7 +274,7 @@ impl SimulationEngine {
 mod tests {
     use super::*;
     use crate::life_course::LifeCourseEventKind;
-    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, Village, VillageStatus, VillageTier};
+    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, SocialRelationship, TrustBeta, Village, VillageStatus, VillageTier};
     use chronicles_ids::{CharacterId, VillageId};
 
     fn create_engine() -> SimulationEngine {
@@ -295,6 +301,27 @@ mod tests {
             name: "Aru".into(),
             birth_date: GameDate::new(2026, 1, 1).unwrap(),
             home_village: None,
+        }
+    }
+
+
+    fn sample_relationship() -> SocialRelationship {
+        SocialRelationship {
+            trust: TrustBeta { alpha: 2, beta: 3 },
+            affection: 20,
+            fear: 10,
+            resentment: 5,
+            dependence: 0,
+            respect: 30,
+            perceived_power: 40,
+            familiarity: 15,
+            obligation_balance: 0,
+            romantic_interest: 0,
+            rationalization: 0,
+            believed_reciprocity: 10,
+            bond_strength: 5,
+            last_interaction: None,
+            impression: None,
         }
     }
 
@@ -998,6 +1025,37 @@ mod tests {
             parent: CharacterId::from("chr_missing_parent"),
             child: CharacterId::from("chr_missing_child"),
             kind: KinshipKind::Biological,
+        }).is_err());
+        assert!(engine.drain_events().is_empty());
+    }
+
+    #[test]
+    fn social_relationship_command_records_only_the_requested_direction() {
+        let mut engine = create_engine();
+        let observer = CharacterId::from("chr_observer");
+        let target = CharacterId::from("chr_target");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_observer"))).unwrap();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_target"))).unwrap();
+        let _ = engine.drain_events();
+        let relationship = sample_relationship();
+        engine.execute(SimulationCommand::SetSocialRelationship {
+            observer: observer.clone(), target: target.clone(), relationship: relationship.clone(),
+        }).unwrap();
+        assert_eq!(engine.world().social_relationship(&observer, &target).unwrap(), Some(&relationship));
+        assert_eq!(engine.world().social_relationship(&target, &observer).unwrap(), None);
+        assert_eq!(engine.drain_events(), vec![WorldEvent::SocialRelationshipChanged {
+            observer, target, previous: None, relationship,
+        }]);
+    }
+
+    #[test]
+    fn invalid_social_relationship_command_does_not_emit_an_event() {
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_self");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_self"))).unwrap();
+        let _ = engine.drain_events();
+        assert!(engine.execute(SimulationCommand::SetSocialRelationship {
+            observer: character.clone(), target: character, relationship: sample_relationship(),
         }).is_err());
         assert!(engine.drain_events().is_empty());
     }
