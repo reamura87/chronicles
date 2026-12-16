@@ -486,10 +486,9 @@ mod tests {
             MemoryConsolidationSource::Event(EventId::from("evt_first")),
         ], 5);
         world.record_memory_consolidation(valid).unwrap();
-        let invalid = consolidation("memc_invalid_summary", vec![
+        let mut invalid = consolidation("memc_invalid_summary", vec![
             MemoryConsolidationSource::Event(EventId::from("evt_second")),
         ], 5);
-        let mut invalid = invalid;
         invalid.summary = "\n \t".to_owned();
 
         assert_eq!(
