@@ -1,5 +1,6 @@
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GameDate {
     pub year: i64,
     pub month: u8,
@@ -97,35 +98,34 @@ mod tests {
     #[test]
     fn date_moves_to_next_month() {
         let mut date = GameDate::new(2026, 1, 31).unwrap();
-
         date.next_day();
-
         assert_eq!(date, GameDate::new(2026, 2, 1).unwrap());
     }
 
     #[test]
     fn date_moves_to_next_year() {
         let mut date = GameDate::new(2026, 12, 31).unwrap();
-
         date.next_day();
-
         assert_eq!(date, GameDate::new(2027, 1, 1).unwrap());
     }
 
     #[test]
     fn date_moves_back_across_year_zero() {
         let mut date = GameDate::new(1, 1, 1).unwrap();
-
         date.previous_day();
-
         assert_eq!(date, GameDate::new(0, 12, 31).unwrap());
     }
 
     #[test]
     fn invalid_date_is_rejected() {
-        assert_eq!(
-            GameDate::new(2026, 2, 30),
-            Err(CalendarError::InvalidDay)
-        );
+        assert_eq!(GameDate::new(2026, 2, 30), Err(CalendarError::InvalidDay));
+    }
+
+    #[test]
+    fn date_round_trips_through_serde() {
+        let date = GameDate::new(2026, 12, 17).unwrap();
+        let json = serde_json::to_string(&date).unwrap();
+        let decoded: GameDate = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, date);
     }
 }
