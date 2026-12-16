@@ -1251,9 +1251,10 @@ mod social_relationship_tests {
         world.set_social_relationship(&c, &a, relationship()).unwrap();
         world.remove_character(&b).unwrap();
         assert!(world.social_relationships_of(&a).unwrap().is_empty());
-        assert!(world.social_relationships_of(&c).unwrap().is_empty());
-        assert!(world.social_relationships_of(&a).unwrap().is_empty());
-        assert!(world.social_relationships.is_empty());
+        let c_targets = world.social_relationships_of(&c).unwrap();
+        assert_eq!(c_targets.len(), 1);
+        assert_eq!(c_targets[0].0, a);
+        assert_eq!(world.social_relationships.len(), 1);
     }
 
     #[test]
