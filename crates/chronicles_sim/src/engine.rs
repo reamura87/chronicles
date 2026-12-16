@@ -80,8 +80,7 @@ impl SimulationEngine {
                     .push_back(WorldEvent::VillageAdded { village: id });
             }
             SimulationCommand::SetVillagePopulation { village, people } => {
-                let previous_people =
-                    self.world.set_village_population(&village, people)?;
+                let previous_people = self.world.set_village_population(&village, people)?;
                 self.events.push_back(WorldEvent::VillagePopulationChanged {
                     village,
                     previous_people,
@@ -89,7 +88,8 @@ impl SimulationEngine {
                 });
             }
             SimulationCommand::MoveCharacterToVillage { character, village } => {
-                let previous_village = self.world.move_character_to_village(&character, &village)?;
+                let previous_village =
+                    self.world.move_character_to_village(&character, &village)?;
                 self.events.push_back(WorldEvent::CharacterMovedToVillage {
                     character,
                     previous_village,
@@ -967,5 +967,4 @@ mod tests {
         );
         assert!(engine.drain_events().is_empty());
     }
-
 }
