@@ -1,5 +1,5 @@
-use chronicles_core::Character;
-use chronicles_ids::CharacterId;
+use chronicles_core::{Character, HealthCondition};
+use chronicles_ids::{CharacterId, HealthConditionId};
 use chronicles_time::GameDate;
 
 use crate::life_course::LifeCourseEventKind;
@@ -11,6 +11,8 @@ pub enum SimulationCommand {
     AddCharacter(Character),
     BirthCharacter(Character),
     SetCharacterHealth { character: CharacterId, health: u8 },
+    AddHealthCondition { character: CharacterId, condition: HealthCondition },
+    ResolveHealthCondition { character: CharacterId, condition_id: HealthConditionId },
     KillCharacter(CharacterId),
     ScheduleLifeCourseEvent { date: GameDate, character: CharacterId, kind: LifeCourseEventKind },
     CancelLifeCourseEvent { character: CharacterId, kind: LifeCourseEventKind },
