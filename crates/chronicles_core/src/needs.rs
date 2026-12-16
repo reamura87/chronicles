@@ -21,7 +21,11 @@ pub struct BiologicalNeeds {
 
 impl Default for BiologicalNeeds {
     fn default() -> Self {
-        Self { food: 100, water: 100, sleep: 100 }
+        Self {
+            food: 100,
+            water: 100,
+            sleep: 100,
+        }
     }
 }
 
@@ -53,7 +57,14 @@ mod tests {
 
     #[test]
     fn default_needs_are_fully_satisfied() {
-        assert_eq!(BiologicalNeeds::default(), BiologicalNeeds { food: 100, water: 100, sleep: 100 });
+        assert_eq!(
+            BiologicalNeeds::default(),
+            BiologicalNeeds {
+                food: 100,
+                water: 100,
+                sleep: 100
+            }
+        );
     }
 
     #[test]
@@ -67,8 +78,15 @@ mod tests {
 
     #[test]
     fn needs_round_trip_through_serde() {
-        let needs = BiologicalNeeds { food: 0, water: 45, sleep: 80 };
+        let needs = BiologicalNeeds {
+            food: 0,
+            water: 45,
+            sleep: 80,
+        };
         let json = serde_json::to_string(&needs).unwrap();
-        assert_eq!(serde_json::from_str::<BiologicalNeeds>(&json).unwrap(), needs);
+        assert_eq!(
+            serde_json::from_str::<BiologicalNeeds>(&json).unwrap(),
+            needs
+        );
     }
 }

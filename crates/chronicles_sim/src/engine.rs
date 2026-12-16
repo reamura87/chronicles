@@ -4,11 +4,7 @@ use chronicles_core::{WorldError, WorldState};
 use chronicles_time::{DeterministicRng, GameDate, SimulationClock};
 use thiserror::Error;
 
-use crate::{
-    command::SimulationCommand,
-    event::WorldEvent,
-    life_course::LifeCourseScheduler,
-};
+use crate::{command::SimulationCommand, event::WorldEvent, life_course::LifeCourseScheduler};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum SimulationError {
@@ -80,56 +76,96 @@ impl SimulationEngine {
             SimulationCommand::AddCharacter(character) => {
                 let id = character.id.clone();
                 self.world.add_character(character)?;
-                self.events.push_back(WorldEvent::CharacterAdded { character: id });
+                self.events
+                    .push_back(WorldEvent::CharacterAdded { character: id });
             }
             SimulationCommand::BirthCharacter(character) => {
                 let id = character.id.clone();
                 let date = self.date();
                 self.world.birth_character(character)?;
-                self.events.push_back(WorldEvent::CharacterBorn { character: id, date });
+                self.events.push_back(WorldEvent::CharacterBorn {
+                    character: id,
+                    date,
+                });
             }
             SimulationCommand::SetCharacterHealth { character, health } => {
                 self.world.set_character_health(&character, health)?;
-                self.events.push_back(WorldEvent::CharacterHealthChanged { character, health });
+                self.events
+                    .push_back(WorldEvent::CharacterHealthChanged { character, health });
             }
-            SimulationCommand::AddHealthCondition { character, condition } => {
-                self.world.add_health_condition(&character, condition.clone())?;
-                self.events.push_back(WorldEvent::HealthConditionAdded { character, condition });
+            SimulationCommand::AddHealthCondition {
+                character,
+                condition,
+            } => {
+                self.world
+                    .add_health_condition(&character, condition.clone())?;
+                self.events.push_back(WorldEvent::HealthConditionAdded {
+                    character,
+                    condition,
+                });
             }
-            SimulationCommand::UpdateHealthConditionSeverity { character, condition_id, severity } => {
+            SimulationCommand::UpdateHealthConditionSeverity {
+                character,
+                condition_id,
+                severity,
+            } => {
                 let (date, previous_severity) = self.world.update_health_condition_severity(
                     &character,
                     &condition_id,
                     severity,
                 )?;
-                self.events.push_back(WorldEvent::HealthConditionSeverityChanged {
+                self.events
+                    .push_back(WorldEvent::HealthConditionSeverityChanged {
+                        character,
+                        condition_id,
+                        previous_severity,
+                        severity,
+                        date,
+                    });
+            }
+            SimulationCommand::SetBiologicalNeedLevel {
+                character,
+                kind,
+                level,
+            } => {
+                let (date, previous_level) = self
+                    .world
+                    .set_biological_need_level(&character, kind, level)?;
+                self.events
+                    .push_back(WorldEvent::BiologicalNeedLevelChanged {
+                        character,
+                        kind,
+                        previous_level,
+                        level,
+                        date,
+                    });
+            }
+            SimulationCommand::ResolveHealthCondition {
+                character,
+                condition_id,
+            } => {
+                let date = self
+                    .world
+                    .resolve_health_condition(&character, &condition_id)?;
+                self.events.push_back(WorldEvent::HealthConditionResolved {
                     character,
                     condition_id,
-                    previous_severity,
-                    severity,
                     date,
                 });
-            }
-            SimulationCommand::SetBiologicalNeedLevel { character, kind, level } => {
-                let (date, previous_level) = self.world.set_biological_need_level(&character, kind, level)?;
-                self.events.push_back(WorldEvent::BiologicalNeedLevelChanged {
-                    character,
-                    kind,
-                    previous_level,
-                    level,
-                    date,
-                });
-            }
-            SimulationCommand::ResolveHealthCondition { character, condition_id } => {
-                let date = self.world.resolve_health_condition(&character, &condition_id)?;
-                self.events.push_back(WorldEvent::HealthConditionResolved { character, condition_id, date });
             }
             SimulationCommand::KillCharacter(id) => {
                 let date = self.world.kill_character(&id)?;
                 self.life_course.cancel_character(&id);
-                self.events.push_back(WorldEvent::CharacterDied { character: id, date });
+                self.events.push_back(WorldEvent::CharacterDied {
+                    character: id,
+                    date,
+                });
             }
-            SimulationCommand::ScheduleLifeCourseEvent { date, character, kind } => {
+            SimulationCommand::ScheduleLifeCourseEvent {
+                date,
+                character,
+                kind,
+            } => {
                 if date <= self.date() {
                     return Err(SimulationError::LifeCourseEventMustBeInFuture);
                 }
@@ -146,16 +182,15 @@ impl SimulationEngine {
             }
             SimulationCommand::CancelLifeCourseEvent { character, kind } => {
                 if self.life_course.cancel(&character, kind) {
-                    self.events.push_back(WorldEvent::LifeCourseEventCancelled {
-                        character,
-                        kind,
-                    });
+                    self.events
+                        .push_back(WorldEvent::LifeCourseEventCancelled { character, kind });
                 }
             }
             SimulationCommand::RemoveCharacter(id) => {
                 self.world.remove_character(&id)?;
                 self.life_course.cancel_character(&id);
-                self.events.push_back(WorldEvent::CharacterRemoved { character: id });
+                self.events
+                    .push_back(WorldEvent::CharacterRemoved { character: id });
             }
         }
 
@@ -205,6 +240,7 @@ impl SimulationEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::life_course::LifeCourseEventKind;
     use chronicles_core::{BiologicalNeedKind, Character};
     use chronicles_ids::CharacterId;
 
@@ -231,7 +267,9 @@ mod tests {
     #[test]
     fn engine_advances_world_date_after_required_ticks() {
         let mut engine = create_engine();
-        for _ in 0..4 { engine.advance(); }
+        for _ in 0..4 {
+            engine.advance();
+        }
         assert_eq!(engine.date(), GameDate::new(2026, 1, 2).unwrap());
         assert_eq!(engine.world().date, Some(engine.date()));
     }
@@ -256,7 +294,9 @@ mod tests {
     #[test]
     fn completed_day_generates_event() {
         let mut engine = create_engine();
-        for _ in 0..4 { engine.advance(); }
+        for _ in 0..4 {
+            engine.advance();
+        }
         let events = engine.drain_events();
         assert!(events.iter().any(|event| matches!(
             event,
@@ -269,20 +309,39 @@ mod tests {
     fn adding_character_updates_world_and_emits_event() {
         let mut engine = create_engine();
         let id = CharacterId::from("chr_000001");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_000001"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_000001",
+            )))
+            .unwrap();
 
         assert!(engine.world().character(&id).is_ok());
-        assert!(engine.drain_events().contains(&WorldEvent::CharacterAdded { character: id }));
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::CharacterAdded { character: id })
+        );
     }
 
     #[test]
     fn duplicate_character_command_returns_error_without_event() {
         let mut engine = create_engine();
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_000001"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_000001",
+            )))
+            .unwrap();
         engine.drain_events();
 
-        let result = engine.execute(SimulationCommand::AddCharacter(sample_character("chr_000001")));
-        assert!(matches!(result, Err(SimulationError::World(WorldError::CharacterAlreadyExists(_)))));
+        let result = engine.execute(SimulationCommand::AddCharacter(sample_character(
+            "chr_000001",
+        )));
+        assert!(matches!(
+            result,
+            Err(SimulationError::World(WorldError::CharacterAlreadyExists(
+                _
+            )))
+        ));
         assert!(engine.drain_events().is_empty());
     }
 
@@ -290,13 +349,23 @@ mod tests {
     fn removing_character_updates_world_and_emits_event() {
         let mut engine = create_engine();
         let id = CharacterId::from("chr_000001");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_000001"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_000001",
+            )))
+            .unwrap();
         engine.drain_events();
 
-        engine.execute(SimulationCommand::RemoveCharacter(id.clone())).unwrap();
+        engine
+            .execute(SimulationCommand::RemoveCharacter(id.clone()))
+            .unwrap();
 
         assert!(engine.world().character(&id).is_err());
-        assert!(engine.drain_events().contains(&WorldEvent::CharacterRemoved { character: id }));
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::CharacterRemoved { character: id })
+        );
     }
 
     #[test]
@@ -318,7 +387,9 @@ mod tests {
             ..sample_character("chr_baby")
         };
 
-        engine.execute(SimulationCommand::BirthCharacter(character)).unwrap();
+        engine
+            .execute(SimulationCommand::BirthCharacter(character))
+            .unwrap();
 
         assert!(engine.world().character(&id).is_ok());
         assert!(engine.drain_events().contains(&WorldEvent::CharacterBorn {
@@ -333,7 +404,11 @@ mod tests {
         let mut character = sample_character("chr_future");
         character.birth_date = GameDate::new(2026, 1, 2).unwrap();
 
-        assert!(engine.execute(SimulationCommand::BirthCharacter(character)).is_err());
+        assert!(
+            engine
+                .execute(SimulationCommand::BirthCharacter(character))
+                .is_err()
+        );
         assert!(engine.drain_events().is_empty());
     }
 
@@ -341,29 +416,45 @@ mod tests {
     fn health_command_updates_character_and_emits_event() {
         let mut engine = create_engine();
         let id = CharacterId::from("chr_health");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_health"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_health",
+            )))
+            .unwrap();
         engine.drain_events();
 
-        engine.execute(SimulationCommand::SetCharacterHealth {
-            character: id.clone(),
-            health: 65,
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::SetCharacterHealth {
+                character: id.clone(),
+                health: 65,
+            })
+            .unwrap();
 
         assert_eq!(engine.world().character_life(&id).unwrap().health, 65);
-        assert!(engine.drain_events().contains(&WorldEvent::CharacterHealthChanged {
-            character: id,
-            health: 65,
-        }));
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::CharacterHealthChanged {
+                    character: id,
+                    health: 65,
+                })
+        );
     }
 
     #[test]
     fn kill_command_records_death_and_emits_event() {
         let mut engine = create_engine();
         let id = CharacterId::from("chr_dead");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_dead"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_dead",
+            )))
+            .unwrap();
         engine.drain_events();
 
-        engine.execute(SimulationCommand::KillCharacter(id.clone())).unwrap();
+        engine
+            .execute(SimulationCommand::KillCharacter(id.clone()))
+            .unwrap();
 
         assert!(!engine.world().character_life(&id).unwrap().is_alive());
         assert!(engine.drain_events().contains(&WorldEvent::CharacterDied {
@@ -376,17 +467,25 @@ mod tests {
     fn scheduled_life_course_check_is_emitted_on_its_due_date() {
         let mut engine = create_engine();
         let id = CharacterId::from("chr_scheduled");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_scheduled"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_scheduled",
+            )))
+            .unwrap();
         engine.drain_events();
 
         let due = GameDate::new(2026, 1, 3).unwrap();
-        engine.execute(SimulationCommand::ScheduleLifeCourseEvent {
-            date: due,
-            character: id.clone(),
-            kind: LifeCourseEventKind::MortalityCheck,
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::ScheduleLifeCourseEvent {
+                date: due,
+                character: id.clone(),
+                kind: LifeCourseEventKind::MortalityCheck,
+            })
+            .unwrap();
 
-        for _ in 0..8 { engine.advance(); }
+        for _ in 0..8 {
+            engine.advance();
+        }
         let events = engine.drain_events();
         assert!(events.contains(&WorldEvent::LifeCourseCheckDue {
             character: id,
@@ -400,7 +499,11 @@ mod tests {
     fn life_course_check_cannot_be_scheduled_for_today_or_the_past() {
         let mut engine = create_engine();
         let id = CharacterId::from("chr_invalid_date");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_invalid_date"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_invalid_date",
+            )))
+            .unwrap();
         engine.drain_events();
 
         let result = engine.execute(SimulationCommand::ScheduleLifeCourseEvent {
@@ -416,16 +519,26 @@ mod tests {
     fn killing_character_cancels_pending_life_course_checks() {
         let mut engine = create_engine();
         let id = CharacterId::from("chr_cancel_on_death");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_cancel_on_death"))).unwrap();
-        engine.execute(SimulationCommand::ScheduleLifeCourseEvent {
-            date: GameDate::new(2026, 1, 2).unwrap(),
-            character: id.clone(),
-            kind: LifeCourseEventKind::MortalityCheck,
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_cancel_on_death",
+            )))
+            .unwrap();
+        engine
+            .execute(SimulationCommand::ScheduleLifeCourseEvent {
+                date: GameDate::new(2026, 1, 2).unwrap(),
+                character: id.clone(),
+                kind: LifeCourseEventKind::MortalityCheck,
+            })
+            .unwrap();
         engine.drain_events();
 
-        engine.execute(SimulationCommand::KillCharacter(id.clone())).unwrap();
-        for _ in 0..4 { engine.advance(); }
+        engine
+            .execute(SimulationCommand::KillCharacter(id.clone()))
+            .unwrap();
+        for _ in 0..4 {
+            engine.advance();
+        }
 
         assert!(!engine.drain_events().iter().any(|event| matches!(
             event,
@@ -437,36 +550,53 @@ mod tests {
     fn cancelling_life_course_check_emits_event_only_when_present() {
         let mut engine = create_engine();
         let id = CharacterId::from("chr_cancel");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_cancel"))).unwrap();
-        engine.execute(SimulationCommand::ScheduleLifeCourseEvent {
-            date: GameDate::new(2026, 1, 2).unwrap(),
-            character: id.clone(),
-            kind: LifeCourseEventKind::RecoveryCheck,
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_cancel",
+            )))
+            .unwrap();
+        engine
+            .execute(SimulationCommand::ScheduleLifeCourseEvent {
+                date: GameDate::new(2026, 1, 2).unwrap(),
+                character: id.clone(),
+                kind: LifeCourseEventKind::RecoveryCheck,
+            })
+            .unwrap();
         engine.drain_events();
 
-        engine.execute(SimulationCommand::CancelLifeCourseEvent {
-            character: id.clone(),
-            kind: LifeCourseEventKind::RecoveryCheck,
-        }).unwrap();
-        engine.execute(SimulationCommand::CancelLifeCourseEvent {
-            character: id,
-            kind: LifeCourseEventKind::RecoveryCheck,
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::CancelLifeCourseEvent {
+                character: id.clone(),
+                kind: LifeCourseEventKind::RecoveryCheck,
+            })
+            .unwrap();
+        engine
+            .execute(SimulationCommand::CancelLifeCourseEvent {
+                character: id,
+                kind: LifeCourseEventKind::RecoveryCheck,
+            })
+            .unwrap();
 
         let events = engine.drain_events();
-        assert_eq!(events.iter().filter(|event| matches!(
-            event, WorldEvent::LifeCourseEventCancelled { .. }
-        )).count(), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, WorldEvent::LifeCourseEventCancelled { .. }))
+                .count(),
+            1
+        );
     }
-
 
     #[test]
     fn health_condition_commands_update_world_and_emit_events() {
         let mut engine = create_engine();
         let character = CharacterId::from("chr_condition_command");
         let condition_id = chronicles_ids::HealthConditionId::from("cond_command");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_condition_command"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_condition_command",
+            )))
+            .unwrap();
         engine.drain_events();
 
         let condition = chronicles_core::HealthCondition {
@@ -476,32 +606,48 @@ mod tests {
             onset_date: engine.date(),
             resolved_date: None,
         };
-        engine.execute(SimulationCommand::AddHealthCondition {
-            character: character.clone(),
-            condition: condition.clone(),
-        }).unwrap();
-        assert!(engine.drain_events().contains(&WorldEvent::HealthConditionAdded {
-            character: character.clone(),
-            condition,
-        }));
+        engine
+            .execute(SimulationCommand::AddHealthCondition {
+                character: character.clone(),
+                condition: condition.clone(),
+            })
+            .unwrap();
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::HealthConditionAdded {
+                    character: character.clone(),
+                    condition,
+                })
+        );
 
         let date = engine.date();
-        engine.execute(SimulationCommand::ResolveHealthCondition {
-            character: character.clone(),
-            condition_id: condition_id.clone(),
-        }).unwrap();
-        assert!(engine.drain_events().contains(&WorldEvent::HealthConditionResolved {
-            character,
-            condition_id,
-            date,
-        }));
+        engine
+            .execute(SimulationCommand::ResolveHealthCondition {
+                character: character.clone(),
+                condition_id: condition_id.clone(),
+            })
+            .unwrap();
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::HealthConditionResolved {
+                    character,
+                    condition_id,
+                    date,
+                })
+        );
     }
 
     #[test]
     fn invalid_health_condition_command_does_not_emit_event() {
         let mut engine = create_engine();
         let character = CharacterId::from("chr_invalid_condition_command");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_invalid_condition_command"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_invalid_condition_command",
+            )))
+            .unwrap();
         engine.drain_events();
 
         let condition = chronicles_core::HealthCondition {
@@ -511,46 +657,61 @@ mod tests {
             onset_date: engine.date(),
             resolved_date: None,
         };
-        assert!(engine.execute(SimulationCommand::AddHealthCondition {
-            character,
-            condition,
-        }).is_err());
+        assert!(
+            engine
+                .execute(SimulationCommand::AddHealthCondition {
+                    character,
+                    condition,
+                })
+                .is_err()
+        );
         assert!(engine.drain_events().is_empty());
     }
-
 
     #[test]
     fn health_condition_progression_command_emits_before_and_after_severity() {
         let mut engine = create_engine();
         let character = CharacterId::from("chr_condition_progress_command");
         let condition_id = chronicles_ids::HealthConditionId::from("cond_progress_command");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_condition_progress_command"))).unwrap();
-        engine.execute(SimulationCommand::AddHealthCondition {
-            character: character.clone(),
-            condition: chronicles_core::HealthCondition {
-                id: condition_id.clone(),
-                kind: chronicles_core::HealthConditionKind::Injury,
-                severity: 60,
-                onset_date: engine.date(),
-                resolved_date: None,
-            },
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_condition_progress_command",
+            )))
+            .unwrap();
+        engine
+            .execute(SimulationCommand::AddHealthCondition {
+                character: character.clone(),
+                condition: chronicles_core::HealthCondition {
+                    id: condition_id.clone(),
+                    kind: chronicles_core::HealthConditionKind::Injury,
+                    severity: 60,
+                    onset_date: engine.date(),
+                    resolved_date: None,
+                },
+            })
+            .unwrap();
         engine.drain_events();
 
         let date = engine.date();
-        engine.execute(SimulationCommand::UpdateHealthConditionSeverity {
-            character: character.clone(),
-            condition_id: condition_id.clone(),
-            severity: 25,
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::UpdateHealthConditionSeverity {
+                character: character.clone(),
+                condition_id: condition_id.clone(),
+                severity: 25,
+            })
+            .unwrap();
 
-        assert!(engine.drain_events().contains(&WorldEvent::HealthConditionSeverityChanged {
-            character,
-            condition_id,
-            previous_severity: 60,
-            severity: 25,
-            date,
-        }));
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::HealthConditionSeverityChanged {
+                    character,
+                    condition_id,
+                    previous_severity: 60,
+                    severity: 25,
+                    date,
+                })
+        );
     }
 
     #[test]
@@ -558,24 +719,34 @@ mod tests {
         let mut engine = create_engine();
         let character = CharacterId::from("chr_condition_progress_invalid_command");
         let condition_id = chronicles_ids::HealthConditionId::from("cond_progress_invalid_command");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_condition_progress_invalid_command"))).unwrap();
-        engine.execute(SimulationCommand::AddHealthCondition {
-            character: character.clone(),
-            condition: chronicles_core::HealthCondition {
-                id: condition_id.clone(),
-                kind: chronicles_core::HealthConditionKind::Illness,
-                severity: 40,
-                onset_date: engine.date(),
-                resolved_date: None,
-            },
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_condition_progress_invalid_command",
+            )))
+            .unwrap();
+        engine
+            .execute(SimulationCommand::AddHealthCondition {
+                character: character.clone(),
+                condition: chronicles_core::HealthCondition {
+                    id: condition_id.clone(),
+                    kind: chronicles_core::HealthConditionKind::Illness,
+                    severity: 40,
+                    onset_date: engine.date(),
+                    resolved_date: None,
+                },
+            })
+            .unwrap();
         engine.drain_events();
 
-        assert!(engine.execute(SimulationCommand::UpdateHealthConditionSeverity {
-            character,
-            condition_id,
-            severity: 0,
-        }).is_err());
+        assert!(
+            engine
+                .execute(SimulationCommand::UpdateHealthConditionSeverity {
+                    character,
+                    condition_id,
+                    severity: 0,
+                })
+                .is_err()
+        );
         assert!(engine.drain_events().is_empty());
     }
 
@@ -592,34 +763,55 @@ mod tests {
     fn biological_need_command_updates_state_and_emits_before_after_event() {
         let mut engine = create_engine();
         let character = CharacterId::from("chr_needs_command");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_needs_command"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_needs_command",
+            )))
+            .unwrap();
         engine.drain_events();
-        engine.execute(SimulationCommand::SetBiologicalNeedLevel {
-            character: character.clone(),
-            kind: BiologicalNeedKind::Water,
-            level: 42,
-        }).unwrap();
-        assert_eq!(engine.world().biological_needs(&character).unwrap().water, 42);
-        assert!(engine.drain_events().contains(&WorldEvent::BiologicalNeedLevelChanged {
-            character,
-            kind: BiologicalNeedKind::Water,
-            previous_level: 100,
-            level: 42,
-            date: GameDate::new(2026, 1, 1).unwrap(),
-        }));
+        engine
+            .execute(SimulationCommand::SetBiologicalNeedLevel {
+                character: character.clone(),
+                kind: BiologicalNeedKind::Water,
+                level: 42,
+            })
+            .unwrap();
+        assert_eq!(
+            engine.world().biological_needs(&character).unwrap().water,
+            42
+        );
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::BiologicalNeedLevelChanged {
+                    character,
+                    kind: BiologicalNeedKind::Water,
+                    previous_level: 100,
+                    level: 42,
+                    date: GameDate::new(2026, 1, 1).unwrap(),
+                })
+        );
     }
 
     #[test]
     fn invalid_biological_need_command_emits_no_event() {
         let mut engine = create_engine();
         let character = CharacterId::from("chr_needs_invalid_command");
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_needs_invalid_command"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_needs_invalid_command",
+            )))
+            .unwrap();
         engine.drain_events();
-        assert!(engine.execute(SimulationCommand::SetBiologicalNeedLevel {
-            character,
-            kind: BiologicalNeedKind::Sleep,
-            level: 101,
-        }).is_err());
+        assert!(
+            engine
+                .execute(SimulationCommand::SetBiologicalNeedLevel {
+                    character,
+                    kind: BiologicalNeedKind::Sleep,
+                    level: 101,
+                })
+                .is_err()
+        );
         assert!(engine.drain_events().is_empty());
     }
 }

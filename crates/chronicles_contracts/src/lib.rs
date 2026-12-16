@@ -20,7 +20,14 @@ pub struct CharacterSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WorldEvent {
-    CharacterBorn { character: CharacterId },
-    CharacterDied { character: CharacterId },
-    CharacterMoved { character: CharacterId, position: WorldPosition },
+    CharacterBorn {
+        character: CharacterId,
+    },
+    CharacterDied {
+        character: CharacterId,
+    },
+    CharacterMoved {
+        character: CharacterId,
+        position: WorldPosition,
+    },
 }

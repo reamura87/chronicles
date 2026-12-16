@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 
 mod needs;
-pub use needs::{BiologicalNeedKind, BiologicalNeeds};
 use chronicles_time::GameDate;
+pub use needs::{BiologicalNeedKind, BiologicalNeeds};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -155,7 +155,8 @@ impl WorldState {
 
         let id = character.id.clone();
         self.characters.insert(id.clone(), character);
-        self.character_life.insert(id.clone(), CharacterLife::default());
+        self.character_life
+            .insert(id.clone(), CharacterLife::default());
         self.health_conditions.entry(id.clone()).or_default();
         self.biological_needs.insert(id, BiologicalNeeds::default());
         Ok(())
@@ -170,7 +171,8 @@ impl WorldState {
     }
 
     pub fn remove_character(&mut self, id: &CharacterId) -> Result<Character, WorldError> {
-        let character = self.characters
+        let character = self
+            .characters
             .remove(id)
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))?;
         self.character_life.remove(id);
@@ -180,7 +182,8 @@ impl WorldState {
     }
 
     pub fn character(&self, id: &CharacterId) -> Result<&Character, WorldError> {
-        self.characters.get(id)
+        self.characters
+            .get(id)
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))
     }
 
@@ -192,7 +195,8 @@ impl WorldState {
         let mut inserted = 0;
         for id in self.characters.keys() {
             if !self.character_life.contains_key(id) {
-                self.character_life.insert(id.clone(), CharacterLife::default());
+                self.character_life
+                    .insert(id.clone(), CharacterLife::default());
                 inserted += 1;
             }
             self.health_conditions.entry(id.clone()).or_default();
@@ -206,7 +210,10 @@ impl WorldState {
         if !self.characters.contains_key(id) {
             return Err(WorldError::CharacterNotFound(id.clone()));
         }
-        Ok(self.biological_needs.get(id).expect("character biological needs are initialized"))
+        Ok(self
+            .biological_needs
+            .get(id)
+            .expect("character biological needs are initialized"))
     }
 
     /// Explicitly sets a biological need satisfaction level (0–100).
@@ -221,12 +228,16 @@ impl WorldState {
             return Err(WorldError::InvalidBiologicalNeedLevel);
         }
         let date = self.date.ok_or(WorldError::WorldDateNotInitialized)?;
-        let life = self.character_life.get(id)
+        let life = self
+            .character_life
+            .get(id)
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))?;
         if !life.is_alive() {
             return Err(WorldError::CharacterAlreadyDead(id.clone()));
         }
-        let needs = self.biological_needs.get_mut(id)
+        let needs = self
+            .biological_needs
+            .get_mut(id)
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))?;
         let previous = needs.level(kind);
         if previous == level {
@@ -237,7 +248,8 @@ impl WorldState {
     }
 
     pub fn character_life(&self, id: &CharacterId) -> Result<&CharacterLife, WorldError> {
-        self.character_life.get(id)
+        self.character_life
+            .get(id)
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))
     }
 
@@ -245,7 +257,9 @@ impl WorldState {
         if !(1..=100).contains(&health) {
             return Err(WorldError::InvalidHealth);
         }
-        let life = self.character_life.get_mut(id)
+        let life = self
+            .character_life
+            .get_mut(id)
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))?;
         if !life.is_alive() {
             return Err(WorldError::CharacterAlreadyDead(id.clone()));
@@ -254,7 +268,6 @@ impl WorldState {
         Ok(())
     }
 
-
     pub fn health_conditions(
         &self,
         id: &CharacterId,
@@ -262,7 +275,10 @@ impl WorldState {
         if !self.characters.contains_key(id) {
             return Err(WorldError::CharacterNotFound(id.clone()));
         }
-        Ok(self.health_conditions.get(id).expect("character condition map is initialized"))
+        Ok(self
+            .health_conditions
+            .get(id)
+            .expect("character condition map is initialized"))
     }
 
     /// Records a physical condition without applying automatic health changes.
@@ -284,7 +300,9 @@ impl WorldState {
         if condition.resolved_date.is_some() {
             return Err(WorldError::HealthConditionMustStartActive);
         }
-        let life = self.character_life.get(character)
+        let life = self
+            .character_life
+            .get(character)
             .ok_or_else(|| WorldError::CharacterNotFound(character.clone()))?;
         if !life.is_alive() {
             return Err(WorldError::CharacterAlreadyDead(character.clone()));
@@ -296,7 +314,6 @@ impl WorldState {
         conditions.insert(condition.id.clone(), condition);
         Ok(())
     }
-
 
     /// Updates the descriptive severity of an active condition.
     /// This records a state change; it does not apply an automatic health delta.
@@ -310,20 +327,27 @@ impl WorldState {
             return Err(WorldError::InvalidHealthConditionSeverity);
         }
         let date = self.date.ok_or(WorldError::WorldDateNotInitialized)?;
-        let life = self.character_life.get(character)
+        let life = self
+            .character_life
+            .get(character)
             .ok_or_else(|| WorldError::CharacterNotFound(character.clone()))?;
         if !life.is_alive() {
             return Err(WorldError::CharacterAlreadyDead(character.clone()));
         }
-        let condition = self.health_conditions
+        let condition = self
+            .health_conditions
             .get_mut(character)
             .and_then(|conditions| conditions.get_mut(condition_id))
             .ok_or_else(|| WorldError::HealthConditionNotFound(condition_id.clone()))?;
         if !condition.is_active() {
-            return Err(WorldError::HealthConditionAlreadyResolved(condition_id.clone()));
+            return Err(WorldError::HealthConditionAlreadyResolved(
+                condition_id.clone(),
+            ));
         }
         if condition.severity == severity {
-            return Err(WorldError::HealthConditionSeverityUnchanged(condition_id.clone()));
+            return Err(WorldError::HealthConditionSeverityUnchanged(
+                condition_id.clone(),
+            ));
         }
         let previous_severity = condition.severity;
         condition.severity = severity;
@@ -337,17 +361,22 @@ impl WorldState {
         condition_id: &HealthConditionId,
     ) -> Result<GameDate, WorldError> {
         let date = self.date.ok_or(WorldError::WorldDateNotInitialized)?;
-        let life = self.character_life.get(character)
+        let life = self
+            .character_life
+            .get(character)
             .ok_or_else(|| WorldError::CharacterNotFound(character.clone()))?;
         if !life.is_alive() {
             return Err(WorldError::CharacterAlreadyDead(character.clone()));
         }
-        let condition = self.health_conditions
+        let condition = self
+            .health_conditions
             .get_mut(character)
             .and_then(|conditions| conditions.get_mut(condition_id))
             .ok_or_else(|| WorldError::HealthConditionNotFound(condition_id.clone()))?;
         if !condition.is_active() {
-            return Err(WorldError::HealthConditionAlreadyResolved(condition_id.clone()));
+            return Err(WorldError::HealthConditionAlreadyResolved(
+                condition_id.clone(),
+            ));
         }
         if date < condition.onset_date {
             return Err(WorldError::HealthConditionResolutionBeforeOnset);
@@ -358,7 +387,9 @@ impl WorldState {
 
     pub fn kill_character(&mut self, id: &CharacterId) -> Result<GameDate, WorldError> {
         let date = self.date.ok_or(WorldError::WorldDateNotInitialized)?;
-        let life = self.character_life.get_mut(id)
+        let life = self
+            .character_life
+            .get_mut(id)
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))?;
         if !life.is_alive() {
             return Err(WorldError::CharacterAlreadyDead(id.clone()));
@@ -401,9 +432,17 @@ mod tests {
 
     #[test]
     fn new_character_starts_with_full_health() {
-        let mut world = WorldState { date: Some(date(10, 1, 1)), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(date(10, 1, 1)),
+            ..Default::default()
+        };
         let id = CharacterId::from("chr_new");
-        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_new") }).unwrap();
+        world
+            .add_character(Character {
+                birth_date: date(1, 1, 1),
+                ..sample_character("chr_new")
+            })
+            .unwrap();
         assert_eq!(world.character_life(&id).unwrap().health, 100);
         assert!(world.character_life(&id).unwrap().is_alive());
     }
@@ -423,36 +462,71 @@ mod tests {
         }"#;
 
         let mut world: WorldState = serde_json::from_str(legacy_json).unwrap();
-        assert!(world.character_life(&CharacterId::from("chr_legacy")).is_err());
+        assert!(
+            world
+                .character_life(&CharacterId::from("chr_legacy"))
+                .is_err()
+        );
 
         assert_eq!(world.migrate_character_life_defaults(), 1);
         assert_eq!(world.migrate_character_life_defaults(), 0);
-        assert!(world.health_conditions(&CharacterId::from("chr_legacy")).unwrap().is_empty());
-        assert_eq!(world.biological_needs(&CharacterId::from("chr_legacy")).unwrap(), &BiologicalNeeds::default());
+        assert!(
+            world
+                .health_conditions(&CharacterId::from("chr_legacy"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            world
+                .biological_needs(&CharacterId::from("chr_legacy"))
+                .unwrap(),
+            &BiologicalNeeds::default()
+        );
 
-        let life = world.character_life(&CharacterId::from("chr_legacy")).unwrap();
+        let life = world
+            .character_life(&CharacterId::from("chr_legacy"))
+            .unwrap();
         assert_eq!(life.health, 100);
         assert!(life.is_alive());
     }
 
     #[test]
     fn birth_requires_current_world_date() {
-        let mut world = WorldState { date: Some(date(10, 1, 1)), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(date(10, 1, 1)),
+            ..Default::default()
+        };
         let mut character = sample_character("chr_baby");
         character.birth_date = date(10, 1, 2);
-        assert_eq!(world.birth_character(character), Err(WorldError::BirthDateNotToday(CharacterId::from("chr_baby"))));
+        assert_eq!(
+            world.birth_character(character),
+            Err(WorldError::BirthDateNotToday(CharacterId::from("chr_baby")))
+        );
     }
 
     #[test]
     fn health_is_bounded_and_dead_characters_cannot_be_healed() {
-        let mut world = WorldState { date: Some(date(10, 1, 1)), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(date(10, 1, 1)),
+            ..Default::default()
+        };
         let id = CharacterId::from("chr_health");
-        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_health") }).unwrap();
-        assert_eq!(world.set_character_health(&id, 0), Err(WorldError::InvalidHealth));
+        world
+            .add_character(Character {
+                birth_date: date(1, 1, 1),
+                ..sample_character("chr_health")
+            })
+            .unwrap();
+        assert_eq!(
+            world.set_character_health(&id, 0),
+            Err(WorldError::InvalidHealth)
+        );
         world.kill_character(&id).unwrap();
-        assert_eq!(world.set_character_health(&id, 80), Err(WorldError::CharacterAlreadyDead(id)));
+        assert_eq!(
+            world.set_character_health(&id, 80),
+            Err(WorldError::CharacterAlreadyDead(id))
+        );
     }
-
 
     fn sample_condition(id: &str, onset_date: GameDate) -> HealthCondition {
         HealthCondition {
@@ -467,16 +541,29 @@ mod tests {
     #[test]
     fn health_condition_is_recorded_and_resolved_without_changing_health() {
         let today = date(10, 1, 1);
-        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(today),
+            ..Default::default()
+        };
         let character = CharacterId::from("chr_condition");
-        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_condition") }).unwrap();
+        world
+            .add_character(Character {
+                birth_date: date(1, 1, 1),
+                ..sample_character("chr_condition")
+            })
+            .unwrap();
 
-        world.add_health_condition(&character, sample_condition("cond_wound", today)).unwrap();
+        world
+            .add_health_condition(&character, sample_condition("cond_wound", today))
+            .unwrap();
         let condition_id = HealthConditionId::from("cond_wound");
         assert!(world.health_conditions(&character).unwrap()[&condition_id].is_active());
         assert_eq!(world.character_life(&character).unwrap().health, 100);
 
-        assert_eq!(world.resolve_health_condition(&character, &condition_id), Ok(today));
+        assert_eq!(
+            world.resolve_health_condition(&character, &condition_id),
+            Ok(today)
+        );
         let condition = &world.health_conditions(&character).unwrap()[&condition_id];
         assert_eq!(condition.resolved_date, Some(today));
         assert!(!condition.is_active());
@@ -486,64 +573,125 @@ mod tests {
     #[test]
     fn health_condition_rejects_invalid_severity_and_future_onset() {
         let today = date(10, 1, 1);
-        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(today),
+            ..Default::default()
+        };
         let character = CharacterId::from("chr_condition_validation");
-        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_condition_validation") }).unwrap();
+        world
+            .add_character(Character {
+                birth_date: date(1, 1, 1),
+                ..sample_character("chr_condition_validation")
+            })
+            .unwrap();
 
         let mut invalid = sample_condition("cond_bad", today);
         invalid.severity = 0;
-        assert_eq!(world.add_health_condition(&character, invalid), Err(WorldError::InvalidHealthConditionSeverity));
+        assert_eq!(
+            world.add_health_condition(&character, invalid),
+            Err(WorldError::InvalidHealthConditionSeverity)
+        );
 
         let future = sample_condition("cond_future", date(10, 1, 2));
-        assert_eq!(world.add_health_condition(&character, future), Err(WorldError::HealthConditionOnsetAfterWorldDate));
+        assert_eq!(
+            world.add_health_condition(&character, future),
+            Err(WorldError::HealthConditionOnsetAfterWorldDate)
+        );
     }
 
     #[test]
     fn resolving_missing_or_already_resolved_condition_returns_error() {
         let today = date(10, 1, 1);
-        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(today),
+            ..Default::default()
+        };
         let character = CharacterId::from("chr_condition_resolve");
-        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_condition_resolve") }).unwrap();
+        world
+            .add_character(Character {
+                birth_date: date(1, 1, 1),
+                ..sample_character("chr_condition_resolve")
+            })
+            .unwrap();
         let condition_id = HealthConditionId::from("cond_missing");
-        assert_eq!(world.resolve_health_condition(&character, &condition_id), Err(WorldError::HealthConditionNotFound(condition_id.clone())));
+        assert_eq!(
+            world.resolve_health_condition(&character, &condition_id),
+            Err(WorldError::HealthConditionNotFound(condition_id.clone()))
+        );
 
-        world.add_health_condition(&character, sample_condition("cond_missing", today)).unwrap();
-        assert_eq!(world.resolve_health_condition(&character, &condition_id), Ok(today));
-        assert_eq!(world.resolve_health_condition(&character, &condition_id), Err(WorldError::HealthConditionAlreadyResolved(condition_id)));
+        world
+            .add_health_condition(&character, sample_condition("cond_missing", today))
+            .unwrap();
+        assert_eq!(
+            world.resolve_health_condition(&character, &condition_id),
+            Ok(today)
+        );
+        assert_eq!(
+            world.resolve_health_condition(&character, &condition_id),
+            Err(WorldError::HealthConditionAlreadyResolved(condition_id))
+        );
     }
-
 
     #[test]
     fn health_condition_severity_can_progress_in_either_direction() {
         let today = date(10, 1, 2);
-        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(today),
+            ..Default::default()
+        };
         let character = CharacterId::from("chr_condition_progress");
         let condition_id = HealthConditionId::from("cond_progress");
-        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_condition_progress") }).unwrap();
-        world.add_health_condition(&character, sample_condition("cond_progress", date(10, 1, 1))).unwrap();
+        world
+            .add_character(Character {
+                birth_date: date(1, 1, 1),
+                ..sample_character("chr_condition_progress")
+            })
+            .unwrap();
+        world
+            .add_health_condition(
+                &character,
+                sample_condition("cond_progress", date(10, 1, 1)),
+            )
+            .unwrap();
 
         assert_eq!(
             world.update_health_condition_severity(&character, &condition_id, 20),
             Ok((today, 35))
         );
-        assert_eq!(world.health_conditions(&character).unwrap()[&condition_id].severity, 20);
+        assert_eq!(
+            world.health_conditions(&character).unwrap()[&condition_id].severity,
+            20
+        );
 
         assert_eq!(
             world.update_health_condition_severity(&character, &condition_id, 50),
             Ok((today, 20))
         );
-        assert_eq!(world.health_conditions(&character).unwrap()[&condition_id].severity, 50);
+        assert_eq!(
+            world.health_conditions(&character).unwrap()[&condition_id].severity,
+            50
+        );
         assert_eq!(world.character_life(&character).unwrap().health, 100);
     }
 
     #[test]
     fn health_condition_severity_rejects_invalid_unchanged_or_resolved_updates() {
         let today = date(10, 1, 1);
-        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(today),
+            ..Default::default()
+        };
         let character = CharacterId::from("chr_condition_progress_invalid");
         let condition_id = HealthConditionId::from("cond_progress_invalid");
-        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_condition_progress_invalid") }).unwrap();
-        world.add_health_condition(&character, sample_condition("cond_progress_invalid", today)).unwrap();
+        world
+            .add_character(Character {
+                birth_date: date(1, 1, 1),
+                ..sample_character("chr_condition_progress_invalid")
+            })
+            .unwrap();
+        world
+            .add_health_condition(&character, sample_condition("cond_progress_invalid", today))
+            .unwrap();
 
         assert_eq!(
             world.update_health_condition_severity(&character, &condition_id, 0),
@@ -551,9 +699,13 @@ mod tests {
         );
         assert_eq!(
             world.update_health_condition_severity(&character, &condition_id, 35),
-            Err(WorldError::HealthConditionSeverityUnchanged(condition_id.clone()))
+            Err(WorldError::HealthConditionSeverityUnchanged(
+                condition_id.clone()
+            ))
         );
-        world.resolve_health_condition(&character, &condition_id).unwrap();
+        world
+            .resolve_health_condition(&character, &condition_id)
+            .unwrap();
         assert_eq!(
             world.update_health_condition_severity(&character, &condition_id, 20),
             Err(WorldError::HealthConditionAlreadyResolved(condition_id))
@@ -562,22 +714,45 @@ mod tests {
 
     #[test]
     fn death_is_recorded_once_using_world_date() {
-        let mut world = WorldState { date: Some(date(10, 1, 1)), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(date(10, 1, 1)),
+            ..Default::default()
+        };
         let id = CharacterId::from("chr_dead");
-        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_dead") }).unwrap();
+        world
+            .add_character(Character {
+                birth_date: date(1, 1, 1),
+                ..sample_character("chr_dead")
+            })
+            .unwrap();
         assert_eq!(world.kill_character(&id), Ok(date(10, 1, 1)));
-        assert_eq!(world.character_life(&id).unwrap().death_date, Some(date(10, 1, 1)));
-        assert_eq!(world.kill_character(&id), Err(WorldError::CharacterAlreadyDead(id)));
+        assert_eq!(
+            world.character_life(&id).unwrap().death_date,
+            Some(date(10, 1, 1))
+        );
+        assert_eq!(
+            world.kill_character(&id),
+            Err(WorldError::CharacterAlreadyDead(id))
+        );
     }
 
     #[test]
     fn biological_need_levels_update_explicitly_and_preserve_other_needs() {
         let today = date(10, 1, 1);
-        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(today),
+            ..Default::default()
+        };
         let id = CharacterId::from("chr_needs");
         world.add_character(sample_character("chr_needs")).unwrap();
-        assert_eq!(world.biological_needs(&id).unwrap(), &BiologicalNeeds::default());
-        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 0), Ok((today, 100)));
+        assert_eq!(
+            world.biological_needs(&id).unwrap(),
+            &BiologicalNeeds::default()
+        );
+        assert_eq!(
+            world.set_biological_need_level(&id, BiologicalNeedKind::Food, 0),
+            Ok((today, 100))
+        );
         let needs = world.biological_needs(&id).unwrap();
         assert_eq!(needs.food, 0);
         assert_eq!(needs.water, 100);
@@ -587,12 +762,26 @@ mod tests {
 
     #[test]
     fn biological_need_updates_reject_invalid_unchanged_and_dead_character() {
-        let mut world = WorldState { date: Some(date(10, 1, 1)), ..Default::default() };
+        let mut world = WorldState {
+            date: Some(date(10, 1, 1)),
+            ..Default::default()
+        };
         let id = CharacterId::from("chr_needs_invalid");
-        world.add_character(sample_character("chr_needs_invalid")).unwrap();
-        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 101), Err(WorldError::InvalidBiologicalNeedLevel));
-        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 100), Err(WorldError::BiologicalNeedLevelUnchanged));
+        world
+            .add_character(sample_character("chr_needs_invalid"))
+            .unwrap();
+        assert_eq!(
+            world.set_biological_need_level(&id, BiologicalNeedKind::Food, 101),
+            Err(WorldError::InvalidBiologicalNeedLevel)
+        );
+        assert_eq!(
+            world.set_biological_need_level(&id, BiologicalNeedKind::Food, 100),
+            Err(WorldError::BiologicalNeedLevelUnchanged)
+        );
         world.kill_character(&id).unwrap();
-        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 50), Err(WorldError::CharacterAlreadyDead(id)));
+        assert_eq!(
+            world.set_biological_need_level(&id, BiologicalNeedKind::Food, 50),
+            Err(WorldError::CharacterAlreadyDead(id))
+        );
     }
 }

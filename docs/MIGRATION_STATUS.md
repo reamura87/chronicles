@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 11 — Bevy Simulation Preview (first visible runtime scaffold).
+Stage 11.1 — Bevy resident inspection and simulation controls.
 
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
@@ -106,10 +106,10 @@ command handling, event emission, keyed RNG repeatability, hazard-rate
 validation and waiting-time determinism, scheduler ordering/rescheduling/cancellation,
 engine-level due-event dispatch, physical condition validation/recording/resolution,
 and engine command/event integration, including severity progression and invalid-update rejection. Biological need bounds, initialization, migration, explicit updates, and command/event integration are covered by the Stage 10 tests.
-Run `cargo fmt --all -- --check`, `cargo check --workspace`,
-`cargo test --workspace`, and `cargo clippy --workspace --all-targets`
-locally before merging. Remote source edits do not establish that these
-commands have passed.
+The `.github/workflows/ci.yml` workflow now runs formatting, workspace
+compilation, tests, and Clippy with warnings denied on pushes and pull requests.
+A source edit or an open PR is not evidence of a passing run; the GitHub Actions
+result is the validation record.
 
 ## Migration rule
 Do not delete or overwrite the Godot implementation until its behavior and data

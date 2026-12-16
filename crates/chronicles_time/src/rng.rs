@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone)]
 pub struct DeterministicRng {
     state: u64,
