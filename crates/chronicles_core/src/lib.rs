@@ -1,17 +1,19 @@
 use std::collections::BTreeMap;
 
-use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
+use chronicles_ids::{CharacterId, EventId, HealthConditionId, VillageId};
 
 mod kinship;
 mod needs;
 mod relationship;
 mod settlement;
+mod world_event;
 use chronicles_time::GameDate;
 pub use kinship::{KinshipKind, Parentage};
 pub use needs::{BiologicalNeedKind, BiologicalNeeds};
 pub use relationship::{Impression, SocialRelationship, TrustBeta};
 use serde::{Deserialize, Serialize};
 pub use settlement::{Village, VillageStatus, VillageTier};
+pub use world_event::{WorldFactEvent, WorldFactKind};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,6 +100,9 @@ pub struct WorldState {
     /// Sparse directed observer-to-target social state; absent pairs are unknown/unrecorded.
     #[serde(default)]
     pub social_relationships: BTreeMap<CharacterId, BTreeMap<CharacterId, SocialRelationship>>,
+    /// Deduplicated shared world facts; observer-specific memories store event IDs only.
+    #[serde(default)]
+    pub world_events: BTreeMap<EventId, WorldFactEvent>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -135,6 +140,22 @@ pub enum WorldError {
     InvalidSocialRelationshipDimensions,
     #[error("social relationship interaction date cannot be in the future")]
     SocialRelationshipInteractionAfterWorldDate,
+    #[error("world event ID cannot be empty")]
+    InvalidWorldEventId,
+    #[error("world event must have at least one participant")]
+    WorldEventHasNoParticipants,
+    #[error("world event participants must be unique")]
+    DuplicateWorldEventParticipant,
+    #[error("world event participant not found: {0:?}")]
+    WorldEventParticipantNotFound(CharacterId),
+    #[error("world event location not found: {0:?}")]
+    WorldEventLocationNotFound(VillageId),
+    #[error("world event date cannot be in the future")]
+    WorldEventAfterWorldDate,
+    #[error("world event severity must be between 1 and 100 when present")]
+    InvalidWorldEventSeverity,
+    #[error("world event already exists: {0:?}")]
+    WorldEventAlreadyExists(EventId),
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
@@ -276,6 +297,51 @@ impl WorldState {
         }
         false
     }
+    /// Records one shared factual event exactly once at world level.
+    /// Participants and location are validated against the current world; the record
+    /// is retained as history if a participant is later removed.
+    pub fn record_world_event(&mut self, event: WorldFactEvent) -> Result<(), WorldError> {
+        if event.id.0.trim().is_empty() {
+            return Err(WorldError::InvalidWorldEventId);
+        }
+        if self.world_events.contains_key(&event.id) {
+            return Err(WorldError::WorldEventAlreadyExists(event.id));
+        }
+        if event.participants.is_empty() {
+            return Err(WorldError::WorldEventHasNoParticipants);
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        for participant in &event.participants {
+            if !unique.insert(participant) {
+                return Err(WorldError::DuplicateWorldEventParticipant);
+            }
+            self.character(participant).map_err(|_| WorldError::WorldEventParticipantNotFound(participant.clone()))?;
+        }
+        if let Some(location) = &event.location {
+            if !self.villages.contains_key(location) {
+                return Err(WorldError::WorldEventLocationNotFound(location.clone()));
+            }
+        }
+        if self.date.is_some_and(|date| event.occurred_on > date) {
+            return Err(WorldError::WorldEventAfterWorldDate);
+        }
+        if event.severity.is_some_and(|severity| !(1..=100).contains(&severity)) {
+            return Err(WorldError::InvalidWorldEventSeverity);
+        }
+        self.world_events.insert(event.id.clone(), event);
+        Ok(())
+    }
+
+    /// Retrieves a shared event by its stable world-level ID.
+    pub fn world_event(&self, id: &EventId) -> Option<&WorldFactEvent> {
+        self.world_events.get(id)
+    }
+
+    /// Lists shared events in stable ID order.
+    pub fn world_events(&self) -> impl Iterator<Item = &WorldFactEvent> {
+        self.world_events.values()
+    }
+
     /// Replaces or inserts one directed observer→target relationship record.
     /// This operation does not mirror the record or apply behavioural update rules.
     pub fn set_social_relationship(
@@ -1269,5 +1335,81 @@ mod social_relationship_tests {
     fn legacy_world_saves_without_social_relationships_still_deserialize() {
         let world: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
         assert!(world.social_relationships.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod world_event_tests {
+    use super::*;
+
+    fn date() -> GameDate { GameDate::new(20, 1, 1).unwrap() }
+
+    fn character(id: &str) -> Character {
+        Character { id: CharacterId::from(id), name: id.into(), birth_date: date(), home_village: None }
+    }
+
+    fn event(id: &str, participants: Vec<CharacterId>) -> WorldFactEvent {
+        WorldFactEvent {
+            id: EventId::from(id),
+            kind: WorldFactKind::SocialRelationshipChanged,
+            participants,
+            location: None,
+            occurred_on: date(),
+            severity: None,
+        }
+    }
+
+    #[test]
+    fn shared_world_events_are_stored_once_and_listed_by_stable_id() {
+        let mut world = WorldState { date: Some(date()), ..Default::default() };
+        world.add_character(character("chr_a")).unwrap();
+        world.add_character(character("chr_b")).unwrap();
+        let first = event("evt_z", vec![CharacterId::from("chr_a"), CharacterId::from("chr_b")]);
+        let second = event("evt_a", vec![CharacterId::from("chr_b")]);
+        world.record_world_event(first.clone()).unwrap();
+        world.record_world_event(second.clone()).unwrap();
+
+        assert_eq!(world.world_event(&EventId::from("evt_z")), Some(&first));
+        assert_eq!(world.world_events().map(|entry| entry.id.0.as_str()).collect::<Vec<_>>(), vec!["evt_a", "evt_z"]);
+    }
+
+    #[test]
+    fn duplicate_or_invalid_world_event_records_are_rejected() {
+        let mut world = WorldState { date: Some(date()), ..Default::default() };
+        world.add_character(character("chr_a")).unwrap();
+        let a = CharacterId::from("chr_a");
+
+        let duplicate_participant = event("evt_duplicate_participant", vec![a.clone(), a.clone()]);
+        assert_eq!(world.record_world_event(duplicate_participant), Err(WorldError::DuplicateWorldEventParticipant));
+
+        let missing_participant = event("evt_missing", vec![CharacterId::from("chr_missing")]);
+        assert_eq!(world.record_world_event(missing_participant), Err(WorldError::WorldEventParticipantNotFound(CharacterId::from("chr_missing"))));
+
+        let mut future = event("evt_future", vec![a.clone()]);
+        future.occurred_on = GameDate::new(21, 1, 1).unwrap();
+        assert_eq!(world.record_world_event(future), Err(WorldError::WorldEventAfterWorldDate));
+
+        let mut invalid_severity = event("evt_severity", vec![a.clone()]);
+        invalid_severity.severity = Some(0);
+        assert_eq!(world.record_world_event(invalid_severity), Err(WorldError::InvalidWorldEventSeverity));
+
+        let valid = event("evt_once", vec![a]);
+        world.record_world_event(valid.clone()).unwrap();
+        assert_eq!(world.record_world_event(valid), Err(WorldError::WorldEventAlreadyExists(EventId::from("evt_once"))));
+        assert_eq!(world.world_events.len(), 1);
+    }
+
+    #[test]
+    fn world_event_history_survives_participant_removal_and_legacy_saves_load() {
+        let mut world = WorldState { date: Some(date()), ..Default::default() };
+        world.add_character(character("chr_a")).unwrap();
+        let record = event("evt_history", vec![CharacterId::from("chr_a")]);
+        world.record_world_event(record.clone()).unwrap();
+        world.remove_character(&CharacterId::from("chr_a")).unwrap();
+        assert_eq!(world.world_event(&EventId::from("evt_history")), Some(&record));
+
+        let legacy: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
+        assert!(legacy.world_events.is_empty());
     }
 }
