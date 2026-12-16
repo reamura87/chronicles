@@ -524,52 +524,45 @@ impl WorldState {
 
     /// Expands a consolidation graph to unique event IDs in first-seen order.
     ///
-    /// This is a read-only traversal. It never changes source records or invents
-    /// event memories, and repeated references are returned only once.
+    /// This is a read-only iterative traversal. It never changes source records
+    /// or invents event memories, and repeated references are returned only once.
+    /// An explicit stack avoids call-stack growth for long consolidation histories.
     pub fn expanded_memory_event_sources(
         &self,
         observer: &CharacterId,
         id: &MemoryConsolidationId,
     ) -> Result<Vec<EventId>, WorldError> {
         self.character(observer)?;
-        if !self.memory_consolidations.get(observer).is_some_and(|records| records.contains_key(id)) {
+        let Some(root) = self.memory_consolidations.get(observer)
+            .and_then(|records| records.get(id))
+        else {
             return Err(WorldError::MemoryConsolidationNotFound(id.clone()));
-        }
+        };
 
-        fn visit(
-            world: &WorldState,
-            observer: &CharacterId,
-            id: &MemoryConsolidationId,
-            visited_records: &mut std::collections::BTreeSet<MemoryConsolidationId>,
-            visited_events: &mut std::collections::BTreeSet<EventId>,
-            ordered_events: &mut Vec<EventId>,
-        ) {
-            if !visited_records.insert(id.clone()) {
-                return;
-            }
-            let Some(record) = world.memory_consolidations.get(observer)
-                .and_then(|records| records.get(id))
-            else {
-                return;
-            };
-            for source in &record.sources {
-                match source {
-                    MemoryConsolidationSource::Event(event_id) => {
-                        if visited_events.insert(event_id.clone()) {
-                            ordered_events.push(event_id.clone());
-                        }
+        let mut pending: Vec<MemoryConsolidationSource> = root.sources.iter().rev().cloned().collect();
+        let mut visited_records = std::collections::BTreeSet::new();
+        let mut visited_events = std::collections::BTreeSet::new();
+        let mut ordered_events = Vec::new();
+
+        while let Some(source) = pending.pop() {
+            match source {
+                MemoryConsolidationSource::Event(event_id) => {
+                    if visited_events.insert(event_id.clone()) {
+                        ordered_events.push(event_id);
                     }
-                    MemoryConsolidationSource::Consolidation(prior_id) => {
-                        visit(world, observer, prior_id, visited_records, visited_events, ordered_events);
+                }
+                MemoryConsolidationSource::Consolidation(record_id) => {
+                    if !visited_records.insert(record_id.clone()) {
+                        continue;
+                    }
+                    if let Some(record) = self.memory_consolidations.get(observer)
+                        .and_then(|records| records.get(&record_id))
+                    {
+                        pending.extend(record.sources.iter().rev().cloned());
                     }
                 }
             }
         }
-
-        let mut visited_records = std::collections::BTreeSet::new();
-        let mut visited_events = std::collections::BTreeSet::new();
-        let mut ordered_events = Vec::new();
-        visit(self, observer, id, &mut visited_records, &mut visited_events, &mut ordered_events);
         Ok(ordered_events)
     }
 
