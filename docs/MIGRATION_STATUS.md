@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 9 — Explicit Health Condition Progression (foundation).
+Stage 10 — Explicit Biological Needs State (foundation).
 
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
@@ -70,6 +70,10 @@ must be created active; resolution is a separate dated transition. Severity
 remains descriptive and can move in either direction; no recovery speed,
 health delta, or probability is assumed.
 
+## Stage 10 — Explicit biological needs state
+
+`chronicles_core` stores three foundational physiological satisfaction levels per character: food, water, and sleep (0–100, where 100 is fully satisfied). New characters receive full initial values; older saves are backfilled without overwriting existing values. The simulation exposes an explicit set-level command and emits before/after events. No time-based decay, activity/age modifiers, urgency curves, affordance satisfaction, stress coupling, or health consequences are enabled. The legacy design labels its coefficients and example curves as illustrative and uncalibrated, so these remain deferred.
+
 ## Not yet migrated
 - [x] Persistent physical condition records and explicit resolution state
 - [x] Explicit condition severity progression with validated command/event
@@ -77,7 +81,8 @@ health delta, or probability is assumed.
 - [x] Date-based life-course scheduler, engine commands/events, deterministic due processing, and stale-event cancellation
 - [ ] Per-era/per-individual mortality, fertility, illness, recovery, and lifespan configuration
 - [ ] Family and relationships
-- [ ] NPC behavior and needs
+- [x] Persistent food, water, and sleep satisfaction state with explicit command/event transitions
+- [ ] Autonomous need decay, calibrated urgency curves, affordances, and need-driven NPC behavior
 - [ ] Population, migration, and settlement
 - [ ] Economy, jobs, culture, religion, technology, and politics
 - [ ] Existing Godot ruleset schema and loader
@@ -92,7 +97,7 @@ newborn date validation, initial health, health bounds, one-time death,
 command handling, event emission, keyed RNG repeatability, hazard-rate
 validation and waiting-time determinism, scheduler ordering/rescheduling/cancellation,
 engine-level due-event dispatch, physical condition validation/recording/resolution,
-and engine command/event integration, including severity progression and invalid-update rejection.
+and engine command/event integration, including severity progression and invalid-update rejection. Biological need bounds, initialization, migration, explicit updates, and command/event integration are covered by the Stage 10 tests.
 Run `cargo fmt --all -- --check`, `cargo check --workspace`,
 `cargo test --workspace`, and `cargo clippy --workspace --all-targets`
 locally before merging. Remote source edits do not establish that these

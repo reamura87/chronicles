@@ -110,6 +110,16 @@ impl SimulationEngine {
                     date,
                 });
             }
+            SimulationCommand::SetBiologicalNeedLevel { character, kind, level } => {
+                let (date, previous_level) = self.world.set_biological_need_level(&character, kind, level)?;
+                self.events.push_back(WorldEvent::BiologicalNeedLevelChanged {
+                    character,
+                    kind,
+                    previous_level,
+                    level,
+                    date,
+                });
+            }
             SimulationCommand::ResolveHealthCondition { character, condition_id } => {
                 let date = self.world.resolve_health_condition(&character, &condition_id)?;
                 self.events.push_back(WorldEvent::HealthConditionResolved { character, condition_id, date });
@@ -195,7 +205,7 @@ impl SimulationEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronicles_core::Character;
+    use chronicles_core::{BiologicalNeedKind, Character};
     use chronicles_ids::CharacterId;
 
     fn create_engine() -> SimulationEngine {
@@ -576,5 +586,40 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(first.rng().next_u64(), second.rng().next_u64());
         }
+    }
+
+    #[test]
+    fn biological_need_command_updates_state_and_emits_before_after_event() {
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_needs_command");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_needs_command"))).unwrap();
+        engine.drain_events();
+        engine.execute(SimulationCommand::SetBiologicalNeedLevel {
+            character: character.clone(),
+            kind: BiologicalNeedKind::Water,
+            level: 42,
+        }).unwrap();
+        assert_eq!(engine.world().biological_needs(&character).unwrap().water, 42);
+        assert!(engine.drain_events().contains(&WorldEvent::BiologicalNeedLevelChanged {
+            character,
+            kind: BiologicalNeedKind::Water,
+            previous_level: 100,
+            level: 42,
+            date: GameDate::new(2026, 1, 1).unwrap(),
+        }));
+    }
+
+    #[test]
+    fn invalid_biological_need_command_emits_no_event() {
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_needs_invalid_command");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_needs_invalid_command"))).unwrap();
+        engine.drain_events();
+        assert!(engine.execute(SimulationCommand::SetBiologicalNeedLevel {
+            character,
+            kind: BiologicalNeedKind::Sleep,
+            level: 101,
+        }).is_err());
+        assert!(engine.drain_events().is_empty());
     }
 }

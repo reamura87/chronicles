@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
 use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
+
+mod needs;
+pub use needs::{BiologicalNeedKind, BiologicalNeeds};
 use chronicles_time::GameDate;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -86,6 +89,9 @@ pub struct WorldState {
     /// Persistent condition records, including resolved conditions.
     #[serde(default)]
     pub health_conditions: BTreeMap<CharacterId, BTreeMap<HealthConditionId, HealthCondition>>,
+    /// Explicit biological satisfaction levels; no autonomous decay is applied.
+    #[serde(default)]
+    pub biological_needs: BTreeMap<CharacterId, BiologicalNeeds>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -126,6 +132,10 @@ pub enum WorldError {
     HealthConditionSeverityUnchanged(HealthConditionId),
     #[error("health condition cannot be resolved before its onset date")]
     HealthConditionResolutionBeforeOnset,
+    #[error("biological need level must be between 0 and 100")]
+    InvalidBiologicalNeedLevel,
+    #[error("biological need level is unchanged")]
+    BiologicalNeedLevelUnchanged,
 }
 
 impl WorldState {
@@ -146,7 +156,8 @@ impl WorldState {
         let id = character.id.clone();
         self.characters.insert(id.clone(), character);
         self.character_life.insert(id.clone(), CharacterLife::default());
-        self.health_conditions.entry(id).or_default();
+        self.health_conditions.entry(id.clone()).or_default();
+        self.biological_needs.insert(id, BiologicalNeeds::default());
         Ok(())
     }
 
@@ -164,6 +175,7 @@ impl WorldState {
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))?;
         self.character_life.remove(id);
         self.health_conditions.remove(id);
+        self.biological_needs.remove(id);
         Ok(character)
     }
 
@@ -184,8 +196,44 @@ impl WorldState {
                 inserted += 1;
             }
             self.health_conditions.entry(id.clone()).or_default();
+            self.biological_needs.entry(id.clone()).or_default();
         }
         inserted
+    }
+
+    /// Returns the persistent biological need state for a character.
+    pub fn biological_needs(&self, id: &CharacterId) -> Result<&BiologicalNeeds, WorldError> {
+        if !self.characters.contains_key(id) {
+            return Err(WorldError::CharacterNotFound(id.clone()));
+        }
+        Ok(self.biological_needs.get(id).expect("character biological needs are initialized"))
+    }
+
+    /// Explicitly sets a biological need satisfaction level (0–100).
+    /// This does not apply decay, health effects, or autonomous recovery.
+    pub fn set_biological_need_level(
+        &mut self,
+        id: &CharacterId,
+        kind: BiologicalNeedKind,
+        level: u8,
+    ) -> Result<(GameDate, u8), WorldError> {
+        if level > 100 {
+            return Err(WorldError::InvalidBiologicalNeedLevel);
+        }
+        let date = self.date.ok_or(WorldError::WorldDateNotInitialized)?;
+        let life = self.character_life.get(id)
+            .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))?;
+        if !life.is_alive() {
+            return Err(WorldError::CharacterAlreadyDead(id.clone()));
+        }
+        let needs = self.biological_needs.get_mut(id)
+            .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))?;
+        let previous = needs.level(kind);
+        if previous == level {
+            return Err(WorldError::BiologicalNeedLevelUnchanged);
+        }
+        needs.set_level(kind, level);
+        Ok((date, previous))
     }
 
     pub fn character_life(&self, id: &CharacterId) -> Result<&CharacterLife, WorldError> {
@@ -380,6 +428,7 @@ mod tests {
         assert_eq!(world.migrate_character_life_defaults(), 1);
         assert_eq!(world.migrate_character_life_defaults(), 0);
         assert!(world.health_conditions(&CharacterId::from("chr_legacy")).unwrap().is_empty());
+        assert_eq!(world.biological_needs(&CharacterId::from("chr_legacy")).unwrap(), &BiologicalNeeds::default());
 
         let life = world.character_life(&CharacterId::from("chr_legacy")).unwrap();
         assert_eq!(life.health, 100);
@@ -519,5 +568,31 @@ mod tests {
         assert_eq!(world.kill_character(&id), Ok(date(10, 1, 1)));
         assert_eq!(world.character_life(&id).unwrap().death_date, Some(date(10, 1, 1)));
         assert_eq!(world.kill_character(&id), Err(WorldError::CharacterAlreadyDead(id)));
+    }
+
+    #[test]
+    fn biological_need_levels_update_explicitly_and_preserve_other_needs() {
+        let today = date(10, 1, 1);
+        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let id = CharacterId::from("chr_needs");
+        world.add_character(sample_character("chr_needs")).unwrap();
+        assert_eq!(world.biological_needs(&id).unwrap(), &BiologicalNeeds::default());
+        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 0), Ok((today, 100)));
+        let needs = world.biological_needs(&id).unwrap();
+        assert_eq!(needs.food, 0);
+        assert_eq!(needs.water, 100);
+        assert_eq!(needs.sleep, 100);
+        assert_eq!(world.character_life(&id).unwrap().health, 100);
+    }
+
+    #[test]
+    fn biological_need_updates_reject_invalid_unchanged_and_dead_character() {
+        let mut world = WorldState { date: Some(date(10, 1, 1)), ..Default::default() };
+        let id = CharacterId::from("chr_needs_invalid");
+        world.add_character(sample_character("chr_needs_invalid")).unwrap();
+        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 101), Err(WorldError::InvalidBiologicalNeedLevel));
+        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 100), Err(WorldError::BiologicalNeedLevelUnchanged));
+        world.kill_character(&id).unwrap();
+        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 50), Err(WorldError::CharacterAlreadyDead(id)));
     }
 }
