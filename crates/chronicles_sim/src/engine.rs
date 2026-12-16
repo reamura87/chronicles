@@ -105,6 +105,15 @@ impl SimulationEngine {
                 self.world.record_world_event(event)?;
                 self.events.push_back(WorldEvent::WorldFactRecorded { event_id });
             }
+            SimulationCommand::RecordEventMemory { observer, event_id, memory } => {
+                let previous = self.world.record_event_memory(&observer, &event_id, memory.clone())?;
+                self.events.push_back(WorldEvent::EventMemoryRecorded {
+                    observer,
+                    event_id,
+                    previous,
+                    memory,
+                });
+            }
             SimulationCommand::SetSocialRelationship { observer, target, relationship } => {
                 let previous = self.world.set_social_relationship(&observer, &target, relationship.clone())?;
                 self.events.push_back(WorldEvent::SocialRelationshipChanged {
