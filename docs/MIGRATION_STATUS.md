@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 20 — Explicit, evidence-backed belief revision.
+Stage 21 — Visual perception in the settlement preview.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -226,7 +226,7 @@ session-continuity checklist.
 - [x] Shared world-level factual event records with stable IDs and deduplication
 - [x] Explicit observer-owned memory consolidation records, source graph, idempotent writes, expansion, reverse lookup, and metrics
 - [x] Observer-specific typed belief ledger with provenance, source references, explicit thread status, and persistence
-- [ ] Relationship learning/update rules, appraisal attribution, automatic belief revision, evidence weighting, geometric/attentional perception, appraisal, automatic memory selection, salience, decay, social networks, and derived labels
+- [ ] Relationship learning/update rules, appraisal attribution, automatic belief revision, evidence weighting, condition-dependent perception, appraisal, automatic memory selection, salience, decay, social networks, and derived labels
 - [x] Observer-owned perception records with source, channel, chronology, subject references, and explicit command/event integration
 - [ ] Family unions, households, obligations, and inheritance
 - [x] Persistent directed kinship parentage graph (biological, adoptive, foster)
@@ -327,3 +327,30 @@ different subject, predicate, object or time needs a separate belief.
 
 Automatic source ranking, likelihoods, contradiction detection, trust changes,
 and gameplay triggers remain deferred pending explicit design decisions.
+
+## Stage 21 — Visual perception in the settlement preview
+
+The scene provider supplies a horizontal integer position for each resident,
+opaque line segments and an explicit radius and attention limit. Simulation
+uses no Bevy types, random draws or floating point distance comparisons.
+A closed segment blocks sight on contact, including endpoints. Living
+subjects inside the inclusive radius compete for attention in distance order,
+with stable character ID ties. The observer is excluded. This is a planar
+omnidirectional test without facing, height, lighting or fatigue models.
+
+`VisualScene::inspect` returns diagnostic reasons without mutations. Only
+`ScanVision` commits direct visual observations for attended subjects.
+One sample ID identifies a set of sightings for one observer. Reusing it
+adds newly visible subjects, skips identical sightings and rejects conflicting
+records before writing any part of that observer's scan. Use a fresh key for
+a new date. No belief, interpretation, memory or world event is inferred.
+
+The static preview shares one position definition with the renderer at ten
+integer units per scene unit. Tab changes the inspected resident. V toggles
+2.5 and 4.0 scene units, F toggles one or two attention slots, and B toggles
+a screen between Sena and Aru. These are demonstration settings only.
+The HUD lists all candidates for debugging, including unseen characters.
+The preview samples at startup and on control changes, deferring writes
+while paused. A key per calendar day suppresses repeated sightings within
+that day. Camera movement, selection and idle frames never add observations.
+The screen uses its center line for sight checks. The landmark is scenery.
