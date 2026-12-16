@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
-use chronicles_ids::{CharacterId, EventId, HealthConditionId, MemoryConsolidationId, VillageId};
+use chronicles_ids::{BeliefId, CharacterId, EventId, HealthConditionId, MemoryConsolidationId, VillageId};
 
+mod belief;
 mod event_memory;
 mod kinship;
 mod memory_consolidation;
@@ -10,6 +11,7 @@ mod relationship;
 mod settlement;
 mod world_event;
 use chronicles_time::GameDate;
+pub use belief::{Belief, BeliefEntity, BeliefProvenance, BeliefThreadStatus, BeliefValue, Proposition, PropositionKind};
 pub use event_memory::{EventKnowledgeSource, EventMemory};
 pub use kinship::{KinshipKind, Parentage};
 pub use memory_consolidation::{MemoryConsolidation, MemoryConsolidationSource, MemoryConsolidationStats};
@@ -113,6 +115,9 @@ pub struct WorldState {
     /// Explicit observer-authored memory groupings; source memories remain intact.
     #[serde(default)]
     pub memory_consolidations: BTreeMap<CharacterId, BTreeMap<MemoryConsolidationId, MemoryConsolidation>>,
+    /// Observer-specific claims; these are not authoritative world facts.
+    #[serde(default)]
+    pub beliefs: BTreeMap<CharacterId, BTreeMap<BeliefId, Belief>>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -200,6 +205,38 @@ pub enum WorldError {
     MemoryConsolidationAlreadyExists(MemoryConsolidationId),
     #[error("memory consolidation not found: {0:?}")]
     MemoryConsolidationNotFound(MemoryConsolidationId),
+    #[error("belief ID cannot be empty")]
+    InvalidBeliefId,
+    #[error("belief observer not found: {0:?}")]
+    BeliefObserverNotFound(CharacterId),
+    #[error("belief confidence must be finite and between 0 and 1")]
+    InvalidBeliefConfidence,
+    #[error("belief predicate cannot be empty")]
+    EmptyBeliefPredicate,
+    #[error("belief text value cannot be empty")]
+    EmptyBeliefTextValue,
+    #[error("belief entity does not exist: {0:?}")]
+    BeliefEntityNotFound(BeliefEntity),
+    #[error("belief provenance source character not found: {0:?}")]
+    BeliefProvenanceSourceNotFound(CharacterId),
+    #[error("an observer cannot be their own belief source")]
+    BeliefSelfSource,
+    #[error("belief source event not found: {0:?}")]
+    BeliefSourceEventNotFound(EventId),
+    #[error("belief source event occurred after the belief was learned")]
+    BeliefSourceEventAfterLearnedAt,
+    #[error("belief was learned after the current world date")]
+    BeliefLearnedAfterWorldDate,
+    #[error("belief contains a duplicate causal event reference")]
+    DuplicateBeliefCause,
+    #[error("belief causal event not found: {0:?}")]
+    BeliefCauseNotFound(EventId),
+    #[error("belief already exists with different content: {0:?}")]
+    BeliefAlreadyExists(BeliefId),
+    #[error("belief not found: {0:?}")]
+    BeliefNotFound(BeliefId),
+    #[error("belief thread status is unchanged: {0:?}")]
+    BeliefThreadStatusUnchanged(BeliefId),
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
@@ -607,6 +644,141 @@ impl WorldState {
         Ok(stats)
     }
 
+    /// Records one observer-held proposition without asserting it as world truth.
+    ///
+    /// Identical retries are no-ops. A conflicting reuse of the same observer-local
+    /// ID is rejected. Confidence and provenance are caller-authored metadata.
+    pub fn record_belief(&mut self, belief: Belief) -> Result<bool, WorldError> {
+        if belief.id.0.trim().is_empty() {
+            return Err(WorldError::InvalidBeliefId);
+        }
+        if let Some(existing) = self.beliefs.get(&belief.observer)
+            .and_then(|records| records.get(&belief.id))
+        {
+            return if existing == &belief {
+                Ok(false)
+            } else {
+                Err(WorldError::BeliefAlreadyExists(belief.id))
+            };
+        }
+        if !self.characters.contains_key(&belief.observer) {
+            return Err(WorldError::BeliefObserverNotFound(belief.observer));
+        }
+        if !belief.confidence.is_finite() || !(0.0..=1.0).contains(&belief.confidence) {
+            return Err(WorldError::InvalidBeliefConfidence);
+        }
+        if belief.proposition.predicate.trim().is_empty() {
+            return Err(WorldError::EmptyBeliefPredicate);
+        }
+        if self.date.is_some_and(|date| belief.learned_at > date) {
+            return Err(WorldError::BeliefLearnedAfterWorldDate);
+        }
+        match &belief.provenance {
+            BeliefProvenance::Witnessed | BeliefProvenance::Inferred => {}
+            BeliefProvenance::HeardFrom(source) => {
+                if source == &belief.observer {
+                    return Err(WorldError::BeliefSelfSource);
+                }
+                if !self.characters.contains_key(source) {
+                    return Err(WorldError::BeliefProvenanceSourceNotFound(source.clone()));
+                }
+            }
+        }
+        self.validate_belief_entity(&belief.proposition.subject)?;
+        if let Some(BeliefValue::Entity(entity)) = &belief.proposition.object {
+            self.validate_belief_entity(entity)?;
+        }
+        if let Some(BeliefValue::Text(value)) = &belief.proposition.object
+            && value.trim().is_empty()
+        {
+            return Err(WorldError::EmptyBeliefTextValue);
+        }
+        if let Some(source_event_id) = &belief.source_event {
+            let source_event = self.world_events.get(source_event_id)
+                .ok_or_else(|| WorldError::BeliefSourceEventNotFound(source_event_id.clone()))?;
+            if source_event.occurred_on > belief.learned_at {
+                return Err(WorldError::BeliefSourceEventAfterLearnedAt);
+            }
+        }
+        let mut unique_causes = std::collections::BTreeSet::new();
+        for cause_id in &belief.proposition.causes {
+            if !unique_causes.insert(cause_id) {
+                return Err(WorldError::DuplicateBeliefCause);
+            }
+            let cause = self.world_events.get(cause_id)
+                .ok_or_else(|| WorldError::BeliefCauseNotFound(cause_id.clone()))?;
+            if cause.occurred_on > belief.learned_at {
+                return Err(WorldError::BeliefSourceEventAfterLearnedAt);
+            }
+        }
+        self.beliefs.entry(belief.observer.clone())
+            .or_default()
+            .insert(belief.id.clone(), belief);
+        Ok(true)
+    }
+
+    fn validate_belief_entity(&self, entity: &BeliefEntity) -> Result<(), WorldError> {
+        let exists = match entity {
+            BeliefEntity::Character(id) => self.characters.contains_key(id),
+            BeliefEntity::Event(id) => self.world_events.contains_key(id),
+            BeliefEntity::Village(id) => self.villages.contains_key(id),
+        };
+        if exists { Ok(()) } else { Err(WorldError::BeliefEntityNotFound(entity.clone())) }
+    }
+
+    /// Returns an observer's beliefs in stable BeliefId order.
+    pub fn beliefs_of(&self, observer: &CharacterId) -> Result<Vec<Belief>, WorldError> {
+        self.character(observer)?;
+        Ok(self.beliefs.get(observer).into_iter()
+            .flat_map(|records| records.values().cloned())
+            .collect())
+    }
+
+    /// Looks up one observer-local belief.
+    pub fn belief(
+        &self,
+        observer: &CharacterId,
+        id: &BeliefId,
+    ) -> Result<Option<&Belief>, WorldError> {
+        self.character(observer)?;
+        Ok(self.beliefs.get(observer).and_then(|records| records.get(id)))
+    }
+
+    /// Returns beliefs whose subject or entity object matches the target.
+    pub fn beliefs_about(
+        &self,
+        observer: &CharacterId,
+        entity: &BeliefEntity,
+    ) -> Result<Vec<Belief>, WorldError> {
+        self.character(observer)?;
+        Ok(self.beliefs.get(observer).into_iter()
+            .flat_map(|records| records.values())
+            .filter(|belief| {
+                &belief.proposition.subject == entity
+                    || matches!(&belief.proposition.object, Some(BeliefValue::Entity(object)) if object == entity)
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// Explicitly opens or closes a belief thread; no automatic resolution is inferred.
+    pub fn set_belief_thread_status(
+        &mut self,
+        observer: &CharacterId,
+        id: &BeliefId,
+        status: BeliefThreadStatus,
+    ) -> Result<BeliefThreadStatus, WorldError> {
+        let belief = self.beliefs.get_mut(observer)
+            .and_then(|records| records.get_mut(id))
+            .ok_or_else(|| WorldError::BeliefNotFound(id.clone()))?;
+        if belief.thread == status {
+            return Err(WorldError::BeliefThreadStatusUnchanged(id.clone()));
+        }
+        let previous = belief.thread;
+        belief.thread = status;
+        Ok(previous)
+    }
+
     /// Lists shared events in stable ID order.
     pub fn world_events(&self) -> impl Iterator<Item = &WorldFactEvent> {
         self.world_events.values()
@@ -703,6 +875,7 @@ impl WorldState {
         self.social_relationships.remove(id);
         self.event_memories.remove(id);
         self.memory_consolidations.remove(id);
+        self.beliefs.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());
         Ok(character)
