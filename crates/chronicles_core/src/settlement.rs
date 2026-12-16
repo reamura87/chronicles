@@ -38,4 +38,3 @@ pub struct Village {
     #[serde(default)]
     pub chief: Option<CharacterId>,
 }
-
