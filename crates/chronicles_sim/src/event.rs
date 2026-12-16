@@ -1,5 +1,5 @@
-use chronicles_core::{BiologicalNeedKind, HealthCondition, KinshipKind, SocialRelationship, EventMemory};
-use chronicles_ids::{CharacterId, EventId, HealthConditionId, MemoryConsolidationId, VillageId};
+use chronicles_core::{BeliefThreadStatus, BiologicalNeedKind, HealthCondition, KinshipKind, SocialRelationship, EventMemory};
+use chronicles_ids::{BeliefId, CharacterId, EventId, HealthConditionId, MemoryConsolidationId, VillageId};
 use chronicles_time::GameDate;
 
 use crate::life_course::LifeCourseEventKind;
@@ -35,6 +35,8 @@ pub enum WorldEvent {
     WorldFactRecorded { event_id: EventId },
     EventMemoryRecorded { observer: CharacterId, event_id: EventId, previous: Option<EventMemory>, memory: EventMemory },
     MemoryConsolidationRecorded { observer: CharacterId, consolidation_id: MemoryConsolidationId, source_count: usize },
+    BeliefRecorded { observer: CharacterId, belief_id: BeliefId },
+    BeliefThreadStatusChanged { observer: CharacterId, belief_id: BeliefId, previous: BeliefThreadStatus, status: BeliefThreadStatus },
     SocialRelationshipChanged {
         observer: CharacterId,
         target: CharacterId,
