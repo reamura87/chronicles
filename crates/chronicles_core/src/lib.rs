@@ -4,10 +4,12 @@ use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 
 mod kinship;
 mod needs;
+mod relationship;
 mod settlement;
 use chronicles_time::GameDate;
 pub use kinship::{KinshipKind, Parentage};
 pub use needs::{BiologicalNeedKind, BiologicalNeeds};
+pub use relationship::{Impression, SocialRelationship, TrustBeta};
 use serde::{Deserialize, Serialize};
 pub use settlement::{Village, VillageStatus, VillageTier};
 use thiserror::Error;
@@ -93,6 +95,9 @@ pub struct WorldState {
     /// Directed persistent parent-to-child links. Missing in older saves.
     #[serde(default)]
     pub parentage: BTreeMap<CharacterId, BTreeMap<CharacterId, KinshipKind>>,
+    /// Sparse directed observer-to-target social state; absent pairs are unknown/unrecorded.
+    #[serde(default)]
+    pub social_relationships: BTreeMap<CharacterId, BTreeMap<CharacterId, SocialRelationship>>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -122,6 +127,14 @@ pub enum WorldError {
     ParentageWouldCreateCycle { parent: CharacterId, child: CharacterId },
     #[error("a biological parent cannot be born after their child")]
     BiologicalParentBornAfterChild,
+    #[error("a character cannot have a social relationship with themselves")]
+    SocialRelationshipSelfReference,
+    #[error("trust Beta parameters must both be greater than zero")]
+    InvalidTrustBetaParameters,
+    #[error("social relationship dimensions must be between 0 and 100 and obligation balance between -100 and 100")]
+    InvalidSocialRelationshipDimensions,
+    #[error("social relationship interaction date cannot be in the future")]
+    SocialRelationshipInteractionAfterWorldDate,
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
@@ -263,6 +276,52 @@ impl WorldState {
         }
         false
     }
+    /// Replaces or inserts one directed observer→target relationship record.
+    /// This operation does not mirror the record or apply behavioural update rules.
+    pub fn set_social_relationship(
+        &mut self,
+        observer: &CharacterId,
+        target: &CharacterId,
+        relationship: SocialRelationship,
+    ) -> Result<Option<SocialRelationship>, WorldError> {
+        if observer == target {
+            return Err(WorldError::SocialRelationshipSelfReference);
+        }
+        self.character(observer)?;
+        self.character(target)?;
+        if relationship.trust.alpha == 0 || relationship.trust.beta == 0 {
+            return Err(WorldError::InvalidTrustBetaParameters);
+        }
+        if !relationship.has_valid_dimensions() {
+            return Err(WorldError::InvalidSocialRelationshipDimensions);
+        }
+        if self.date.is_some_and(|date| relationship.last_interaction.is_some_and(|last| last > date)) {
+            return Err(WorldError::SocialRelationshipInteractionAfterWorldDate);
+        }
+        Ok(self.social_relationships.entry(observer.clone()).or_default().insert(target.clone(), relationship))
+    }
+
+    /// Returns one observer's record for a target; the reverse direction is independent.
+    pub fn social_relationship(
+        &self,
+        observer: &CharacterId,
+        target: &CharacterId,
+    ) -> Result<Option<&SocialRelationship>, WorldError> {
+        self.character(observer)?;
+        self.character(target)?;
+        Ok(self.social_relationships.get(observer).and_then(|targets| targets.get(target)))
+    }
+
+    /// Lists only recorded targets, in stable ID order; no records are synthesized.
+    pub fn social_relationships_of(
+        &self,
+        observer: &CharacterId,
+    ) -> Result<Vec<(CharacterId, SocialRelationship)>, WorldError> {
+        self.character(observer)?;
+        Ok(self.social_relationships.get(observer).into_iter().flat_map(|targets| {
+            targets.iter().map(|(target, relationship)| (target.clone(), relationship.clone()))
+        }).collect())
+    }
     pub fn add_character(&mut self, character: Character) -> Result<(), WorldError> {
         if character.id.0.trim().is_empty() {
             return Err(WorldError::InvalidCharacterId);
@@ -305,6 +364,9 @@ impl WorldState {
         self.parentage.remove(id);
         for children in self.parentage.values_mut() { children.remove(id); }
         self.parentage.retain(|_, children| !children.is_empty());
+        self.social_relationships.remove(id);
+        for targets in self.social_relationships.values_mut() { targets.remove(id); }
+        self.social_relationships.retain(|_, targets| !targets.is_empty());
         Ok(character)
     }
 
