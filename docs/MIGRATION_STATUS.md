@@ -59,7 +59,8 @@ No automatic health damage, recovery, or mortality effect is applied; those
 rules require explicit models and calibration.
 
 ## Not yet migrated
-- [x] Persistent physical condition records and explicit resolution state\n- [ ] Natural health changes, illness, injury, recovery, and aging effects
+- [x] Persistent physical condition records and explicit resolution state
+- [ ] Natural health changes, illness, injury, recovery, and aging effects
 - [x] Date-based life-course scheduler, engine commands/events, deterministic due processing, and stale-event cancellation
 - [ ] Per-era/per-individual mortality, fertility, illness, recovery, and lifespan configuration
 - [ ] Family and relationships
