@@ -18,12 +18,13 @@
 ## Current stage
 Stage 15 — Shared world event ledger foundation.
 
-Character life data and rules live in `chronicles_core`; orchestration and
-commands/events live in `chronicles_sim`. Age is derived rather than stored,
-so it cannot drift from the world calendar. Newborn creation is validated
-against the current world date. Older saves deserialize with an empty life-state map; call `WorldState::migrate_character_life_defaults()` immediately after loading to initialize missing records while preserving existing ones. Health is currently a bounded value (1–100),
-and death is an explicit, one-time transition recorded using the world date.
-The simulation remains independent of Bevy.
+The Rust workspace now has persistent character life state, physical conditions,
+biological-need satisfaction, settlement and population records, directed
+kinship and social relationship graphs, and a deduplicated world-level factual
+event store. Domain state and validation live in `chronicles_core`; commands,
+event notifications, scheduling, and deterministic orchestration live in
+`chronicles_sim`. The simulation core remains independent of Bevy. The sections
+below record the design constraints and scope boundaries for each migrated area.
 
 ## Life-course design constraints carried from the Godot design
 
