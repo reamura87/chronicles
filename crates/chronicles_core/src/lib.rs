@@ -898,7 +898,9 @@ mod tests {
         world.add_village(sample_village("vil_valid")).unwrap();
         assert_eq!(
             world.add_village(sample_village("vil_valid")),
-            Err(WorldError::VillageAlreadyExists(VillageId::from("vil_valid")))
+            Err(WorldError::VillageAlreadyExists(VillageId::from(
+                "vil_valid"
+            )))
         );
     }
 
@@ -922,7 +924,9 @@ mod tests {
         let second = VillageId::from("vil_second");
         world.add_village(sample_village("vil_first")).unwrap();
         world.add_village(sample_village("vil_second")).unwrap();
-        world.add_character(sample_character("chr_migrant")).unwrap();
+        world
+            .add_character(sample_character("chr_migrant"))
+            .unwrap();
 
         assert_eq!(
             world.move_character_to_village(&character_id, &first),
@@ -932,10 +936,7 @@ mod tests {
             world.move_character_to_village(&character_id, &second),
             Ok(Some(first))
         );
-        assert_eq!(
-            world.characters[&character_id].home_village,
-            Some(second)
-        );
+        assert_eq!(world.characters[&character_id].home_village, Some(second));
     }
 
     #[test]
@@ -943,5 +944,4 @@ mod tests {
         let world: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
         assert!(world.villages.is_empty());
     }
-
 }
