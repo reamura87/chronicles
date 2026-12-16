@@ -32,6 +32,18 @@ pub enum SimulationCommand {
         belief_id: BeliefId,
         revision: chronicles_core::BeliefRevision,
     },
+    PlaceCharacter {
+        character: CharacterId,
+        position: chronicles_core::GroundPoint,
+    },
+    SetWalkingRoute {
+        character: CharacterId,
+        route: Option<chronicles_core::WalkingRoute>,
+    },
+    SampleEncounters {
+        policy: crate::perception::VisualPolicy,
+        barriers: Vec<crate::perception::SightBarrier>,
+    },
     ScanVision {
         observer: CharacterId,
         scene: crate::perception::VisualScene,

@@ -39,28 +39,20 @@ impl PreviewVision {
         }
     }
 
-    fn scene(&self) -> VisualScene {
-        VisualScene {
-            positions: RESIDENTS.iter()
-                .map(|resident| (CharacterId::from(resident.id), resident.position))
-                .collect(),
-            barriers: if self.screened { vec![SCREEN] } else { Vec::new() },
-        }
+    fn barriers(&self) -> Vec<SightBarrier> {
+        if self.screened { vec![SCREEN] } else { Vec::new() }
     }
 
     fn sample(&self, engine: &mut SimulationEngine) -> Result<(), SimulationError> {
-        let scene = self.scene();
-        let date = engine.date();
-        let sample = format!("preview-{}-{}-{}", date.year, date.month, date.day);
-        for observer in scene.positions.keys() {
-            engine.execute(SimulationCommand::ScanVision {
-                observer: observer.clone(),
-                scene: scene.clone(),
-                policy: self.policy(),
-                sample: sample.clone(),
-            })?;
-        }
-        Ok(())
+        engine.execute(SimulationCommand::SampleEncounters {
+            policy: self.policy(),
+            barriers: self.barriers(),
+        })
+    }
+
+    pub fn sample_tick(&mut self, engine: &mut SimulationEngine) {
+        self.error = self.sample(engine).err().map(|err| err.to_string());
+        self.sampled = true;
     }
 
     pub fn details(&self, engine: &SimulationEngine, observer: &CharacterId) -> String {
@@ -69,7 +61,7 @@ impl PreviewVision {
         }
         let policy = self.policy();
         let world = engine.world();
-        let Ok(results) = self.scene().inspect(world, observer, policy) else {
+        let Ok(results) = VisualScene::from_world(world, self.barriers()).inspect(world, observer, policy) else {
             return "Vision unavailable".to_owned();
         };
         let count = world.observations.get(observer).map_or(0, |records| records.len());
@@ -80,6 +72,14 @@ impl PreviewVision {
             count,
             if self.sampled { "" } else { " (pending)" },
         )];
+        if let Some(state) = world.spatial_state(observer) {
+            let at = state.position();
+            let target = state.destination().map_or_else(
+                || "idle".to_owned(),
+                |point| format!("walking to ({:.1}, {:.1})", scene_units(point.x), scene_units(point.z)),
+            );
+            lines.push(format!("XZ ({:.1}, {:.1})  |  {target}", scene_units(at.x), scene_units(at.z)));
+        }
         for item in results {
             let name = &world.characters[&item.subject].name;
             let status = match item.status {
@@ -134,8 +134,7 @@ pub fn update_vision(
         }
     }
     if !vision.sampled && !session.0.is_paused() {
-        vision.error = vision.sample(&mut session.0).err().map(|err| err.to_string());
-        vision.sampled = true;
+        vision.sample_tick(&mut session.0);
     }
 }
 

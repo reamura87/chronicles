@@ -8,6 +8,18 @@ use crate::life_course::LifeCourseEventKind;
 pub enum WorldEvent {
     SimulationPaused,
     SimulationResumed,
+    CharacterPlaced {
+        character: CharacterId,
+        position: chronicles_core::GroundPoint,
+    },
+    WalkingRouteChanged {
+        character: CharacterId,
+        active: bool,
+    },
+    CharacterStepped {
+        character: CharacterId,
+        step: chronicles_core::WalkingStep,
+    },
     TickAdvanced {
         tick: u64,
     },
