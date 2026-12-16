@@ -125,6 +125,21 @@ impl WorldState {
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))
     }
 
+    /// Backfills life records when loading worlds serialized before character life
+    /// state was introduced. Existing records are preserved.
+    ///
+    /// Call this once after deserializing a world save.
+    pub fn migrate_character_life_defaults(&mut self) -> usize {
+        let mut inserted = 0;
+        for id in self.characters.keys() {
+            if !self.character_life.contains_key(id) {
+                self.character_life.insert(id.clone(), CharacterLife::default());
+                inserted += 1;
+            }
+        }
+        inserted
+    }
+
     pub fn character_life(&self, id: &CharacterId) -> Result<&CharacterLife, WorldError> {
         self.character_life.get(id)
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))
@@ -193,6 +208,31 @@ mod tests {
         world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_new") }).unwrap();
         assert_eq!(world.character_life(&id).unwrap().health, 100);
         assert!(world.character_life(&id).unwrap().is_alive());
+    }
+
+    #[test]
+    fn legacy_world_save_backfills_missing_character_life_records() {
+        let legacy_json = r#"{
+            "date": {"year": 10, "month": 1, "day": 1},
+            "characters": {
+                "chr_legacy": {
+                    "id": "chr_legacy",
+                    "name": "Aru",
+                    "birth_date": {"year": 1, "month": 1, "day": 1},
+                    "home_village": null
+                }
+            }
+        }"#;
+
+        let mut world: WorldState = serde_json::from_str(legacy_json).unwrap();
+        assert!(world.character_life(&CharacterId::from("chr_legacy")).is_err());
+
+        assert_eq!(world.migrate_character_life_defaults(), 1);
+        assert_eq!(world.migrate_character_life_defaults(), 0);
+
+        let life = world.character_life(&CharacterId::from("chr_legacy")).unwrap();
+        assert_eq!(life.health, 100);
+        assert!(life.is_alive());
     }
 
     #[test]
