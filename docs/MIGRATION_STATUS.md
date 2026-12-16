@@ -78,7 +78,11 @@ health delta, or probability is assumed.
 
 The Bevy client owns a `SimulationEngine` session and advances it on a real-time accumulator. The preview now spawns three named residents from stable `CharacterId` values, displays their age, health, and food/water/sleep satisfaction, and supports cycling the selected resident. Keyboard controls provide camera pan/zoom, pause/resume, and 1x/2x/4x simulation speed. The settlement and resident meshes remain placeholders; this is an inspection scaffold, not yet the migrated world renderer or autonomous NPC simulation. Biological needs remain unchanged automatically until calibrated decay rules are introduced.
 
-## Stage 11.1 — Resident inspection and preview controls\n\nThe first preview interaction layer is in place: a small deterministic resident roster, selected-resident details, camera navigation, and explicit simulation-speed controls. Selection is presentation state only; the domain continues to identify residents with persistent CharacterId values. Simulation speed changes the rate at which fixed engine ticks are requested and does not alter simulation rules.\n\n## Not yet migrated
+## Stage 11.1 — Resident inspection and preview controls
+
+The first preview interaction layer is in place: a small deterministic resident roster, selected-resident details, camera navigation, and explicit simulation-speed controls. Selection is presentation state only; the domain continues to identify residents with persistent CharacterId values. Simulation speed changes the rate at which fixed engine ticks are requested and does not alter simulation rules.
+
+## Not yet migrated
 - [x] Persistent physical condition records and explicit resolution state
 - [x] Explicit condition severity progression with validated command/event
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
