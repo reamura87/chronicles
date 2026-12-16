@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 22 — Walking and dynamic encounters.
+Stage 23 — Need-driven visits and return to ordinary routes.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -380,3 +380,30 @@ does not implement physical collision. Rendering interpolates toward the next
 step. The HUD and visual scans read committed positions. Space freezes both
 movement and interpolation. No pathfinding, autonomous goal selection,
 continuous collision detection or skeletal animation is included.
+
+## Stage 23 — Need-driven visits
+
+The preview explicitly supplies known facilities and attainable satisfaction
+levels to SeekNeeds. The proposed selection policy considers only sites that
+can improve the resident's current level. Lower satisfaction ranks first,
+then shorter Manhattan distance, need kind, coordinates and higher target.
+Order of input sites does not affect selection. This is a deterministic
+preview rule pending calibration of the legacy urgency model.
+
+A visit suspends the ordinary walking cursor. Movement follows X then Z,
+applies the requested improvement only after arrival on an active tick,
+and retraces the detour before resuming the original route. A resident
+already at a site receives service on the next active tick. Independent
+improvements are never overwritten with a lower level. The simulation emits
+NeedVisitStarted, BiologicalNeedLevelChanged when applicable, and
+NeedVisitCompleted at service. A new route or death cancels the detour.
+World saves preserve both phases and older spatial records default to no visit.
+
+Aru starts hungry, Sena thirsty and Luma tired. Each demo resident knows
+an orange fruit stall, blue water basin and purple bed on their side of the
+screen. Tab selects a resident. H, J and K set food, water and sleep
+satisfaction to zero respectively while running. Planning runs initially
+and after every active tick. Further deficits wait for the return leg.
+The endpoints 0 and 100 are demonstration inputs only. Facilities are
+available without stock or capacity constraints. No time decay, utility
+curves, resource production, health consequences or pathfinding are added.

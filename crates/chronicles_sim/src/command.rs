@@ -32,6 +32,11 @@ pub enum SimulationCommand {
         belief_id: BeliefId,
         revision: chronicles_core::BeliefRevision,
     },
+    SeekNeeds {
+        character: CharacterId,
+        known_sites: Vec<chronicles_core::NeedSite>,
+        units_per_tick: u32,
+    },
     PlaceCharacter {
         character: CharacterId,
         position: chronicles_core::GroundPoint,

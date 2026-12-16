@@ -1,3 +1,4 @@
+mod needs;
 mod vision;
 
 use vision::{PreviewVision, scene_units};
@@ -102,6 +103,7 @@ fn preview_engine() -> SimulationEngine {
         }).expect("preview path uses valid axis-aligned legs");
     }
 
+    needs::start(&mut simulation);
     simulation
 }
 
@@ -118,13 +120,14 @@ fn main() {
             distance: 13.0,
         })
         .init_resource::<PreviewVision>()
-        .add_systems(Startup, (setup_scene, vision::spawn_screen))
+        .add_systems(Startup, (setup_scene, vision::spawn_screen, needs::spawn_sites))
         .add_systems(
             Update,
             (
                 toggle_pause,
                 change_speed,
                 select_resident,
+                needs::trigger,
                 control_camera,
                 vision::update_vision,
                 advance_simulation,
@@ -210,7 +213,7 @@ fn setup_scene(
             parent.spawn((
                 Text::new("THE CHRONICLES  |  SIMULATION PREVIEW"),
                 TextFont {
-                    font_size: 17.0,
+                    font_size: 16.0,
                     ..default()
                 },
                 TextColor(Color::srgb(0.88, 0.91, 0.84)),
@@ -296,6 +299,7 @@ fn advance_simulation(
     while accumulator.0 >= TICK_SECONDS {
         accumulator.0 -= TICK_SECONDS;
         if session.0.advance() {
+            needs::plan(&mut session.0);
             vision.sample_tick(&mut session.0);
         }
         // The preview reads world state directly and has no event consumers.
@@ -376,7 +380,7 @@ fn refresh_hud(
 
     let sight = selected.map_or_else(String::new, |resident| vision.details(&session.0, &resident.id));
     text.0 = format!(
-        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n\n{sight}\n\nCONTROLS\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
+        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
         date.year,
         date.month,
         date.day,
@@ -463,5 +467,49 @@ mod tests {
         assert!(a.world().observations_of(&sena).unwrap().iter().any(|item| {
             item.subject == Some(chronicles_core::BeliefEntity::Character(luma.clone()))
         }));
+    }
+
+    #[test]
+    fn preview_residents_meet_three_distinct_needs_and_resume_patrols() {
+        use chronicles_core::{BiologicalNeedKind, BiologicalNeeds};
+        let mut app = preview(1);
+        let expected = [BiologicalNeedKind::Food, BiologicalNeedKind::Water, BiologicalNeedKind::Sleep];
+        for (resident, kind) in RESIDENTS.iter().zip(expected) {
+            let id = CharacterId::from(resident.id);
+            let world = app.world().resource::<SimulationSession>().0.world();
+            assert_eq!(world.biological_needs(&id).unwrap().level(kind), 0);
+            assert_eq!(world.spatial_state(&id).unwrap().need_visit().unwrap().site.kind, kind);
+        }
+        for _ in 0..34 {
+            frame(&mut app, 500);
+        }
+        let world = app.world().resource::<SimulationSession>().0.world();
+        for resident in &RESIDENTS {
+            let id = CharacterId::from(resident.id);
+            assert_eq!(world.biological_needs(&id).unwrap(), &BiologicalNeeds::default());
+            let state = world.spatial_state(&id).unwrap();
+            assert!(state.need_visit().is_none());
+            assert!(state.destination().is_some());
+        }
+    }
+
+    #[test]
+    fn selected_resident_can_receive_another_need_while_visiting() {
+        let mut app = preview(1);
+        app.init_resource::<ResidentSelection>()
+            .add_systems(Update, needs::trigger.before(advance_simulation));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyJ);
+        frame(&mut app, 500);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        let id = CharacterId::from(RESIDENTS[0].id);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.biological_needs(&id).unwrap().water, 0);
+        assert_eq!(needs::activity(world.spatial_state(&id).unwrap()), "Seeking food");
+        for _ in 0..29 {
+            frame(&mut app, 500);
+        }
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.biological_needs(&id).unwrap().food, 100);
+        assert_eq!(needs::activity(world.spatial_state(&id).unwrap()), "Seeking water");
     }
 }

@@ -1,5 +1,8 @@
 //! Fixed-step movement in the same integer plane used by perception.
 
+mod visits;
+pub use visits::{NeedSite, NeedVisit, VisitOutcome, VisitPhase, choose_need_site};
+
 use chronicles_ids::CharacterId;
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +68,8 @@ pub struct SpatialState {
     position: GroundPoint,
     route: Option<WalkingRoute>,
     cursor: usize,
+    #[serde(default)]
+    visit: Option<NeedVisit>,
 }
 
 impl SpatialState {
@@ -73,19 +78,24 @@ impl SpatialState {
     }
 
     pub fn destination(&self) -> Option<GroundPoint> {
+        if let Some(visit) = self.visit {
+            return visit.waypoint(self.position);
+        }
         self.route.as_ref()?.waypoints.get(self.cursor).copied()
     }
 
     /// Read-only preview of the next step for smooth presentation.
     pub fn next_position(&self) -> GroundPoint {
-        let Some(route) = &self.route else {
-            return self.position;
+        let speed = match (&self.visit, &self.route) {
+            (Some(visit), _) => visit.units_per_tick,
+            (_, Some(route)) => route.units_per_tick,
+            _ => return self.position,
         };
         let Some(target) = self.destination() else {
             return self.position;
         };
         let step = |start: i32, end: i32| {
-            let limit = i64::from(route.units_per_tick);
+            let limit = i64::from(speed);
             let delta = i64::from(end) - i64::from(start);
             // The result is bounded by the two i32 endpoints.
             (i64::from(start) + delta.clamp(-limit, limit)) as i32
@@ -97,6 +107,7 @@ impl SpatialState {
     }
 
     fn stop(&mut self) {
+        self.visit = None;
         self.route = None;
         self.cursor = 0;
     }
@@ -106,6 +117,16 @@ impl SpatialState {
         let from = self.position;
         let to = self.next_position();
         self.position = to;
+        if let Some(visit) = self.visit {
+            if visit.phase == VisitPhase::Returning && to == visit.origin {
+                self.visit = None;
+            }
+            return Some(WalkingStep {
+                from,
+                to,
+                finished: self.visit.is_none() && self.route.is_none(),
+            });
+        }
         if to == target {
             let route = self.route.as_ref()?;
             self.cursor += 1;
@@ -162,6 +183,7 @@ impl WorldState {
             position,
             route: None,
             cursor: 0,
+            visit: None,
         });
         Ok(true)
     }
@@ -176,12 +198,13 @@ impl WorldState {
         self.require_walker(character)?;
         let state = self.spatial.get_mut(character)
             .ok_or_else(|| WorldError::CharacterNotPlaced(character.clone()))?;
-        if state.route == route {
+        if state.visit.is_none() && state.route == route {
             return Ok(false);
         }
         if let Some(plan) = &route {
             plan.validate(state.position)?;
         }
+        state.visit = None;
         state.route = route;
         state.cursor = 0;
         Ok(true)

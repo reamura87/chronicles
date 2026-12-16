@@ -78,7 +78,8 @@ impl PreviewVision {
                 || "idle".to_owned(),
                 |point| format!("walking to ({:.1}, {:.1})", scene_units(point.x), scene_units(point.z)),
             );
-            lines.push(format!("XZ ({:.1}, {:.1})  |  {target}", scene_units(at.x), scene_units(at.z)));
+            lines.push(format!("{}  |  XZ ({:.1}, {:.1})", crate::needs::activity(state), scene_units(at.x), scene_units(at.z)));
+            lines.push(target);
         }
         for item in results {
             let name = &world.characters[&item.subject].name;
