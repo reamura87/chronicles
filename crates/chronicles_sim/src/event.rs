@@ -1,4 +1,4 @@
-use chronicles_core::{BiologicalNeedKind, HealthCondition};
+use chronicles_core::{BiologicalNeedKind, HealthCondition, KinshipKind};
 use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 use chronicles_time::GameDate;
 
@@ -26,6 +26,11 @@ pub enum WorldEvent {
         character: CharacterId,
         previous_village: Option<VillageId>,
         village: VillageId,
+    },
+    ParentageRecorded {
+        parent: CharacterId,
+        child: CharacterId,
+        kind: KinshipKind,
     },
     CharacterAdded {
         character: CharacterId,
