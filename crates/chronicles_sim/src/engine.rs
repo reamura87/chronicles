@@ -96,6 +96,20 @@ impl SimulationEngine {
                 self.world.add_health_condition(&character, condition.clone())?;
                 self.events.push_back(WorldEvent::HealthConditionAdded { character, condition });
             }
+            SimulationCommand::UpdateHealthConditionSeverity { character, condition_id, severity } => {
+                let (date, previous_severity) = self.world.update_health_condition_severity(
+                    &character,
+                    &condition_id,
+                    severity,
+                )?;
+                self.events.push_back(WorldEvent::HealthConditionSeverityChanged {
+                    character,
+                    condition_id,
+                    previous_severity,
+                    severity,
+                    date,
+                });
+            }
             SimulationCommand::ResolveHealthCondition { character, condition_id } => {
                 let date = self.world.resolve_health_condition(&character, &condition_id)?;
                 self.events.push_back(WorldEvent::HealthConditionResolved { character, condition_id, date });
@@ -490,6 +504,67 @@ mod tests {
         assert!(engine.execute(SimulationCommand::AddHealthCondition {
             character,
             condition,
+        }).is_err());
+        assert!(engine.drain_events().is_empty());
+    }
+
+
+    #[test]
+    fn health_condition_progression_command_emits_before_and_after_severity() {
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_condition_progress_command");
+        let condition_id = chronicles_ids::HealthConditionId::from("cond_progress_command");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_condition_progress_command"))).unwrap();
+        engine.execute(SimulationCommand::AddHealthCondition {
+            character: character.clone(),
+            condition: chronicles_core::HealthCondition {
+                id: condition_id.clone(),
+                kind: chronicles_core::HealthConditionKind::Injury,
+                severity: 60,
+                onset_date: engine.date(),
+                resolved_date: None,
+            },
+        }).unwrap();
+        engine.drain_events();
+
+        let date = engine.date();
+        engine.execute(SimulationCommand::UpdateHealthConditionSeverity {
+            character: character.clone(),
+            condition_id: condition_id.clone(),
+            severity: 25,
+        }).unwrap();
+
+        assert!(engine.drain_events().contains(&WorldEvent::HealthConditionSeverityChanged {
+            character,
+            condition_id,
+            previous_severity: 60,
+            severity: 25,
+            date,
+        }));
+    }
+
+    #[test]
+    fn invalid_health_condition_progression_does_not_emit_event() {
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_condition_progress_invalid_command");
+        let condition_id = chronicles_ids::HealthConditionId::from("cond_progress_invalid_command");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_condition_progress_invalid_command"))).unwrap();
+        engine.execute(SimulationCommand::AddHealthCondition {
+            character: character.clone(),
+            condition: chronicles_core::HealthCondition {
+                id: condition_id.clone(),
+                kind: chronicles_core::HealthConditionKind::Illness,
+                severity: 40,
+                onset_date: engine.date(),
+                resolved_date: None,
+            },
+        }).unwrap();
+        engine.drain_events();
+
+        assert!(engine.execute(SimulationCommand::UpdateHealthConditionSeverity {
+            character,
+            condition_id,
+            severity: 0,
         }).is_err());
         assert!(engine.drain_events().is_empty());
     }
