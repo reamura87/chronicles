@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 
 use chronicles_ids::{CharacterId, EventId, HealthConditionId, VillageId};
 
+mod event_memory;
 mod kinship;
 mod needs;
 mod relationship;
 mod settlement;
 mod world_event;
 use chronicles_time::GameDate;
+pub use event_memory::{EventKnowledgeSource, EventMemory};
 pub use kinship::{KinshipKind, Parentage};
 pub use needs::{BiologicalNeedKind, BiologicalNeeds};
 pub use relationship::{Impression, SocialRelationship, TrustBeta};
@@ -103,6 +105,9 @@ pub struct WorldState {
     /// Deduplicated shared world facts; observer-specific memories store event IDs only.
     #[serde(default)]
     pub world_events: BTreeMap<EventId, WorldFactEvent>,
+    /// Observer-specific memory references to shared events; missing in older saves.
+    #[serde(default)]
+    pub event_memories: BTreeMap<CharacterId, BTreeMap<EventId, EventMemory>>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -156,6 +161,18 @@ pub enum WorldError {
     InvalidWorldEventSeverity,
     #[error("world event already exists: {0:?}")]
     WorldEventAlreadyExists(EventId),
+    #[error("event memory observer not found: {0:?}")]
+    EventMemoryObserverNotFound(CharacterId),
+    #[error("event memory references a missing world event: {0:?}")]
+    EventMemoryEventNotFound(EventId),
+    #[error("event memory source character not found: {0:?}")]
+    EventMemorySourceNotFound(CharacterId),
+    #[error("an observer cannot be their own information source")]
+    EventMemorySelfSource,
+    #[error("event memory valence must be between -100 and 100")]
+    InvalidEventMemoryValence,
+    #[error("event memory interpretation cannot be empty")]
+    EmptyEventMemoryInterpretation,
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
@@ -337,6 +354,48 @@ impl WorldState {
         self.world_events.get(id)
     }
 
+    /// Records or replaces one observer's memory reference to a shared event.
+    /// No salience, appraisal, decay, or relationship changes are inferred.
+    pub fn record_event_memory(
+        &mut self,
+        observer: &CharacterId,
+        event_id: &EventId,
+        memory: EventMemory,
+    ) -> Result<Option<EventMemory>, WorldError> {
+        if !self.characters.contains_key(observer) {
+            return Err(WorldError::EventMemoryObserverNotFound(observer.clone()));
+        }
+        if !self.world_events.contains_key(event_id) {
+            return Err(WorldError::EventMemoryEventNotFound(event_id.clone()));
+        }
+        if memory.valence.is_some_and(|value| !(-100..=100).contains(&value)) {
+            return Err(WorldError::InvalidEventMemoryValence);
+        }
+        if memory.interpretation.as_ref().is_some_and(|value| value.trim().is_empty()) {
+            return Err(WorldError::EmptyEventMemoryInterpretation);
+        }
+        if let EventKnowledgeSource::HeardFrom(source) = &memory.source {
+            if source == observer {
+                return Err(WorldError::EventMemorySelfSource);
+            }
+            if !self.characters.contains_key(source) {
+                return Err(WorldError::EventMemorySourceNotFound(source.clone()));
+            }
+        }
+        Ok(self.event_memories.entry(observer.clone()).or_default().insert(event_id.clone(), memory))
+    }
+
+    /// Returns one observer's event memories in stable event-ID order.
+    pub fn event_memories_of(
+        &self,
+        observer: &CharacterId,
+    ) -> Result<Vec<(EventId, EventMemory)>, WorldError> {
+        self.character(observer)?;
+        Ok(self.event_memories.get(observer).into_iter()
+            .flat_map(|memories| memories.iter().map(|(id, memory)| (id.clone(), memory.clone())))
+            .collect())
+    }
+
     /// Lists shared events in stable ID order.
     pub fn world_events(&self) -> impl Iterator<Item = &WorldFactEvent> {
         self.world_events.values()
@@ -431,6 +490,7 @@ impl WorldState {
         for children in self.parentage.values_mut() { children.remove(id); }
         self.parentage.retain(|_, children| !children.is_empty());
         self.social_relationships.remove(id);
+        self.event_memories.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());
         Ok(character)
