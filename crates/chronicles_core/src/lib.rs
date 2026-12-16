@@ -109,8 +109,6 @@ pub enum WorldError {
     VillageAlreadyExists(VillageId),
     #[error("village not found: {0:?}")]
     VillageNotFound(VillageId),
-    #[error("village population cannot be negative")]
-    InvalidVillagePopulation,
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
