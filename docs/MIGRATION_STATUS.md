@@ -90,13 +90,20 @@ Ordinary residents remain an aggregate count and are not automatically expanded 
 
 Older serialized `WorldState` data without a village map remains loadable through the defaulted field. Further migration work must validate legacy cross-references and preserve unknown historical IDs.
 
+## Stage 13 — Persistent kinship graph foundation
+
+`chronicles_core` now stores directed parent-to-child facts with biological, adoptive, and foster relationship kinds. Parentage uses stable character IDs, deterministic queries, and validation for self-links, duplicates, missing characters, biological birth chronology, and ancestry cycles. Sibling and ancestor views are derived rather than stored as duplicate facts. Removing a character cleans up its incident parentage edges. Older saves without the parentage map remain loadable.
+
+This stage does not create spouses, households, romantic/social relationship scores, inheritance, family obligations, or autonomous family events. Those require separate schemas and rules; no relationship coefficients or demographic rates are inferred.
+
 ## Not yet migrated
 - [x] Persistent physical condition records and explicit resolution state
 - [x] Explicit condition severity progression with validated command/event
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
 - [x] Date-based life-course scheduler, engine commands/events, deterministic due processing, and stale-event cancellation
 - [ ] Per-era/per-individual mortality, fertility, illness, recovery, and lifespan configuration
-- [ ] Family and relationships
+- [ ] Family and relationships (social relationship dynamics, unions, households, obligations)
+- [x] Persistent directed kinship parentage graph (biological, adoptive, foster)
 - [x] Persistent food, water, and sleep satisfaction state with explicit command/event transitions
 - [ ] Autonomous need decay, calibrated urgency curves, affordances, and need-driven NPC behavior
 - [x] Persistent village records, tier/status vocabulary, ordinary-resident aggregates, and explicit character home-village assignment

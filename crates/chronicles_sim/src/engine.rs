@@ -96,6 +96,10 @@ impl SimulationEngine {
                     village,
                 });
             }
+            SimulationCommand::RecordParentage { parent, child, kind } => {
+                self.world.add_parentage(&parent, &child, kind)?;
+                self.events.push_back(WorldEvent::ParentageRecorded { parent, child, kind });
+            }
             SimulationCommand::AddCharacter(character) => {
                 let id = character.id.clone();
                 self.world.add_character(character)?;
@@ -264,7 +268,7 @@ impl SimulationEngine {
 mod tests {
     use super::*;
     use crate::life_course::LifeCourseEventKind;
-    use chronicles_core::{BiologicalNeedKind, Character, Village, VillageStatus, VillageTier};
+    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, Village, VillageStatus, VillageTier};
     use chronicles_ids::{CharacterId, VillageId};
 
     fn create_engine() -> SimulationEngine {
@@ -967,4 +971,35 @@ mod tests {
         );
         assert!(engine.drain_events().is_empty());
     }
+    #[test]
+    fn parentage_command_updates_world_and_emits_event() {
+        let mut engine = create_engine();
+        let parent = CharacterId::from("chr_parent");
+        let child = CharacterId::from("chr_child");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_parent"))).unwrap();
+        let mut child_record = sample_character("chr_child");
+        child_record.birth_date = GameDate::new(2026, 1, 1).unwrap();
+        engine.execute(SimulationCommand::BirthCharacter(child_record)).unwrap();
+        let _ = engine.drain_events();
+        engine.execute(SimulationCommand::RecordParentage {
+            parent: parent.clone(), child: child.clone(), kind: KinshipKind::Biological,
+        }).unwrap();
+        assert_eq!(engine.world().parents_of(&child).unwrap()[0].parent, parent);
+        assert_eq!(engine.drain_events(), vec![WorldEvent::ParentageRecorded {
+            parent: CharacterId::from("chr_parent"), child: CharacterId::from("chr_child"),
+            kind: KinshipKind::Biological,
+        }]);
+    }
+
+    #[test]
+    fn invalid_parentage_command_does_not_emit_an_event() {
+        let mut engine = create_engine();
+        assert!(engine.execute(SimulationCommand::RecordParentage {
+            parent: CharacterId::from("chr_missing_parent"),
+            child: CharacterId::from("chr_missing_child"),
+            kind: KinshipKind::Biological,
+        }).is_err());
+        assert!(engine.drain_events().is_empty());
+    }
+
 }
