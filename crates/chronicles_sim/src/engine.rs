@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 
-use chronicles_core::{Character, WorldError, WorldState};
-use chronicles_ids::CharacterId;
+use chronicles_core::{WorldError, WorldState};
 use chronicles_time::{DeterministicRng, GameDate, SimulationClock};
 use thiserror::Error;
 
@@ -113,6 +112,8 @@ impl SimulationEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chronicles_core::Character;
+    use chronicles_ids::CharacterId;
 
     fn create_engine() -> SimulationEngine {
         SimulationEngine::new(GameDate::new(2026, 1, 1).unwrap(), 12345, 4)
