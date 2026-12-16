@@ -2699,4 +2699,110 @@ mod belief_ledger_tests {
         assert_eq!(world.belief(&claim.observer, &claim.id).unwrap(), Some(&claim));
     }
 
+    #[test]
+    fn event_and_village_subjects_and_entity_objects_are_supported() {
+        let mut world = setup();
+        world.add_village(Village {
+            id: VillageId::from("vil_belief"),
+            name: "Belief Village".to_owned(),
+            people: 0,
+            tier: VillageTier::Camp,
+            status: VillageStatus::Alive,
+            founded: 2026,
+            culture: None,
+            religion: None,
+            chief: None,
+        }).unwrap();
+
+        let mut event_subject = belief("bel_event_entity_subject");
+        event_subject.proposition.subject = BeliefEntity::Event(EventId::from("evt_claim"));
+        event_subject.proposition.object = Some(BeliefValue::Entity(
+            BeliefEntity::Village(VillageId::from("vil_belief")),
+        ));
+        world.record_belief(event_subject.clone()).unwrap();
+
+        let mut village_subject = belief("bel_village_entity_subject");
+        village_subject.proposition.subject = BeliefEntity::Village(VillageId::from("vil_belief"));
+        village_subject.proposition.object = Some(BeliefValue::Entity(
+            BeliefEntity::Event(EventId::from("evt_cause")),
+        ));
+        world.record_belief(village_subject.clone()).unwrap();
+
+        assert_eq!(world.beliefs_about(
+            &event_subject.observer,
+            &BeliefEntity::Village(VillageId::from("vil_belief")),
+        ).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn missing_event_entity_reference_is_rejected() {
+        let mut world = setup();
+        let mut claim = belief("bel_missing_event_entity");
+        claim.proposition.subject = BeliefEntity::Event(EventId::from("evt_missing"));
+        assert_eq!(
+            world.record_belief(claim),
+            Err(WorldError::BeliefEntityNotFound(BeliefEntity::Event(EventId::from("evt_missing")))),
+        );
+    }
+
+    #[test]
+    fn belief_source_event_and_cause_validation_are_atomic() {
+        let mut world = setup();
+        let valid = belief("bel_atomic_source_valid");
+        world.record_belief(valid).unwrap();
+        let before = world.beliefs.clone();
+
+        let mut missing_source = belief("bel_atomic_source_invalid");
+        missing_source.source_event = Some(EventId::from("evt_not_recorded"));
+        assert_eq!(
+            world.record_belief(missing_source),
+            Err(WorldError::BeliefSourceEventNotFound(EventId::from("evt_not_recorded"))),
+        );
+        assert_eq!(world.beliefs, before);
+    }
+
+    #[test]
+    fn beliefs_about_does_not_return_unrelated_propositions() {
+        let mut world = setup();
+        let mut claim = belief("bel_subject_only");
+        claim.proposition.subject = BeliefEntity::Character(CharacterId::from("chr_subject"));
+        claim.proposition.object = Some(BeliefValue::Text("unrelated text".to_owned()));
+        world.record_belief(claim).unwrap();
+
+        assert!(world.beliefs_about(
+            &CharacterId::from("chr_observer"),
+            &BeliefEntity::Character(CharacterId::from("chr_source")),
+        ).unwrap().is_empty());
+    }
+
+    #[test]
+    fn thread_can_be_reopened_without_rewriting_the_proposition() {
+        let mut world = setup();
+        let claim = belief("bel_reopen");
+        world.record_belief(claim.clone()).unwrap();
+        world.set_belief_thread_status(&claim.observer, &claim.id, BeliefThreadStatus::Closed).unwrap();
+        assert_eq!(
+            world.set_belief_thread_status(&claim.observer, &claim.id, BeliefThreadStatus::Open),
+            Ok(BeliefThreadStatus::Closed),
+        );
+        let stored = world.belief(&claim.observer, &claim.id).unwrap().unwrap();
+        assert_eq!(stored.proposition, claim.proposition);
+        assert_eq!(stored.thread, BeliefThreadStatus::Open);
+    }
+
+    #[test]
+    fn removing_observer_cleans_only_their_belief_partition() {
+        let mut world = setup();
+        let first = belief("bel_partition_first");
+        let mut second = belief("bel_partition_second");
+        second.observer = CharacterId::from("chr_source");
+        second.provenance = BeliefProvenance::Inferred;
+        world.record_belief(first).unwrap();
+        world.record_belief(second.clone()).unwrap();
+
+        world.remove_character(&CharacterId::from("chr_observer")).unwrap();
+        assert_eq!(world.beliefs_of(&second.observer).unwrap(), vec![second]);
+        assert!(world.beliefs.contains_key(&CharacterId::from("chr_source")));
+    }
+
 }
