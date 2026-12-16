@@ -73,6 +73,27 @@ impl SimulationEngine {
                     self.events.push_back(WorldEvent::SimulationResumed);
                 }
             }
+            SimulationCommand::AddVillage(village) => {
+                let id = village.id.clone();
+                self.world.add_village(village)?;
+                self.events.push_back(WorldEvent::VillageAdded { village: id });
+            }
+            SimulationCommand::SetVillagePopulation { village, people } => {
+                let previous_people = self.world.set_village_population(&village, people)?;
+                self.events.push_back(WorldEvent::VillagePopulationChanged {
+                    village,
+                    previous_people,
+                    people,
+                });
+            }
+            SimulationCommand::MoveCharacterToVillage { character, village } => {
+                let previous_village = self.world.move_character_to_village(&character, &village)?;
+                self.events.push_back(WorldEvent::CharacterMovedToVillage {
+                    character,
+                    previous_village,
+                    village,
+                });
+            }
             SimulationCommand::AddCharacter(character) => {
                 let id = character.id.clone();
                 self.world.add_character(character)?;
