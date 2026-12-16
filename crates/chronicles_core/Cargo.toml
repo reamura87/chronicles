@@ -8,4 +8,4 @@ license.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 chronicles_ids = { path = "../chronicles_ids" }
-chronicles_contracts = { path = "../chronicles_contracts" }
+chronicles_time = { path = "../chronicles_time" }

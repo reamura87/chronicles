@@ -1,11 +1,7 @@
 use chronicles_ids::{CharacterId, VillageId};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GameDate {
-    pub year: i64,
-    pub day_of_year: u16,
-}
+pub use chronicles_time::GameDate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WorldPosition {

@@ -1524,6 +1524,7 @@ name = "chronicles_contracts"
 version = "0.1.0"
 dependencies = [
  "chronicles_ids",
+ "chronicles_time",
  "serde",
 ]
 
@@ -1531,8 +1532,8 @@ dependencies = [
 name = "chronicles_core"
 version = "0.1.0"
 dependencies = [
- "chronicles_contracts",
  "chronicles_ids",
+ "chronicles_time",
  "serde",
  "thiserror 2.0.21",
 ]
@@ -1557,12 +1558,19 @@ dependencies = [
 name = "chronicles_sim"
 version = "0.1.0"
 dependencies = [
+ "chronicles_core",
+ "chronicles_ids",
  "chronicles_time",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "chronicles_time"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "clang-sys"
