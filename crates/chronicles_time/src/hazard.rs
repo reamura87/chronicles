@@ -51,7 +51,10 @@ mod tests {
     #[test]
     fn rejects_invalid_probabilities() {
         assert_eq!(DailyHazard::new(f64::NAN), Err(HazardRateError::NotFinite));
-        assert_eq!(DailyHazard::new(f64::INFINITY), Err(HazardRateError::NotFinite));
+        assert_eq!(
+            DailyHazard::new(f64::INFINITY),
+            Err(HazardRateError::NotFinite)
+        );
         assert_eq!(DailyHazard::new(-0.01), Err(HazardRateError::OutOfRange));
         assert_eq!(DailyHazard::new(1.01), Err(HazardRateError::OutOfRange));
     }
@@ -76,7 +79,10 @@ mod tests {
         let mut first = DeterministicRng::from_key(123, b"birth:person-7");
         let mut second = DeterministicRng::from_key(123, b"birth:person-7");
         for _ in 0..100 {
-            assert_eq!(hazard.sample_wait_days(&mut first), hazard.sample_wait_days(&mut second));
+            assert_eq!(
+                hazard.sample_wait_days(&mut first),
+                hazard.sample_wait_days(&mut second)
+            );
         }
     }
 

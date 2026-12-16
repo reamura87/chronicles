@@ -6,9 +6,27 @@ use chronicles_time::GameDate;
 
 const TICK_SECONDS: f32 = 0.5;
 const RESIDENTS: [(&str, &str, i64, [f32; 3], [f32; 3]); 3] = [
-    ("chr_preview_001", "Aru", 1998, [0.0, 0.0, 0.0], [0.72, 0.48, 0.30]),
-    ("chr_preview_002", "Sena", 2001, [2.0, 0.0, 0.8], [0.35, 0.55, 0.78]),
-    ("chr_preview_003", "Luma", 1996, [-2.0, 0.0, 0.8], [0.72, 0.62, 0.36]),
+    (
+        "chr_preview_001",
+        "Aru",
+        1998,
+        [0.0, 0.0, 0.0],
+        [0.72, 0.48, 0.30],
+    ),
+    (
+        "chr_preview_002",
+        "Sena",
+        2001,
+        [2.0, 0.0, 0.8],
+        [0.35, 0.55, 0.78],
+    ),
+    (
+        "chr_preview_003",
+        "Luma",
+        1996,
+        [-2.0, 0.0, 0.8],
+        [0.72, 0.62, 0.36],
+    ),
 ];
 
 #[derive(Resource)]
@@ -146,10 +164,7 @@ fn setup_scene(
         });
 }
 
-fn toggle_pause(
-    keyboard: Res<ButtonInput<KeyCode>>,
-    mut session: ResMut<SimulationSession>,
-) {
+fn toggle_pause(keyboard: Res<ButtonInput<KeyCode>>, mut session: ResMut<SimulationSession>) {
     if keyboard.just_pressed(KeyCode::Space) {
         let command = if session.0.is_paused() {
             SimulationCommand::Resume
@@ -160,10 +175,7 @@ fn toggle_pause(
     }
 }
 
-fn change_speed(
-    keyboard: Res<ButtonInput<KeyCode>>,
-    mut speed: ResMut<SimulationSpeed>,
-) {
+fn change_speed(keyboard: Res<ButtonInput<KeyCode>>, mut speed: ResMut<SimulationSpeed>) {
     if keyboard.just_pressed(KeyCode::Digit1) {
         speed.0 = 1;
     } else if keyboard.just_pressed(KeyCode::Digit2) {
@@ -173,10 +185,7 @@ fn change_speed(
     }
 }
 
-fn select_resident(
-    keyboard: Res<ButtonInput<KeyCode>>,
-    mut selection: ResMut<ResidentSelection>,
-) {
+fn select_resident(keyboard: Res<ButtonInput<KeyCode>>, mut selection: ResMut<ResidentSelection>) {
     if keyboard.just_pressed(KeyCode::Tab) {
         selection.0 = (selection.0 + 1) % RESIDENTS.len();
     }
@@ -251,7 +260,9 @@ fn refresh_hud(
     let mut roster = String::new();
     for (index, resident) in residents.iter().enumerate() {
         let marker = if index == selection.0 { ">" } else { " " };
-        let age = resident.age_at(date).map_or_else(|| "unborn".to_owned(), |age| age.to_string());
+        let age = resident
+            .age_at(date)
+            .map_or_else(|| "unborn".to_owned(), |age| age.to_string());
         let _ = std::fmt::Write::write_fmt(
             &mut roster,
             format_args!("{marker} {}  |  age {age}\n", resident.name),
@@ -286,7 +297,11 @@ fn refresh_hud(
         date.month,
         date.day,
         session.0.tick(),
-        if session.0.is_paused() { "PAUSED" } else { "RUNNING" },
+        if session.0.is_paused() {
+            "PAUSED"
+        } else {
+            "RUNNING"
+        },
         speed.0.max(1),
         roster,
         details,

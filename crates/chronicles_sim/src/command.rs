@@ -10,13 +10,37 @@ pub enum SimulationCommand {
     Resume,
     AddCharacter(Character),
     BirthCharacter(Character),
-    SetCharacterHealth { character: CharacterId, health: u8 },
-    AddHealthCondition { character: CharacterId, condition: HealthCondition },
-    UpdateHealthConditionSeverity { character: CharacterId, condition_id: HealthConditionId, severity: u8 },
-    ResolveHealthCondition { character: CharacterId, condition_id: HealthConditionId },
-    SetBiologicalNeedLevel { character: CharacterId, kind: BiologicalNeedKind, level: u8 },
+    SetCharacterHealth {
+        character: CharacterId,
+        health: u8,
+    },
+    AddHealthCondition {
+        character: CharacterId,
+        condition: HealthCondition,
+    },
+    UpdateHealthConditionSeverity {
+        character: CharacterId,
+        condition_id: HealthConditionId,
+        severity: u8,
+    },
+    ResolveHealthCondition {
+        character: CharacterId,
+        condition_id: HealthConditionId,
+    },
+    SetBiologicalNeedLevel {
+        character: CharacterId,
+        kind: BiologicalNeedKind,
+        level: u8,
+    },
     KillCharacter(CharacterId),
-    ScheduleLifeCourseEvent { date: GameDate, character: CharacterId, kind: LifeCourseEventKind },
-    CancelLifeCourseEvent { character: CharacterId, kind: LifeCourseEventKind },
+    ScheduleLifeCourseEvent {
+        date: GameDate,
+        character: CharacterId,
+        kind: LifeCourseEventKind,
+    },
+    CancelLifeCourseEvent {
+        character: CharacterId,
+        kind: LifeCourseEventKind,
+    },
     RemoveCharacter(CharacterId),
 }

@@ -29,8 +29,7 @@ impl GameDate {
     }
 
     pub fn is_leap_year(year: i64) -> bool {
-        year.rem_euclid(400) == 0
-            || (year.rem_euclid(4) == 0 && year.rem_euclid(100) != 0)
+        year.rem_euclid(400) == 0 || (year.rem_euclid(4) == 0 && year.rem_euclid(100) != 0)
     }
 
     pub fn days_in_month(year: i64, month: u8) -> u8 {

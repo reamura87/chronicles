@@ -29,12 +29,7 @@ pub struct LifeCourseScheduler {
 }
 
 impl LifeCourseScheduler {
-    pub fn schedule(
-        &mut self,
-        date: GameDate,
-        character: CharacterId,
-        kind: LifeCourseEventKind,
-    ) {
+    pub fn schedule(&mut self, date: GameDate, character: CharacterId, kind: LifeCourseEventKind) {
         self.cancel(&character, kind);
 
         let event = ScheduledLifeCourseEvent {
@@ -49,17 +44,11 @@ impl LifeCourseScheduler {
         });
     }
 
-    pub fn cancel(
-        &mut self,
-        character: &CharacterId,
-        kind: LifeCourseEventKind,
-    ) -> bool {
+    pub fn cancel(&mut self, character: &CharacterId, kind: LifeCourseEventKind) -> bool {
         let mut removed = false;
         self.events.retain(|_, bucket| {
             let old_len = bucket.len();
-            bucket.retain(|event| {
-                event.character != *character || event.kind != kind
-            });
+            bucket.retain(|event| event.character != *character || event.kind != kind);
             removed |= bucket.len() != old_len;
             !bucket.is_empty()
         });
@@ -69,7 +58,11 @@ impl LifeCourseScheduler {
     /// Removes and returns every event due on or before the supplied date.
     /// Results are ordered by date, then persistent character ID, then kind.
     pub fn drain_due(&mut self, through: GameDate) -> Vec<ScheduledLifeCourseEvent> {
-        let due_dates: Vec<_> = self.events.range(..=through).map(|(date, _)| *date).collect();
+        let due_dates: Vec<_> = self
+            .events
+            .range(..=through)
+            .map(|(date, _)| *date)
+            .collect();
         let mut due = Vec::new();
         for date in due_dates {
             if let Some(mut bucket) = self.events.remove(&date) {
@@ -111,10 +104,26 @@ mod tests {
     #[test]
     fn due_events_are_drained_in_stable_order() {
         let mut scheduler = LifeCourseScheduler::default();
-        scheduler.schedule(date(3), CharacterId::from("chr_b"), LifeCourseEventKind::MortalityCheck);
-        scheduler.schedule(date(2), CharacterId::from("chr_a"), LifeCourseEventKind::IllnessCheck);
-        scheduler.schedule(date(2), CharacterId::from("chr_a"), LifeCourseEventKind::FertilityCheck);
-        scheduler.schedule(date(4), CharacterId::from("chr_c"), LifeCourseEventKind::RecoveryCheck);
+        scheduler.schedule(
+            date(3),
+            CharacterId::from("chr_b"),
+            LifeCourseEventKind::MortalityCheck,
+        );
+        scheduler.schedule(
+            date(2),
+            CharacterId::from("chr_a"),
+            LifeCourseEventKind::IllnessCheck,
+        );
+        scheduler.schedule(
+            date(2),
+            CharacterId::from("chr_a"),
+            LifeCourseEventKind::FertilityCheck,
+        );
+        scheduler.schedule(
+            date(4),
+            CharacterId::from("chr_c"),
+            LifeCourseEventKind::RecoveryCheck,
+        );
 
         let due = scheduler.drain_due(date(3));
         assert_eq!(due.len(), 3);
@@ -157,7 +166,11 @@ mod tests {
         let id = CharacterId::from("chr_a");
         scheduler.schedule(date(2), id.clone(), LifeCourseEventKind::MortalityCheck);
         scheduler.schedule(date(3), id.clone(), LifeCourseEventKind::IllnessCheck);
-        scheduler.schedule(date(3), CharacterId::from("chr_b"), LifeCourseEventKind::RecoveryCheck);
+        scheduler.schedule(
+            date(3),
+            CharacterId::from("chr_b"),
+            LifeCourseEventKind::RecoveryCheck,
+        );
 
         assert_eq!(scheduler.cancel_character(&id), 2);
         assert_eq!(scheduler.cancel_character(&id), 0);
@@ -167,7 +180,11 @@ mod tests {
     #[test]
     fn draining_a_date_does_not_remove_future_events() {
         let mut scheduler = LifeCourseScheduler::default();
-        scheduler.schedule(date(5), CharacterId::from("chr_a"), LifeCourseEventKind::RecoveryCheck);
+        scheduler.schedule(
+            date(5),
+            CharacterId::from("chr_a"),
+            LifeCourseEventKind::RecoveryCheck,
+        );
 
         assert!(scheduler.drain_due(date(4)).is_empty());
         assert_eq!(scheduler.pending_count(), 1);
