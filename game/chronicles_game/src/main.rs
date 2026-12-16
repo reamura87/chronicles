@@ -5,28 +5,37 @@ use chronicles_sim::{SimulationCommand, SimulationEngine};
 use chronicles_time::GameDate;
 
 const TICK_SECONDS: f32 = 0.5;
-const RESIDENTS: [(&str, &str, i64, [f32; 3], [f32; 3]); 3] = [
-    (
-        "chr_preview_001",
-        "Aru",
-        1998,
-        [0.0, 0.0, 0.0],
-        [0.72, 0.48, 0.30],
-    ),
-    (
-        "chr_preview_002",
-        "Sena",
-        2001,
-        [2.0, 0.0, 0.8],
-        [0.35, 0.55, 0.78],
-    ),
-    (
-        "chr_preview_003",
-        "Luma",
-        1996,
-        [-2.0, 0.0, 0.8],
-        [0.72, 0.62, 0.36],
-    ),
+
+struct ResidentPreview {
+    id: &'static str,
+    name: &'static str,
+    birth_year: i64,
+    position: [f32; 3],
+    color: [f32; 3],
+}
+
+const RESIDENTS: [ResidentPreview; 3] = [
+    ResidentPreview {
+        id: "chr_preview_001",
+        name: "Aru",
+        birth_year: 1998,
+        position: [0.0, 0.0, 0.0],
+        color: [0.72, 0.48, 0.30],
+    },
+    ResidentPreview {
+        id: "chr_preview_002",
+        name: "Sena",
+        birth_year: 2001,
+        position: [2.0, 0.0, 0.8],
+        color: [0.35, 0.55, 0.78],
+    },
+    ResidentPreview {
+        id: "chr_preview_003",
+        name: "Luma",
+        birth_year: 1996,
+        position: [-2.0, 0.0, 0.8],
+        color: [0.72, 0.62, 0.36],
+    },
 ];
 
 #[derive(Resource)]
@@ -54,12 +63,13 @@ fn main() {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
     let mut simulation = SimulationEngine::new(start_date, 0xC17A_A001, 4);
 
-    for (id, name, birth_year, _, _) in RESIDENTS {
+    for resident in RESIDENTS {
         simulation
             .execute(SimulationCommand::AddCharacter(Character {
-                id: CharacterId::from(id),
-                name: name.to_owned(),
-                birth_date: GameDate::new(birth_year, 1, 1).expect("valid birth date"),
+                id: CharacterId::from(resident.id),
+                name: resident.name.to_owned(),
+                birth_date: GameDate::new(resident.birth_year, 1, 1)
+                    .expect("valid birth date"),
                 home_village: None,
             }))
             .expect("preview resident should be valid");
@@ -123,14 +133,22 @@ fn setup_scene(
     ));
 
     let resident_mesh = meshes.add(Capsule3d::new(0.32, 0.48));
-    for (_, name, _, position, color) in RESIDENTS {
+    for resident in RESIDENTS {
         commands.spawn((
             Mesh3d(resident_mesh.clone()),
-            MeshMaterial3d(materials.add(Color::srgb(color[0], color[1], color[2]))),
-            Transform::from_xyz(position[0], 0.82, position[2]),
+            MeshMaterial3d(materials.add(Color::srgb(
+                resident.color[0],
+                resident.color[1],
+                resident.color[2],
+            ))),
+            Transform::from_xyz(
+                resident.position[0],
+                0.82,
+                resident.position[2],
+            ),
         ));
         commands.spawn((
-            Text2d::new(name),
+            Text2d::new(resident.name),
             TextFont {
                 font_size: 24.0,
                 ..default()
