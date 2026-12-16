@@ -427,6 +427,7 @@ mod tests {
         assert_eq!(world.migrate_character_life_defaults(), 1);
         assert_eq!(world.migrate_character_life_defaults(), 0);
         assert!(world.health_conditions(&CharacterId::from("chr_legacy")).unwrap().is_empty());
+        assert_eq!(world.biological_needs(&CharacterId::from("chr_legacy")).unwrap(), &BiologicalNeeds::default());
 
         let life = world.character_life(&CharacterId::from("chr_legacy")).unwrap();
         assert_eq!(life.health, 100);
@@ -566,5 +567,31 @@ mod tests {
         assert_eq!(world.kill_character(&id), Ok(date(10, 1, 1)));
         assert_eq!(world.character_life(&id).unwrap().death_date, Some(date(10, 1, 1)));
         assert_eq!(world.kill_character(&id), Err(WorldError::CharacterAlreadyDead(id)));
+    }
+
+    #[test]
+    fn biological_need_levels_update_explicitly_and_preserve_other_needs() {
+        let today = date(10, 1, 1);
+        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let id = CharacterId::from("chr_needs");
+        world.add_character(sample_character("chr_needs")).unwrap();
+        assert_eq!(world.biological_needs(&id).unwrap(), &BiologicalNeeds::default());
+        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 0), Ok(100));
+        let needs = world.biological_needs(&id).unwrap();
+        assert_eq!(needs.food, 0);
+        assert_eq!(needs.water, 100);
+        assert_eq!(needs.sleep, 100);
+        assert_eq!(world.character_life(&id).unwrap().health, 100);
+    }
+
+    #[test]
+    fn biological_need_updates_reject_invalid_unchanged_and_dead_character() {
+        let mut world = WorldState { date: Some(date(10, 1, 1)), ..Default::default() };
+        let id = CharacterId::from("chr_needs_invalid");
+        world.add_character(sample_character("chr_needs_invalid")).unwrap();
+        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 101), Err(WorldError::InvalidBiologicalNeedLevel));
+        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 100), Err(WorldError::BiologicalNeedLevelUnchanged));
+        world.kill_character(&id).unwrap();
+        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 50), Err(WorldError::CharacterAlreadyDead(id)));
     }
 }
