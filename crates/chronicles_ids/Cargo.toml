@@ -1,4 +1,5 @@
 [package]
+rust-version.workspace = true
 name = "chronicles_ids"
 version.workspace = true
 edition.workspace = true
