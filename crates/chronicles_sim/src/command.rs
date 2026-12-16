@@ -1,5 +1,5 @@
-use chronicles_core::{BiologicalNeedKind, Character, HealthCondition, KinshipKind, SocialRelationship, Village, WorldFactEvent, EventMemory, MemoryConsolidation};
-use chronicles_ids::{CharacterId, EventId, HealthConditionId, VillageId};
+use chronicles_core::{Belief, BeliefThreadStatus, BiologicalNeedKind, Character, HealthCondition, KinshipKind, SocialRelationship, Village, WorldFactEvent, EventMemory, MemoryConsolidation};
+use chronicles_ids::{BeliefId, CharacterId, EventId, HealthConditionId, VillageId};
 use chronicles_time::GameDate;
 
 use crate::life_course::LifeCourseEventKind;
@@ -26,6 +26,8 @@ pub enum SimulationCommand {
     RecordWorldEvent(WorldFactEvent),
     RecordEventMemory { observer: CharacterId, event_id: EventId, memory: EventMemory },
     RecordMemoryConsolidation(MemoryConsolidation),
+    RecordBelief(Belief),
+    SetBeliefThreadStatus { observer: CharacterId, belief_id: BeliefId, status: BeliefThreadStatus },
     SetSocialRelationship {
         observer: CharacterId,
         target: CharacterId,

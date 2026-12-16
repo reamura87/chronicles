@@ -1,0 +1,252 @@
+# Project Context — The Chronicles Rust Foundation
+
+> Persistent handoff document for maintainers and AI coding sessions.
+> Keep this file aligned with the code, CI, migration status, and the legacy design.
+> When a decision changes, update this document in the same pull request.
+
+## 1. Project identity
+
+- **Project:** The Chronicles
+- **Repository:** `reamura87/the-chronicles-rust-foundation`
+- **Legacy/source project:** `reamura87/the-chronicles`
+- **Legacy NPC design:** `design/vision/NPC_SYSTEM.md`
+- **Primary purpose:** migrate the simulation and game architecture from the legacy Godot implementation into a Rust workspace with a deterministic, engine-independent domain core and a Bevy client.
+- **Current status:** an incremental migration foundation. This is not yet a complete port, a complete NPC simulation, or a production-ready world renderer.
+
+The Rust foundation should preserve the design intent of the legacy project while replacing implicit coupling with explicit domain contracts, stable identifiers, validated commands, serializable state, and deterministic orchestration.
+
+## 2. Source-of-truth hierarchy
+
+When information conflicts, use this order:
+
+1. Current Rust implementation and passing CI for what is actually implemented.
+2. Explicit project-owner decisions recorded in accepted project documentation.
+3. Legacy design documents for intended behavior and constraints.
+4. Proposed formulas and examples in legacy documents only as design ideas, never as calibrated runtime rules.
+5. New implementation proposals, which must be clearly identified and reviewed before they become rules.
+
+Do not describe a proposed feature as implemented merely because it appears in `NPC_SYSTEM.md`.
+Do not treat a successful source edit, commit, open PR, or merge as proof that CI passed. Check the relevant GitHub Actions run.
+
+## 3. Architecture
+
+The workspace currently contains these crates:
+
+| Crate | Responsibility | Boundary |
+|---|---|---|
+| `chronicles_ids` | Stable domain ID newtypes | No runtime entity identity |
+| `chronicles_time` | Calendar, simulation clock, deterministic RNG, hazard sampler | No game presentation |
+| `chronicles_contracts` | Shared contracts for simulation and clients | No Bevy dependency |
+| `chronicles_core` | Serializable domain state, invariants, validation, domain queries | Must remain engine-independent and Bevy-free |
+| `chronicles_sim` | Commands, notifications, deterministic orchestration, schedulers | Must not use Bevy Entity as persistent identity |
+| `chronicles_game` | Bevy application, presentation, preview and input | May depend on simulation and Bevy |
+
+### Dependency and identity rules
+
+- The core and simulation domain must not depend on Bevy.
+- Bevy entities are transient presentation/runtime objects, never persistent character, village, event, or memory IDs.
+- Use stable newtypes from `chronicles_ids` for domain identity.
+- Store authoritative state in `WorldState`, not in UI components.
+- Keep simulation commands and emitted notifications explicit.
+- Keep presentation state (selection, camera, UI state) separate from world truth.
+- Prefer deterministic ordered collections and stable query ordering where practical.
+- Keep serialization backward-compatible when adding persistent fields: use an explicit migration or a carefully justified `#[serde(default)]`.
+- New event kinds and domain enums should be closed and deliberate. Do not silently accept arbitrary unknown strings as domain categories.
+
+## 4. Simulation principles
+
+These are project-wide invariants:
+
+1. **World truth and observer knowledge are separate.** A shared fact is stored once; each character's beliefs and memories are observer-specific.
+2. **Characters act on what they believe, not on omniscient world truth.** Misunderstandings, incomplete information, and conflicting interpretations must remain possible.
+3. **No automatic consequences without explicit rules.** Recording a fact, memory, belief, condition, need, or relationship must not silently mutate unrelated systems.
+4. **No invented calibration.** Do not introduce unapproved probabilities, learning rates, decay constants, half-lives, thresholds, weights, retention budgets, demographic rates, or recovery coefficients.
+5. **Determinism matters.** Any future stochastic process must use seeded/keyed deterministic randomness and stable inputs.
+6. **Explainability matters.** Domain transitions should be explicit and inspectable through commands, events, records, and tests.
+7. **AI is not the simulation authority.** AI may propose text or presentation, but the simulation must remain coherent and usable without an AI model.
+8. **Preserve provenance.** Information should retain how it was acquired and, where applicable, from whom or from which shared event.
+9. **Do not duplicate facts.** Observer records should point to shared event IDs rather than copying the world event.
+10. **Do not silently destroy history.** Removal and cleanup policies must distinguish observer-owned data from shared historical facts.
+
+## 5. Current implemented foundations
+
+The following is a summary, not a substitute for the code or `docs/MIGRATION_STATUS.md`.
+
+### World and characters
+
+- Stable character and village IDs.
+- Serializable `WorldState`.
+- Character creation, lookup, removal, birth, health, and death records.
+- Character age derived from birth date and world date.
+- Persistent physical health conditions with explicit severity updates and resolution.
+- Food, water, and sleep satisfaction state with explicit updates only.
+- Persistent settlement records and aggregate population counts.
+- Explicit character-to-village assignment.
+
+### Life-course scheduling
+
+- Date-based scheduling and cancellation for mortality, fertility, illness, and recovery checks.
+- Deterministic ordering and due-check notifications.
+- Scheduler entries request evaluation; they do not decide outcomes.
+- No global lifespan, fertility, illness, recovery, or mortality rates are configured.
+
+### Kinship and social relationships
+
+- Directed parentage edges for biological, adoptive, and foster relationships.
+- Cycle and biological chronology validation.
+- Sparse directed observer-to-target social relationship records.
+- Reverse relationships are not created automatically.
+- Relationship values are stored explicitly; no automatic event weighting or decay is active.
+
+### Shared facts and observer-specific knowledge
+
+- Shared world event ledger with stable `EventId` values and deduplication.
+- Observer-specific event memory references with witnessed, heard-from, or inferred provenance.
+- Optional subjective valence and interpretation for event memories.
+- Explicit memory consolidation records that reference an observer's existing event memories or earlier consolidation records.
+- Consolidation graph expansion, reverse lookup, and descriptive graph statistics.
+- Source memories remain intact; no automatic summary generation, salience calculation, decay, or retention policy is active.
+
+### Belief ledger — Stage 18
+
+The Stage 18 branch introduces an explicit observer-owned belief ledger:
+
+- Stable `BeliefId` values, observer-local records, and typed proposition categories.
+- Typed proposition subjects and entity references for characters, events, and villages.
+- A small typed object-value vocabulary: entity, text, integer, and boolean.
+- Explicit polarity, optional magnitude, optional time, and causal event references.
+- Provenance: witnessed, heard from a character, or inferred.
+- Caller-supplied normalized confidence in `[0, 1]`; it is stored only, not recalculated.
+- Explicit open/closed thread status.
+- Validation for references, provenance, chronology, confidence, empty predicates/text, and duplicate causal references.
+- Idempotent identical writes; conflicting reuse of an observer-local ID is rejected.
+- Read/query operations and explicit thread-status transitions.
+- Simulation commands and notifications.
+
+The belief ledger does **not** establish whether a proposition is true. It does not perform perception, evidence weighting, Bayesian updates, rumor propagation, belief revision, appraisal, salience, emotional response, or decision-making. Those are future systems.
+
+## 6. Migration stage map
+
+The project has progressed through these foundations:
+
+| Stage | Area | Status |
+|---|---|---|
+| 1–6 | Workspace, core world, character lifecycle and deterministic foundations | Implemented |
+| 7 | Life-course scheduling | Implemented as explicit evaluation requests |
+| 8–9 | Physical condition records and severity progression | Implemented |
+| 10 | Explicit biological-need satisfaction state | Implemented; no autonomous decay |
+| 11 / 11.1 | Bevy preview and resident inspection | Implemented as a presentation scaffold |
+| 12 | Settlement and population foundation | Implemented |
+| 13 | Kinship graph | Merged |
+| 14 | Directed social relationship records | Merged |
+| 15 | Shared world event ledger | Merged |
+| 16 | Observer-specific event memory references | Merged |
+| 17 | Explicit memory consolidation graph | Merged; CI passed |
+| 18 | Observer-specific belief ledger | In progress on the Stage 18 PR |
+
+The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
+
+## 7. Belief, memory, and appraisal boundaries
+
+The intended conceptual pipeline in the legacy design is:
+
+```text
+Identity → Perception → Belief & Memory → Appraisal & Affect → Decision → Action
+                    ↑                                  |
+                    └──── Learning / consequences ─────┘
+```
+
+Keep the following distinctions:
+
+- **World event:** a shared factual record in the world ledger.
+- **Event memory:** an observer's record of knowing or remembering a shared event, including provenance and optional subjective annotations.
+- **Memory consolidation:** an observer-authored grouping/summary that references existing memories; it does not erase its sources.
+- **Belief:** an observer-held proposition. It can be incomplete or wrong and is not world truth.
+- **Appraisal:** a later evaluation of what a perceived/remembered event means to a particular character.
+- **Affect:** continuous state, not a fixed emotion label used as a decision input.
+- **Relationship update:** a later consequence of beliefs, appraisal, and interaction; never an automatic side effect of merely storing a belief.
+
+Do not collapse these layers into a single NPC-memory object.
+
+### Calibration policy
+
+The legacy NPC design explicitly says that many formulas and worked numbers are illustrative and uncalibrated. Therefore:
+
+- Do not copy illustrative coefficients into runtime code.
+- Do not infer a universal confidence update formula.
+- Do not invent rumor discounts, source-trust weights, salience weights, decay half-lives, memory budgets, or appraisal weights.
+- Keep inputs explicit until the project owner approves a calibrated ruleset.
+- Prefer structural data models, validation, provenance, deterministic queries, serialization, and tests before enabling autonomous cognition.
+
+## 8. Testing and CI
+
+The GitHub Actions workflow is the validation authority for repository changes. It currently runs:
+
+1. Workspace formatting.
+2. Workspace compilation/check.
+3. Workspace tests.
+4. Clippy for all workspace targets with warnings denied.
+
+Expected local equivalents:
+
+```bash
+cargo fmt --all
+cargo check --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Do not report success until the relevant run has completed successfully. If CI fails:
+
+1. Inspect the failed step and full job logs.
+2. Identify the first actionable compiler, test, formatting, or lint error.
+3. Fix the implementation on the same stage branch.
+4. Re-check the new commit's workflow.
+5. Update the PR and project context if the design or scope changed.
+
+Tests should cover successful transitions, invalid input, no-event-on-failure behavior, idempotent retries, stable ordering, serialization, legacy-save loading, observer isolation, and preservation of shared history.
+
+## 9. Pull request and branch workflow
+
+- Prefer one coherent feature stage per PR.
+- Continue an existing stage branch when appropriate; do not create many short-lived branches for tiny fixes.
+- Use descriptive stage branch names, such as `feat/stage-18-belief-ledger`.
+- Do not merge a PR on the user's behalf unless the user explicitly asks.
+- Keep PR descriptions explicit about implementation, validation, and deferred behavior.
+- Keep changes cohesive; avoid unrelated refactors.
+- The project owner requested substantial PRs, with roughly **1,000 added code lines as a target** when the stage genuinely warrants it. Do not pad code or create artificial abstractions just to hit a line count. Correctness, cohesion, reviewability, and test coverage take priority over the number.
+- Do not ask the user to run Cargo commands while the implementation is still incomplete. Finish the stage, inspect CI, and only then ask for any user-side action that is truly required.
+- Do not ask the user to repeat repository paths, architecture rules, or already-recorded decisions.
+
+## 10. Current next work
+
+After Stage 18 is reviewed and validated, the next likely areas are:
+
+1. Belief revision and evidence handling, but only after source precedence and contradiction policy are explicitly decided.
+2. Perception/observation records and their commit policy.
+3. Appraisal as a separate explicit layer, with formulas deferred until calibrated.
+4. Relationship learning from explicit evidence and appraisal.
+5. Memory salience, retention classes, decay, and budgets only after calibration and performance measurements.
+6. Family unions, households, obligations, inheritance, and other still-unmigrated domains.
+
+Do not implement these merely because they appear in this list. Each requires a focused schema, invariants, tests, and a documented policy decision.
+
+## 11. Session handoff checklist
+
+At the start of a new coding session:
+
+- Read this file and `docs/MIGRATION_STATUS.md`.
+- Check the current default branch and open PRs.
+- Check the latest relevant workflow run; do not rely on a previous assistant's status message.
+- Inspect the current code before proposing changes.
+- Continue the existing stage where possible.
+- Preserve the separation between world truth, observer memory, beliefs, appraisal, and decisions.
+- Record new decisions and stage status here before ending the work.
+
+At the end of a coding session:
+
+- Update this file if the architecture, stage status, constraints, or next work changed.
+- Update `docs/MIGRATION_STATUS.md` for implementation milestones.
+- Report exact PR number, branch, changed-file/line totals, and CI status.
+- State clearly whether the PR is open, closed, or merged.
+- Never claim a check passed if it is pending or was not run.
