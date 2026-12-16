@@ -177,6 +177,7 @@ impl WorldState {
                 self.character_life.insert(id.clone(), CharacterLife::default());
                 inserted += 1;
             }
+            self.health_conditions.entry(id.clone()).or_default();
         }
         inserted
     }
@@ -333,6 +334,7 @@ mod tests {
 
         assert_eq!(world.migrate_character_life_defaults(), 1);
         assert_eq!(world.migrate_character_life_defaults(), 0);
+        assert!(world.health_conditions(&CharacterId::from("chr_legacy")).unwrap().is_empty());
 
         let life = world.character_life(&CharacterId::from("chr_legacy")).unwrap();
         assert_eq!(life.health, 100);
