@@ -9,34 +9,42 @@
 - [x] Character add, lookup, removal, and basic validation
 - [x] Simulation engine owns and advances WorldState
 - [x] Character lifecycle commands emit simulation events
+- [x] Character age is derived from birth date and current world date
+- [x] Birth command validates that birth occurs on the current world date
+- [x] Character life state tracks bounded health and recorded death date
+- [x] Health changes and death are exposed as simulation commands/events
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 4 — World State Integration.
+Stage 5 — Character Life Simulation (foundation).
 
-The simulation crates remain independent of Bevy. `chronicles_sim` owns the
-world state and clock; callers interact through simulation commands and read
-world state through an immutable accessor. Persistent character identity uses
-`CharacterId`, never Bevy entity identifiers.
+Character life data and rules live in `chronicles_core`; orchestration and
+commands/events live in `chronicles_sim`. Age is derived rather than stored,
+so it cannot drift from the world calendar. Newborn creation is validated
+against the current world date. Health is currently a bounded value (1–100),
+and death is an explicit, one-time transition recorded using the world date.
+The simulation remains independent of Bevy.
 
 ## Not yet migrated
-- [ ] Existing Godot ruleset schema and loader
-- [ ] Existing save/world-file schema
-- [ ] NPC behavior and needs
-- [ ] Age, birth, death, and health simulation
+- [ ] Natural health changes, illness, injury, recovery, and aging effects
+- [ ] Configurable mortality and lifespan rules
 - [ ] Family and relationships
+- [ ] NPC behavior and needs
 - [ ] Population, migration, and settlement
 - [ ] Economy, jobs, culture, religion, technology, and politics
+- [ ] Existing Godot ruleset schema and loader
+- [ ] Existing save/world-file schema
 - [ ] Procedural world generation
 - [ ] Character assets and animation
 - [ ] Gameplay systems
 
 ## Validation status
-Unit tests have been added for canonical date serialization, world character
-validation/removal, simulation commands, event emission, and world date
-advancement. Run `cargo fmt --all -- --check`, `cargo check --workspace`,
-and `cargo test --workspace` locally before merging. Remote source edits do
-not establish that these commands have passed.
+Tests cover age calculation, pre-birth age, newborn date validation, initial
+health, health bounds, one-time death, command handling, and event emission.
+Run `cargo fmt --all -- --check`, `cargo check --workspace`,
+`cargo test --workspace`, and `cargo clippy --workspace --all-targets`
+locally before merging. Remote source edits do not establish that these
+commands have passed.
 
 ## Migration rule
 Do not delete or overwrite the Godot implementation until its behavior and data
