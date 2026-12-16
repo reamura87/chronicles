@@ -1,5 +1,5 @@
-use chronicles_core::{BiologicalNeedKind, Character, HealthCondition};
-use chronicles_ids::{CharacterId, HealthConditionId};
+use chronicles_core::{BiologicalNeedKind, Character, HealthCondition, Village};
+use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 use chronicles_time::GameDate;
 
 use crate::life_course::LifeCourseEventKind;
@@ -9,6 +9,9 @@ pub enum SimulationCommand {
     Pause,
     Resume,
     AddCharacter(Character),
+    AddVillage(Village),
+    SetVillagePopulation { village: VillageId, people: u64 },
+    MoveCharacterToVillage { character: CharacterId, village: VillageId },
     BirthCharacter(Character),
     SetCharacterHealth {
         character: CharacterId,
