@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 chronicles_ids = { path = "../chronicles_ids" }
+chronicles_time = { path = "../chronicles_time" }
