@@ -317,10 +317,10 @@ impl WorldState {
             }
             self.character(participant).map_err(|_| WorldError::WorldEventParticipantNotFound(participant.clone()))?;
         }
-        if let Some(location) = &event.location {
-            if !self.villages.contains_key(location) {
-                return Err(WorldError::WorldEventLocationNotFound(location.clone()));
-            }
+        if let Some(location) = &event.location
+            && !self.villages.contains_key(location)
+        {
+            return Err(WorldError::WorldEventLocationNotFound(location.clone()));
         }
         if self.date.is_some_and(|date| event.occurred_on > date) {
             return Err(WorldError::WorldEventAfterWorldDate);
