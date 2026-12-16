@@ -133,6 +133,13 @@ impl SimulationEngine {
                     self.events.push_back(WorldEvent::BeliefRecorded { observer, belief_id });
                 }
             }
+            SimulationCommand::RecordObservation(observation) => {
+                let observer = observation.observer.clone();
+                let observation_id = observation.id.clone();
+                if self.world.record_observation(observation)? {
+                    self.events.push_back(WorldEvent::ObservationRecorded { observer, observation_id });
+                }
+            }
             SimulationCommand::SetBeliefThreadStatus { observer, belief_id, status } => {
                 let previous = self.world.set_belief_thread_status(&observer, &belief_id, status)?;
                 self.events.push_back(WorldEvent::BeliefThreadStatusChanged {
@@ -1332,6 +1339,52 @@ mod tests {
         }]);
         assert_eq!(engine.world().belief(&belief.observer, &belief.id).unwrap().unwrap().thread,
             BeliefThreadStatus::Closed);
+    }
+
+    #[test]
+    fn observation_command_records_and_notifies_once() {
+        let mut engine = create_engine();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_observer"))).unwrap();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_subject"))).unwrap();
+        engine.drain_events();
+
+        let observation = chronicles_core::Observation {
+            id: chronicles_ids::ObservationId::from("obs_engine"),
+            observer: CharacterId::from("chr_observer"),
+            subject: Some(chronicles_core::BeliefEntity::Character(CharacterId::from("chr_subject"))),
+            description: "A person entered the settlement.".to_owned(),
+            channel: chronicles_core::ObservationChannel::Visual,
+            source: chronicles_core::ObservationSource::Direct,
+            observed_at: engine.date(),
+        };
+        engine.execute(SimulationCommand::RecordObservation(observation.clone())).unwrap();
+        assert_eq!(engine.world().observation(&observation.observer, &observation.id).unwrap(), Some(&observation));
+        assert_eq!(engine.drain_events(), vec![WorldEvent::ObservationRecorded {
+            observer: observation.observer.clone(),
+            observation_id: observation.id.clone(),
+        }]);
+
+        engine.execute(SimulationCommand::RecordObservation(observation)).unwrap();
+        assert!(engine.drain_events().is_empty());
+    }
+
+    #[test]
+    fn invalid_observation_command_emits_no_notification() {
+        let mut engine = create_engine();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_observer"))).unwrap();
+        engine.drain_events();
+        let observation = chronicles_core::Observation {
+            id: chronicles_ids::ObservationId::from("obs_invalid"),
+            observer: CharacterId::from("chr_observer"),
+            subject: None,
+            description: "  ".to_owned(),
+            channel: chronicles_core::ObservationChannel::Auditory,
+            source: chronicles_core::ObservationSource::Direct,
+            observed_at: engine.date(),
+        };
+        assert!(engine.execute(SimulationCommand::RecordObservation(observation)).is_err());
+        assert!(engine.drain_events().is_empty());
+        assert!(engine.world().observations_of(&CharacterId::from("chr_observer")).unwrap().is_empty());
     }
 
     #[test]
