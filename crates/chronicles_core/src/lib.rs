@@ -1473,3 +1473,139 @@ mod world_event_tests {
         assert!(legacy.world_events.is_empty());
     }
 }
+
+
+#[cfg(test)]
+mod event_memory_tests {
+    use super::*;
+
+    fn date() -> GameDate {
+        GameDate::new(20, 1, 1).unwrap()
+    }
+
+    fn character(id: &str) -> Character {
+        Character {
+            id: CharacterId::from(id),
+            name: id.to_owned(),
+            birth_date: date(),
+            home_village: None,
+        }
+    }
+
+    fn event(id: &str, participant: &str) -> WorldFactEvent {
+        WorldFactEvent {
+            id: EventId::from(id),
+            kind: WorldFactKind::CharacterBorn,
+            participants: vec![CharacterId::from(participant)],
+            location: None,
+            occurred_on: date(),
+            severity: None,
+        }
+    }
+
+    #[test]
+    fn event_memories_are_observer_specific_references_to_one_shared_fact() {
+        let mut world = WorldState { date: Some(date()), ..Default::default() };
+        for id in ["chr_a", "chr_b", "chr_c"] {
+            world.add_character(character(id)).unwrap();
+        }
+        world.record_world_event(event("evt_birth", "chr_c")).unwrap();
+
+        let a_memory = EventMemory {
+            source: EventKnowledgeSource::Witnessed,
+            valence: Some(35),
+            interpretation: Some("A meaningful event".to_owned()),
+        };
+        let b_memory = EventMemory {
+            source: EventKnowledgeSource::HeardFrom(CharacterId::from("chr_a")),
+            valence: Some(-10),
+            interpretation: Some("A second-hand account".to_owned()),
+        };
+
+        world.record_event_memory(&CharacterId::from("chr_a"), &EventId::from("evt_birth"), a_memory.clone()).unwrap();
+        world.record_event_memory(&CharacterId::from("chr_b"), &EventId::from("evt_birth"), b_memory.clone()).unwrap();
+
+        assert_eq!(world.world_events.len(), 1);
+        assert_eq!(world.event_memories_of(&CharacterId::from("chr_a")).unwrap(), vec![(EventId::from("evt_birth"), a_memory)]);
+        assert_eq!(world.event_memories_of(&CharacterId::from("chr_b")).unwrap(), vec![(EventId::from("evt_birth"), b_memory)]);
+    }
+
+    #[test]
+    fn event_memory_rejects_missing_references_invalid_valence_and_empty_interpretation() {
+        let mut world = WorldState { date: Some(date()), ..Default::default() };
+        world.add_character(character("chr_a")).unwrap();
+        world.record_world_event(event("evt_birth", "chr_a")).unwrap();
+
+        let memory = EventMemory {
+            source: EventKnowledgeSource::Inferred,
+            valence: None,
+            interpretation: None,
+        };
+        assert_eq!(
+            world.record_event_memory(&CharacterId::from("chr_missing"), &EventId::from("evt_birth"), memory.clone()),
+            Err(WorldError::EventMemoryObserverNotFound(CharacterId::from("chr_missing")))
+        );
+        assert_eq!(
+            world.record_event_memory(&CharacterId::from("chr_a"), &EventId::from("evt_missing"), memory.clone()),
+            Err(WorldError::EventMemoryEventNotFound(EventId::from("evt_missing")))
+        );
+
+        let mut invalid_valence = memory.clone();
+        invalid_valence.valence = Some(101);
+        assert_eq!(
+            world.record_event_memory(&CharacterId::from("chr_a"), &EventId::from("evt_birth"), invalid_valence),
+            Err(WorldError::InvalidEventMemoryValence)
+        );
+
+        let mut empty_interpretation = memory.clone();
+        empty_interpretation.interpretation = Some("  ".to_owned());
+        assert_eq!(
+            world.record_event_memory(&CharacterId::from("chr_a"), &EventId::from("evt_birth"), empty_interpretation),
+            Err(WorldError::EmptyEventMemoryInterpretation)
+        );
+    }
+
+    #[test]
+    fn heard_from_provenance_is_validated_and_observer_removal_cleans_own_memories() {
+        let mut world = WorldState { date: Some(date()), ..Default::default() };
+        world.add_character(character("chr_a")).unwrap();
+        world.add_character(character("chr_b")).unwrap();
+        world.record_world_event(event("evt_birth", "chr_b")).unwrap();
+
+        let self_source = EventMemory {
+            source: EventKnowledgeSource::HeardFrom(CharacterId::from("chr_a")),
+            valence: None,
+            interpretation: None,
+        };
+        assert_eq!(
+            world.record_event_memory(&CharacterId::from("chr_a"), &EventId::from("evt_birth"), self_source),
+            Err(WorldError::EventMemorySelfSource)
+        );
+
+        let missing_source = EventMemory {
+            source: EventKnowledgeSource::HeardFrom(CharacterId::from("chr_missing")),
+            valence: None,
+            interpretation: None,
+        };
+        assert_eq!(
+            world.record_event_memory(&CharacterId::from("chr_a"), &EventId::from("evt_birth"), missing_source),
+            Err(WorldError::EventMemorySourceNotFound(CharacterId::from("chr_missing")))
+        );
+
+        let valid = EventMemory {
+            source: EventKnowledgeSource::Witnessed,
+            valence: None,
+            interpretation: None,
+        };
+        world.record_event_memory(&CharacterId::from("chr_a"), &EventId::from("evt_birth"), valid).unwrap();
+        world.remove_character(&CharacterId::from("chr_a")).unwrap();
+        assert!(!world.event_memories.contains_key(&CharacterId::from("chr_a")));
+        assert!(world.world_event(&EventId::from("evt_birth")).is_some());
+    }
+
+    #[test]
+    fn legacy_world_saves_without_event_memories_remain_loadable() {
+        let legacy: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
+        assert!(legacy.event_memories.is_empty());
+    }
+}
