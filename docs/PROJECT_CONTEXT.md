@@ -243,6 +243,33 @@ step. The HUD and visual scans read committed positions. Space freezes both
 movement and interpolation. No pathfinding, autonomous goal selection,
 continuous collision detection or skeletal animation is included.
 
+### Stage 23 — Need-driven visits
+
+The preview explicitly supplies known facilities and attainable satisfaction
+levels to SeekNeeds. The proposed selection policy considers only sites that
+can improve the resident's current level. Lower satisfaction ranks first,
+then shorter Manhattan distance, need kind, coordinates and higher target.
+Order of input sites does not affect selection. This is a deterministic
+preview rule pending calibration of the legacy urgency model.
+
+A visit suspends the ordinary walking cursor. Movement follows X then Z,
+applies the requested improvement only after arrival on an active tick,
+and retraces the detour before resuming the original route. A resident
+already at a site receives service on the next active tick. Independent
+improvements are never overwritten with a lower level. The simulation emits
+NeedVisitStarted, BiologicalNeedLevelChanged when applicable, and
+NeedVisitCompleted at service. A new route or death cancels the detour.
+World saves preserve both phases and older spatial records default to no visit.
+
+Aru starts hungry, Sena thirsty and Luma tired. Each demo resident knows
+an orange fruit stall, blue water basin and purple bed on their side of the
+screen. Tab selects a resident. H, J and K set food, water and sleep
+satisfaction to zero respectively while running. Planning runs initially
+and after every active tick. Further deficits wait for the return leg.
+The endpoints 0 and 100 are demonstration inputs only. Facilities are
+available without stock or capacity constraints. No time decay, utility
+curves, resource production, health consequences or pathfinding are added.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -264,7 +291,8 @@ The project has progressed through these foundations:
 | 19 | Perception records and evidence links | Merged |
 | 20 | Explicit belief revision and history | Merged |
 | 21 | Planar visual perception and preview controls | Merged |
-| 22 | Walking routes and dynamic encounters | Stage branch, see GitHub Actions |
+| 22 | Walking routes and dynamic encounters | Merged |
+| 23 | Need-driven visits and patrol resumption | Stage branch, see GitHub Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -342,7 +370,7 @@ Tests should cover successful transitions, invalid input, no-event-on-failure be
 
 ## 10. Current next work
 
-After Stage 22 is reviewed and validated, the next likely areas are:
+After Stage 23 is reviewed and validated, the next likely areas are:
 
 1. Automatic belief revision only after source precedence and contradiction rules are approved.
 2. Additional sensory channels and condition-dependent attention after calibration.

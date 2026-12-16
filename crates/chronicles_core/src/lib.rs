@@ -9,7 +9,10 @@ pub use evidence::{EvidenceLink, EvidenceTarget};
 mod kinship;
 mod memory_consolidation;
 mod movement;
-pub use movement::{GroundPoint, SpatialState, WalkingRoute, WalkingStep};
+pub use movement::{
+    GroundPoint, NeedSite, NeedVisit, SpatialState, VisitOutcome, VisitPhase,
+    WalkingRoute, WalkingStep, choose_need_site,
+};
 mod needs;
 mod observation;
 mod relationship;

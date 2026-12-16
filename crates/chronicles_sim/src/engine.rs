@@ -156,6 +156,11 @@ impl SimulationEngine {
                     self.events.push_back(WorldEvent::EvidenceLinked { observer, link });
                 }
             }
+            SimulationCommand::SeekNeeds { character, known_sites, units_per_tick } => {
+                if let Some(site) = self.world.seek_needs(&character, &known_sites, units_per_tick)? {
+                    self.events.push_back(WorldEvent::NeedVisitStarted { character, site });
+                }
+            }
             SimulationCommand::PlaceCharacter { character, position } => {
                 if self.world.place_character(&character, position)? {
                     self.events.push_back(WorldEvent::CharacterPlaced { character, position });
@@ -365,6 +370,18 @@ impl SimulationEngine {
 
         for (character, step) in self.world.advance_walking() {
             self.events.push_back(WorldEvent::CharacterStepped { character, step });
+        }
+        for outcome in self.world.resolve_need_visits() {
+            if outcome.level != outcome.previous_level {
+                self.events.push_back(WorldEvent::BiologicalNeedLevelChanged {
+                    character: outcome.character.clone(),
+                    kind: outcome.site.kind,
+                    previous_level: outcome.previous_level,
+                    level: outcome.level,
+                    date: outcome.date,
+                });
+            }
+            self.events.push_back(WorldEvent::NeedVisitCompleted(outcome));
         }
         true
     }
@@ -1599,5 +1616,41 @@ mod tests {
             version: 1,
             kind: RevisionKind::Reverse,
         }]);
+    }
+
+    #[test]
+    fn on_site_visit_waits_for_an_active_tick_and_notifies_once() {
+        use chronicles_core::{BiologicalNeedKind, GroundPoint, NeedSite};
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_visitor");
+        let position = GroundPoint { x: 0, z: 0 };
+        let site = NeedSite { kind: BiologicalNeedKind::Water, position, target_level: 80 };
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_visitor"))).unwrap();
+        engine.execute(SimulationCommand::PlaceCharacter { character: character.clone(), position }).unwrap();
+        engine.execute(SimulationCommand::SetBiologicalNeedLevel {
+            character: character.clone(), kind: site.kind, level: 15,
+        }).unwrap();
+        engine.drain_events();
+        let seek = SimulationCommand::SeekNeeds {
+            character: character.clone(), known_sites: vec![site], units_per_tick: 1,
+        };
+        engine.execute(seek.clone()).unwrap();
+        engine.execute(seek.clone()).unwrap();
+        assert_eq!(engine.drain_events(), vec![WorldEvent::NeedVisitStarted { character: character.clone(), site }]);
+        engine.execute(SimulationCommand::Pause).unwrap();
+        assert!(!engine.advance());
+        assert_eq!(engine.world().biological_needs(&character).unwrap().water, 15);
+        engine.execute(SimulationCommand::Resume).unwrap();
+        engine.drain_events();
+        engine.advance();
+        let events = engine.drain_events();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(events[0], WorldEvent::TickAdvanced { .. }));
+        assert!(matches!(events[1], WorldEvent::BiologicalNeedLevelChanged { previous_level: 15, level: 80, .. }));
+        assert!(matches!(events[2], WorldEvent::NeedVisitCompleted(_)));
+        assert_eq!(engine.world().biological_needs(&character).unwrap().water, 80);
+        engine.execute(seek).unwrap();
+        assert!(engine.drain_events().is_empty());
+        assert!(engine.world().spatial_state(&character).unwrap().need_visit().is_none());
     }
 }
