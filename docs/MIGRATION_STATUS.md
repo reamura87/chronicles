@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 10 — Explicit Biological Needs State (foundation).
+Stage 11 — Bevy Simulation Preview (first visible runtime scaffold).
 
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
@@ -73,6 +73,10 @@ health delta, or probability is assumed.
 ## Stage 10 — Explicit biological needs state
 
 `chronicles_core` stores three foundational physiological satisfaction levels per character: food, water, and sleep (0–100, where 100 is fully satisfied). New characters receive full initial values; older saves are backfilled without overwriting existing values. The simulation exposes an explicit set-level command and emits before/after events. No time-based decay, activity/age modifiers, urgency curves, affordance satisfaction, stress coupling, or health consequences are enabled. The legacy design labels its coefficients and example curves as illustrative and uncalibrated, so these remain deferred.
+
+## Stage 11 — Bevy simulation preview
+
+The Bevy client now owns a `SimulationEngine` session, creates one preview character, advances simulation ticks on a real-time accumulator, and displays the world date, tick, pause state, and food/water/sleep satisfaction in a HUD. Space toggles pause/resume. The scene is a minimal ground plane and placeholder character mesh: it is a runtime smoke-test target, not yet the migrated world renderer or a populated settlement. Biological needs remain unchanged automatically until calibrated decay rules are introduced.
 
 ## Not yet migrated
 - [x] Persistent physical condition records and explicit resolution state
