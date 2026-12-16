@@ -86,7 +86,7 @@ The first preview interaction layer is in place: a small deterministic resident 
 
 `chronicles_core` now stores persistent village records keyed by `VillageId`, with the legacy world-file fields: name, ordinary-resident count (`people`), tier (camp, hamlet, village, town, city), status (alive or razed), signed founding year, and optional culture, religion, and chief references. A razed settlement remains a record; IDs are not recycled.
 
-Ordinary residents remain an aggregate count and are not automatically expanded into `Character` records. Named residents remain individually addressable. The core exposes explicit village creation, population-count updates, and character-to-village assignment. These operations do not invent growth, migration probabilities, tier thresholds, merge rules, or demographic rates.
+Ordinary residents remain an aggregate count and are not automatically expanded into `Character` records. Named residents remain individually addressable. The core exposes explicit village creation, population-count updates, and character-to-village assignment. The simulation engine wraps these operations in commands and emits village-added, population-changed, and character-moved events. These operations do not invent growth, migration probabilities, tier thresholds, merge rules, or demographic rates.
 
 Older serialized `WorldState` data without a village map remains loadable through the defaulted field. Further migration work must validate legacy cross-references and preserve unknown historical IDs.
 
