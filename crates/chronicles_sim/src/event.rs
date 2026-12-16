@@ -1,4 +1,5 @@
-use chronicles_ids::CharacterId;
+use chronicles_core::HealthCondition;
+use chronicles_ids::{CharacterId, HealthConditionId};
 use chronicles_time::GameDate;
 
 use crate::life_course::LifeCourseEventKind;
@@ -12,6 +13,8 @@ pub enum WorldEvent {
     CharacterAdded { character: CharacterId },
     CharacterBorn { character: CharacterId, date: GameDate },
     CharacterHealthChanged { character: CharacterId, health: u8 },
+    HealthConditionAdded { character: CharacterId, condition: HealthCondition },
+    HealthConditionResolved { character: CharacterId, condition_id: HealthConditionId, date: GameDate },
     CharacterDied { character: CharacterId, date: GameDate },
     LifeCourseEventScheduled { character: CharacterId, kind: LifeCourseEventKind, date: GameDate },
     LifeCourseEventCancelled { character: CharacterId, kind: LifeCourseEventKind },

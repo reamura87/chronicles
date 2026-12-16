@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 7 — Life-course Event Scheduling (foundation).
+Stage 8 — Physical Health Condition Records (foundation).
 
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
@@ -37,17 +37,30 @@ outcomes through seeded/keyed randomness and must not invent rates until the
 relevant data model and calibration are specified.
 
 The current Rust CharacterLife is therefore only a persistent state
-foundation. chronicles_time now provides a configurable DailyHazard geometric
-waiting-time sampler and stable keyed deterministic RNG streams, so one
-character's random stream does not depend on population iteration order. No
-life-course probabilities are configured yet. The engine can dispatch scheduled
-checks, but does not yet resolve natural mortality, illness, injury, recovery,
-or fertility outcomes.
+foundation. Physical conditions are now stored as dated, persistent records
+with a broad category, severity, and optional resolution date. This does not
+automatically change overall health or schedule recovery. chronicles_time
+provides a configurable DailyHazard geometric waiting-time sampler and stable
+keyed deterministic RNG streams. No life-course probabilities are configured
+yet, and scheduled checks do not resolve outcomes.
 ## Stage 7 — Life-course event scheduling foundation
 
 `chronicles_sim::LifeCourseScheduler` stores explicit date-based checks for mortality, fertility, illness, and recovery. The simulation engine accepts schedule/cancel commands, emits scheduling/cancellation events, and emits due-check events when the world date reaches the scheduled date. Checks are ordered deterministically; rescheduling replaces the previous check of the same character and kind. Killing or removing a character cancels all of that character's pending checks. These are evaluation requests only: the scheduler does not decide outcomes, invent probabilities, or mutate character state. Era/person-specific rates and condition models must be supplied before automatic life-course outcomes are enabled.
 
+## Stage 8 — Physical health condition records
+
+`chronicles_core` now stores illness, injury, and chronic-condition records
+per character using persistent condition IDs. Each record preserves its onset,
+severity (descriptive only), and optional resolution date. The simulation engine
+exposes add/resolve commands and emits matching lifecycle events. Invalid IDs, severity,
+future onset dates, duplicate records, and resolution of missing/already-resolved
+conditions are rejected. Resolved records remain available as history. Older
+saves backfill empty condition maps through `migrate_character_life_defaults()`.
+No automatic health damage, recovery, or mortality effect is applied; those
+rules require explicit models and calibration.
+
 ## Not yet migrated
+- [x] Persistent physical condition records and explicit resolution state
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
 - [x] Date-based life-course scheduler, engine commands/events, deterministic due processing, and stale-event cancellation
 - [ ] Per-era/per-individual mortality, fertility, illness, recovery, and lifespan configuration
@@ -66,7 +79,8 @@ Tests cover age calculation, pre-birth age, legacy-save life-state backfill,
 newborn date validation, initial health, health bounds, one-time death,
 command handling, event emission, keyed RNG repeatability, hazard-rate
 validation and waiting-time determinism, scheduler ordering/rescheduling/cancellation,
-and engine-level due-event dispatch.
+engine-level due-event dispatch, physical condition validation/recording/resolution,
+and engine command/event integration.
 Run `cargo fmt --all -- --check`, `cargo check --workspace`,
 `cargo test --workspace`, and `cargo clippy --workspace --all-targets`
 locally before merging. Remote source edits do not establish that these
