@@ -120,6 +120,12 @@ pub enum WorldError {
     HealthConditionNotFound(HealthConditionId),
     #[error("health condition has already been resolved: {0:?}")]
     HealthConditionAlreadyResolved(HealthConditionId),
+    #[error("new health conditions must be active when created")]
+    HealthConditionMustStartActive,
+    #[error("health condition severity is unchanged: {0:?}")]
+    HealthConditionSeverityUnchanged(HealthConditionId),
+    #[error("health condition cannot be resolved before its onset date")]
+    HealthConditionResolutionBeforeOnset,
 }
 
 impl WorldState {
@@ -227,6 +233,9 @@ impl WorldState {
         if condition.onset_date > date {
             return Err(WorldError::HealthConditionOnsetAfterWorldDate);
         }
+        if condition.resolved_date.is_some() {
+            return Err(WorldError::HealthConditionMustStartActive);
+        }
         let life = self.character_life.get(character)
             .ok_or_else(|| WorldError::CharacterNotFound(character.clone()))?;
         if !life.is_alive() {
@@ -238,6 +247,39 @@ impl WorldState {
         }
         conditions.insert(condition.id.clone(), condition);
         Ok(())
+    }
+
+
+    /// Updates the descriptive severity of an active condition.
+    /// This records a state change; it does not apply an automatic health delta.
+    pub fn update_health_condition_severity(
+        &mut self,
+        character: &CharacterId,
+        condition_id: &HealthConditionId,
+        severity: u8,
+    ) -> Result<(GameDate, u8), WorldError> {
+        if !(1..=100).contains(&severity) {
+            return Err(WorldError::InvalidHealthConditionSeverity);
+        }
+        let date = self.date.ok_or(WorldError::WorldDateNotInitialized)?;
+        let life = self.character_life.get(character)
+            .ok_or_else(|| WorldError::CharacterNotFound(character.clone()))?;
+        if !life.is_alive() {
+            return Err(WorldError::CharacterAlreadyDead(character.clone()));
+        }
+        let condition = self.health_conditions
+            .get_mut(character)
+            .and_then(|conditions| conditions.get_mut(condition_id))
+            .ok_or_else(|| WorldError::HealthConditionNotFound(condition_id.clone()))?;
+        if !condition.is_active() {
+            return Err(WorldError::HealthConditionAlreadyResolved(condition_id.clone()));
+        }
+        if condition.severity == severity {
+            return Err(WorldError::HealthConditionSeverityUnchanged(condition_id.clone()));
+        }
+        let previous_severity = condition.severity;
+        condition.severity = severity;
+        Ok((date, previous_severity))
     }
 
     /// Marks a condition resolved while preserving its history.
@@ -258,6 +300,9 @@ impl WorldState {
             .ok_or_else(|| WorldError::HealthConditionNotFound(condition_id.clone()))?;
         if !condition.is_active() {
             return Err(WorldError::HealthConditionAlreadyResolved(condition_id.clone()));
+        }
+        if date < condition.onset_date {
+            return Err(WorldError::HealthConditionResolutionBeforeOnset);
         }
         condition.resolved_date = Some(date);
         Ok(date)
@@ -416,6 +461,54 @@ mod tests {
         world.add_health_condition(&character, sample_condition("cond_missing", today)).unwrap();
         assert_eq!(world.resolve_health_condition(&character, &condition_id), Ok(today));
         assert_eq!(world.resolve_health_condition(&character, &condition_id), Err(WorldError::HealthConditionAlreadyResolved(condition_id)));
+    }
+
+
+    #[test]
+    fn health_condition_severity_can_progress_in_either_direction() {
+        let today = date(10, 1, 2);
+        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let character = CharacterId::from("chr_condition_progress");
+        let condition_id = HealthConditionId::from("cond_progress");
+        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_condition_progress") }).unwrap();
+        world.add_health_condition(&character, sample_condition("cond_progress", date(10, 1, 1))).unwrap();
+
+        assert_eq!(
+            world.update_health_condition_severity(&character, &condition_id, 20),
+            Ok((today, 35))
+        );
+        assert_eq!(world.health_conditions(&character).unwrap()[&condition_id].severity, 20);
+
+        assert_eq!(
+            world.update_health_condition_severity(&character, &condition_id, 50),
+            Ok((today, 20))
+        );
+        assert_eq!(world.health_conditions(&character).unwrap()[&condition_id].severity, 50);
+        assert_eq!(world.character_life(&character).unwrap().health, 100);
+    }
+
+    #[test]
+    fn health_condition_severity_rejects_invalid_unchanged_or_resolved_updates() {
+        let today = date(10, 1, 1);
+        let mut world = WorldState { date: Some(today), ..Default::default() };
+        let character = CharacterId::from("chr_condition_progress_invalid");
+        let condition_id = HealthConditionId::from("cond_progress_invalid");
+        world.add_character(Character { birth_date: date(1, 1, 1), ..sample_character("chr_condition_progress_invalid") }).unwrap();
+        world.add_health_condition(&character, sample_condition("cond_progress_invalid", today)).unwrap();
+
+        assert_eq!(
+            world.update_health_condition_severity(&character, &condition_id, 0),
+            Err(WorldError::InvalidHealthConditionSeverity)
+        );
+        assert_eq!(
+            world.update_health_condition_severity(&character, &condition_id, 35),
+            Err(WorldError::HealthConditionSeverityUnchanged(condition_id.clone()))
+        );
+        world.resolve_health_condition(&character, &condition_id).unwrap();
+        assert_eq!(
+            world.update_health_condition_severity(&character, &condition_id, 20),
+            Err(WorldError::HealthConditionAlreadyResolved(condition_id))
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub enum SimulationCommand {
     BirthCharacter(Character),
     SetCharacterHealth { character: CharacterId, health: u8 },
     AddHealthCondition { character: CharacterId, condition: HealthCondition },
+    UpdateHealthConditionSeverity { character: CharacterId, condition_id: HealthConditionId, severity: u8 },
     ResolveHealthCondition { character: CharacterId, condition_id: HealthConditionId },
     KillCharacter(CharacterId),
     ScheduleLifeCourseEvent { date: GameDate, character: CharacterId, kind: LifeCourseEventKind },

@@ -14,6 +14,7 @@ pub enum WorldEvent {
     CharacterBorn { character: CharacterId, date: GameDate },
     CharacterHealthChanged { character: CharacterId, health: u8 },
     HealthConditionAdded { character: CharacterId, condition: HealthCondition },
+    HealthConditionSeverityChanged { character: CharacterId, condition_id: HealthConditionId, previous_severity: u8, severity: u8, date: GameDate },
     HealthConditionResolved { character: CharacterId, condition_id: HealthConditionId, date: GameDate },
     CharacterDied { character: CharacterId, date: GameDate },
     LifeCourseEventScheduled { character: CharacterId, kind: LifeCourseEventKind, date: GameDate },
