@@ -1,3 +1,7 @@
+mod vision;
+
+use vision::{PreviewVision, scene_units};
+use chronicles_sim::perception::GroundPoint;
 use bevy::prelude::*;
 use chronicles_core::Character;
 use chronicles_ids::CharacterId;
@@ -10,7 +14,7 @@ struct ResidentPreview {
     id: &'static str,
     name: &'static str,
     birth_year: i64,
-    position: [f32; 3],
+    position: GroundPoint,
     color: [f32; 3],
 }
 
@@ -19,21 +23,21 @@ const RESIDENTS: [ResidentPreview; 3] = [
         id: "chr_preview_001",
         name: "Aru",
         birth_year: 1998,
-        position: [0.0, 0.0, 0.0],
+        position: GroundPoint { x: 0, z: 0 },
         color: [0.72, 0.48, 0.30],
     },
     ResidentPreview {
         id: "chr_preview_002",
         name: "Sena",
         birth_year: 2001,
-        position: [2.0, 0.0, 0.8],
+        position: GroundPoint { x: 20, z: 8 },
         color: [0.35, 0.55, 0.78],
     },
     ResidentPreview {
         id: "chr_preview_003",
         name: "Luma",
         birth_year: 1996,
-        position: [-2.0, 0.0, 0.8],
+        position: GroundPoint { x: -20, z: 8 },
         color: [0.72, 0.62, 0.36],
     },
 ];
@@ -59,7 +63,7 @@ struct CameraRig {
 #[derive(Component)]
 struct SimulationHud;
 
-fn main() {
+fn preview_engine() -> SimulationEngine {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
     let mut simulation = SimulationEngine::new(start_date, 0xC17A_A001, 4);
 
@@ -75,6 +79,11 @@ fn main() {
             .expect("preview resident should be valid");
     }
 
+    simulation
+}
+
+fn main() {
+    let simulation = preview_engine();
     App::new()
         .add_plugins(DefaultPlugins)
         .insert_resource(SimulationSession(simulation))
@@ -85,7 +94,8 @@ fn main() {
             target: Vec3::new(0.0, 0.0, 0.0),
             distance: 13.0,
         })
-        .add_systems(Startup, setup_scene)
+        .init_resource::<PreviewVision>()
+        .add_systems(Startup, (setup_scene, vision::spawn_screen))
         .add_systems(
             Update,
             (
@@ -94,6 +104,7 @@ fn main() {
                 select_resident,
                 control_camera,
                 advance_simulation,
+                vision::update_vision,
                 refresh_hud,
             )
                 .chain(),
@@ -142,9 +153,9 @@ fn setup_scene(
                 resident.color[2],
             ))),
             Transform::from_xyz(
-                resident.position[0],
+                scene_units(resident.position.x),
                 0.82,
-                resident.position[2],
+                scene_units(resident.position.z),
             ),
         ));
         commands.spawn((
@@ -154,7 +165,7 @@ fn setup_scene(
                 ..default()
             },
             TextColor(Color::srgb(0.96, 0.94, 0.82)),
-            Transform::from_xyz(resident.position[0], 1.75, resident.position[2]),
+            Transform::from_xyz(scene_units(resident.position.x), 1.75, scene_units(resident.position.z)),
         ));
     }
 
@@ -262,6 +273,7 @@ fn advance_simulation(
 }
 
 fn refresh_hud(
+    vision: Res<PreviewVision>,
     session: Res<SimulationSession>,
     speed: Res<SimulationSpeed>,
     selection: Res<ResidentSelection>,
@@ -309,8 +321,9 @@ fn refresh_hud(
         },
     );
 
+    let sight = selected.map_or_else(String::new, |resident| vision.details(&session.0, &resident.id));
     text.0 = format!(
-        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n\nCONTROLS\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
+        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n\n{sight}\n\nCONTROLS\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
         date.year,
         date.month,
         date.day,

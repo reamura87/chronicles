@@ -2,6 +2,7 @@ pub mod command;
 pub mod engine;
 pub mod event;
 pub mod life_course;
+pub mod perception;
 
 pub use command::SimulationCommand;
 pub use engine::{SimulationEngine, SimulationError};

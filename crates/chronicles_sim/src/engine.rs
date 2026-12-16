@@ -10,6 +10,8 @@ use crate::{command::SimulationCommand, event::WorldEvent, life_course::LifeCour
 pub enum SimulationError {
     #[error(transparent)]
     World(#[from] WorldError),
+    #[error(transparent)]
+    Perception(#[from] crate::perception::PerceptionError),
     #[error("life-course checks must be scheduled after the current world date")]
     LifeCourseEventMustBeInFuture,
 }
@@ -150,6 +152,12 @@ impl SimulationEngine {
             SimulationCommand::LinkEvidence { observer, link } => {
                 if self.world.link_evidence(&observer, link.clone())? {
                     self.events.push_back(WorldEvent::EvidenceLinked { observer, link });
+                }
+            }
+            SimulationCommand::ScanVision { observer, scene, policy, sample } => {
+                let pending = scene.prepare(&self.world, &observer, policy, &sample, self.date())?;
+                for observation in pending {
+                    self.execute(SimulationCommand::RecordObservation(observation))?;
                 }
             }
             SimulationCommand::RecordObservation(observation) => {

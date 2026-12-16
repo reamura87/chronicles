@@ -32,6 +32,12 @@ pub enum SimulationCommand {
         belief_id: BeliefId,
         revision: chronicles_core::BeliefRevision,
     },
+    ScanVision {
+        observer: CharacterId,
+        scene: crate::perception::VisualScene,
+        policy: crate::perception::VisualPolicy,
+        sample: String,
+    },
     RecordObservation(Observation),
     LinkEvidence {
         observer: CharacterId,
