@@ -1,4 +1,4 @@
-use chronicles_core::{BiologicalNeedKind, Character, HealthCondition, Village};
+use chronicles_core::{BiologicalNeedKind, Character, HealthCondition, KinshipKind, Village};
 use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 use chronicles_time::GameDate;
 
@@ -17,6 +17,11 @@ pub enum SimulationCommand {
     MoveCharacterToVillage {
         character: CharacterId,
         village: VillageId,
+    },
+    RecordParentage {
+        parent: CharacterId,
+        child: CharacterId,
+        kind: KinshipKind,
     },
     BirthCharacter(Character),
     SetCharacterHealth {
