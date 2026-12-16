@@ -105,8 +105,7 @@ fn setup_scene(
     ));
 
     let resident_mesh = meshes.add(Capsule3d::new(0.32, 0.48));
-    for (id, name, _, position, color) in RESIDENTS {
-        let character_id = CharacterId::from(id);
+    for (_, name, _, position, color) in RESIDENTS {
         commands.spawn((
             Mesh3d(resident_mesh.clone()),
             MeshMaterial3d(materials.add(Color::srgb(color[0], color[1], color[2]))),
