@@ -111,12 +111,13 @@ impl SimulationEngine {
                 });
             }
             SimulationCommand::SetBiologicalNeedLevel { character, kind, level } => {
-                let previous_level = self.world.set_biological_need_level(&character, kind, level)?;
+                let (date, previous_level) = self.world.set_biological_need_level(&character, kind, level)?;
                 self.events.push_back(WorldEvent::BiologicalNeedLevelChanged {
                     character,
                     kind,
                     previous_level,
                     level,
+                    date,
                 });
             }
             SimulationCommand::ResolveHealthCondition { character, condition_id } => {
@@ -604,6 +605,7 @@ mod tests {
             kind: BiologicalNeedKind::Water,
             previous_level: 100,
             level: 42,
+            date: GameDate::new(2026, 1, 1).unwrap(),
         }));
     }
 
