@@ -76,10 +76,12 @@ impl SimulationEngine {
             SimulationCommand::AddVillage(village) => {
                 let id = village.id.clone();
                 self.world.add_village(village)?;
-                self.events.push_back(WorldEvent::VillageAdded { village: id });
+                self.events
+                    .push_back(WorldEvent::VillageAdded { village: id });
             }
             SimulationCommand::SetVillagePopulation { village, people } => {
-                let previous_people = self.world.set_village_population(&village, people)?;
+                let previous_people =
+                    self.world.set_village_population(&village, people)?;
                 self.events.push_back(WorldEvent::VillagePopulationChanged {
                     village,
                     previous_people,
@@ -869,11 +871,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(engine.world().village(&village_id).unwrap().people, 14);
-        assert!(engine.drain_events().contains(&WorldEvent::VillagePopulationChanged {
-            village: village_id,
-            previous_people: 9,
-            people: 14,
-        }));
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::VillagePopulationChanged {
+                    village: village_id,
+                    previous_people: 9,
+                    people: 14,
+                })
+        );
     }
 
     #[test]
@@ -885,7 +891,11 @@ mod tests {
             .unwrap();
         engine.drain_events();
 
-        assert!(engine.execute(SimulationCommand::AddVillage(village)).is_err());
+        assert!(
+            engine
+                .execute(SimulationCommand::AddVillage(village))
+                .is_err()
+        );
         assert!(engine.drain_events().is_empty());
     }
 
@@ -895,39 +905,66 @@ mod tests {
         let character = CharacterId::from("chr_migrant");
         let first = VillageId::from("vil_first");
         let second = VillageId::from("vil_second");
-        engine.execute(SimulationCommand::AddVillage(sample_village("vil_first"))).unwrap();
-        engine.execute(SimulationCommand::AddVillage(sample_village("vil_second"))).unwrap();
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_migrant"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddVillage(sample_village("vil_first")))
+            .unwrap();
+        engine
+            .execute(SimulationCommand::AddVillage(sample_village("vil_second")))
+            .unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_migrant",
+            )))
+            .unwrap();
         engine.drain_events();
 
-        engine.execute(SimulationCommand::MoveCharacterToVillage {
-            character: character.clone(),
-            village: first.clone(),
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::MoveCharacterToVillage {
+                character: character.clone(),
+                village: first.clone(),
+            })
+            .unwrap();
         engine.drain_events();
-        engine.execute(SimulationCommand::MoveCharacterToVillage {
-            character: character.clone(),
-            village: second.clone(),
-        }).unwrap();
+        engine
+            .execute(SimulationCommand::MoveCharacterToVillage {
+                character: character.clone(),
+                village: second.clone(),
+            })
+            .unwrap();
 
-        assert_eq!(engine.world().characters[&character].home_village, Some(second.clone()));
-        assert!(engine.drain_events().contains(&WorldEvent::CharacterMovedToVillage {
-            character,
-            previous_village: Some(first),
-            village: second,
-        }));
+        assert_eq!(
+            engine.world().characters[&character].home_village,
+            Some(second.clone())
+        );
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::CharacterMovedToVillage {
+                    character,
+                    previous_village: Some(first),
+                    village: second,
+                })
+        );
     }
 
     #[test]
     fn moving_character_to_unknown_village_is_rejected_without_event() {
         let mut engine = create_engine();
-        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_migrant"))).unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_migrant",
+            )))
+            .unwrap();
         engine.drain_events();
 
-        assert!(engine.execute(SimulationCommand::MoveCharacterToVillage {
-            character: CharacterId::from("chr_migrant"),
-            village: VillageId::from("vil_missing"),
-        }).is_err());
+        assert!(
+            engine
+                .execute(SimulationCommand::MoveCharacterToVillage {
+                    character: CharacterId::from("chr_migrant"),
+                    village: VillageId::from("vil_missing"),
+                })
+                .is_err()
+        );
         assert!(engine.drain_events().is_empty());
     }
 
