@@ -21,7 +21,7 @@ Stage 5 — Character Life Simulation (foundation).
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
 so it cannot drift from the world calendar. Newborn creation is validated
-against the current world date. Health is currently a bounded value (1–100),
+against the current world date. Older saves deserialize with an empty life-state map; call `WorldState::migrate_character_life_defaults()` immediately after loading to initialize missing records while preserving existing ones. Health is currently a bounded value (1–100),
 and death is an explicit, one-time transition recorded using the world date.
 The simulation remains independent of Bevy.
 
@@ -39,8 +39,9 @@ The simulation remains independent of Bevy.
 - [ ] Gameplay systems
 
 ## Validation status
-Tests cover age calculation, pre-birth age, newborn date validation, initial
-health, health bounds, one-time death, command handling, and event emission.
+Tests cover age calculation, pre-birth age, legacy-save life-state backfill,
+newborn date validation, initial health, health bounds, one-time death,
+command handling, and event emission.
 Run `cargo fmt --all -- --check`, `cargo check --workspace`,
 `cargo test --workspace`, and `cargo clippy --workspace --all-targets`
 locally before merging. Remote source edits do not establish that these
