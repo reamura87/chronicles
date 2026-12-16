@@ -4,10 +4,12 @@ use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 
 mod kinship;
 mod needs;
+mod relationship;
 mod settlement;
 use chronicles_time::GameDate;
 pub use kinship::{KinshipKind, Parentage};
 pub use needs::{BiologicalNeedKind, BiologicalNeeds};
+pub use relationship::{Impression, SocialRelationship, TrustBeta};
 use serde::{Deserialize, Serialize};
 pub use settlement::{Village, VillageStatus, VillageTier};
 use thiserror::Error;
@@ -93,6 +95,9 @@ pub struct WorldState {
     /// Directed persistent parent-to-child links. Missing in older saves.
     #[serde(default)]
     pub parentage: BTreeMap<CharacterId, BTreeMap<CharacterId, KinshipKind>>,
+    /// Sparse directed observer-to-target social state; absent pairs are unknown/unrecorded.
+    #[serde(default)]
+    pub social_relationships: BTreeMap<CharacterId, BTreeMap<CharacterId, SocialRelationship>>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -122,6 +127,14 @@ pub enum WorldError {
     ParentageWouldCreateCycle { parent: CharacterId, child: CharacterId },
     #[error("a biological parent cannot be born after their child")]
     BiologicalParentBornAfterChild,
+    #[error("a character cannot have a social relationship with themselves")]
+    SocialRelationshipSelfReference,
+    #[error("trust Beta parameters must both be greater than zero")]
+    InvalidTrustBetaParameters,
+    #[error("social relationship dimensions must be between 0 and 100 and obligation balance between -100 and 100")]
+    InvalidSocialRelationshipDimensions,
+    #[error("social relationship interaction date cannot be in the future")]
+    SocialRelationshipInteractionAfterWorldDate,
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
@@ -263,6 +276,52 @@ impl WorldState {
         }
         false
     }
+    /// Replaces or inserts one directed observer→target relationship record.
+    /// This operation does not mirror the record or apply behavioural update rules.
+    pub fn set_social_relationship(
+        &mut self,
+        observer: &CharacterId,
+        target: &CharacterId,
+        relationship: SocialRelationship,
+    ) -> Result<Option<SocialRelationship>, WorldError> {
+        if observer == target {
+            return Err(WorldError::SocialRelationshipSelfReference);
+        }
+        self.character(observer)?;
+        self.character(target)?;
+        if relationship.trust.alpha == 0 || relationship.trust.beta == 0 {
+            return Err(WorldError::InvalidTrustBetaParameters);
+        }
+        if !relationship.has_valid_dimensions() {
+            return Err(WorldError::InvalidSocialRelationshipDimensions);
+        }
+        if self.date.is_some_and(|date| relationship.last_interaction.is_some_and(|last| last > date)) {
+            return Err(WorldError::SocialRelationshipInteractionAfterWorldDate);
+        }
+        Ok(self.social_relationships.entry(observer.clone()).or_default().insert(target.clone(), relationship))
+    }
+
+    /// Returns one observer's record for a target; the reverse direction is independent.
+    pub fn social_relationship(
+        &self,
+        observer: &CharacterId,
+        target: &CharacterId,
+    ) -> Result<Option<&SocialRelationship>, WorldError> {
+        self.character(observer)?;
+        self.character(target)?;
+        Ok(self.social_relationships.get(observer).and_then(|targets| targets.get(target)))
+    }
+
+    /// Lists only recorded targets, in stable ID order; no records are synthesized.
+    pub fn social_relationships_of(
+        &self,
+        observer: &CharacterId,
+    ) -> Result<Vec<(CharacterId, SocialRelationship)>, WorldError> {
+        self.character(observer)?;
+        Ok(self.social_relationships.get(observer).into_iter().flat_map(|targets| {
+            targets.iter().map(|(target, relationship)| (target.clone(), relationship.clone()))
+        }).collect())
+    }
     pub fn add_character(&mut self, character: Character) -> Result<(), WorldError> {
         if character.id.0.trim().is_empty() {
             return Err(WorldError::InvalidCharacterId);
@@ -305,6 +364,9 @@ impl WorldState {
         self.parentage.remove(id);
         for children in self.parentage.values_mut() { children.remove(id); }
         self.parentage.retain(|_, children| !children.is_empty());
+        self.social_relationships.remove(id);
+        for targets in self.social_relationships.values_mut() { targets.remove(id); }
+        self.social_relationships.retain(|_, targets| !targets.is_empty());
         Ok(character)
     }
 
@@ -1062,5 +1124,150 @@ mod kinship_tests {
     fn legacy_world_saves_without_parentage_still_deserialize() {
         let world: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
         assert!(world.parentage.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod social_relationship_tests {
+    use super::*;
+
+    fn date(year: i64) -> GameDate {
+        GameDate::new(year, 1, 1).unwrap()
+    }
+
+    fn character(id: &str) -> Character {
+        Character {
+            id: CharacterId::from(id),
+            name: id.into(),
+            birth_date: date(1),
+            home_village: None,
+        }
+    }
+
+    fn relationship() -> SocialRelationship {
+        SocialRelationship {
+            trust: TrustBeta { alpha: 2, beta: 2 },
+            affection: 0,
+            fear: 0,
+            resentment: 0,
+            dependence: 0,
+            respect: 0,
+            perceived_power: 0,
+            familiarity: 0,
+            obligation_balance: 0,
+            romantic_interest: 0,
+            rationalization: 0,
+            believed_reciprocity: 0,
+            bond_strength: 0,
+            last_interaction: None,
+            impression: None,
+        }
+    }
+
+    #[test]
+    fn social_relationships_are_sparse_directed_and_deterministically_listed() {
+        let mut world = WorldState { date: Some(date(10)), ..Default::default() };
+        for id in ["chr_a", "chr_b", "chr_c"] {
+            world.add_character(character(id)).unwrap();
+        }
+        let a = CharacterId::from("chr_a");
+        let b = CharacterId::from("chr_b");
+        let c = CharacterId::from("chr_c");
+        world.set_social_relationship(&a, &c, relationship()).unwrap();
+        world.set_social_relationship(&a, &b, relationship()).unwrap();
+
+        assert!(world.social_relationship(&b, &a).unwrap().is_none());
+        assert!(world.social_relationship(&c, &a).unwrap().is_none());
+        let targets = world.social_relationships_of(&a).unwrap();
+        assert_eq!(targets.iter().map(|(id, _)| id.0.as_str()).collect::<Vec<_>>(), vec!["chr_b", "chr_c"]);
+        assert!(world.social_relationships_of(&b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn social_relationship_replacement_returns_previous_record() {
+        let mut world = WorldState { date: Some(date(10)), ..Default::default() };
+        world.add_character(character("chr_a")).unwrap();
+        world.add_character(character("chr_b")).unwrap();
+        let a = CharacterId::from("chr_a");
+        let b = CharacterId::from("chr_b");
+        let first = relationship();
+        world.set_social_relationship(&a, &b, first.clone()).unwrap();
+        let mut second = first.clone();
+        second.affection = 75;
+        assert_eq!(world.set_social_relationship(&a, &b, second.clone()).unwrap(), Some(first));
+        assert_eq!(world.social_relationship(&a, &b).unwrap(), Some(&second));
+    }
+
+    #[test]
+    fn invalid_social_relationship_records_are_rejected_without_storage() {
+        let mut world = WorldState { date: Some(date(10)), ..Default::default() };
+        world.add_character(character("chr_a")).unwrap();
+        world.add_character(character("chr_b")).unwrap();
+        let a = CharacterId::from("chr_a");
+        let b = CharacterId::from("chr_b");
+
+        assert_eq!(
+            world.set_social_relationship(&a, &a, relationship()),
+            Err(WorldError::SocialRelationshipSelfReference),
+        );
+        let mut invalid = relationship();
+        invalid.trust.alpha = 0;
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::InvalidTrustBetaParameters),
+        );
+        let mut invalid = relationship();
+        invalid.affection = 101;
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::InvalidSocialRelationshipDimensions),
+        );
+        let mut invalid = relationship();
+        invalid.obligation_balance = 101;
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::InvalidSocialRelationshipDimensions),
+        );
+        let mut invalid = relationship();
+        invalid.impression = Some(Impression {
+            warmth: 101, competence: 0, honesty: 0, danger: 0, confidence: 0,
+        });
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::InvalidSocialRelationshipDimensions),
+        );
+        let mut invalid = relationship();
+        invalid.last_interaction = Some(date(11));
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::SocialRelationshipInteractionAfterWorldDate),
+        );
+        assert!(world.social_relationship(&a, &b).unwrap().is_none());
+    }
+
+    #[test]
+    fn removing_character_cleans_up_incoming_and_outgoing_social_relationships() {
+        let mut world = WorldState { date: Some(date(10)), ..Default::default() };
+        for id in ["chr_a", "chr_b", "chr_c"] {
+            world.add_character(character(id)).unwrap();
+        }
+        let a = CharacterId::from("chr_a");
+        let b = CharacterId::from("chr_b");
+        let c = CharacterId::from("chr_c");
+        world.set_social_relationship(&a, &b, relationship()).unwrap();
+        world.set_social_relationship(&b, &c, relationship()).unwrap();
+        world.set_social_relationship(&c, &a, relationship()).unwrap();
+        world.remove_character(&b).unwrap();
+        assert!(world.social_relationships_of(&a).unwrap().is_empty());
+        let c_targets = world.social_relationships_of(&c).unwrap();
+        assert_eq!(c_targets.len(), 1);
+        assert_eq!(c_targets[0].0, a);
+        assert_eq!(world.social_relationships.len(), 1);
+    }
+
+    #[test]
+    fn legacy_world_saves_without_social_relationships_still_deserialize() {
+        let world: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
+        assert!(world.social_relationships.is_empty());
     }
 }

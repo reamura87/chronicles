@@ -96,13 +96,21 @@ Older serialized `WorldState` data without a village map remains loadable throug
 
 This stage does not create spouses, households, romantic/social relationship scores, inheritance, family obligations, or autonomous family events. Those require separate schemas and rules; no relationship coefficients or demographic rates are inferred.
 
+## Stage 14 — Directed social relationship records
+
+`chronicles_core` now stores sparse observer-to-target social relationship records. Each direction is independent; no reverse relationship is created automatically. Records include Beta trust evidence, affection, fear, resentment, dependence, respect, perceived power, familiarity, signed obligation balance, romantic interest, rationalization, believed reciprocity, bond strength, last interaction date, and an optional observer-specific impression (warmth, competence, honesty, danger, confidence).
+
+All dimensions use explicit stored values on a documented 0–100 scale (obligation balance −100–100); this is a representation range, not a simulation threshold. Trust Beta parameters must be positive. Relationships are only created or replaced through explicit commands; there is no automatic relationship creation, decay, event weighting, gossip propagation, label derivation, or social AI. Existing kinship remains represented by the parentage graph rather than duplicated as a relationship tie. Removing a character removes only their incoming and outgoing relationship records. Older saves without this map remain loadable.
+
+The schema deliberately does not implement the illustrative coefficients in `NPC_SYSTEM.md`; appraisal, attribution, memory, traits, social-network propagation, romantic eligibility, unions, households, and inheritance remain separate migration work.
+
 ## Not yet migrated
 - [x] Persistent physical condition records and explicit resolution state
 - [x] Explicit condition severity progression with validated command/event
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
 - [x] Date-based life-course scheduler, engine commands/events, deterministic due processing, and stale-event cancellation
 - [ ] Per-era/per-individual mortality, fertility, illness, recovery, and lifespan configuration
-- [ ] Family and relationships (social relationship dynamics, unions, households, obligations)
+- [x] Persistent sparse directed social relationship records and observer-specific impressions\n- [ ] Relationship learning/update rules, appraisal attribution, memory, decay, social networks, and derived labels\n- [ ] Family unions, households, obligations, and inheritance
 - [x] Persistent directed kinship parentage graph (biological, adoptive, foster)
 - [x] Persistent food, water, and sleep satisfaction state with explicit command/event transitions
 - [ ] Autonomous need decay, calibrated urgency curves, affordances, and need-driven NPC behavior
