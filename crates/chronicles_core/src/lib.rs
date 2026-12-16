@@ -2509,4 +2509,194 @@ mod belief_ledger_tests {
         let legacy: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
         assert!(legacy.beliefs.is_empty());
     }
+    #[test]
+    fn observer_local_ids_can_be_reused_by_different_observers() {
+        let mut world = setup();
+        let shared_id = BeliefId::from("bel_local_namespace");
+        let mut first = belief("bel_local_namespace");
+        let mut second = belief("bel_local_namespace");
+        second.observer = CharacterId::from("chr_source");
+        second.provenance = BeliefProvenance::Inferred;
+
+        assert_eq!(first.id, shared_id);
+        assert_eq!(world.record_belief(first), Ok(true));
+        assert_eq!(world.record_belief(second), Ok(true));
+        assert_eq!(world.beliefs_of(&CharacterId::from("chr_observer")).unwrap().len(), 1);
+        assert_eq!(world.beliefs_of(&CharacterId::from("chr_source")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn entity_object_is_included_in_beliefs_about_query() {
+        let mut world = setup();
+        let mut claim = belief("bel_object_target");
+        claim.proposition.subject = BeliefEntity::Character(CharacterId::from("chr_observer"));
+        claim.proposition.object = Some(BeliefValue::Entity(
+            BeliefEntity::Character(CharacterId::from("chr_subject")),
+        ));
+        world.record_belief(claim).unwrap();
+
+        let matches = world.beliefs_about(
+            &CharacterId::from("chr_observer"),
+            &BeliefEntity::Character(CharacterId::from("chr_subject")),
+        ).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, BeliefId::from("bel_object_target"));
+    }
+
+    #[test]
+    fn integer_and_boolean_values_are_preserved_as_distinct_types() {
+        let mut world = setup();
+        let mut integer = belief("bel_integer");
+        integer.proposition.object = Some(BeliefValue::Integer(-42));
+        world.record_belief(integer.clone()).unwrap();
+
+        let mut boolean = belief("bel_boolean");
+        boolean.proposition.object = Some(BeliefValue::Boolean(false));
+        world.record_belief(boolean.clone()).unwrap();
+
+        assert_eq!(
+            world.belief(&integer.observer, &integer.id).unwrap().unwrap().proposition.object,
+            Some(BeliefValue::Integer(-42)),
+        );
+        assert_eq!(
+            world.belief(&boolean.observer, &boolean.id).unwrap().unwrap().proposition.object,
+            Some(BeliefValue::Boolean(false)),
+        );
+    }
+
+    #[test]
+    fn all_proposition_categories_are_stored_without_interpreting_them() {
+        let mut world = setup();
+        let kinds = [
+            PropositionKind::Event,
+            PropositionKind::State,
+            PropositionKind::Relation,
+            PropositionKind::Causal,
+            PropositionKind::Capability,
+            PropositionKind::Invention,
+        ];
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let mut claim = belief(&format!("bel_kind_{index}"));
+            claim.proposition.kind = kind;
+            claim.proposition.polarity = index % 2 == 0;
+            claim.proposition.magnitude = Some(index as i64 - 2);
+            world.record_belief(claim.clone()).unwrap();
+            assert_eq!(
+                world.belief(&claim.observer, &claim.id).unwrap().unwrap().proposition.kind,
+                kind,
+            );
+        }
+    }
+
+    #[test]
+    fn belief_without_event_provenance_is_valid_when_other_references_are_valid() {
+        let mut world = setup();
+        let mut claim = belief("bel_no_event_source");
+        claim.source_event = None;
+        claim.proposition.causes.clear();
+        claim.provenance = BeliefProvenance::Inferred;
+        assert_eq!(world.record_belief(claim), Ok(true));
+    }
+
+    #[test]
+    fn belief_date_is_not_compared_to_world_when_world_date_is_uninitialized() {
+        let mut world = WorldState::default();
+        world.add_character(character("chr_observer")).unwrap();
+        world.add_character(character("chr_subject")).unwrap();
+        let mut claim = belief("bel_without_world_date");
+        claim.proposition.causes.clear();
+        claim.source_event = None;
+        claim.learned_at = date(9);
+        assert_eq!(world.record_belief(claim), Ok(true));
+    }
+
+    #[test]
+    fn removing_a_referenced_character_preserves_another_observers_claim() {
+        let mut world = setup();
+        let mut claim = belief("bel_historical_subject");
+        claim.observer = CharacterId::from("chr_source");
+        claim.provenance = BeliefProvenance::HeardFrom(CharacterId::from("chr_observer"));
+        claim.proposition.subject = BeliefEntity::Character(CharacterId::from("chr_subject"));
+        world.record_belief(claim.clone()).unwrap();
+
+        world.remove_character(&CharacterId::from("chr_subject")).unwrap();
+        assert_eq!(world.belief(&claim.observer, &claim.id).unwrap(), Some(&claim));
+        assert!(world.world_event(&EventId::from("evt_claim")).is_some());
+    }
+
+    #[test]
+    fn closing_thread_preserves_the_claim_and_confidence() {
+        let mut world = setup();
+        let claim = belief("bel_close_preserve");
+        world.record_belief(claim.clone()).unwrap();
+        world.set_belief_thread_status(
+            &claim.observer,
+            &claim.id,
+            BeliefThreadStatus::Closed,
+        ).unwrap();
+
+        let stored = world.belief(&claim.observer, &claim.id).unwrap().unwrap();
+        assert_eq!(stored.proposition, claim.proposition);
+        assert_eq!(stored.confidence, claim.confidence);
+        assert_eq!(stored.provenance, claim.provenance);
+        assert_eq!(stored.thread, BeliefThreadStatus::Closed);
+    }
+
+    #[test]
+    fn belief_lookup_for_unknown_observer_returns_character_not_found() {
+        let world = setup();
+        assert_eq!(
+            world.beliefs_of(&CharacterId::from("chr_missing")),
+            Err(WorldError::CharacterNotFound(CharacterId::from("chr_missing"))),
+        );
+        assert_eq!(
+            world.belief(
+                &CharacterId::from("chr_missing"),
+                &BeliefId::from("bel_unknown"),
+            ),
+            Err(WorldError::CharacterNotFound(CharacterId::from("chr_missing"))),
+        );
+    }
+
+    #[test]
+    fn invalid_belief_write_does_not_mutate_existing_ledger() {
+        let mut world = setup();
+        let valid = belief("bel_atomic_valid");
+        world.record_belief(valid.clone()).unwrap();
+        let before = world.beliefs.clone();
+
+        let mut invalid = belief("bel_atomic_invalid");
+        invalid.proposition.causes = vec![EventId::from("evt_missing")];
+        assert_eq!(
+            world.record_belief(invalid),
+            Err(WorldError::BeliefCauseNotFound(EventId::from("evt_missing"))),
+        );
+        assert_eq!(world.beliefs, before);
+    }
+
+    #[test]
+    fn proposition_serialization_preserves_polarity_magnitude_time_and_causes() {
+        let mut world = setup();
+        let mut claim = belief("bel_proposition_roundtrip");
+        claim.proposition.polarity = false;
+        claim.proposition.magnitude = Some(-17);
+        claim.proposition.time = Some(date(3));
+        world.record_belief(claim.clone()).unwrap();
+
+        let encoded = serde_json::to_string(&world).unwrap();
+        let decoded: WorldState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.belief(&claim.observer, &claim.id).unwrap(), Some(&claim));
+    }
+
+    #[test]
+    fn heard_from_provenance_is_preserved_when_source_character_is_removed() {
+        let mut world = setup();
+        let mut claim = belief("bel_removed_source");
+        claim.provenance = BeliefProvenance::HeardFrom(CharacterId::from("chr_source"));
+        world.record_belief(claim.clone()).unwrap();
+
+        world.remove_character(&CharacterId::from("chr_source")).unwrap();
+        assert_eq!(world.belief(&claim.observer, &claim.id).unwrap(), Some(&claim));
+    }
+
 }
