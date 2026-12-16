@@ -437,3 +437,13 @@ Saves preserve positions, quantities, bags and the last accepted order.
 
 No passive production, weight limits, trade, ownership permission model,
 spoilage, resource regeneration or automatic need decay is included.
+
+### Preview verification after Stage 24
+
+PR #24 merged at 42412de. The window and the headless control tests share
+PreviewControls. Regression checks cover the pause accumulator, speed changes,
+Tab selection, HUD refresh, camera movement and zoom limits. The Linux preview
+workflow runs the Bevy binary in Xvfb, reads the HUD before and after key
+events, and compares the scene while paused. See the bevy-preview artifact
+for captures and logs. A virtual display check does not establish native
+Windows performance or direct player control. Stage 25 gameplay is pending.
