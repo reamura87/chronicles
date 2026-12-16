@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
-use chronicles_ids::{CharacterId, EventId, HealthConditionId, VillageId};
+use chronicles_ids::{CharacterId, EventId, HealthConditionId, MemoryConsolidationId, VillageId};
 
 mod event_memory;
 mod kinship;
+mod memory_consolidation;
 mod needs;
 mod relationship;
 mod settlement;
@@ -11,6 +12,7 @@ mod world_event;
 use chronicles_time::GameDate;
 pub use event_memory::{EventKnowledgeSource, EventMemory};
 pub use kinship::{KinshipKind, Parentage};
+pub use memory_consolidation::{MemoryConsolidation, MemoryConsolidationSource, MemoryConsolidationStats};
 pub use needs::{BiologicalNeedKind, BiologicalNeeds};
 pub use relationship::{Impression, SocialRelationship, TrustBeta};
 use serde::{Deserialize, Serialize};
@@ -108,6 +110,9 @@ pub struct WorldState {
     /// Observer-specific memory references to shared events; missing in older saves.
     #[serde(default)]
     pub event_memories: BTreeMap<CharacterId, BTreeMap<EventId, EventMemory>>,
+    /// Explicit observer-authored memory groupings; source memories remain intact.
+    #[serde(default)]
+    pub memory_consolidations: BTreeMap<CharacterId, BTreeMap<MemoryConsolidationId, MemoryConsolidation>>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -173,6 +178,28 @@ pub enum WorldError {
     InvalidEventMemoryValence,
     #[error("event memory interpretation cannot be empty")]
     EmptyEventMemoryInterpretation,
+    #[error("memory consolidation ID cannot be empty")]
+    InvalidMemoryConsolidationId,
+    #[error("memory consolidation observer not found: {0:?}")]
+    MemoryConsolidationObserverNotFound(CharacterId),
+    #[error("memory consolidation must contain at least one source")]
+    MemoryConsolidationHasNoSources,
+    #[error("memory consolidation contains a duplicate source")]
+    DuplicateMemoryConsolidationSource,
+    #[error("memory consolidation references an event not remembered by its observer: {0:?}")]
+    MemoryConsolidationEventMemoryNotFound(EventId),
+    #[error("memory consolidation references an unknown prior consolidation: {0:?}")]
+    MemoryConsolidationSourceNotFound(MemoryConsolidationId),
+    #[error("memory consolidation date cannot precede one of its sources")]
+    MemoryConsolidationBeforeSource,
+    #[error("memory consolidation date cannot be in the future")]
+    MemoryConsolidationAfterWorldDate,
+    #[error("memory consolidation summary cannot be empty")]
+    EmptyMemoryConsolidationSummary,
+    #[error("memory consolidation ID already exists with different content: {0:?}")]
+    MemoryConsolidationAlreadyExists(MemoryConsolidationId),
+    #[error("memory consolidation not found: {0:?}")]
+    MemoryConsolidationNotFound(MemoryConsolidationId),
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
@@ -396,6 +423,190 @@ impl WorldState {
             .collect())
     }
 
+    /// Adds an explicit consolidation of memories already held by one observer.
+    ///
+    /// Repeating the exact same record is a no-op (Ok(false)), which makes
+    /// command retries idempotent. Reusing an ID for different content is rejected.
+    /// Source memories and earlier consolidations are never deleted or rewritten.
+    pub fn record_memory_consolidation(
+        &mut self,
+        consolidation: MemoryConsolidation,
+    ) -> Result<bool, WorldError> {
+        if consolidation.id.0.trim().is_empty() {
+            return Err(WorldError::InvalidMemoryConsolidationId);
+        }
+        if let Some(existing) = self.memory_consolidations.get(&consolidation.observer)
+            .and_then(|records| records.get(&consolidation.id))
+        {
+            return if existing == &consolidation {
+                Ok(false)
+            } else {
+                Err(WorldError::MemoryConsolidationAlreadyExists(consolidation.id))
+            };
+        }
+        if !self.characters.contains_key(&consolidation.observer) {
+            return Err(WorldError::MemoryConsolidationObserverNotFound(
+                consolidation.observer,
+            ));
+        }
+        if consolidation.sources.is_empty() {
+            return Err(WorldError::MemoryConsolidationHasNoSources);
+        }
+        if consolidation.summary.trim().is_empty() {
+            return Err(WorldError::EmptyMemoryConsolidationSummary);
+        }
+        if self.date.is_some_and(|date| consolidation.created_on > date) {
+            return Err(WorldError::MemoryConsolidationAfterWorldDate);
+        }
+
+        let mut unique_sources = std::collections::BTreeSet::new();
+        for source in &consolidation.sources {
+            if !unique_sources.insert(source) {
+                return Err(WorldError::DuplicateMemoryConsolidationSource);
+            }
+            match source {
+                MemoryConsolidationSource::Event(event_id) => {
+                    if !self.event_memories.get(&consolidation.observer)
+                        .is_some_and(|memories| memories.contains_key(event_id))
+                    {
+                        return Err(WorldError::MemoryConsolidationEventMemoryNotFound(
+                            event_id.clone(),
+                        ));
+                    }
+                    let event = self.world_events.get(event_id)
+                        .expect("event memory references an existing world event");
+                    if event.occurred_on > consolidation.created_on {
+                        return Err(WorldError::MemoryConsolidationBeforeSource);
+                    }
+                }
+                MemoryConsolidationSource::Consolidation(source_id) => {
+                    let Some(source_record) = self.memory_consolidations.get(&consolidation.observer)
+                        .and_then(|records| records.get(source_id))
+                    else {
+                        return Err(WorldError::MemoryConsolidationSourceNotFound(
+                            source_id.clone(),
+                        ));
+                    };
+                    if source_record.created_on > consolidation.created_on {
+                        return Err(WorldError::MemoryConsolidationBeforeSource);
+                    }
+                }
+            }
+        }
+
+        self.memory_consolidations.entry(consolidation.observer.clone())
+            .or_default()
+            .insert(consolidation.id.clone(), consolidation);
+        Ok(true)
+    }
+
+    /// Returns one observer's consolidation records in stable ID order.
+    pub fn memory_consolidations_of(
+        &self,
+        observer: &CharacterId,
+    ) -> Result<Vec<MemoryConsolidation>, WorldError> {
+        self.character(observer)?;
+        Ok(self.memory_consolidations.get(observer).into_iter()
+            .flat_map(|records| records.values().cloned())
+            .collect())
+    }
+
+    /// Retrieves one consolidation owned by the specified observer.
+    pub fn memory_consolidation(
+        &self,
+        observer: &CharacterId,
+        id: &MemoryConsolidationId,
+    ) -> Result<Option<&MemoryConsolidation>, WorldError> {
+        self.character(observer)?;
+        Ok(self.memory_consolidations.get(observer)
+            .and_then(|records| records.get(id)))
+    }
+
+    /// Expands a consolidation graph to unique event IDs in first-seen order.
+    ///
+    /// This is a read-only iterative traversal. It never changes source records
+    /// or invents event memories, and repeated references are returned only once.
+    /// An explicit stack avoids call-stack growth for long consolidation histories.
+    pub fn expanded_memory_event_sources(
+        &self,
+        observer: &CharacterId,
+        id: &MemoryConsolidationId,
+    ) -> Result<Vec<EventId>, WorldError> {
+        self.character(observer)?;
+        let Some(root) = self.memory_consolidations.get(observer)
+            .and_then(|records| records.get(id))
+        else {
+            return Err(WorldError::MemoryConsolidationNotFound(id.clone()));
+        };
+
+        let mut pending: Vec<MemoryConsolidationSource> = root.sources.iter().rev().cloned().collect();
+        let mut visited_records = std::collections::BTreeSet::new();
+        let mut visited_events = std::collections::BTreeSet::new();
+        let mut ordered_events = Vec::new();
+
+        while let Some(source) = pending.pop() {
+            match source {
+                MemoryConsolidationSource::Event(event_id) => {
+                    if visited_events.insert(event_id.clone()) {
+                        ordered_events.push(event_id);
+                    }
+                }
+                MemoryConsolidationSource::Consolidation(record_id) => {
+                    if !visited_records.insert(record_id.clone()) {
+                        continue;
+                    }
+                    if let Some(record) = self.memory_consolidations.get(observer)
+                        .and_then(|records| records.get(&record_id))
+                    {
+                        pending.extend(record.sources.iter().rev().cloned());
+                    }
+                }
+            }
+        }
+        Ok(ordered_events)
+    }
+
+    /// Returns consolidation records whose expanded source graph contains an event.
+    pub fn memory_consolidations_containing_event(
+        &self,
+        observer: &CharacterId,
+        event_id: &EventId,
+    ) -> Result<Vec<MemoryConsolidation>, WorldError> {
+        self.character(observer)?;
+        let mut matches = Vec::new();
+        for record in self.memory_consolidations.get(observer).into_iter()
+            .flat_map(|records| records.values())
+        {
+            if self.expanded_memory_event_sources(observer, &record.id)?
+                .iter().any(|source_id| source_id == event_id)
+            {
+                matches.push(record.clone());
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Reports graph size without assigning salience, retention classes, or budgets.
+    pub fn memory_consolidation_stats(
+        &self,
+        observer: &CharacterId,
+    ) -> Result<MemoryConsolidationStats, WorldError> {
+        self.character(observer)?;
+        let records = self.memory_consolidations.get(observer);
+        let mut stats = MemoryConsolidationStats {
+            consolidation_count: records.map_or(0, BTreeMap::len),
+            ..MemoryConsolidationStats::default()
+        };
+        let mut unique_events = std::collections::BTreeSet::new();
+        for record in records.into_iter().flat_map(BTreeMap::values) {
+            stats.direct_event_references += record.direct_event_count();
+            stats.prior_consolidation_references += record.prior_consolidation_count();
+            unique_events.extend(self.expanded_memory_event_sources(observer, &record.id)?);
+        }
+        stats.unique_referenced_events = unique_events.len();
+        Ok(stats)
+    }
+
     /// Lists shared events in stable ID order.
     pub fn world_events(&self) -> impl Iterator<Item = &WorldFactEvent> {
         self.world_events.values()
@@ -491,6 +702,7 @@ impl WorldState {
         self.parentage.retain(|_, children| !children.is_empty());
         self.social_relationships.remove(id);
         self.event_memories.remove(id);
+        self.memory_consolidations.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());
         Ok(character)
@@ -1607,5 +1819,212 @@ mod event_memory_tests {
     fn legacy_world_saves_without_event_memories_remain_loadable() {
         let legacy: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
         assert!(legacy.event_memories.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod memory_consolidation_graph_tests {
+    use super::*;
+
+    fn date(day: u8) -> GameDate { GameDate::new(30, 1, day).unwrap() }
+
+    fn character(id: &str) -> Character {
+        Character { id: CharacterId::from(id), name: id.to_owned(), birth_date: date(1), home_village: None }
+    }
+
+    fn event(id: &str) -> WorldFactEvent {
+        WorldFactEvent {
+            id: EventId::from(id),
+            kind: WorldFactKind::CharacterBorn,
+            participants: vec![CharacterId::from("chr_subject")],
+            location: None,
+            occurred_on: date(2),
+            severity: None,
+        }
+    }
+
+    fn setup() -> WorldState {
+        let mut world = WorldState { date: Some(date(10)), ..WorldState::default() };
+        world.add_character(character("chr_observer")).unwrap();
+        world.add_character(character("chr_subject")).unwrap();
+        for id in ["evt_a", "evt_b", "evt_c"] {
+            world.record_world_event(event(id)).unwrap();
+            world.record_event_memory(
+                &CharacterId::from("chr_observer"),
+                &EventId::from(id),
+                EventMemory { source: EventKnowledgeSource::Witnessed, valence: None, interpretation: None },
+            ).unwrap();
+        }
+        world
+    }
+
+    fn record(id: &str, sources: Vec<MemoryConsolidationSource>, day: u8) -> MemoryConsolidation {
+        MemoryConsolidation {
+            id: MemoryConsolidationId::from(id),
+            observer: CharacterId::from("chr_observer"),
+            sources,
+            summary: id.to_owned(),
+            created_on: date(day),
+        }
+    }
+
+    #[test]
+    fn expansion_walks_nested_records_and_deduplicates_event_references() {
+        let mut world = setup();
+        let first = record("memc_graph_first", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_a")),
+            MemoryConsolidationSource::Event(EventId::from("evt_b")),
+        ], 3);
+        world.record_memory_consolidation(first.clone()).unwrap();
+        let second = record("memc_graph_second", vec![
+            MemoryConsolidationSource::Consolidation(first.id.clone()),
+            MemoryConsolidationSource::Event(EventId::from("evt_c")),
+            MemoryConsolidationSource::Event(EventId::from("evt_a")),
+        ], 4);
+        world.record_memory_consolidation(second.clone()).unwrap();
+
+        assert_eq!(
+            world.expanded_memory_event_sources(&second.observer, &second.id).unwrap(),
+            vec![EventId::from("evt_a"), EventId::from("evt_b"), EventId::from("evt_c")],
+        );
+    }
+
+    #[test]
+    fn expansion_preserves_first_seen_order_across_multiple_prior_records() {
+        let mut world = setup();
+        let first = record("memc_order_first", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_b")),
+        ], 3);
+        let second = record("memc_order_second", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_a")),
+        ], 3);
+        world.record_memory_consolidation(first.clone()).unwrap();
+        world.record_memory_consolidation(second.clone()).unwrap();
+        let root = record("memc_order_root", vec![
+            MemoryConsolidationSource::Consolidation(second.id),
+            MemoryConsolidationSource::Consolidation(first.id),
+            MemoryConsolidationSource::Event(EventId::from("evt_c")),
+        ], 4);
+        world.record_memory_consolidation(root.clone()).unwrap();
+
+        assert_eq!(
+            world.expanded_memory_event_sources(&root.observer, &root.id).unwrap(),
+            vec![EventId::from("evt_a"), EventId::from("evt_b"), EventId::from("evt_c")],
+        );
+    }
+
+    #[test]
+    fn expansion_reports_missing_record_and_missing_observer() {
+        let world = setup();
+        assert_eq!(
+            world.expanded_memory_event_sources(
+                &CharacterId::from("chr_observer"),
+                &MemoryConsolidationId::from("memc_unknown"),
+            ),
+            Err(WorldError::MemoryConsolidationNotFound(MemoryConsolidationId::from("memc_unknown"))),
+        );
+        assert_eq!(
+            world.expanded_memory_event_sources(
+                &CharacterId::from("chr_unknown"),
+                &MemoryConsolidationId::from("memc_unknown"),
+            ),
+            Err(WorldError::CharacterNotFound(CharacterId::from("chr_unknown"))),
+        );
+    }
+
+    #[test]
+    fn reverse_lookup_finds_direct_and_transitive_event_references() {
+        let mut world = setup();
+        let first = record("memc_reverse_first", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_a")),
+        ], 3);
+        world.record_memory_consolidation(first.clone()).unwrap();
+        let second = record("memc_reverse_second", vec![
+            MemoryConsolidationSource::Consolidation(first.id),
+            MemoryConsolidationSource::Event(EventId::from("evt_b")),
+        ], 4);
+        world.record_memory_consolidation(second.clone()).unwrap();
+
+        let matches = world.memory_consolidations_containing_event(
+            &CharacterId::from("chr_observer"),
+            &EventId::from("evt_a"),
+        ).unwrap();
+        assert_eq!(matches.iter().map(|record| record.id.clone()).collect::<Vec<_>>(),
+            vec![MemoryConsolidationId::from("memc_reverse_first"), MemoryConsolidationId::from("memc_reverse_second")]);
+    }
+
+    #[test]
+    fn reverse_lookup_returns_empty_for_unreferenced_event() {
+        let world = setup();
+        assert!(world.memory_consolidations_containing_event(
+            &CharacterId::from("chr_observer"),
+            &EventId::from("evt_c"),
+        ).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reverse_lookup_validates_observer() {
+        let world = setup();
+        assert_eq!(
+            world.memory_consolidations_containing_event(
+                &CharacterId::from("chr_unknown"),
+                &EventId::from("evt_a"),
+            ),
+            Err(WorldError::CharacterNotFound(CharacterId::from("chr_unknown"))),
+        );
+    }
+
+    #[test]
+    fn stats_report_graph_references_without_collapsing_source_records() {
+        let mut world = setup();
+        let first = record("memc_stats_first", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_a")),
+            MemoryConsolidationSource::Event(EventId::from("evt_b")),
+        ], 3);
+        world.record_memory_consolidation(first.clone()).unwrap();
+        let second = record("memc_stats_second", vec![
+            MemoryConsolidationSource::Consolidation(first.id),
+            MemoryConsolidationSource::Event(EventId::from("evt_c")),
+        ], 4);
+        world.record_memory_consolidation(second).unwrap();
+
+        assert_eq!(world.memory_consolidation_stats(&CharacterId::from("chr_observer")).unwrap(),
+            MemoryConsolidationStats {
+                consolidation_count: 2,
+                direct_event_references: 3,
+                prior_consolidation_references: 1,
+                unique_referenced_events: 3,
+            });
+        assert_eq!(world.event_memories_of(&CharacterId::from("chr_observer")).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn stats_for_observer_without_consolidations_are_zeroed() {
+        let mut world = setup();
+        world.add_character(character("chr_empty")).unwrap();
+        assert_eq!(world.memory_consolidation_stats(&CharacterId::from("chr_empty")).unwrap(),
+            MemoryConsolidationStats::default());
+    }
+
+    #[test]
+    fn stats_validate_observer_existence() {
+        let world = setup();
+        assert_eq!(
+            world.memory_consolidation_stats(&CharacterId::from("chr_unknown")),
+            Err(WorldError::CharacterNotFound(CharacterId::from("chr_unknown"))),
+        );
+    }
+
+    #[test]
+    fn expansion_does_not_mutate_any_persisted_record() {
+        let mut world = setup();
+        let first = record("memc_immutable_first", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_a")),
+        ], 3);
+        world.record_memory_consolidation(first.clone()).unwrap();
+        let before = world.memory_consolidations.clone();
+        let _ = world.expanded_memory_event_sources(&first.observer, &first.id).unwrap();
+        assert_eq!(world.memory_consolidations, before);
     }
 }

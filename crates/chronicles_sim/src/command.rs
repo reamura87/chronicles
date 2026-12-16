@@ -1,4 +1,4 @@
-use chronicles_core::{BiologicalNeedKind, Character, HealthCondition, KinshipKind, SocialRelationship, Village, WorldFactEvent, EventMemory};
+use chronicles_core::{BiologicalNeedKind, Character, HealthCondition, KinshipKind, SocialRelationship, Village, WorldFactEvent, EventMemory, MemoryConsolidation};
 use chronicles_ids::{CharacterId, EventId, HealthConditionId, VillageId};
 use chronicles_time::GameDate;
 
@@ -25,6 +25,7 @@ pub enum SimulationCommand {
     },
     RecordWorldEvent(WorldFactEvent),
     RecordEventMemory { observer: CharacterId, event_id: EventId, memory: EventMemory },
+    RecordMemoryConsolidation(MemoryConsolidation),
     SetSocialRelationship {
         observer: CharacterId,
         target: CharacterId,

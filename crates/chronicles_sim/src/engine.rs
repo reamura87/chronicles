@@ -114,6 +114,18 @@ impl SimulationEngine {
                     memory,
                 });
             }
+            SimulationCommand::RecordMemoryConsolidation(consolidation) => {
+                let observer = consolidation.observer.clone();
+                let consolidation_id = consolidation.id.clone();
+                let source_count = consolidation.source_count();
+                if self.world.record_memory_consolidation(consolidation)? {
+                    self.events.push_back(WorldEvent::MemoryConsolidationRecorded {
+                        observer,
+                        consolidation_id,
+                        source_count,
+                    });
+                }
+            }
             SimulationCommand::SetSocialRelationship { observer, target, relationship } => {
                 let previous = self.world.set_social_relationship(&observer, &target, relationship.clone())?;
                 self.events.push_back(WorldEvent::SocialRelationshipChanged {
@@ -288,7 +300,7 @@ impl SimulationEngine {
 mod tests {
     use super::*;
     use crate::life_course::LifeCourseEventKind;
-    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, SocialRelationship, TrustBeta, Village, VillageStatus, VillageTier, WorldFactEvent, WorldFactKind, EventKnowledgeSource, EventMemory};
+    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, SocialRelationship, TrustBeta, Village, VillageStatus, VillageTier, WorldFactEvent, WorldFactKind, EventKnowledgeSource, EventMemory, MemoryConsolidation, MemoryConsolidationSource};
     use chronicles_ids::{CharacterId, EventId, VillageId};
 
     fn create_engine() -> SimulationEngine {
@@ -1172,5 +1184,76 @@ mod tests {
         }).is_err());
         assert!(engine.drain_events().is_empty());
     }
+
+
+    #[test]
+    fn memory_consolidation_command_records_and_notifies_once() {
+        let mut engine = create_engine();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_memory_observer"))).unwrap();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_memory_subject"))).unwrap();
+        engine.drain_events();
+
+        let event = WorldFactEvent {
+            id: EventId::from("evt_consolidation"),
+            kind: WorldFactKind::CharacterBorn,
+            participants: vec![CharacterId::from("chr_memory_subject")],
+            location: None,
+            occurred_on: engine.date(),
+            severity: None,
+        };
+        engine.execute(SimulationCommand::RecordWorldEvent(event)).unwrap();
+        engine.drain_events();
+        engine.execute(SimulationCommand::RecordEventMemory {
+            observer: CharacterId::from("chr_memory_observer"),
+            event_id: EventId::from("evt_consolidation"),
+            memory: EventMemory {
+                source: EventKnowledgeSource::Witnessed,
+                valence: Some(15),
+                interpretation: Some("Remembered directly".to_owned()),
+            },
+        }).unwrap();
+        engine.drain_events();
+
+        let consolidation = MemoryConsolidation {
+            id: chronicles_ids::MemoryConsolidationId::from("memc_engine"),
+            observer: CharacterId::from("chr_memory_observer"),
+            sources: vec![MemoryConsolidationSource::Event(EventId::from("evt_consolidation"))],
+            summary: "A concise observer-authored recollection.".to_owned(),
+            created_on: engine.date(),
+        };
+        engine.execute(SimulationCommand::RecordMemoryConsolidation(consolidation.clone())).unwrap();
+        assert_eq!(engine.world().memory_consolidation(
+            &CharacterId::from("chr_memory_observer"),
+            &consolidation.id,
+        ).unwrap(), Some(&consolidation));
+        assert_eq!(engine.drain_events(), vec![WorldEvent::MemoryConsolidationRecorded {
+            observer: CharacterId::from("chr_memory_observer"),
+            consolidation_id: consolidation.id.clone(),
+            source_count: 1,
+        }]);
+
+        engine.execute(SimulationCommand::RecordMemoryConsolidation(consolidation)).unwrap();
+        assert!(engine.drain_events().is_empty());
+        assert_eq!(engine.world().event_memories_of(&CharacterId::from("chr_memory_observer")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn invalid_memory_consolidation_command_does_not_emit_event() {
+        let mut engine = create_engine();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_memory_observer"))).unwrap();
+        engine.drain_events();
+
+        let consolidation = MemoryConsolidation {
+            id: chronicles_ids::MemoryConsolidationId::from("memc_invalid"),
+            observer: CharacterId::from("chr_memory_observer"),
+            sources: vec![MemoryConsolidationSource::Event(EventId::from("evt_unknown"))],
+            summary: "This source is not in the observer memory.".to_owned(),
+            created_on: engine.date(),
+        };
+        assert!(engine.execute(SimulationCommand::RecordMemoryConsolidation(consolidation)).is_err());
+        assert!(engine.drain_events().is_empty());
+        assert!(engine.world().memory_consolidations_of(&CharacterId::from("chr_memory_observer")).unwrap().is_empty());
+    }
+
 
 }
