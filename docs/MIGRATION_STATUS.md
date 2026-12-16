@@ -44,11 +44,12 @@ life-course probabilities are configured yet. The engine does not yet simulate
 natural mortality, illness, injury, recovery, fertility, or scheduled events.
 ## Stage 7 — Life-course event scheduling foundation
 
-`chronicles_sim::LifeCourseScheduler` stores explicit date-based checks for mortality, fertility, illness, and recovery. It supports deterministic ordering, replacement when a check is rescheduled, cancellation by character and event kind, and draining all events due through a date. These are evaluation requests only: the scheduler does not decide outcomes, invent probabilities, or mutate character state. Era/person-specific rates and condition models must be supplied before automatic life-course outcomes are enabled.
+`chronicles_sim::LifeCourseScheduler` stores explicit date-based checks for mortality, fertility, illness, and recovery. The simulation engine accepts schedule/cancel commands, emits scheduling/cancellation events, and emits due-check events when the world date reaches the scheduled date. Checks are ordered deterministically; rescheduling replaces the previous check of the same character and kind. Killing or removing a character cancels all of that character's pending checks. These are evaluation requests only: the scheduler does not decide outcomes, invent probabilities, or mutate character state. Era/person-specific rates and condition models must be supplied before automatic life-course outcomes are enabled.
 
 ## Not yet migrated
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
-- [ ] Life-course event scheduler and per-era/per-individual mortality, fertility, and lifespan configuration
+- [x] Date-based life-course scheduler, engine commands/events, deterministic due processing, and stale-event cancellation
+- [ ] Per-era/per-individual mortality, fertility, illness, recovery, and lifespan configuration
 - [ ] Family and relationships
 - [ ] NPC behavior and needs
 - [ ] Population, migration, and settlement
@@ -62,8 +63,9 @@ natural mortality, illness, injury, recovery, fertility, or scheduled events.
 ## Validation status
 Tests cover age calculation, pre-birth age, legacy-save life-state backfill,
 newborn date validation, initial health, health bounds, one-time death,
-command handling, event emission, keyed RNG repeatability, and hazard-rate
-validation and waiting-time determinism.
+command handling, event emission, keyed RNG repeatability, hazard-rate
+validation and waiting-time determinism, scheduler ordering/rescheduling/cancellation,
+and engine-level due-event dispatch.
 Run `cargo fmt --all -- --check`, `cargo check --workspace`,
 `cargo test --workspace`, and `cargo clippy --workspace --all-targets`
 locally before merging. Remote source edits do not establish that these
