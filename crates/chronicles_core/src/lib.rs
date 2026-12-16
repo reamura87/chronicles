@@ -2201,3 +2201,312 @@ mod memory_consolidation_graph_tests {
         assert_eq!(world.memory_consolidations, before);
     }
 }
+
+#[cfg(test)]
+mod belief_ledger_tests {
+    use super::*;
+
+    fn date(day: u8) -> GameDate { GameDate::new(2026, 1, day).unwrap() }
+
+    fn character(id: &str) -> Character {
+        Character {
+            id: CharacterId::from(id),
+            name: id.to_owned(),
+            birth_date: date(1),
+            home_village: None,
+        }
+    }
+
+    fn event(id: &str, day: u8) -> WorldFactEvent {
+        WorldFactEvent {
+            id: EventId::from(id),
+            kind: WorldFactKind::CharacterBorn,
+            participants: vec![CharacterId::from("chr_subject")],
+            location: None,
+            occurred_on: date(day),
+            severity: None,
+        }
+    }
+
+    fn setup() -> WorldState {
+        let mut world = WorldState { date: Some(date(10)), ..WorldState::default() };
+        for id in ["chr_observer", "chr_source", "chr_subject"] {
+            world.add_character(character(id)).unwrap();
+        }
+        world.record_world_event(event("evt_claim", 2)).unwrap();
+        world.record_world_event(event("evt_cause", 3)).unwrap();
+        world
+    }
+
+    fn belief(id: &str) -> Belief {
+        Belief {
+            id: BeliefId::from(id),
+            observer: CharacterId::from("chr_observer"),
+            proposition: Proposition {
+                kind: PropositionKind::State,
+                subject: BeliefEntity::Character(CharacterId::from("chr_subject")),
+                predicate: "works_at".to_owned(),
+                object: Some(BeliefValue::Text("the river camp".to_owned())),
+                polarity: true,
+                magnitude: None,
+                time: Some(date(2)),
+                causes: vec![EventId::from("evt_cause")],
+            },
+            confidence: 0.75,
+            provenance: BeliefProvenance::Witnessed,
+            learned_at: date(4),
+            source_event: Some(EventId::from("evt_claim")),
+            thread: BeliefThreadStatus::Open,
+        }
+    }
+
+    #[test]
+    fn records_observer_belief_without_changing_shared_world_facts() {
+        let mut world = setup();
+        let claim = belief("bel_001");
+        let events_before = world.world_events.clone();
+        assert_eq!(world.record_belief(claim.clone()), Ok(true));
+        assert_eq!(world.belief(&claim.observer, &claim.id).unwrap(), Some(&claim));
+        assert_eq!(world.world_events, events_before);
+    }
+
+    #[test]
+    fn identical_belief_retry_is_idempotent() {
+        let mut world = setup();
+        let claim = belief("bel_retry");
+        assert_eq!(world.record_belief(claim.clone()), Ok(true));
+        assert_eq!(world.record_belief(claim), Ok(false));
+        assert_eq!(world.beliefs_of(&CharacterId::from("chr_observer")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn conflicting_observer_local_id_is_rejected() {
+        let mut world = setup();
+        let original = belief("bel_collision");
+        world.record_belief(original.clone()).unwrap();
+        let mut changed = original;
+        changed.confidence = 0.5;
+        assert_eq!(
+            world.record_belief(changed),
+            Err(WorldError::BeliefAlreadyExists(BeliefId::from("bel_collision"))),
+        );
+    }
+
+    #[test]
+    fn beliefs_are_isolated_between_observers() {
+        let mut world = setup();
+        let mut other = belief("bel_other");
+        other.observer = CharacterId::from("chr_source");
+        other.provenance = BeliefProvenance::Inferred;
+        world.record_belief(other).unwrap();
+        assert!(world.beliefs_of(&CharacterId::from("chr_observer")).unwrap().is_empty());
+        assert_eq!(world.beliefs_of(&CharacterId::from("chr_source")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejects_empty_ids_predicates_and_text_objects() {
+        let mut world = setup();
+        assert_eq!(world.record_belief(belief("")), Err(WorldError::InvalidBeliefId));
+
+        let mut empty_predicate = belief("bel_empty_predicate");
+        empty_predicate.proposition.predicate = "  ".to_owned();
+        assert_eq!(world.record_belief(empty_predicate), Err(WorldError::EmptyBeliefPredicate));
+
+        let mut empty_text = belief("bel_empty_text");
+        empty_text.proposition.object = Some(BeliefValue::Text(" \t ".to_owned()));
+        assert_eq!(world.record_belief(empty_text), Err(WorldError::EmptyBeliefTextValue));
+    }
+
+    #[test]
+    fn confidence_must_be_finite_and_within_normalized_bounds() {
+        let mut world = setup();
+        for confidence in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut claim = belief(&format!("bel_invalid_{confidence:?}"));
+            claim.confidence = confidence;
+            assert_eq!(world.record_belief(claim), Err(WorldError::InvalidBeliefConfidence));
+        }
+        let mut zero = belief("bel_zero_confidence");
+        zero.confidence = 0.0;
+        assert_eq!(world.record_belief(zero), Ok(true));
+        let mut one = belief("bel_full_confidence");
+        one.confidence = 1.0;
+        assert_eq!(world.record_belief(one), Ok(true));
+    }
+
+    #[test]
+    fn observer_and_hearsay_source_must_exist_and_be_distinct() {
+        let mut world = setup();
+        let mut missing_observer = belief("bel_missing_observer");
+        missing_observer.observer = CharacterId::from("chr_missing");
+        assert_eq!(
+            world.record_belief(missing_observer),
+            Err(WorldError::BeliefObserverNotFound(CharacterId::from("chr_missing"))),
+        );
+
+        let mut self_source = belief("bel_self_source");
+        self_source.provenance = BeliefProvenance::HeardFrom(CharacterId::from("chr_observer"));
+        assert_eq!(world.record_belief(self_source), Err(WorldError::BeliefSelfSource));
+
+        let mut missing_source = belief("bel_missing_source");
+        missing_source.provenance = BeliefProvenance::HeardFrom(CharacterId::from("chr_missing"));
+        assert_eq!(
+            world.record_belief(missing_source),
+            Err(WorldError::BeliefProvenanceSourceNotFound(CharacterId::from("chr_missing"))),
+        );
+
+        let mut hearsay = belief("bel_hearsay");
+        hearsay.provenance = BeliefProvenance::HeardFrom(CharacterId::from("chr_source"));
+        assert_eq!(world.record_belief(hearsay), Ok(true));
+    }
+
+    #[test]
+    fn proposition_entity_references_are_validated() {
+        let mut world = setup();
+        let mut subject = belief("bel_missing_subject");
+        subject.proposition.subject = BeliefEntity::Character(CharacterId::from("chr_missing"));
+        assert_eq!(
+            world.record_belief(subject),
+            Err(WorldError::BeliefEntityNotFound(BeliefEntity::Character(CharacterId::from("chr_missing")))),
+        );
+
+        let mut object = belief("bel_missing_object");
+        object.proposition.object = Some(BeliefValue::Entity(BeliefEntity::Village(VillageId::from("vil_missing"))));
+        assert_eq!(
+            world.record_belief(object),
+            Err(WorldError::BeliefEntityNotFound(BeliefEntity::Village(VillageId::from("vil_missing")))),
+        );
+
+        let mut valid_event_subject = belief("bel_event_subject");
+        valid_event_subject.proposition.subject = BeliefEntity::Event(EventId::from("evt_claim"));
+        assert_eq!(world.record_belief(valid_event_subject), Ok(true));
+    }
+
+    #[test]
+    fn source_event_must_exist_and_precede_learning_date() {
+        let mut world = setup();
+        let mut missing = belief("bel_missing_event");
+        missing.source_event = Some(EventId::from("evt_missing"));
+        assert_eq!(
+            world.record_belief(missing),
+            Err(WorldError::BeliefSourceEventNotFound(EventId::from("evt_missing"))),
+        );
+
+        world.record_world_event(event("evt_future", 8)).unwrap();
+        let mut future = belief("bel_future_source");
+        future.source_event = Some(EventId::from("evt_future"));
+        future.learned_at = date(4);
+        assert_eq!(
+            world.record_belief(future),
+            Err(WorldError::BeliefSourceEventAfterLearnedAt),
+        );
+    }
+
+    #[test]
+    fn causal_event_references_must_exist_be_unique_and_precede_learning() {
+        let mut world = setup();
+        let mut missing = belief("bel_missing_cause");
+        missing.proposition.causes = vec![EventId::from("evt_unknown")];
+        assert_eq!(
+            world.record_belief(missing),
+            Err(WorldError::BeliefCauseNotFound(EventId::from("evt_unknown"))),
+        );
+
+        let mut duplicate = belief("bel_duplicate_cause");
+        duplicate.proposition.causes = vec![EventId::from("evt_cause"), EventId::from("evt_cause")];
+        assert_eq!(world.record_belief(duplicate), Err(WorldError::DuplicateBeliefCause));
+
+        world.record_world_event(event("evt_after_learning", 8)).unwrap();
+        let mut future = belief("bel_future_cause");
+        future.proposition.causes = vec![EventId::from("evt_after_learning")];
+        assert_eq!(
+            world.record_belief(future),
+            Err(WorldError::BeliefSourceEventAfterLearnedAt),
+        );
+    }
+
+    #[test]
+    fn belief_cannot_be_learned_after_world_date() {
+        let mut world = setup();
+        let mut future = belief("bel_learned_future");
+        future.learned_at = date(11);
+        assert_eq!(world.record_belief(future), Err(WorldError::BeliefLearnedAfterWorldDate));
+    }
+
+    #[test]
+    fn queries_return_stable_id_order_and_match_subject_or_entity_object() {
+        let mut world = setup();
+        for id in ["bel_z", "bel_a", "bel_m"] {
+            world.record_belief(belief(id)).unwrap();
+        }
+        let all = world.beliefs_of(&CharacterId::from("chr_observer")).unwrap();
+        assert_eq!(all.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),
+            vec![BeliefId::from("bel_a"), BeliefId::from("bel_m"), BeliefId::from("bel_z")]);
+
+        let about = world.beliefs_about(
+            &CharacterId::from("chr_observer"),
+            &BeliefEntity::Character(CharacterId::from("chr_subject")),
+        ).unwrap();
+        assert_eq!(about.len(), 3);
+    }
+
+    #[test]
+    fn thread_status_changes_are_explicit_and_reject_noops() {
+        let mut world = setup();
+        let claim = belief("bel_thread");
+        world.record_belief(claim.clone()).unwrap();
+        assert_eq!(
+            world.set_belief_thread_status(&claim.observer, &claim.id, BeliefThreadStatus::Closed),
+            Ok(BeliefThreadStatus::Open),
+        );
+        assert_eq!(
+            world.set_belief_thread_status(&claim.observer, &claim.id, BeliefThreadStatus::Closed),
+            Err(WorldError::BeliefThreadStatusUnchanged(claim.id.clone())),
+        );
+        assert_eq!(world.belief(&claim.observer, &claim.id).unwrap().unwrap().thread,
+            BeliefThreadStatus::Closed);
+    }
+
+    #[test]
+    fn missing_belief_thread_update_is_rejected() {
+        let mut world = setup();
+        assert_eq!(
+            world.set_belief_thread_status(
+                &CharacterId::from("chr_observer"),
+                &BeliefId::from("bel_missing"),
+                BeliefThreadStatus::Closed,
+            ),
+            Err(WorldError::BeliefNotFound(BeliefId::from("bel_missing"))),
+        );
+    }
+
+    #[test]
+    fn removing_observer_removes_own_beliefs_but_preserves_other_observers_claims() {
+        let mut world = setup();
+        world.record_belief(belief("bel_owner")).unwrap();
+        let mut other = belief("bel_other_owner");
+        other.observer = CharacterId::from("chr_source");
+        other.provenance = BeliefProvenance::Inferred;
+        world.record_belief(other).unwrap();
+
+        world.remove_character(&CharacterId::from("chr_observer")).unwrap();
+        assert!(!world.beliefs.contains_key(&CharacterId::from("chr_observer")));
+        assert_eq!(world.beliefs_of(&CharacterId::from("chr_source")).unwrap().len(), 1);
+        assert!(world.world_event(&EventId::from("evt_claim")).is_some());
+    }
+
+    #[test]
+    fn beliefs_round_trip_through_serialization() {
+        let mut world = setup();
+        let claim = belief("bel_serde");
+        world.record_belief(claim.clone()).unwrap();
+        let encoded = serde_json::to_string(&world).unwrap();
+        let decoded: WorldState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.belief(&claim.observer, &claim.id).unwrap(), Some(&claim));
+    }
+
+    #[test]
+    fn legacy_world_without_beliefs_remains_loadable() {
+        let legacy: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
+        assert!(legacy.beliefs.is_empty());
+    }
+}
