@@ -110,6 +110,15 @@ impl SimulationEngine {
                     date,
                 });
             }
+            SimulationCommand::SetBiologicalNeedLevel { character, kind, level } => {
+                let previous_level = self.world.set_biological_need_level(&character, kind, level)?;
+                self.events.push_back(WorldEvent::BiologicalNeedLevelChanged {
+                    character,
+                    kind,
+                    previous_level,
+                    level,
+                });
+            }
             SimulationCommand::ResolveHealthCondition { character, condition_id } => {
                 let date = self.world.resolve_health_condition(&character, &condition_id)?;
                 self.events.push_back(WorldEvent::HealthConditionResolved { character, condition_id, date });
