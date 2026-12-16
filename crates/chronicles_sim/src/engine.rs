@@ -73,6 +73,29 @@ impl SimulationEngine {
                     self.events.push_back(WorldEvent::SimulationResumed);
                 }
             }
+            SimulationCommand::AddVillage(village) => {
+                let id = village.id.clone();
+                self.world.add_village(village)?;
+                self.events
+                    .push_back(WorldEvent::VillageAdded { village: id });
+            }
+            SimulationCommand::SetVillagePopulation { village, people } => {
+                let previous_people = self.world.set_village_population(&village, people)?;
+                self.events.push_back(WorldEvent::VillagePopulationChanged {
+                    village,
+                    previous_people,
+                    people,
+                });
+            }
+            SimulationCommand::MoveCharacterToVillage { character, village } => {
+                let previous_village =
+                    self.world.move_character_to_village(&character, &village)?;
+                self.events.push_back(WorldEvent::CharacterMovedToVillage {
+                    character,
+                    previous_village,
+                    village,
+                });
+            }
             SimulationCommand::AddCharacter(character) => {
                 let id = character.id.clone();
                 self.world.add_character(character)?;
@@ -241,11 +264,25 @@ impl SimulationEngine {
 mod tests {
     use super::*;
     use crate::life_course::LifeCourseEventKind;
-    use chronicles_core::{BiologicalNeedKind, Character};
-    use chronicles_ids::CharacterId;
+    use chronicles_core::{BiologicalNeedKind, Character, Village, VillageStatus, VillageTier};
+    use chronicles_ids::{CharacterId, VillageId};
 
     fn create_engine() -> SimulationEngine {
         SimulationEngine::new(GameDate::new(2026, 1, 1).unwrap(), 12345, 4)
+    }
+
+    fn sample_village(id: &str) -> Village {
+        Village {
+            id: VillageId::from(id),
+            name: "Watu Lor".into(),
+            people: 9,
+            tier: VillageTier::Camp,
+            status: VillageStatus::Alive,
+            founded: -120,
+            culture: None,
+            religion: None,
+            chief: None,
+        }
     }
 
     fn sample_character(id: &str) -> Character {
@@ -809,6 +846,122 @@ mod tests {
                     character,
                     kind: BiologicalNeedKind::Sleep,
                     level: 101,
+                })
+                .is_err()
+        );
+        assert!(engine.drain_events().is_empty());
+    }
+
+    #[test]
+    fn village_commands_update_world_and_emit_events() {
+        let mut engine = create_engine();
+        let village_id = VillageId::from("vil_0007");
+        engine
+            .execute(SimulationCommand::AddVillage(sample_village("vil_0007")))
+            .unwrap();
+        assert!(engine.world().village(&village_id).is_ok());
+        assert!(engine.drain_events().contains(&WorldEvent::VillageAdded {
+            village: village_id.clone(),
+        }));
+
+        engine
+            .execute(SimulationCommand::SetVillagePopulation {
+                village: village_id.clone(),
+                people: 14,
+            })
+            .unwrap();
+        assert_eq!(engine.world().village(&village_id).unwrap().people, 14);
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::VillagePopulationChanged {
+                    village: village_id,
+                    previous_people: 9,
+                    people: 14,
+                })
+        );
+    }
+
+    #[test]
+    fn failed_village_command_does_not_emit_an_event() {
+        let mut engine = create_engine();
+        let village = sample_village("vil_duplicate");
+        engine
+            .execute(SimulationCommand::AddVillage(village.clone()))
+            .unwrap();
+        engine.drain_events();
+
+        assert!(
+            engine
+                .execute(SimulationCommand::AddVillage(village))
+                .is_err()
+        );
+        assert!(engine.drain_events().is_empty());
+    }
+
+    #[test]
+    fn character_village_assignment_emits_previous_and_new_location() {
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_migrant");
+        let first = VillageId::from("vil_first");
+        let second = VillageId::from("vil_second");
+        engine
+            .execute(SimulationCommand::AddVillage(sample_village("vil_first")))
+            .unwrap();
+        engine
+            .execute(SimulationCommand::AddVillage(sample_village("vil_second")))
+            .unwrap();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_migrant",
+            )))
+            .unwrap();
+        engine.drain_events();
+
+        engine
+            .execute(SimulationCommand::MoveCharacterToVillage {
+                character: character.clone(),
+                village: first.clone(),
+            })
+            .unwrap();
+        engine.drain_events();
+        engine
+            .execute(SimulationCommand::MoveCharacterToVillage {
+                character: character.clone(),
+                village: second.clone(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            engine.world().characters[&character].home_village,
+            Some(second.clone())
+        );
+        assert!(
+            engine
+                .drain_events()
+                .contains(&WorldEvent::CharacterMovedToVillage {
+                    character,
+                    previous_village: Some(first),
+                    village: second,
+                })
+        );
+    }
+
+    #[test]
+    fn moving_character_to_unknown_village_is_rejected_without_event() {
+        let mut engine = create_engine();
+        engine
+            .execute(SimulationCommand::AddCharacter(sample_character(
+                "chr_migrant",
+            )))
+            .unwrap();
+        engine.drain_events();
+
+        assert!(
+            engine
+                .execute(SimulationCommand::MoveCharacterToVillage {
+                    character: CharacterId::from("chr_migrant"),
+                    village: VillageId::from("vil_missing"),
                 })
                 .is_err()
         );

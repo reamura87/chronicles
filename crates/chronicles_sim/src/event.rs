@@ -1,5 +1,5 @@
 use chronicles_core::{BiologicalNeedKind, HealthCondition};
-use chronicles_ids::{CharacterId, HealthConditionId};
+use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 use chronicles_time::GameDate;
 
 use crate::life_course::LifeCourseEventKind;
@@ -13,6 +13,19 @@ pub enum WorldEvent {
     },
     DayAdvanced {
         date: GameDate,
+    },
+    VillageAdded {
+        village: VillageId,
+    },
+    VillagePopulationChanged {
+        village: VillageId,
+        previous_people: u64,
+        people: u64,
+    },
+    CharacterMovedToVillage {
+        character: CharacterId,
+        previous_village: Option<VillageId>,
+        village: VillageId,
     },
     CharacterAdded {
         character: CharacterId,

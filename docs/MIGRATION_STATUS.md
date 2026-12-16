@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 11.1 — Bevy resident inspection and simulation controls.
+Stage 12 — Persistent settlement and population foundation.
 
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
@@ -82,6 +82,14 @@ The Bevy client owns a `SimulationEngine` session and advances it on a real-time
 
 The first preview interaction layer is in place: a small deterministic resident roster, selected-resident details, camera navigation, and explicit simulation-speed controls. Selection is presentation state only; the domain continues to identify residents with persistent CharacterId values. Simulation speed changes the rate at which fixed engine ticks are requested and does not alter simulation rules.
 
+## Stage 12 — Persistent settlement and population foundation
+
+`chronicles_core` now stores persistent village records keyed by `VillageId`, with the legacy world-file fields: name, ordinary-resident count (`people`), tier (camp, hamlet, village, town, city), status (alive or razed), signed founding year, and optional culture, religion, and chief references. A razed settlement remains a record; IDs are not recycled.
+
+Ordinary residents remain an aggregate count and are not automatically expanded into `Character` records. Named residents remain individually addressable. The core exposes explicit village creation, population-count updates, and character-to-village assignment. The simulation engine wraps these operations in commands and emits village-added, population-changed, and character-moved events. These operations do not invent growth, migration probabilities, tier thresholds, merge rules, or demographic rates.
+
+Older serialized `WorldState` data without a village map remains loadable through the defaulted field. Further migration work must validate legacy cross-references and preserve unknown historical IDs.
+
 ## Not yet migrated
 - [x] Persistent physical condition records and explicit resolution state
 - [x] Explicit condition severity progression with validated command/event
@@ -91,7 +99,8 @@ The first preview interaction layer is in place: a small deterministic resident 
 - [ ] Family and relationships
 - [x] Persistent food, water, and sleep satisfaction state with explicit command/event transitions
 - [ ] Autonomous need decay, calibrated urgency curves, affordances, and need-driven NPC behavior
-- [ ] Population, migration, and settlement
+- [x] Persistent village records, tier/status vocabulary, ordinary-resident aggregates, and explicit character home-village assignment
+- [ ] Autonomous population growth, migration events, settlement merging/raze rules, and tier progression
 - [ ] Economy, jobs, culture, religion, technology, and politics
 - [ ] Existing Godot ruleset schema and loader
 - [ ] Existing save/world-file schema

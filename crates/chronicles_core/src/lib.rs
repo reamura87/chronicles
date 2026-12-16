@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 
 mod needs;
+mod settlement;
 use chronicles_time::GameDate;
 pub use needs::{BiologicalNeedKind, BiologicalNeeds};
 use serde::{Deserialize, Serialize};
+pub use settlement::{Village, VillageStatus, VillageTier};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +85,9 @@ impl HealthCondition {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WorldState {
     pub date: Option<GameDate>,
+    /// Persistent settlements keyed by their world-stable IDs.
+    #[serde(default)]
+    pub villages: BTreeMap<VillageId, Village>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -96,6 +101,14 @@ pub struct WorldState {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WorldError {
+    #[error("village ID cannot be empty")]
+    InvalidVillageId,
+    #[error("village name cannot be empty")]
+    InvalidVillageName,
+    #[error("village already exists: {0:?}")]
+    VillageAlreadyExists(VillageId),
+    #[error("village not found: {0:?}")]
+    VillageNotFound(VillageId),
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
@@ -139,6 +152,61 @@ pub enum WorldError {
 }
 
 impl WorldState {
+    /// Adds a persistent settlement record. Ordinary residents remain an aggregate
+    /// count until a resident is explicitly materialized as a Character.
+    pub fn add_village(&mut self, village: Village) -> Result<(), WorldError> {
+        if village.id.0.trim().is_empty() {
+            return Err(WorldError::InvalidVillageId);
+        }
+        if village.name.trim().is_empty() {
+            return Err(WorldError::InvalidVillageName);
+        }
+        if self.villages.contains_key(&village.id) {
+            return Err(WorldError::VillageAlreadyExists(village.id));
+        }
+        self.villages.insert(village.id.clone(), village);
+        Ok(())
+    }
+
+    pub fn village(&self, id: &VillageId) -> Result<&Village, WorldError> {
+        self.villages
+            .get(id)
+            .ok_or_else(|| WorldError::VillageNotFound(id.clone()))
+    }
+
+    /// Changes only the aggregate ordinary-resident count. It does not create
+    /// or delete individual Character records.
+    pub fn set_village_population(
+        &mut self,
+        id: &VillageId,
+        people: u64,
+    ) -> Result<u64, WorldError> {
+        let village = self
+            .villages
+            .get_mut(id)
+            .ok_or_else(|| WorldError::VillageNotFound(id.clone()))?;
+        let previous = village.people;
+        village.people = people;
+        Ok(previous)
+    }
+
+    /// Assigns an existing character's current home village.
+    pub fn move_character_to_village(
+        &mut self,
+        character_id: &CharacterId,
+        village_id: &VillageId,
+    ) -> Result<Option<VillageId>, WorldError> {
+        if !self.villages.contains_key(village_id) {
+            return Err(WorldError::VillageNotFound(village_id.clone()));
+        }
+        let character = self
+            .characters
+            .get_mut(character_id)
+            .ok_or_else(|| WorldError::CharacterNotFound(character_id.clone()))?;
+        let previous = character.home_village.replace(village_id.clone());
+        Ok(previous)
+    }
+
     pub fn add_character(&mut self, character: Character) -> Result<(), WorldError> {
         if character.id.0.trim().is_empty() {
             return Err(WorldError::InvalidCharacterId);
@@ -783,5 +851,97 @@ mod tests {
             world.set_biological_need_level(&id, BiologicalNeedKind::Food, 50),
             Err(WorldError::CharacterAlreadyDead(id))
         );
+    }
+
+    fn sample_village(id: &str) -> Village {
+        Village {
+            id: VillageId::from(id),
+            name: "Watu Lor".into(),
+            people: 9,
+            tier: VillageTier::Camp,
+            status: VillageStatus::Alive,
+            founded: -120,
+            culture: None,
+            religion: None,
+            chief: None,
+        }
+    }
+
+    #[test]
+    fn village_records_preserve_legacy_settlement_fields() {
+        let mut world = WorldState::default();
+        world.add_village(sample_village("vil_0007")).unwrap();
+
+        let village = world.village(&VillageId::from("vil_0007")).unwrap();
+        assert_eq!(village.people, 9);
+        assert_eq!(village.tier, VillageTier::Camp);
+        assert_eq!(village.status, VillageStatus::Alive);
+        assert_eq!(village.founded, -120);
+    }
+
+    #[test]
+    fn village_creation_rejects_empty_identity_and_duplicate_ids() {
+        let mut world = WorldState::default();
+        let mut invalid_id = sample_village("");
+        assert_eq!(
+            world.add_village(invalid_id.clone()),
+            Err(WorldError::InvalidVillageId)
+        );
+
+        invalid_id.id = VillageId::from("vil_valid");
+        invalid_id.name = "  ".into();
+        assert_eq!(
+            world.add_village(invalid_id),
+            Err(WorldError::InvalidVillageName)
+        );
+
+        world.add_village(sample_village("vil_valid")).unwrap();
+        assert_eq!(
+            world.add_village(sample_village("vil_valid")),
+            Err(WorldError::VillageAlreadyExists(VillageId::from(
+                "vil_valid"
+            )))
+        );
+    }
+
+    #[test]
+    fn ordinary_population_is_an_aggregate_separate_from_named_characters() {
+        let mut world = WorldState::default();
+        let village_id = VillageId::from("vil_population");
+        world.add_village(sample_village("vil_population")).unwrap();
+        world.add_character(sample_character("chr_named")).unwrap();
+
+        assert_eq!(world.set_village_population(&village_id, 12), Ok(9));
+        assert_eq!(world.village(&village_id).unwrap().people, 12);
+        assert_eq!(world.characters.len(), 1);
+    }
+
+    #[test]
+    fn character_can_move_between_existing_villages() {
+        let mut world = WorldState::default();
+        let character_id = CharacterId::from("chr_migrant");
+        let first = VillageId::from("vil_first");
+        let second = VillageId::from("vil_second");
+        world.add_village(sample_village("vil_first")).unwrap();
+        world.add_village(sample_village("vil_second")).unwrap();
+        world
+            .add_character(sample_character("chr_migrant"))
+            .unwrap();
+
+        assert_eq!(
+            world.move_character_to_village(&character_id, &first),
+            Ok(None)
+        );
+        assert_eq!(
+            world.move_character_to_village(&character_id, &second),
+            Ok(Some(first))
+        );
+        assert_eq!(world.characters[&character_id].home_village, Some(second));
+    }
+
+    #[test]
+    fn old_world_saves_without_village_map_still_deserialize() {
+        let world: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
+        assert!(world.villages.is_empty());
     }
 }
