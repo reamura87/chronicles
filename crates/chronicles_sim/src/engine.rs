@@ -105,6 +105,15 @@ impl SimulationEngine {
                 self.world.record_world_event(event)?;
                 self.events.push_back(WorldEvent::WorldFactRecorded { event_id });
             }
+            SimulationCommand::RecordEventMemory { observer, event_id, memory } => {
+                let previous = self.world.record_event_memory(&observer, &event_id, memory.clone())?;
+                self.events.push_back(WorldEvent::EventMemoryRecorded {
+                    observer,
+                    event_id,
+                    previous,
+                    memory,
+                });
+            }
             SimulationCommand::SetSocialRelationship { observer, target, relationship } => {
                 let previous = self.world.set_social_relationship(&observer, &target, relationship.clone())?;
                 self.events.push_back(WorldEvent::SocialRelationshipChanged {
@@ -279,7 +288,7 @@ impl SimulationEngine {
 mod tests {
     use super::*;
     use crate::life_course::LifeCourseEventKind;
-    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, SocialRelationship, TrustBeta, Village, VillageStatus, VillageTier, WorldFactEvent, WorldFactKind};
+    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, SocialRelationship, TrustBeta, Village, VillageStatus, VillageTier, WorldFactEvent, WorldFactKind, EventKnowledgeSource, EventMemory};
     use chronicles_ids::{CharacterId, EventId, VillageId};
 
     fn create_engine() -> SimulationEngine {
@@ -1102,6 +1111,66 @@ mod tests {
         assert!(engine.execute(SimulationCommand::RecordWorldEvent(event)).is_err());
         assert!(engine.drain_events().is_empty());
         assert!(engine.world().world_events.is_empty());
+    }
+
+    #[test]
+    fn event_memory_command_records_observer_specific_reference() {
+        let mut engine = create_engine();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_observer"))).unwrap();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_subject"))).unwrap();
+        engine.drain_events();
+
+        let event = WorldFactEvent {
+            id: EventId::from("evt_memory"),
+            kind: WorldFactKind::CharacterBorn,
+            participants: vec![CharacterId::from("chr_subject")],
+            location: None,
+            occurred_on: engine.date(),
+            severity: None,
+        };
+        engine.execute(SimulationCommand::RecordWorldEvent(event)).unwrap();
+        engine.drain_events();
+
+        let memory = EventMemory {
+            source: EventKnowledgeSource::Witnessed,
+            valence: Some(25),
+            interpretation: Some("Observed directly".to_owned()),
+        };
+        engine.execute(SimulationCommand::RecordEventMemory {
+            observer: CharacterId::from("chr_observer"),
+            event_id: EventId::from("evt_memory"),
+            memory: memory.clone(),
+        }).unwrap();
+
+        assert_eq!(
+            engine.world().event_memories_of(&CharacterId::from("chr_observer")).unwrap(),
+            vec![(EventId::from("evt_memory"), memory.clone())]
+        );
+        assert_eq!(
+            engine.drain_events(),
+            vec![WorldEvent::EventMemoryRecorded {
+                observer: CharacterId::from("chr_observer"),
+                event_id: EventId::from("evt_memory"),
+                previous: None,
+                memory,
+            }]
+        );
+    }
+
+    #[test]
+    fn invalid_event_memory_command_emits_no_notification() {
+        let mut engine = create_engine();
+        let memory = EventMemory {
+            source: EventKnowledgeSource::Inferred,
+            valence: None,
+            interpretation: None,
+        };
+        assert!(engine.execute(SimulationCommand::RecordEventMemory {
+            observer: CharacterId::from("chr_missing"),
+            event_id: EventId::from("evt_missing"),
+            memory,
+        }).is_err());
+        assert!(engine.drain_events().is_empty());
     }
 
 }

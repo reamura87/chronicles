@@ -1,4 +1,4 @@
-use chronicles_core::{BiologicalNeedKind, HealthCondition, KinshipKind, SocialRelationship};
+use chronicles_core::{BiologicalNeedKind, HealthCondition, KinshipKind, SocialRelationship, EventMemory};
 use chronicles_ids::{CharacterId, EventId, HealthConditionId, VillageId};
 use chronicles_time::GameDate;
 
@@ -33,6 +33,7 @@ pub enum WorldEvent {
         kind: KinshipKind,
     },
     WorldFactRecorded { event_id: EventId },
+    EventMemoryRecorded { observer: CharacterId, event_id: EventId, previous: Option<EventMemory>, memory: EventMemory },
     SocialRelationshipChanged {
         observer: CharacterId,
         target: CharacterId,

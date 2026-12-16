@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 15 — Shared world event ledger foundation.
+Stage 16 — Observer-specific event memory references.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -126,6 +126,27 @@ illustrative or those mechanisms as proposed; they remain separate work.
 Older saves without the world-event map remain loadable. The event-kind enum is
 the currently supported closed set; adding a category requires an explicit
 domain migration rather than accepting arbitrary strings.
+
+
+## Stage 16 — Observer-specific event memory references
+
+The core now stores observer-specific memory records that reference a shared
+world event by its stable `EventId`. Each observer can retain a different
+knowledge source (witnessed, heard from another character, or inferred), an
+optional subjective valence, and an optional interpretation. The shared event
+itself remains stored once; observer records do not duplicate its factual data.
+
+Memory records are explicit inputs through the simulation command path. The
+core validates the observer, referenced event, heard-from source, valence
+range, and non-empty interpretation. Removing an observer removes that
+observer's own memory records, while shared world-event history remains intact.
+Older saves without event memories remain loadable.
+
+This stage is a persistence and provenance foundation only. It does not infer
+who witnessed an event, propagate rumours, generate interpretations, calculate
+salience or appraisal, model distortion, apply memory decay or consolidation,
+or change relationships. Those mechanisms remain unimplemented until their
+rules and calibration are specified.
 
 ## Not yet migrated
 - [x] Persistent physical condition records and explicit resolution state
