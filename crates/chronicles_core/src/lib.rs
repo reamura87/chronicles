@@ -216,10 +216,11 @@ impl WorldState {
         id: &CharacterId,
         kind: BiologicalNeedKind,
         level: u8,
-    ) -> Result<u8, WorldError> {
+    ) -> Result<(GameDate, u8), WorldError> {
         if level > 100 {
             return Err(WorldError::InvalidBiologicalNeedLevel);
         }
+        let date = self.date.ok_or(WorldError::WorldDateNotInitialized)?;
         let life = self.character_life.get(id)
             .ok_or_else(|| WorldError::CharacterNotFound(id.clone()))?;
         if !life.is_alive() {
@@ -232,7 +233,7 @@ impl WorldState {
             return Err(WorldError::BiologicalNeedLevelUnchanged);
         }
         needs.set_level(kind, level);
-        Ok(previous)
+        Ok((date, previous))
     }
 
     pub fn character_life(&self, id: &CharacterId) -> Result<&CharacterLife, WorldError> {
