@@ -1,4 +1,4 @@
-use chronicles_core::{BiologicalNeedKind, Character, HealthCondition, KinshipKind, SocialRelationship, Village};
+use chronicles_core::{BiologicalNeedKind, Character, HealthCondition, KinshipKind, SocialRelationship, Village, WorldFactEvent};
 use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 use chronicles_time::GameDate;
 
@@ -23,6 +23,7 @@ pub enum SimulationCommand {
         child: CharacterId,
         kind: KinshipKind,
     },
+    RecordWorldEvent(WorldFactEvent),
     SetSocialRelationship {
         observer: CharacterId,
         target: CharacterId,
