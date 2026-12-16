@@ -9,3 +9,6 @@ serde.workspace = true
 thiserror.workspace = true
 chronicles_ids = { path = "../chronicles_ids" }
 chronicles_time = { path = "../chronicles_time" }
+
+[dev-dependencies]
+serde_json.workspace = true
