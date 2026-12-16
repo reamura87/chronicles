@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 19 — Observer-specific perception records and evidence links.
+Stage 20 — Explicit, evidence-backed belief revision.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -226,7 +226,7 @@ session-continuity checklist.
 - [x] Shared world-level factual event records with stable IDs and deduplication
 - [x] Explicit observer-owned memory consolidation records, source graph, idempotent writes, expansion, reverse lookup, and metrics
 - [x] Observer-specific typed belief ledger with provenance, source references, explicit thread status, and persistence
-- [ ] Relationship learning/update rules, appraisal attribution, belief revision, evidence weighting, geometric/attentional perception, appraisal, automatic memory selection, salience, decay, social networks, and derived labels
+- [ ] Relationship learning/update rules, appraisal attribution, automatic belief revision, evidence weighting, geometric/attentional perception, appraisal, automatic memory selection, salience, decay, social networks, and derived labels
 - [x] Observer-owned perception records with source, channel, chronology, subject references, and explicit command/event integration
 - [ ] Family unions, households, obligations, and inheritance
 - [x] Persistent directed kinship parentage graph (biological, adoptive, foster)
@@ -300,3 +300,30 @@ The observer's ordered set deduplicates retries. Only a new link emits
 `EvidenceLinked`. Use `evidence_for` and `evidence_targets` for stable lookup
 in either direction. Removing an observer drops their links. Older saves
 default to an empty evidence map.
+
+## Stage 20 — Explicit belief revision
+
+Stage 20 introduces a proposed review policy for PR review. The caller
+interprets one observation and supplies a direction and normalized confidence.
+No source outranks another automatically. A report can challenge a direct
+signal and vice versa. The core never derives contradiction from free text.
+A reversal negates only the current polarity of the same proposition. A
+different subject, predicate, object or time needs a separate belief.
+
+- Reinforce and weaken require strictly higher and lower confidence respectively.
+  Reverse assigns the supplied confidence to the opposite polarity.
+- A review requires an open thread and the observer's own signal, recorded
+  on or after acquisition and no later than review. Review dates cannot
+  decrease or exceed an initialized world date. Equal dates use version order.
+- One observation can contribute once per belief, across acquisition and
+  revision combined. Acquisition citations and revision history stay separate.
+- The expected version equals the number of accepted reviews. Exact replays
+  return false even after closure. Conflicting or skipped versions fail.
+  Only a new review emits `BeliefRevised` with the resulting version.
+- `belief` retains the acquisition claim. Use `belief_position` for current
+  polarity and confidence, `belief_position_on` for the end of a known day,
+  and `revision_history` or `revision_observations` for the audit trail.
+  Removing an observer clears their history. Old saves start with no reviews.
+
+Automatic source ranking, likelihoods, contradiction detection, trust changes,
+and gameplay triggers remain deferred pending explicit design decisions.

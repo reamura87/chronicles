@@ -27,6 +27,11 @@ pub enum SimulationCommand {
     RecordEventMemory { observer: CharacterId, event_id: EventId, memory: EventMemory },
     RecordMemoryConsolidation(MemoryConsolidation),
     RecordBelief(Belief),
+    ReviseBelief {
+        observer: CharacterId,
+        belief_id: BeliefId,
+        revision: chronicles_core::BeliefRevision,
+    },
     RecordObservation(Observation),
     LinkEvidence {
         observer: CharacterId,

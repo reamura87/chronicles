@@ -133,6 +133,20 @@ impl SimulationEngine {
                     self.events.push_back(WorldEvent::BeliefRecorded { observer, belief_id });
                 }
             }
+            SimulationCommand::ReviseBelief { observer, belief_id, revision } => {
+                let observation_id = revision.observation_id.clone();
+                let kind = revision.kind;
+                let previous = revision.expected_version;
+                if self.world.revise_belief(&observer, &belief_id, revision)? {
+                    self.events.push_back(WorldEvent::BeliefRevised {
+                        observer,
+                        belief_id,
+                        observation_id,
+                        version: previous + 1,
+                        kind,
+                    });
+                }
+            }
             SimulationCommand::LinkEvidence { observer, link } => {
                 if self.world.link_evidence(&observer, link.clone())? {
                     self.events.push_back(WorldEvent::EvidenceLinked { observer, link });
@@ -1481,5 +1495,73 @@ mod tests {
         engine.execute(command).unwrap();
         assert_eq!(engine.world().evidence_for(&observer, &link.target).unwrap().len(), 1);
         assert_eq!(engine.drain_events(), vec![WorldEvent::EvidenceLinked { observer, link }]);
+    }
+
+    #[test]
+    fn simulation_emits_one_notification_per_accepted_review() {
+        use chronicles_core::{BeliefRevision, Observation, ObservationChannel, ObservationSource, RevisionKind};
+        use chronicles_ids::ObservationId;
+
+        let mut engine = create_engine();
+        let observer = CharacterId::from("chr_review");
+        let belief_id = BeliefId::from("bel_review");
+        let observation_id = ObservationId::from("obs_review");
+        let today = engine.date();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_review"))).unwrap();
+        engine.execute(SimulationCommand::RecordBelief(Belief {
+            id: belief_id.clone(),
+            observer: observer.clone(),
+            proposition: Proposition {
+                kind: PropositionKind::State,
+                subject: BeliefEntity::Character(observer.clone()),
+                predicate: "is_alone".to_owned(),
+                object: None,
+                polarity: true,
+                magnitude: None,
+                time: None,
+                causes: vec![],
+            },
+            confidence: 0.6,
+            provenance: BeliefProvenance::Inferred,
+            learned_at: today,
+            source_event: None,
+            thread: BeliefThreadStatus::Open,
+        })).unwrap();
+        engine.drain_events();
+        let command = |confidence| SimulationCommand::ReviseBelief {
+            observer: observer.clone(),
+            belief_id: belief_id.clone(),
+            revision: BeliefRevision {
+                observation_id: observation_id.clone(),
+                expected_version: 0,
+                reviewed_at: today,
+                kind: RevisionKind::Reverse,
+                confidence,
+            },
+        };
+        assert!(engine.execute(command(0.9)).is_err());
+        assert!(engine.drain_events().is_empty());
+        engine.execute(SimulationCommand::RecordObservation(Observation {
+            id: observation_id.clone(),
+            observer: observer.clone(),
+            subject: None,
+            description: "Footsteps behind the door.".to_owned(),
+            channel: ObservationChannel::Auditory,
+            source: ObservationSource::Direct,
+            observed_at: today,
+        })).unwrap();
+        assert!(engine.world().belief_position(&observer, &belief_id).unwrap().polarity);
+        engine.drain_events();
+        engine.execute(command(0.9)).unwrap();
+        engine.execute(command(0.9)).unwrap();
+        assert!(engine.execute(command(0.8)).is_err());
+        assert!(!engine.world().belief_position(&observer, &belief_id).unwrap().polarity);
+        assert_eq!(engine.drain_events(), vec![WorldEvent::BeliefRevised {
+            observer,
+            belief_id,
+            observation_id,
+            version: 1,
+            kind: RevisionKind::Reverse,
+        }]);
     }
 }
