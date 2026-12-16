@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 18 — Observer-specific belief ledger foundation.
+Stage 19 — Observer-specific perception records and evidence links.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -226,7 +226,8 @@ session-continuity checklist.
 - [x] Shared world-level factual event records with stable IDs and deduplication
 - [x] Explicit observer-owned memory consolidation records, source graph, idempotent writes, expansion, reverse lookup, and metrics
 - [x] Observer-specific typed belief ledger with provenance, source references, explicit thread status, and persistence
-- [ ] Relationship learning/update rules, appraisal attribution, belief revision, evidence weighting, perception, appraisal, automatic memory selection, salience, decay, social networks, and derived labels
+- [ ] Relationship learning/update rules, appraisal attribution, belief revision, evidence weighting, geometric/attentional perception, appraisal, automatic memory selection, salience, decay, social networks, and derived labels
+- [x] Observer-owned perception records with source, channel, chronology, subject references, and explicit command/event integration
 - [ ] Family unions, households, obligations, and inheritance
 - [x] Persistent directed kinship parentage graph (biological, adoptive, foster)
 - [x] Persistent food, water, and sleep satisfaction state with explicit command/event transitions
@@ -246,7 +247,7 @@ newborn date validation, initial health, health bounds, one-time death,
 command handling, event emission, keyed RNG repeatability, hazard-rate
 validation and waiting-time determinism, scheduler ordering/rescheduling/cancellation,
 engine-level due-event dispatch, physical condition validation/recording/resolution,
-and engine command/event integration, including severity progression and invalid-update rejection. Belief tests cover typed proposition references, provenance, confidence bounds, chronology, idempotency, observer isolation, explicit thread transitions, serialization, and legacy-save compatibility. Memory consolidation tests cover source validation, observer isolation, idempotent retries, chronology, immutable source preservation, nested graph traversal, stable expansion order, reverse lookup, graph statistics, serialization, and legacy-save compatibility. Biological need bounds, initialization, migration, explicit updates, and command/event integration are covered by the Stage 10 tests.
+and engine command/event integration, including severity progression and invalid-update rejection. Belief tests cover typed proposition references, provenance, confidence bounds, chronology, idempotency, observer isolation, explicit thread transitions, serialization, and legacy-save compatibility. Observation tests cover provenance, sensory-channel metadata, subject/source validation, chronology, idempotency, stable queries, observer isolation, serialization, legacy-save compatibility, and command/event integration. Memory consolidation tests cover source validation, observer isolation, idempotent retries, chronology, immutable source preservation, nested graph traversal, stable expansion order, reverse lookup, graph statistics, serialization, and legacy-save compatibility. Biological need bounds, initialization, migration, explicit updates, and command/event integration are covered by the Stage 10 tests.
 The `.github/workflows/ci.yml` workflow now runs formatting, workspace
 compilation, tests, and Clippy with warnings denied on pushes and pull requests.
 A source edit or an open PR is not evidence of a passing run; the GitHub Actions
@@ -255,3 +256,47 @@ result is the validation record.
 ## Migration rule
 Do not delete or overwrite the Godot implementation until its behavior and data
 contracts have been audited and the Rust replacement has parity tests.
+
+
+## Stage 19 — Observer-specific perception records foundation
+
+The core now stores explicit observer-owned observation records with stable
+observer-local IDs. Each record preserves its observer, optional typed subject,
+caller-authored neutral description, sensory channel, acquisition source
+(direct or reported by a named character), and observation date.
+
+Writes validate observer and optional subject references, non-empty IDs and
+descriptions, source-character existence and self-source rejection, and world
+date chronology. Identical retries are idempotent; conflicting reuse of an
+observer-local ID is rejected. Queries provide stable ID ordering, lookup by
+ID, and filtering by subject. Removing an observer removes only that
+observer's observation partition. Older saves without observations remain
+loadable through a defaulted world-state field.
+
+The simulation command path records observations and emits a notification only
+when a new record is inserted. This is a storage and provenance foundation:
+the core does not simulate sensory range, line of sight, attention budgets,
+fatigue, crowding, or modality-specific detection. It does not decide whether
+an observation is accurate, convert observations into event memories or
+beliefs, resolve contradictions, or update appraisal and affect. Those policies
+remain deferred until the required world geometry, perception rules, and
+calibration are specified.
+
+### Explicit observation evidence
+
+A caller can cite an existing observation for an existing event memory or
+belief held by the same observer. A citation records relevance only. It never
+changes confidence, provenance, annotations, thread status or world facts.
+Direct signals and named reports remain distinct even when an inferred
+belief cites both. The caller decides which observations are relevant.
+
+An observation about an event or cited for its memory must fall on or after
+the event date. A citation for belief acquisition must fall on or before the
+learned date. Same-day links are valid. Memory citations follow the event ID
+through edits to subjective annotations. Later counterevidence and belief
+revision need a separate policy.
+
+The observer's ordered set deduplicates retries. Only a new link emits
+`EvidenceLinked`. Use `evidence_for` and `evidence_targets` for stable lookup
+in either direction. Removing an observer drops their links. Older saves
+default to an empty evidence map.
