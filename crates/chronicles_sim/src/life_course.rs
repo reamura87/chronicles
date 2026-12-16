@@ -79,6 +79,18 @@ impl LifeCourseScheduler {
         due
     }
 
+    /// Cancels every pending life-course check for a character.
+    pub fn cancel_character(&mut self, character: &CharacterId) -> usize {
+        let mut removed = 0;
+        self.events.retain(|_, bucket| {
+            let old_len = bucket.len();
+            bucket.retain(|event| event.character != *character);
+            removed += old_len - bucket.len();
+            !bucket.is_empty()
+        });
+        removed
+    }
+
     pub fn pending_count(&self) -> usize {
         self.events.values().map(Vec::len).sum()
     }
