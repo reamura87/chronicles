@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 6 — Deterministic Life-course Scheduling (foundation).
+Stage 7 — Life-course Event Scheduling (foundation).
 
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
@@ -40,8 +40,9 @@ The current Rust CharacterLife is therefore only a persistent state
 foundation. chronicles_time now provides a configurable DailyHazard geometric
 waiting-time sampler and stable keyed deterministic RNG streams, so one
 character's random stream does not depend on population iteration order. No
-life-course probabilities are configured yet. The engine does not yet simulate
-natural mortality, illness, injury, recovery, fertility, or scheduled events.
+life-course probabilities are configured yet. The engine can dispatch scheduled
+checks, but does not yet resolve natural mortality, illness, injury, recovery,
+or fertility outcomes.
 ## Stage 7 — Life-course event scheduling foundation
 
 `chronicles_sim::LifeCourseScheduler` stores explicit date-based checks for mortality, fertility, illness, and recovery. The simulation engine accepts schedule/cancel commands, emits scheduling/cancellation events, and emits due-check events when the world date reaches the scheduled date. Checks are ordered deterministically; rescheduling replaces the previous check of the same character and kind. Killing or removing a character cancels all of that character's pending checks. These are evaluation requests only: the scheduler does not decide outcomes, invent probabilities, or mutate character state. Era/person-specific rates and condition models must be supplied before automatic life-course outcomes are enabled.
