@@ -51,7 +51,8 @@ yet, and scheduled checks do not resolve outcomes.
 
 `chronicles_core` now stores illness, injury, and chronic-condition records
 per character using persistent condition IDs. Each record preserves its onset,
-severity (descriptive only), and optional resolution date. Invalid IDs, severity,
+severity (descriptive only), and optional resolution date. The simulation engine
+exposes add/resolve commands and emits matching lifecycle events. Invalid IDs, severity,
 future onset dates, duplicate records, and resolution of missing/already-resolved
 conditions are rejected. Resolved records remain available as history. Older
 saves backfill empty condition maps through `migrate_character_life_defaults()`.
@@ -78,7 +79,8 @@ Tests cover age calculation, pre-birth age, legacy-save life-state backfill,
 newborn date validation, initial health, health bounds, one-time death,
 command handling, event emission, keyed RNG repeatability, hazard-rate
 validation and waiting-time determinism, scheduler ordering/rescheduling/cancellation,
-engine-level due-event dispatch, and physical condition validation/recording/resolution.
+engine-level due-event dispatch, physical condition validation/recording/resolution,
+and engine command/event integration.
 Run `cargo fmt --all -- --check`, `cargo check --workspace`,
 `cargo test --workspace`, and `cargo clippy --workspace --all-targets`
 locally before merging. Remote source edits do not establish that these
