@@ -25,6 +25,20 @@ against the current world date. Older saves deserialize with an empty life-state
 and death is an explicit, one-time transition recorded using the world date.
 The simulation remains independent of Bevy.
 
+## Life-course design constraints carried from the Godot design
+
+The legacy NPC design describes slow life-course events (birth, ageing, and
+death) as scheduled hazard-rate processes, not as a single global birth/death
+probability or a hard-coded universal lifespan. Reproduction and infant or
+maternal mortality depend on era, nutrition, and health services; fertility
+also depends on age, health, stress, and culture. These are design constraints,
+not calibrated numeric rules. The Rust migration must preserve deterministic
+outcomes through seeded/keyed randomness and must not invent rates until the
+relevant data model and calibration are specified.
+
+The current Rust CharacterLife is therefore only a persistent state
+foundation. It does not yet simulate natural mortality, illness, injury,
+recovery, fertility, or scheduled life-course events.
 ## Not yet migrated
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
 - [ ] Configurable mortality and lifespan rules
