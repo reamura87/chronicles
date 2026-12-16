@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 18 — Observer-specific belief ledger foundation.
+Stage 19 — Observer-specific perception records foundation.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -255,3 +255,28 @@ result is the validation record.
 ## Migration rule
 Do not delete or overwrite the Godot implementation until its behavior and data
 contracts have been audited and the Rust replacement has parity tests.
+
+
+## Stage 19 — Observer-specific perception records foundation
+
+The core now stores explicit observer-owned observation records with stable
+observer-local IDs. Each record preserves its observer, optional typed subject,
+caller-authored neutral description, sensory channel, acquisition source
+(direct or reported by a named character), and observation date.
+
+Writes validate observer and optional subject references, non-empty IDs and
+descriptions, source-character existence and self-source rejection, and world
+date chronology. Identical retries are idempotent; conflicting reuse of an
+observer-local ID is rejected. Queries provide stable ID ordering, lookup by
+ID, and filtering by subject. Removing an observer removes only that
+observer's observation partition. Older saves without observations remain
+loadable through a defaulted world-state field.
+
+The simulation command path records observations and emits a notification only
+when a new record is inserted. This is a storage and provenance foundation:
+the core does not simulate sensory range, line of sight, attention budgets,
+fatigue, crowding, or modality-specific detection. It does not decide whether
+an observation is accurate, convert observations into event memories or
+beliefs, resolve contradictions, or update appraisal and affect. Those policies
+remain deferred until the required world geometry, perception rules, and
+calibration are specified.
