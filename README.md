@@ -14,6 +14,10 @@ cargo test --workspace
 cargo run -p chronicles_game
 ```
 
+## Project documentation
+- [Project Context](docs/PROJECT_CONTEXT.md) — architecture rules, simulation principles, migration stages, validation workflow, and session handoff.
+- [Migration Status](docs/MIGRATION_STATUS.md) — implemented foundations and deferred systems.
+
 ## Architecture rules
 - `chronicles_ids`: stable domain identifiers.
 - `chronicles_contracts`: shared data exchanged between simulation and clients.
