@@ -4,12 +4,18 @@ use chronicles_core::{WorldError, WorldState};
 use chronicles_time::{DeterministicRng, GameDate, SimulationClock};
 use thiserror::Error;
 
-use crate::{command::SimulationCommand, event::WorldEvent};
+use crate::{
+    command::SimulationCommand,
+    event::WorldEvent,
+    life_course::{LifeCourseEventKind, LifeCourseScheduler},
+};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum SimulationError {
     #[error(transparent)]
     World(#[from] WorldError),
+    #[error("life-course checks must be scheduled after the current world date")]
+    LifeCourseEventMustBeInFuture,
 }
 
 #[derive(Debug)]
@@ -17,6 +23,7 @@ pub struct SimulationEngine {
     world: WorldState,
     clock: SimulationClock,
     rng: DeterministicRng,
+    life_course: LifeCourseScheduler,
     events: VecDeque<WorldEvent>,
 }
 
@@ -31,6 +38,7 @@ impl SimulationEngine {
             world,
             clock: SimulationClock::new(ticks_per_day),
             rng: DeterministicRng::new(seed),
+            life_course: LifeCourseScheduler::default(),
             events: VecDeque::new(),
         }
     }
@@ -86,10 +94,35 @@ impl SimulationEngine {
             }
             SimulationCommand::KillCharacter(id) => {
                 let date = self.world.kill_character(&id)?;
+                self.life_course.cancel_character(&id);
                 self.events.push_back(WorldEvent::CharacterDied { character: id, date });
+            }
+            SimulationCommand::ScheduleLifeCourseEvent { date, character, kind } => {
+                if date <= self.date() {
+                    return Err(SimulationError::LifeCourseEventMustBeInFuture);
+                }
+                let life = self.world.character_life(&character)?;
+                if !life.is_alive() {
+                    return Err(WorldError::CharacterAlreadyDead(character).into());
+                }
+                self.life_course.schedule(date, character.clone(), kind);
+                self.events.push_back(WorldEvent::LifeCourseEventScheduled {
+                    character,
+                    kind,
+                    date,
+                });
+            }
+            SimulationCommand::CancelLifeCourseEvent { character, kind } => {
+                if self.life_course.cancel(&character, kind) {
+                    self.events.push_back(WorldEvent::LifeCourseEventCancelled {
+                        character,
+                        kind,
+                    });
+                }
             }
             SimulationCommand::RemoveCharacter(id) => {
                 self.world.remove_character(&id)?;
+                self.life_course.cancel_character(&id);
                 self.events.push_back(WorldEvent::CharacterRemoved { character: id });
             }
         }
@@ -113,6 +146,20 @@ impl SimulationEngine {
             date.next_day();
             self.world.date = Some(date);
             self.events.push_back(WorldEvent::DayAdvanced { date });
+            for scheduled in self.life_course.drain_due(date) {
+                let is_alive = self
+                    .world
+                    .character_life(&scheduled.character)
+                    .is_ok_and(|life| life.is_alive());
+                if is_alive {
+                    self.events.push_back(WorldEvent::LifeCourseCheckDue {
+                        character: scheduled.character,
+                        kind: scheduled.kind,
+                        scheduled_date: scheduled.date,
+                        evaluated_on: date,
+                    });
+                }
+            }
         }
 
         true
@@ -291,6 +338,94 @@ mod tests {
             character: id,
             date: GameDate::new(2026, 1, 1).unwrap(),
         }));
+    }
+
+    #[test]
+    fn scheduled_life_course_check_is_emitted_on_its_due_date() {
+        let mut engine = create_engine();
+        let id = CharacterId::from("chr_scheduled");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_scheduled"))).unwrap();
+        engine.drain_events();
+
+        let due = GameDate::new(2026, 1, 3).unwrap();
+        engine.execute(SimulationCommand::ScheduleLifeCourseEvent {
+            date: due,
+            character: id.clone(),
+            kind: LifeCourseEventKind::MortalityCheck,
+        }).unwrap();
+
+        for _ in 0..8 { engine.advance(); }
+        let events = engine.drain_events();
+        assert!(events.contains(&WorldEvent::LifeCourseCheckDue {
+            character: id,
+            kind: LifeCourseEventKind::MortalityCheck,
+            scheduled_date: due,
+            evaluated_on: due,
+        }));
+    }
+
+    #[test]
+    fn life_course_check_cannot_be_scheduled_for_today_or_the_past() {
+        let mut engine = create_engine();
+        let id = CharacterId::from("chr_invalid_date");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_invalid_date"))).unwrap();
+        engine.drain_events();
+
+        let result = engine.execute(SimulationCommand::ScheduleLifeCourseEvent {
+            date: engine.date(),
+            character: id,
+            kind: LifeCourseEventKind::IllnessCheck,
+        });
+        assert_eq!(result, Err(SimulationError::LifeCourseEventMustBeInFuture));
+        assert!(engine.drain_events().is_empty());
+    }
+
+    #[test]
+    fn killing_character_cancels_pending_life_course_checks() {
+        let mut engine = create_engine();
+        let id = CharacterId::from("chr_cancel_on_death");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_cancel_on_death"))).unwrap();
+        engine.execute(SimulationCommand::ScheduleLifeCourseEvent {
+            date: GameDate::new(2026, 1, 2).unwrap(),
+            character: id.clone(),
+            kind: LifeCourseEventKind::MortalityCheck,
+        }).unwrap();
+        engine.drain_events();
+
+        engine.execute(SimulationCommand::KillCharacter(id.clone())).unwrap();
+        for _ in 0..4 { engine.advance(); }
+
+        assert!(!engine.drain_events().iter().any(|event| matches!(
+            event,
+            WorldEvent::LifeCourseCheckDue { character, .. } if character == &id
+        )));
+    }
+
+    #[test]
+    fn cancelling_life_course_check_emits_event_only_when_present() {
+        let mut engine = create_engine();
+        let id = CharacterId::from("chr_cancel");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_cancel"))).unwrap();
+        engine.execute(SimulationCommand::ScheduleLifeCourseEvent {
+            date: GameDate::new(2026, 1, 2).unwrap(),
+            character: id.clone(),
+            kind: LifeCourseEventKind::RecoveryCheck,
+        }).unwrap();
+        engine.drain_events();
+
+        engine.execute(SimulationCommand::CancelLifeCourseEvent {
+            character: id.clone(),
+            kind: LifeCourseEventKind::RecoveryCheck,
+        }).unwrap();
+        engine.execute(SimulationCommand::CancelLifeCourseEvent {
+            character: id,
+            kind: LifeCourseEventKind::RecoveryCheck,
+        }).unwrap();
+
+        let events = engine.drain_events();
+        assert_eq!(events.iter().filter(|event| matches!(
+            event, WorldEvent::LifeCourseEventCancelled { .. }
+        )).count(), 1);
     }
 
     #[test]
