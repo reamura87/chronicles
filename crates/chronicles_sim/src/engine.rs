@@ -241,6 +241,7 @@ impl SimulationEngine {
 mod tests {
     use super::*;
     use chronicles_core::{BiologicalNeedKind, Character};
+    use crate::life_course::LifeCourseEventKind;
     use chronicles_ids::CharacterId;
 
     fn create_engine() -> SimulationEngine {
