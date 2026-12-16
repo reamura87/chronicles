@@ -46,12 +46,12 @@ jobs:
 
       - name: Format workspace
         run: cargo fmt --all
-
+      
       - name: Check workspace
         run: cargo check --workspace
-
+      
       - name: Run tests
         run: cargo test --workspace
-
+      
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
