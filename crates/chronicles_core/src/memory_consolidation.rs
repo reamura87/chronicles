@@ -67,6 +67,17 @@ impl MemoryConsolidation {
 }
 
 
+
+
+/// Read-only counts for an observer's explicit consolidation graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryConsolidationStats {
+    pub consolidation_count: usize,
+    pub direct_event_references: usize,
+    pub prior_consolidation_references: usize,
+    pub unique_referenced_events: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,4 +423,139 @@ mod tests {
         ).unwrap();
         assert!(legacy.memory_consolidations.is_empty());
     }
+
+    #[test]
+    fn helper_counts_distinguish_direct_events_from_prior_records() {
+        let mut world = prepared_world();
+        let first = consolidation("memc_stats_a", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_first")),
+            MemoryConsolidationSource::Event(EventId::from("evt_second")),
+        ], 5);
+        world.record_memory_consolidation(first.clone()).unwrap();
+        let second = consolidation("memc_stats_b", vec![
+            MemoryConsolidationSource::Consolidation(first.id),
+            MemoryConsolidationSource::Event(EventId::from("evt_third")),
+        ], 6);
+        world.record_memory_consolidation(second.clone()).unwrap();
+
+        assert_eq!(second.source_count(), 2);
+        assert_eq!(second.direct_event_count(), 1);
+        assert_eq!(second.prior_consolidation_count(), 1);
+    }
+
+    #[test]
+    fn consolidation_source_iterators_preserve_declared_order() {
+        let record = consolidation("memc_order", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_third")),
+            MemoryConsolidationSource::Consolidation(MemoryConsolidationId::from("memc_prior")),
+            MemoryConsolidationSource::Event(EventId::from("evt_first")),
+        ], 6);
+
+        assert_eq!(
+            record.event_sources().cloned().collect::<Vec<_>>(),
+            vec![EventId::from("evt_third"), EventId::from("evt_first")],
+        );
+        assert_eq!(
+            record.consolidation_sources().cloned().collect::<Vec<_>>(),
+            vec![MemoryConsolidationId::from("memc_prior")],
+        );
+    }
+
+    #[test]
+    fn source_count_helpers_handle_event_only_and_nested_only_records() {
+        let events = consolidation("memc_events", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_first")),
+            MemoryConsolidationSource::Event(EventId::from("evt_second")),
+        ], 5);
+        assert_eq!(events.source_count(), 2);
+        assert_eq!(events.direct_event_count(), 2);
+        assert_eq!(events.prior_consolidation_count(), 0);
+
+        let nested = consolidation("memc_nested", vec![
+            MemoryConsolidationSource::Consolidation(MemoryConsolidationId::from("memc_prior")),
+        ], 5);
+        assert_eq!(nested.source_count(), 1);
+        assert_eq!(nested.direct_event_count(), 0);
+        assert_eq!(nested.prior_consolidation_count(), 1);
+    }
+
+    #[test]
+    fn summary_whitespace_is_rejected_without_mutating_existing_records() {
+        let mut world = prepared_world();
+        let valid = consolidation("memc_valid_before_invalid", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_first")),
+        ], 5);
+        world.record_memory_consolidation(valid).unwrap();
+        let invalid = consolidation("memc_invalid_summary", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_second")),
+        ], 5);
+        let mut invalid = invalid;
+        invalid.summary = "\n \t".to_owned();
+
+        assert_eq!(
+            world.record_memory_consolidation(invalid),
+            Err(crate::WorldError::EmptyMemoryConsolidationSummary),
+        );
+        assert_eq!(world.memory_consolidations_of(&CharacterId::from("chr_observer")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_source_validation_does_not_partially_insert_record() {
+        let mut world = prepared_world();
+        let record = consolidation("memc_atomic_failure", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_first")),
+            MemoryConsolidationSource::Event(EventId::from("evt_unknown")),
+        ], 5);
+
+        assert!(world.record_memory_consolidation(record).is_err());
+        assert!(world.memory_consolidations_of(&CharacterId::from("chr_observer")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn serialization_preserves_source_order_and_summary_exactly() {
+        let mut world = prepared_world();
+        let record = consolidation("memc_exact_serde", vec![
+            MemoryConsolidationSource::Event(EventId::from("evt_third")),
+            MemoryConsolidationSource::Event(EventId::from("evt_first")),
+        ], 6);
+        world.record_memory_consolidation(record.clone()).unwrap();
+
+        let encoded = serde_json::to_string(&world).unwrap();
+        let decoded: WorldState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.memory_consolidation(&record.observer, &record.id).unwrap(),
+            Some(&record),
+        );
+    }
+
+    #[test]
+    fn source_events_may_be_referenced_by_multiple_consolidations() {
+        let mut world = prepared_world();
+        for id in ["memc_one", "memc_two"] {
+            let record = consolidation(id, vec![
+                MemoryConsolidationSource::Event(EventId::from("evt_first")),
+            ], 5);
+            assert_eq!(world.record_memory_consolidation(record), Ok(true));
+        }
+        assert_eq!(world.memory_consolidations_of(&CharacterId::from("chr_observer")).unwrap().len(), 2);
+        assert_eq!(world.event_memories_of(&CharacterId::from("chr_observer")).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn consolidation_records_can_be_empty_for_other_observers_without_cross_leakage() {
+        let mut world = prepared_world();
+        world.add_character(character("chr_unrelated")).unwrap();
+        assert!(world.memory_consolidations_of(&CharacterId::from("chr_unrelated")).unwrap().is_empty());
+        assert!(world.memory_consolidations_of(&CharacterId::from("chr_observer")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn query_of_unknown_observer_returns_character_not_found() {
+        let world = prepared_world();
+        assert_eq!(
+            world.memory_consolidations_of(&CharacterId::from("chr_missing")),
+            Err(crate::WorldError::CharacterNotFound(CharacterId::from("chr_missing"))),
+        );
+    }
+
 }
