@@ -1229,6 +1229,14 @@ mod social_relationship_tests {
             Err(WorldError::InvalidSocialRelationshipDimensions),
         );
         let mut invalid = relationship();
+        invalid.impression = Some(Impression {
+            warmth: 101, competence: 0, honesty: 0, danger: 0, confidence: 0,
+        });
+        assert_eq!(
+            world.set_social_relationship(&a, &b, invalid),
+            Err(WorldError::InvalidSocialRelationshipDimensions),
+        );
+        let mut invalid = relationship();
         invalid.last_interaction = Some(date(11));
         assert_eq!(
             world.set_social_relationship(&a, &b, invalid),
