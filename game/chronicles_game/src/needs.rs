@@ -2,9 +2,12 @@
 //! recovery rate, walking speed or global knowledge of these sites.
 
 use bevy::prelude::*;
-use chronicles_core::{BiologicalNeedKind, GroundPoint, NeedSite, SpatialState, VisitPhase};
+use chronicles_core::{
+    BiologicalNeedKind, GroundPoint, NeedSite, ResourceAction, ResourceKind, ResourceOrder,
+    SiteUse, SpatialState, VisitPhase, ProvisionPlan,
+};
 use chronicles_ids::CharacterId;
-use chronicles_sim::{SimulationCommand, SimulationEngine};
+use chronicles_sim::{SimulationCommand, SimulationEngine, WorldEvent};
 
 use super::{RESIDENTS, ResidentSelection, SimulationSession, scene_units};
 use BiologicalNeedKind::{Food, Sleep, Water};
@@ -40,7 +43,46 @@ fn set_deficit(engine: &mut SimulationEngine, character: CharacterId, kind: Biol
     }).expect("live preview resident with a nonzero need");
 }
 
+fn order(engine: &mut SimulationEngine, action: ResourceAction) {
+    let sequence = engine.world().resources.next_sequence().expect("preview sequence available");
+    engine.execute(SimulationCommand::ResourceOrder(ResourceOrder { sequence, action }))
+        .expect("validated preview transaction");
+}
+
+fn refill(engine: &mut SimulationEngine) {
+    for site in WEST.into_iter().chain(EAST) {
+        let Some(kind) = ResourceKind::for_need(site.kind) else { continue };
+        let current = engine.world().resources.stock(site.position).count(kind);
+        if current < 2 {
+            order(engine, ResourceAction::Restock {
+                position: site.position,
+                kind,
+                quantity: 2 - current,
+            });
+        }
+    }
+}
+
+/// Only take a spare after every arrival in this tick has received service.
+pub fn pack_spares(engine: &mut SimulationEngine) {
+    for event in engine.drain_events() {
+        let WorldEvent::NeedVisitCompleted(outcome) = event else { continue };
+        let SiteUse::Used(kind) = outcome.site_use else { continue };
+        let position = outcome.site.position;
+        let ledger = &engine.world().resources;
+        if ledger.carried(&outcome.character).count(kind) == 0 && ledger.stock(position).count(kind) > 0 {
+            order(engine, ResourceAction::Collect {
+                character: outcome.character,
+                position,
+                kind,
+                quantity: 1,
+            });
+        }
+    }
+}
+
 pub fn start(engine: &mut SimulationEngine) {
+    refill(engine);
     for (resident, kind) in RESIDENTS.iter().zip([Food, Water, Sleep]) {
         set_deficit(engine, CharacterId::from(resident.id), kind);
     }
@@ -54,21 +96,20 @@ pub fn plan(engine: &mut SimulationEngine) {
         if !world.character_life(&character).is_ok_and(|life| life.is_alive()) {
             continue;
         }
-        let Some(state) = world.spatial_state(&character) else { continue };
-        if state.need_visit().is_some() {
-            continue;
-        }
         let sites = if resident.position.x < 10 { WEST } else { EAST };
-        if !world.biological_needs(&character).is_ok_and(|levels| {
-            sites.iter().any(|site| levels.level(site.kind) < site.target_level)
-        }) {
-            continue;
+        match world.plan_provision(&character, &sites).expect("valid preview sites") {
+            Some(ProvisionPlan::UseBag { kind, target_level }) => {
+                order(engine, ResourceAction::Consume { character, kind, target_level });
+            }
+            Some(ProvisionPlan::Visit(goal)) => {
+                engine.execute(SimulationCommand::SeekNeeds {
+                    character,
+                    known_sites: vec![goal],
+                    units_per_tick: 3,
+                }).expect("valid preview sites and resident");
+            }
+            None => {}
         }
-        engine.execute(SimulationCommand::SeekNeeds {
-            character,
-            known_sites: sites.to_vec(),
-            units_per_tick: 3,
-        }).expect("valid preview sites and resident");
     }
 }
 
@@ -79,6 +120,9 @@ pub fn trigger(
 ) {
     if session.0.is_paused() {
         return;
+    }
+    if keyboard.just_pressed(KeyCode::KeyR) {
+        refill(&mut session.0);
     }
     for (key, kind) in [(KeyCode::KeyH, Food), (KeyCode::KeyJ, Water), (KeyCode::KeyK, Sleep)] {
         if keyboard.just_pressed(key) {
@@ -100,6 +144,46 @@ pub fn activity(state: &SpatialState) -> &'static str {
     }
 }
 
+pub fn supply_details(engine: &SimulationEngine, index: usize) -> String {
+    let Some(resident) = RESIDENTS.get(index) else { return String::new() };
+    let id = CharacterId::from(resident.id);
+    let world = engine.world();
+    let ledger = &world.resources;
+    let bag = ledger.carried(&id);
+    let sites = if resident.position.x < 10 { WEST } else { EAST };
+    let food = ledger.stock(sites[0].position).food;
+    let water = ledger.stock(sites[1].position).water;
+    let mut lines = format!(
+        "Bag   Food {}   Water {}\nLocal stock   Food {food}   Water {water}",
+        bag.food, bag.water,
+    );
+    if let Ok(levels) = world.biological_needs(&id) {
+        if levels.food < 100 && food == 0 && bag.food == 0 {
+            lines.push_str("\nFood unavailable");
+        }
+        if levels.water < 100 && water == 0 && bag.water == 0 {
+            lines.push_str("\nWater unavailable");
+        }
+    }
+    lines
+}
+
+#[derive(Component)]
+pub struct SupplyDisplay {
+    position: GroundPoint,
+    kind: ResourceKind,
+}
+
+pub fn update_supply_display(
+    session: Res<SimulationSession>,
+    mut displays: Query<(&SupplyDisplay, &mut Visibility)>,
+) {
+    for (display, mut visibility) in &mut displays {
+        let amount = session.0.world().resources.stock(display.position).count(display.kind);
+        *visibility = if amount == 0 { Visibility::Hidden } else { Visibility::Visible };
+    }
+}
+
 pub fn spawn_sites(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -114,11 +198,17 @@ pub fn spawn_sites(
         let x = scene_units(site.position.x);
         let z = scene_units(site.position.z) - 0.85;
         let mut part = |shape: Mesh, material: &Handle<StandardMaterial>, dx: f32, y: f32, dz: f32| {
-            commands.spawn((
+            let mut part = commands.spawn((
                 Mesh3d(meshes.add(shape)),
                 MeshMaterial3d(material.clone()),
                 Transform::from_xyz(x + dx, y, z + dz),
             ));
+            if material == &fruit || material == &water {
+                part.insert(SupplyDisplay {
+                    position: site.position,
+                    kind: ResourceKind::for_need(site.kind).expect("consumable display"),
+                });
+            }
         };
         match site.kind {
             Food => {

@@ -32,6 +32,7 @@ pub enum SimulationCommand {
         belief_id: BeliefId,
         revision: chronicles_core::BeliefRevision,
     },
+    ResourceOrder(chronicles_core::ResourceOrder),
     SeekNeeds {
         character: CharacterId,
         known_sites: Vec<chronicles_core::NeedSite>,
