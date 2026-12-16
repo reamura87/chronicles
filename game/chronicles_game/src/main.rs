@@ -32,9 +32,6 @@ struct CameraRig {
 #[derive(Component)]
 struct SimulationHud;
 
-#[derive(Component)]
-struct ResidentVisual(CharacterId);
-
 fn main() {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
     let mut simulation = SimulationEngine::new(start_date, 0xC17A_A001, 4);
@@ -114,7 +111,6 @@ fn setup_scene(
             Mesh3d(resident_mesh.clone()),
             MeshMaterial3d(materials.add(Color::srgb(color[0], color[1], color[2]))),
             Transform::from_xyz(position[0], 0.82, position[2]),
-            ResidentVisual(character_id),
         ));
         commands.spawn((
             Text2d::new(name),
