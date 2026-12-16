@@ -126,6 +126,22 @@ impl SimulationEngine {
                     });
                 }
             }
+            SimulationCommand::RecordBelief(belief) => {
+                let observer = belief.observer.clone();
+                let belief_id = belief.id.clone();
+                if self.world.record_belief(belief)? {
+                    self.events.push_back(WorldEvent::BeliefRecorded { observer, belief_id });
+                }
+            }
+            SimulationCommand::SetBeliefThreadStatus { observer, belief_id, status } => {
+                let previous = self.world.set_belief_thread_status(&observer, &belief_id, status)?;
+                self.events.push_back(WorldEvent::BeliefThreadStatusChanged {
+                    observer,
+                    belief_id,
+                    previous,
+                    status,
+                });
+            }
             SimulationCommand::SetSocialRelationship { observer, target, relationship } => {
                 let previous = self.world.set_social_relationship(&observer, &target, relationship.clone())?;
                 self.events.push_back(WorldEvent::SocialRelationshipChanged {
@@ -300,8 +316,8 @@ impl SimulationEngine {
 mod tests {
     use super::*;
     use crate::life_course::LifeCourseEventKind;
-    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, SocialRelationship, TrustBeta, Village, VillageStatus, VillageTier, WorldFactEvent, WorldFactKind, EventKnowledgeSource, EventMemory, MemoryConsolidation, MemoryConsolidationSource};
-    use chronicles_ids::{CharacterId, EventId, VillageId};
+    use chronicles_core::{Belief, BeliefEntity, BeliefProvenance, BeliefThreadStatus, BeliefValue, Proposition, PropositionKind, BiologicalNeedKind, Character, KinshipKind, SocialRelationship, TrustBeta, Village, VillageStatus, VillageTier, WorldFactEvent, WorldFactKind, EventKnowledgeSource, EventMemory, MemoryConsolidation, MemoryConsolidationSource};
+    use chronicles_ids::{BeliefId, CharacterId, EventId, VillageId};
 
     fn create_engine() -> SimulationEngine {
         SimulationEngine::new(GameDate::new(2026, 1, 1).unwrap(), 12345, 4)
@@ -1253,6 +1269,101 @@ mod tests {
         assert!(engine.execute(SimulationCommand::RecordMemoryConsolidation(consolidation)).is_err());
         assert!(engine.drain_events().is_empty());
         assert!(engine.world().memory_consolidations_of(&CharacterId::from("chr_memory_observer")).unwrap().is_empty());
+    }
+
+
+
+    #[test]
+    fn belief_commands_record_once_and_explicitly_close_threads() {
+        let mut engine = create_engine();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_belief_observer"))).unwrap();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_belief_subject"))).unwrap();
+        engine.drain_events();
+
+        let event = WorldFactEvent {
+            id: EventId::from("evt_belief_source"),
+            kind: WorldFactKind::CharacterBorn,
+            participants: vec![CharacterId::from("chr_belief_subject")],
+            location: None,
+            occurred_on: engine.date(),
+            severity: None,
+        };
+        engine.execute(SimulationCommand::RecordWorldEvent(event)).unwrap();
+        engine.drain_events();
+
+        let belief = Belief {
+            id: BeliefId::from("bel_engine"),
+            observer: CharacterId::from("chr_belief_observer"),
+            proposition: Proposition {
+                kind: PropositionKind::State,
+                subject: BeliefEntity::Character(CharacterId::from("chr_belief_subject")),
+                predicate: "is_known_to".to_owned(),
+                object: Some(BeliefValue::Text("the observer".to_owned())),
+                polarity: true,
+                magnitude: None,
+                time: Some(engine.date()),
+                causes: vec![],
+            },
+            confidence: 0.6,
+            provenance: BeliefProvenance::Witnessed,
+            learned_at: engine.date(),
+            source_event: Some(EventId::from("evt_belief_source")),
+            thread: BeliefThreadStatus::Open,
+        };
+        engine.execute(SimulationCommand::RecordBelief(belief.clone())).unwrap();
+        assert_eq!(engine.drain_events(), vec![WorldEvent::BeliefRecorded {
+            observer: belief.observer.clone(),
+            belief_id: belief.id.clone(),
+        }]);
+
+        engine.execute(SimulationCommand::RecordBelief(belief.clone())).unwrap();
+        assert!(engine.drain_events().is_empty());
+
+        engine.execute(SimulationCommand::SetBeliefThreadStatus {
+            observer: belief.observer.clone(),
+            belief_id: belief.id.clone(),
+            status: BeliefThreadStatus::Closed,
+        }).unwrap();
+        assert_eq!(engine.drain_events(), vec![WorldEvent::BeliefThreadStatusChanged {
+            observer: belief.observer.clone(),
+            belief_id: belief.id.clone(),
+            previous: BeliefThreadStatus::Open,
+            status: BeliefThreadStatus::Closed,
+        }]);
+        assert_eq!(engine.world().belief(&belief.observer, &belief.id).unwrap().unwrap().thread,
+            BeliefThreadStatus::Closed);
+    }
+
+    #[test]
+    fn invalid_belief_command_emits_no_notification() {
+        let mut engine = create_engine();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_belief_observer"))).unwrap();
+        engine.drain_events();
+
+        let mut belief = Belief {
+            id: BeliefId::from("bel_invalid_engine"),
+            observer: CharacterId::from("chr_belief_observer"),
+            proposition: Proposition {
+                kind: PropositionKind::State,
+                subject: BeliefEntity::Character(CharacterId::from("chr_belief_observer")),
+                predicate: "believes".to_owned(),
+                object: None,
+                polarity: true,
+                magnitude: None,
+                time: None,
+                causes: vec![],
+            },
+            confidence: 1.5,
+            provenance: BeliefProvenance::Inferred,
+            learned_at: engine.date(),
+            source_event: None,
+            thread: BeliefThreadStatus::Open,
+        };
+        assert!(engine.execute(SimulationCommand::RecordBelief(belief.clone())).is_err());
+        assert!(engine.drain_events().is_empty());
+        belief.confidence = 0.5;
+        engine.execute(SimulationCommand::RecordBelief(belief.clone())).unwrap();
+        assert_eq!(engine.world().beliefs_of(&belief.observer).unwrap().len(), 1);
     }
 
 
