@@ -81,7 +81,8 @@ health delta, or probability is assumed.
 - [x] Date-based life-course scheduler, engine commands/events, deterministic due processing, and stale-event cancellation
 - [ ] Per-era/per-individual mortality, fertility, illness, recovery, and lifespan configuration
 - [ ] Family and relationships
-- [x] Persistent food, water, and sleep satisfaction state with explicit command/event transitions\n- [ ] Autonomous need decay, calibrated urgency curves, affordances, and need-driven NPC behavior
+- [x] Persistent food, water, and sleep satisfaction state with explicit command/event transitions
+- [ ] Autonomous need decay, calibrated urgency curves, affordances, and need-driven NPC behavior
 - [ ] Population, migration, and settlement
 - [ ] Economy, jobs, culture, religion, technology, and politics
 - [ ] Existing Godot ruleset schema and loader
