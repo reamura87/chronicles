@@ -14,9 +14,19 @@ pub enum WorldEvent {
     DayAdvanced {
         date: GameDate,
     },
-    VillageAdded { village: VillageId },
-    VillagePopulationChanged { village: VillageId, previous_people: u64, people: u64 },
-    CharacterMovedToVillage { character: CharacterId, previous_village: Option<VillageId>, village: VillageId },
+    VillageAdded {
+        village: VillageId,
+    },
+    VillagePopulationChanged {
+        village: VillageId,
+        previous_people: u64,
+        people: u64,
+    },
+    CharacterMovedToVillage {
+        character: CharacterId,
+        previous_village: Option<VillageId>,
+        village: VillageId,
+    },
     CharacterAdded {
         character: CharacterId,
     },
