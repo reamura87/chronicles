@@ -10,8 +10,14 @@ pub enum SimulationCommand {
     Resume,
     AddCharacter(Character),
     AddVillage(Village),
-    SetVillagePopulation { village: VillageId, people: u64 },
-    MoveCharacterToVillage { character: CharacterId, village: VillageId },
+    SetVillagePopulation {
+        village: VillageId,
+        people: u64,
+    },
+    MoveCharacterToVillage {
+        character: CharacterId,
+        village: VillageId,
+    },
     BirthCharacter(Character),
     SetCharacterHealth {
         character: CharacterId,
