@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 23 — Need-driven visits and return to ordinary routes.
+Stage 24 — Finite servings and personal inventory.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -404,6 +404,36 @@ an orange fruit stall, blue water basin and purple bed on their side of the
 screen. Tab selects a resident. H, J and K set food, water and sleep
 satisfaction to zero respectively while running. Planning runs initially
 and after every active tick. Further deficits wait for the return leg.
-The endpoints 0 and 100 are demonstration inputs only. Facilities are
-available without stock or capacity constraints. No time decay, utility
+The endpoints 0 and 100 are demonstration inputs only. Stage 24 adds finite servings to these facilities. No time decay, utility
 curves, resource production, health consequences or pathfinding are added.
+
+## Stage 24 — Finite servings and personal inventory
+
+Food and water use integer servings. Stock is keyed by ground position and
+resource kind. Each character has an independent bag. Missing stock is empty,
+including in older saves. Sleep continues to work without consumables. The
+preview explicitly supplies two servings at each food or water facility.
+R tops these stores up to two while running. Empty displays lose their fruit
+or water. The HUD shows the selected bag, local stocks and shortages.
+
+Planning filters depleted options and treats a matching carried serving as a
+zero-distance choice. The known site supplies the target satisfaction.
+A detour does not reserve stock. On arrival a living resident with an unmet
+need uses one serving only if available. Same-tick arrivals resolve in stable
+character ID order. VisitOutcome distinguishes use, depletion and visits
+requiring no serving. A failed arrival leaves satisfaction unchanged. The
+regular return leg still runs. After all arrivals, preview residents may
+collect one spare if none is carried and stock remains. This policy and
+the two-serving fixture are specific to the demo.
+
+ResourceOrder supports explicit restocking, collection, deposit and consumption.
+The next sequence starts at one for each world. An immediate identical retry
+is silent. Stale, conflicting or skipped sequences fail without changes.
+Arrival service is part of the visit transition, separate from explicit
+orders. Transfers require a living character at the exact position and
+validate both balances before writing. A carried serving must improve its
+matching need. Death freezes a bag. Explicit character removal clears it.
+Saves preserve positions, quantities, bags and the last accepted order.
+
+No passive production, weight limits, trade, ownership permission model,
+spoilage, resource regeneration or automatic need decay is included.

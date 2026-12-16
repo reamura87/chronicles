@@ -16,6 +16,11 @@ pub use movement::{
 mod needs;
 mod observation;
 mod relationship;
+mod resources;
+pub use resources::{
+    Inventory, ProvisionPlan, ResourceAction, ResourceError, ResourceKind, ResourceLedger, ResourceOrder,
+    ResourceReceipt, SiteUse,
+};
 mod revision;
 pub use revision::{BeliefPosition, BeliefRevision, RevisionKind, RevisionRecord};
 mod settlement;
@@ -107,6 +112,8 @@ impl HealthCondition {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WorldState {
+    #[serde(default)]
+    pub resources: ResourceLedger,
     #[serde(default)]
     pub spatial: BTreeMap<CharacterId, SpatialState>,
     pub date: Option<GameDate>,
@@ -1036,6 +1043,7 @@ impl WorldState {
         self.observations.remove(id);
         self.evidence.remove(id);
         self.spatial.remove(id);
+        self.resources.remove_owner(id);
         self.belief_revisions.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());

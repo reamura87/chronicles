@@ -2,7 +2,7 @@
 //! attainable satisfaction at each site. No need decays with elapsed time.
 
 use super::{GroundPoint, SpatialState};
-use crate::{BiologicalNeedKind, BiologicalNeeds, WorldError, WorldState};
+use crate::{BiologicalNeedKind, BiologicalNeeds, SiteUse, WorldError, WorldState};
 use chronicles_ids::CharacterId;
 use chronicles_time::GameDate;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,7 @@ impl SpatialState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisitOutcome {
+    pub site_use: SiteUse,
     pub character: CharacterId,
     pub site: NeedSite,
     pub previous_level: u8,
@@ -106,7 +107,14 @@ impl WorldState {
         if state.visit.is_some() {
             return Ok(None);
         }
-        let Some(site) = choose_need_site(needs, state.position, sites)? else {
+        if sites.iter().any(|site| site.target_level > 100) {
+            return Err(WorldError::InvalidBiologicalNeedLevel);
+        }
+        let usable: Vec<_> = sites.iter()
+            .filter(|site| self.resources.available(site))
+            .copied()
+            .collect();
+        let Some(site) = choose_need_site(needs, state.position, &usable)? else {
             return Ok(None);
         };
         state.visit = Some(NeedVisit {
@@ -138,14 +146,21 @@ impl WorldState {
             let site = visit.site;
             let previous_level = needs.level(site.kind);
             let level = previous_level.max(site.target_level);
-            if level <= 100 && level > previous_level {
-                needs.set_level(site.kind, level);
-            }
+            let site_use = if level <= 100 && level > previous_level {
+                let usage = self.resources.serve(site);
+                if !matches!(usage, SiteUse::Depleted(_)) {
+                    needs.set_level(site.kind, level);
+                }
+                usage
+            } else {
+                SiteUse::NoServingNeeded
+            };
             state.visit = (state.position != visit.origin).then_some(NeedVisit {
                 phase: VisitPhase::Returning,
                 ..visit
             });
             completed.push(VisitOutcome {
+                site_use,
                 character: character.clone(),
                 site,
                 previous_level,
@@ -185,6 +200,16 @@ mod tests {
         }).unwrap();
         world.place_character(&id, point(0, 0)).unwrap();
         world.set_biological_need_level(&id, Food, 10).unwrap();
+        for position in [point(4, 5), point(2, 0), point(5, 0)] {
+            world.apply_resource_order(crate::ResourceOrder {
+                sequence: world.resources.next_sequence().unwrap(),
+                action: crate::ResourceAction::Restock {
+                    position,
+                    kind: crate::ResourceKind::Food,
+                    quantity: 1,
+                },
+            }).unwrap();
+        }
         (world, id)
     }
 
@@ -277,6 +302,8 @@ mod tests {
         let outcome = world.resolve_need_visits().pop().unwrap();
         assert_eq!(outcome.previous_level, 90);
         assert_eq!(outcome.level, 90);
+        assert_eq!(outcome.site_use, SiteUse::NoServingNeeded);
+        assert_eq!(world.resources.stock(point(2, 0)).food, 1);
         assert_eq!(world.biological_needs(&id).unwrap().food, 90);
     }
 

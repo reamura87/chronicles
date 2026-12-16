@@ -11,6 +11,8 @@ pub enum SimulationError {
     #[error(transparent)]
     World(#[from] WorldError),
     #[error(transparent)]
+    Resource(#[from] chronicles_core::ResourceError),
+    #[error(transparent)]
     Perception(#[from] crate::perception::PerceptionError),
     #[error("life-course checks must be scheduled after the current world date")]
     LifeCourseEventMustBeInFuture,
@@ -154,6 +156,23 @@ impl SimulationEngine {
             SimulationCommand::LinkEvidence { observer, link } => {
                 if self.world.link_evidence(&observer, link.clone())? {
                     self.events.push_back(WorldEvent::EvidenceLinked { observer, link });
+                }
+            }
+            SimulationCommand::ResourceOrder(order) => {
+                if let Some(receipt) = self.world.apply_resource_order(order)? {
+                    if let (
+                        chronicles_core::ResourceAction::Consume { character, kind, target_level },
+                        Some(previous_level),
+                    ) = (&receipt.order.action, receipt.previous_level) {
+                        self.events.push_back(WorldEvent::BiologicalNeedLevelChanged {
+                            character: character.clone(),
+                            kind: kind.need(),
+                            previous_level,
+                            level: *target_level,
+                            date: receipt.date,
+                        });
+                    }
+                    self.events.push_back(WorldEvent::ResourceOrderApplied(receipt));
                 }
             }
             SimulationCommand::SeekNeeds { character, known_sites, units_per_tick } => {
@@ -1625,6 +1644,14 @@ mod tests {
         let character = CharacterId::from("chr_visitor");
         let position = GroundPoint { x: 0, z: 0 };
         let site = NeedSite { kind: BiologicalNeedKind::Water, position, target_level: 80 };
+        engine.execute(SimulationCommand::ResourceOrder(chronicles_core::ResourceOrder {
+            sequence: 1,
+            action: chronicles_core::ResourceAction::Restock {
+                kind: chronicles_core::ResourceKind::Water,
+                position,
+                quantity: 1,
+            },
+        })).unwrap();
         engine.execute(SimulationCommand::AddCharacter(sample_character("chr_visitor"))).unwrap();
         engine.execute(SimulationCommand::PlaceCharacter { character: character.clone(), position }).unwrap();
         engine.execute(SimulationCommand::SetBiologicalNeedLevel {
@@ -1652,5 +1679,45 @@ mod tests {
         engine.execute(seek).unwrap();
         assert!(engine.drain_events().is_empty());
         assert!(engine.world().spatial_state(&character).unwrap().need_visit().is_none());
+    }
+
+    #[test]
+    fn resource_orders_emit_only_committed_changes() {
+        use chronicles_core::{BiologicalNeedKind, GroundPoint, ResourceAction, ResourceKind, ResourceOrder};
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_bag");
+        let position = GroundPoint { x: 3, z: 9 };
+        let kind = ResourceKind::Water;
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_bag"))).unwrap();
+        engine.execute(SimulationCommand::PlaceCharacter { character: character.clone(), position }).unwrap();
+        engine.execute(SimulationCommand::SetBiologicalNeedLevel {
+            character: character.clone(), kind: BiologicalNeedKind::Water, level: 10,
+        }).unwrap();
+        engine.drain_events();
+        let command = |sequence, action| SimulationCommand::ResourceOrder(ResourceOrder { sequence, action });
+        let restock = command(1, ResourceAction::Restock { position, kind, quantity: 1 });
+        engine.execute(restock.clone()).unwrap();
+        engine.execute(restock).unwrap();
+        assert!(matches!(engine.drain_events().as_slice(), [WorldEvent::ResourceOrderApplied(_)]));
+        let collect = |quantity| command(2, ResourceAction::Collect {
+            character: character.clone(), position, kind, quantity,
+        });
+        assert!(engine.execute(collect(2)).is_err());
+        assert!(engine.drain_events().is_empty());
+        engine.execute(collect(1)).unwrap();
+        assert!(matches!(engine.drain_events().as_slice(), [WorldEvent::ResourceOrderApplied(_)]));
+        let consume = command(3, ResourceAction::Consume {
+            character: character.clone(), kind, target_level: 95,
+        });
+        engine.execute(consume.clone()).unwrap();
+        engine.execute(consume).unwrap();
+        assert!(matches!(engine.drain_events().as_slice(), [
+            WorldEvent::BiologicalNeedLevelChanged {
+                kind: BiologicalNeedKind::Water, previous_level: 10, level: 95, ..
+            },
+            WorldEvent::ResourceOrderApplied(_),
+        ]));
+        assert_eq!(engine.world().resources.stock(position).water, 0);
+        assert_eq!(engine.world().resources.carried(&character).water, 0);
     }
 }

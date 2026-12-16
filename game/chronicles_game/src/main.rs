@@ -132,6 +132,7 @@ fn main() {
                 vision::update_vision,
                 advance_simulation,
                 render_residents,
+                needs::update_supply_display,
                 refresh_hud,
             )
                 .chain(),
@@ -213,7 +214,7 @@ fn setup_scene(
             parent.spawn((
                 Text::new("THE CHRONICLES  |  SIMULATION PREVIEW"),
                 TextFont {
-                    font_size: 16.0,
+                    font_size: 15.0,
                     ..default()
                 },
                 TextColor(Color::srgb(0.88, 0.91, 0.84)),
@@ -299,10 +300,11 @@ fn advance_simulation(
     while accumulator.0 >= TICK_SECONDS {
         accumulator.0 -= TICK_SECONDS;
         if session.0.advance() {
+            needs::pack_spares(&mut session.0);
             needs::plan(&mut session.0);
             vision.sample_tick(&mut session.0);
         }
-        // The preview reads world state directly and has no event consumers.
+        // Arrival events have been handled. The HUD reads committed balances.
         session.0.drain_events();
     }
 }
@@ -378,9 +380,10 @@ fn refresh_hud(
         },
     );
 
+    let supplies = needs::supply_details(&session.0, selection.0);
     let sight = selected.map_or_else(String::new, |resident| vision.details(&session.0, &resident.id));
     text.0 = format!(
-        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
+        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n{supplies}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nR: refill supplies\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
         date.year,
         date.month,
         date.day,
@@ -461,6 +464,7 @@ mod tests {
         assert_eq!(a.tick(), 48);
         assert_eq!(a.tick(), b.tick());
         assert_eq!(a.world().spatial, b.world().spatial);
+        assert_eq!(a.world().resources, b.world().resources);
         assert_eq!(a.world().observations, b.world().observations);
         let sena = CharacterId::from(RESIDENTS[1].id);
         let luma = CharacterId::from(RESIDENTS[2].id);
@@ -511,5 +515,38 @@ mod tests {
         let world = app.world().resource::<SimulationSession>().0.world();
         assert_eq!(world.biological_needs(&id).unwrap().food, 100);
         assert_eq!(needs::activity(world.spatial_state(&id).unwrap()), "Seeking water");
+    }
+
+    #[test]
+    fn demo_spare_is_consumed_once_then_refill_unblocks_a_new_trip() {
+        let mut app = preview(1);
+        app.init_resource::<ResidentSelection>()
+            .add_systems(Update, needs::trigger.before(advance_simulation));
+        let aru = CharacterId::from(RESIDENTS[0].id);
+        for _ in 0..32 {
+            frame(&mut app, 500);
+        }
+        let engine = &app.world().resource::<SimulationSession>().0;
+        assert_eq!(engine.world().resources.carried(&aru).food, 1);
+        assert!(needs::supply_details(engine, 0).contains("Local stock   Food 0"));
+        let press = |app: &mut App, key| {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+            frame(app, 500);
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        };
+        press(&mut app, KeyCode::KeyH);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.resources.carried(&aru).food, 0);
+        assert_eq!(world.biological_needs(&aru).unwrap().food, 100);
+        assert!(world.spatial_state(&aru).unwrap().need_visit().is_none());
+        press(&mut app, KeyCode::KeyH);
+        let engine = &app.world().resource::<SimulationSession>().0;
+        assert!(needs::supply_details(engine, 0).contains("Food unavailable"));
+        assert_eq!(engine.world().biological_needs(&aru).unwrap().food, 0);
+        assert!(engine.world().spatial_state(&aru).unwrap().need_visit().is_none());
+        press(&mut app, KeyCode::KeyR);
+        let engine = &app.world().resource::<SimulationSession>().0;
+        assert!(needs::supply_details(engine, 0).contains("Local stock   Food 2"));
+        assert_eq!(needs::activity(engine.world().spatial_state(&aru).unwrap()), "Seeking food");
     }
 }

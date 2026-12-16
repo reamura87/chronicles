@@ -8,6 +8,7 @@ use crate::life_course::LifeCourseEventKind;
 pub enum WorldEvent {
     SimulationPaused,
     SimulationResumed,
+    ResourceOrderApplied(chronicles_core::ResourceReceipt),
     NeedVisitStarted {
         character: CharacterId,
         site: chronicles_core::NeedSite,
