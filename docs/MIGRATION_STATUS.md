@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 19 — Observer-specific perception records foundation.
+Stage 19 — Observer-specific perception records and evidence links.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -281,3 +281,22 @@ an observation is accurate, convert observations into event memories or
 beliefs, resolve contradictions, or update appraisal and affect. Those policies
 remain deferred until the required world geometry, perception rules, and
 calibration are specified.
+
+### Explicit observation evidence
+
+A caller can cite an existing observation for an existing event memory or
+belief held by the same observer. A citation records relevance only. It never
+changes confidence, provenance, annotations, thread status or world facts.
+Direct signals and named reports remain distinct even when an inferred
+belief cites both. The caller decides which observations are relevant.
+
+An observation about an event or cited for its memory must fall on or after
+the event date. A citation for belief acquisition must fall on or before the
+learned date. Same-day links are valid. Memory citations follow the event ID
+through edits to subjective annotations. Later counterevidence and belief
+revision need a separate policy.
+
+The observer's ordered set deduplicates retries. Only a new link emits
+`EvidenceLinked`. Use `evidence_for` and `evidence_targets` for stable lookup
+in either direction. Removing an observer drops their links. Older saves
+default to an empty evidence map.

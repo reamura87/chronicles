@@ -28,6 +28,10 @@ pub enum SimulationCommand {
     RecordMemoryConsolidation(MemoryConsolidation),
     RecordBelief(Belief),
     RecordObservation(Observation),
+    LinkEvidence {
+        observer: CharacterId,
+        link: chronicles_core::EvidenceLink,
+    },
     SetBeliefThreadStatus { observer: CharacterId, belief_id: BeliefId, status: BeliefThreadStatus },
     SetSocialRelationship {
         observer: CharacterId,

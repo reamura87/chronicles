@@ -133,6 +133,11 @@ impl SimulationEngine {
                     self.events.push_back(WorldEvent::BeliefRecorded { observer, belief_id });
                 }
             }
+            SimulationCommand::LinkEvidence { observer, link } => {
+                if self.world.link_evidence(&observer, link.clone())? {
+                    self.events.push_back(WorldEvent::EvidenceLinked { observer, link });
+                }
+            }
             SimulationCommand::RecordObservation(observation) => {
                 let observer = observation.observer.clone();
                 let observation_id = observation.id.clone();
@@ -1419,5 +1424,62 @@ mod tests {
         assert_eq!(engine.world().beliefs_of(&belief.observer).unwrap().len(), 1);
     }
 
+    #[test]
+    fn evidence_command_only_notifies_on_insert() {
+        use chronicles_core::{EvidenceLink, EvidenceTarget, Observation, ObservationChannel, ObservationSource};
+        use chronicles_ids::ObservationId;
 
+        let mut engine = create_engine();
+        let observer = CharacterId::from("chr_belief_observer");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_belief_observer"))).unwrap();
+        let link = EvidenceLink {
+            observation_id: ObservationId::from("obs_engine"),
+            target: EvidenceTarget::Belief(BeliefId::from("bel_engine")),
+        };
+        let command = SimulationCommand::LinkEvidence {
+            observer: observer.clone(),
+            link: link.clone(),
+        };
+        engine.drain_events();
+        assert!(engine.execute(command.clone()).is_err());
+        assert!(engine.drain_events().is_empty());
+
+        engine.execute(SimulationCommand::RecordObservation(Observation {
+            id: link.observation_id.clone(),
+            observer: observer.clone(),
+            subject: None,
+            description: "A voice nearby.".to_owned(),
+            channel: ObservationChannel::Auditory,
+            source: ObservationSource::Direct,
+            observed_at: engine.date(),
+        })).unwrap();
+        engine.drain_events();
+        assert!(engine.execute(command.clone()).is_err());
+        assert!(engine.drain_events().is_empty());
+
+        engine.execute(SimulationCommand::RecordBelief(Belief {
+            id: BeliefId::from("bel_engine"),
+            observer: observer.clone(),
+            proposition: Proposition {
+                kind: PropositionKind::State,
+                subject: BeliefEntity::Character(observer.clone()),
+                predicate: "has_company".to_owned(),
+                object: None,
+                polarity: true,
+                magnitude: None,
+                time: None,
+                causes: vec![],
+            },
+            confidence: 0.5,
+            provenance: BeliefProvenance::Inferred,
+            learned_at: engine.date(),
+            source_event: None,
+            thread: BeliefThreadStatus::Open,
+        })).unwrap();
+        engine.drain_events();
+        engine.execute(command.clone()).unwrap();
+        engine.execute(command).unwrap();
+        assert_eq!(engine.world().evidence_for(&observer, &link.target).unwrap().len(), 1);
+        assert_eq!(engine.drain_events(), vec![WorldEvent::EvidenceLinked { observer, link }]);
+    }
 }

@@ -145,6 +145,25 @@ create event memories or beliefs, interpret intent, weight evidence, resolve
 contradictions, or update appraisal and affect. The sensory channel and
 description are explicit inputs from a future perception provider.
 
+### Explicit observation evidence
+
+A caller can cite an existing observation for an existing event memory or
+belief held by the same observer. A citation records relevance only. It never
+changes confidence, provenance, annotations, thread status or world facts.
+Direct signals and named reports remain distinct even when an inferred
+belief cites both. The caller decides which observations are relevant.
+
+An observation about an event or cited for its memory must fall on or after
+the event date. A citation for belief acquisition must fall on or before the
+learned date. Same-day links are valid. Memory citations follow the event ID
+through edits to subjective annotations. Later counterevidence and belief
+revision need a separate policy.
+
+The observer's ordered set deduplicates retries. Only a new link emits
+`EvidenceLinked`. Use `evidence_for` and `evidence_targets` for stable lookup
+in either direction. Removing an observer drops their links. Older saves
+default to an empty evidence map.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -163,7 +182,7 @@ The project has progressed through these foundations:
 | 16 | Observer-specific event memory references | Merged |
 | 17 | Explicit memory consolidation graph | Merged; CI passed |
 | 18 | Observer-specific belief ledger | Merged |
-| 19 | Observer-specific perception records | Implemented on the Stage 19 PR branch; CI pending |
+| 19 | Perception records and evidence links | PR #19, see GitHub Actions for current checks |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -241,10 +260,10 @@ Tests should cover successful transitions, invalid input, no-event-on-failure be
 
 ## 10. Current next work
 
-After Stage 18 is reviewed and validated, the next likely areas are:
+After Stage 19 is reviewed and validated, the next likely areas are:
 
 1. Belief revision and evidence handling, but only after source precedence and contradiction policy are explicitly decided.
-2. Perception/observation records and their commit policy.
+2. Perception providers and their policy for committing signals.
 3. Appraisal as a separate explicit layer, with formulas deferred until calibrated.
 4. Relationship learning from explicit evidence and appraisal.
 5. Memory salience, retention classes, decay, and budgets only after calibration and performance measurements.

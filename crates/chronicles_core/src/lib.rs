@@ -4,6 +4,8 @@ use chronicles_ids::{BeliefId, CharacterId, EventId, HealthConditionId, MemoryCo
 
 mod belief;
 mod event_memory;
+mod evidence;
+pub use evidence::{EvidenceLink, EvidenceTarget};
 mod kinship;
 mod memory_consolidation;
 mod needs;
@@ -123,6 +125,9 @@ pub struct WorldState {
     /// Observer-specific perception records; these are not interpreted automatically.
     #[serde(default)]
     pub observations: BTreeMap<CharacterId, BTreeMap<ObservationId, Observation>>,
+    /// Explicit references scoped to the owner of both endpoints.
+    #[serde(default)]
+    pub evidence: BTreeMap<CharacterId, std::collections::BTreeSet<EvidenceLink>>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -256,6 +261,16 @@ pub enum WorldError {
     ObservationSelfSource,
     #[error("observation date cannot be in the future")]
     ObservationAfterWorldDate,
+    #[error("observation predates its event subject")]
+    ObservationBeforeEvent,
+    #[error("observer has no observation {0:?}")]
+    EvidenceObservationNotFound(ObservationId),
+    #[error("observer has no memory of event {0:?}")]
+    EvidenceMemoryNotFound(EventId),
+    #[error("observation predates the remembered event")]
+    EvidenceBeforeEvent,
+    #[error("observation postdates belief acquisition")]
+    EvidenceAfterBelief,
     #[error("observation already exists with different content: {0:?}")]
     ObservationAlreadyExists(ObservationId),
     #[error("character ID cannot be empty")]
@@ -694,7 +709,13 @@ impl WorldState {
         if let Some(subject) = &observation.subject {
             let exists = match subject {
                 BeliefEntity::Character(id) => self.characters.contains_key(id),
-                BeliefEntity::Event(id) => self.world_events.contains_key(id),
+                BeliefEntity::Event(id) => match self.world_events.get(id) {
+                    Some(event) if observation.observed_at < event.occurred_on => {
+                        return Err(WorldError::ObservationBeforeEvent);
+                    }
+                    Some(_) => true,
+                    None => false,
+                },
                 BeliefEntity::Village(id) => self.villages.contains_key(id),
             };
             if !exists {
@@ -983,6 +1004,7 @@ impl WorldState {
         self.memory_consolidations.remove(id);
         self.beliefs.remove(id);
         self.observations.remove(id);
+        self.evidence.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());
         Ok(character)
@@ -3075,8 +3097,9 @@ mod observation_tests {
         let decoded: WorldState = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.observation(&item.observer, &item.id).unwrap(), Some(&item));
 
-        let legacy: WorldState = serde_json::from_str(r#"{\"date\":null,\"characters\":{}}"#).unwrap();
+        let legacy: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
         assert!(legacy.observations.is_empty());
+        assert!(legacy.evidence.is_empty());
     }
 
     #[test]
@@ -3114,5 +3137,144 @@ mod observation_tests {
         invalid.description.clear();
         assert_eq!(world.record_observation(invalid), Err(WorldError::EmptyObservationDescription));
         assert_eq!(world.observations, before);
+    }
+
+    fn memory_world() -> WorldState {
+        let mut world = setup();
+        let owner = CharacterId::from("chr_observer");
+        let event = EventId::from("evt_square");
+        world.record_world_event(WorldFactEvent {
+            id: event.clone(),
+            kind: WorldFactKind::CharacterMoved,
+            participants: vec![CharacterId::from("chr_subject")],
+            location: None,
+            occurred_on: date(4),
+            severity: None,
+        }).unwrap();
+        world.record_event_memory(&owner, &event, EventMemory {
+            source: EventKnowledgeSource::Witnessed,
+            valence: None,
+            interpretation: None,
+        }).unwrap();
+        world
+    }
+
+    fn citation(id: &str) -> EvidenceLink {
+        EvidenceLink {
+            observation_id: ObservationId::from(id),
+            target: EvidenceTarget::EventMemory(EventId::from("evt_square")),
+        }
+    }
+
+    fn inferred(owner: &CharacterId) -> Belief {
+        Belief {
+            id: BeliefId::from("bel_square"),
+            observer: owner.clone(),
+            proposition: Proposition {
+                kind: PropositionKind::State,
+                subject: BeliefEntity::Character(CharacterId::from("chr_subject")),
+                predicate: "is_near_square".to_owned(),
+                object: None,
+                polarity: true,
+                magnitude: None,
+                time: None,
+                causes: vec![],
+            },
+            confidence: 0.5,
+            provenance: BeliefProvenance::Inferred,
+            learned_at: date(5),
+            source_event: None,
+            thread: BeliefThreadStatus::Open,
+        }
+    }
+
+    #[test]
+    fn citations_preserve_records_and_resolve_in_stable_order_after_reload() {
+        let mut world = memory_world();
+        let direct = observation("obs_z");
+        let owner = &direct.observer;
+        let mut report = observation("obs_a");
+        report.source = ObservationSource::ReportedFrom(CharacterId::from("chr_source"));
+        report.observed_at = date(5);
+        world.record_observation(direct.clone()).unwrap();
+        world.record_observation(report.clone()).unwrap();
+        let belief = inferred(owner);
+        world.record_belief(belief.clone()).unwrap();
+        let original: WorldState = serde_json::from_str(&serde_json::to_string(&world).unwrap()).unwrap();
+        let memory = citation("obs_z");
+        let claim = EvidenceLink {
+            observation_id: report.id.clone(),
+            target: EvidenceTarget::Belief(belief.id.clone()),
+        };
+        for link in [memory.clone(), citation("obs_a"), claim.clone()] {
+            assert_eq!(world.link_evidence(owner, link.clone()), Ok(true));
+            assert_eq!(world.link_evidence(owner, link), Ok(false));
+        }
+        let encoded = serde_json::to_string(&world).unwrap();
+        let restored: WorldState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.evidence_for(owner, &memory.target).unwrap(), vec![&report, &direct]);
+        assert_eq!(restored.evidence_for(owner, &claim.target).unwrap(), vec![&report]);
+        assert_eq!(
+            restored.evidence_targets(owner, &report.id).unwrap(),
+            vec![&memory.target, &claim.target],
+        );
+        assert_eq!(restored.beliefs, original.beliefs);
+        assert_eq!(restored.world_events, original.world_events);
+        assert_eq!(restored.event_memories, original.event_memories);
+        assert_eq!(restored.observations, original.observations);
+    }
+
+    #[test]
+    fn chronology_rejections_do_not_create_evidence_partitions() {
+        let mut world = memory_world();
+        let mut early = observation("obs_early");
+        let owner = early.observer.clone();
+        early.observed_at = date(3);
+        early.subject = Some(BeliefEntity::Event(EventId::from("evt_square")));
+        assert_eq!(world.record_observation(early.clone()), Err(WorldError::ObservationBeforeEvent));
+        assert!(world.observations.is_empty());
+        early.subject = None;
+        world.record_observation(early).unwrap();
+        assert_eq!(world.link_evidence(&owner, citation("obs_early")), Err(WorldError::EvidenceBeforeEvent));
+
+        let mut late = observation("obs_late");
+        late.observed_at = date(6);
+        world.record_observation(late.clone()).unwrap();
+        let belief = inferred(&owner);
+        let link = EvidenceLink {
+            observation_id: late.id,
+            target: EvidenceTarget::Belief(belief.id.clone()),
+        };
+        assert_eq!(world.link_evidence(&owner, link.clone()), Err(WorldError::BeliefNotFound(belief.id.clone())));
+        world.record_belief(belief).unwrap();
+        assert_eq!(world.link_evidence(&owner, link), Err(WorldError::EvidenceAfterBelief));
+        assert!(world.evidence.is_empty());
+    }
+
+    #[test]
+    fn shared_ids_cannot_cross_observer_partitions() {
+        let mut world = memory_world();
+        let mut item = observation("obs_shared");
+        let first = item.observer.clone();
+        let second = CharacterId::from("chr_source");
+        world.record_observation(item.clone()).unwrap();
+        let link = citation("obs_shared");
+        world.link_evidence(&first, link.clone()).unwrap();
+        assert_eq!(world.link_evidence(&second, link.clone()), Err(WorldError::EvidenceObservationNotFound(item.id.clone())));
+        item.observer = second.clone();
+        item.description = "Another perspective.".to_owned();
+        world.record_observation(item.clone()).unwrap();
+        assert_eq!(world.link_evidence(&second, link.clone()), Err(WorldError::EvidenceMemoryNotFound(EventId::from("evt_square"))));
+        assert!(world.evidence_targets(&second, &item.id).unwrap().is_empty());
+        world.record_event_memory(&second, &EventId::from("evt_square"), EventMemory {
+            source: EventKnowledgeSource::Inferred,
+            valence: None,
+            interpretation: None,
+        }).unwrap();
+        world.link_evidence(&second, link.clone()).unwrap();
+        world.remove_character(&first).unwrap();
+        assert!(!world.evidence.contains_key(&first));
+        assert!(world.evidence_for(&first, &link.target).is_err());
+        assert_eq!(world.evidence_for(&second, &link.target).unwrap(), vec![&item]);
     }
 }
