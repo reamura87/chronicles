@@ -1,6 +1,8 @@
 use chronicles_ids::CharacterId;
 use chronicles_time::GameDate;
 
+use crate::life_course::LifeCourseEventKind;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldEvent {
     SimulationPaused,
@@ -11,5 +13,8 @@ pub enum WorldEvent {
     CharacterBorn { character: CharacterId, date: GameDate },
     CharacterHealthChanged { character: CharacterId, health: u8 },
     CharacterDied { character: CharacterId, date: GameDate },
+    LifeCourseEventScheduled { character: CharacterId, kind: LifeCourseEventKind, date: GameDate },
+    LifeCourseEventCancelled { character: CharacterId, kind: LifeCourseEventKind },
+    LifeCourseCheckDue { character: CharacterId, kind: LifeCourseEventKind, scheduled_date: GameDate, evaluated_on: GameDate },
     CharacterRemoved { character: CharacterId },
 }
