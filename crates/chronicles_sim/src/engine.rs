@@ -100,6 +100,11 @@ impl SimulationEngine {
                 self.world.add_parentage(&parent, &child, kind)?;
                 self.events.push_back(WorldEvent::ParentageRecorded { parent, child, kind });
             }
+            SimulationCommand::RecordWorldEvent(event) => {
+                let event_id = event.id.clone();
+                self.world.record_world_event(event)?;
+                self.events.push_back(WorldEvent::WorldFactRecorded { event_id });
+            }
             SimulationCommand::SetSocialRelationship { observer, target, relationship } => {
                 let previous = self.world.set_social_relationship(&observer, &target, relationship.clone())?;
                 self.events.push_back(WorldEvent::SocialRelationshipChanged {
@@ -274,8 +279,8 @@ impl SimulationEngine {
 mod tests {
     use super::*;
     use crate::life_course::LifeCourseEventKind;
-    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, SocialRelationship, TrustBeta, Village, VillageStatus, VillageTier};
-    use chronicles_ids::{CharacterId, VillageId};
+    use chronicles_core::{BiologicalNeedKind, Character, KinshipKind, SocialRelationship, TrustBeta, Village, VillageStatus, VillageTier, WorldFactEvent, WorldFactKind};
+    use chronicles_ids::{CharacterId, EventId, VillageId};
 
     fn create_engine() -> SimulationEngine {
         SimulationEngine::new(GameDate::new(2026, 1, 1).unwrap(), 12345, 4)
@@ -1058,6 +1063,45 @@ mod tests {
             observer: character.clone(), target: character, relationship: sample_relationship(),
         }).is_err());
         assert!(engine.drain_events().is_empty());
+    }
+
+    #[test]
+    fn world_event_command_persists_one_shared_fact_and_emits_reference() {
+        let mut engine = create_engine();
+        let participant = CharacterId::from("chr_event");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_event"))).unwrap();
+        engine.drain_events();
+
+        let event = WorldFactEvent {
+            id: EventId::from("evt_social_001"),
+            kind: WorldFactKind::SocialRelationshipChanged,
+            participants: vec![participant.clone()],
+            location: None,
+            occurred_on: engine.date(),
+            severity: Some(20),
+        };
+        engine.execute(SimulationCommand::RecordWorldEvent(event.clone())).unwrap();
+
+        assert_eq!(engine.world().world_event(&event.id), Some(&event));
+        assert_eq!(engine.drain_events(), vec![WorldEvent::WorldFactRecorded {
+            event_id: EventId::from("evt_social_001"),
+        }]);
+    }
+
+    #[test]
+    fn invalid_world_event_command_is_rejected_without_emitting_event() {
+        let mut engine = create_engine();
+        let event = WorldFactEvent {
+            id: EventId::from("evt_invalid"),
+            kind: WorldFactKind::CharacterDied,
+            participants: vec![CharacterId::from("chr_missing")],
+            location: None,
+            occurred_on: engine.date(),
+            severity: None,
+        };
+        assert!(engine.execute(SimulationCommand::RecordWorldEvent(event)).is_err());
+        assert!(engine.drain_events().is_empty());
+        assert!(engine.world().world_events.is_empty());
     }
 
 }

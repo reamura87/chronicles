@@ -21,6 +21,7 @@ macro_rules! string_id {
 }
 
 string_id!(CharacterId);
+string_id!(EventId);
 string_id!(HealthConditionId);
 string_id!(VillageId);
 string_id!(CultureId);

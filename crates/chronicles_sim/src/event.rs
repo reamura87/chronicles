@@ -1,5 +1,5 @@
 use chronicles_core::{BiologicalNeedKind, HealthCondition, KinshipKind, SocialRelationship};
-use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
+use chronicles_ids::{CharacterId, EventId, HealthConditionId, VillageId};
 use chronicles_time::GameDate;
 
 use crate::life_course::LifeCourseEventKind;
@@ -32,6 +32,7 @@ pub enum WorldEvent {
         child: CharacterId,
         kind: KinshipKind,
     },
+    WorldFactRecorded { event_id: EventId },
     SocialRelationshipChanged {
         observer: CharacterId,
         target: CharacterId,
