@@ -36,6 +36,13 @@ pub enum WorldEvent {
     EventMemoryRecorded { observer: CharacterId, event_id: EventId, previous: Option<EventMemory>, memory: EventMemory },
     MemoryConsolidationRecorded { observer: CharacterId, consolidation_id: MemoryConsolidationId, source_count: usize },
     BeliefRecorded { observer: CharacterId, belief_id: BeliefId },
+    BeliefRevised {
+        observer: CharacterId,
+        belief_id: BeliefId,
+        observation_id: ObservationId,
+        version: u64,
+        kind: chronicles_core::RevisionKind,
+    },
     EvidenceLinked {
         observer: CharacterId,
         link: chronicles_core::EvidenceLink,

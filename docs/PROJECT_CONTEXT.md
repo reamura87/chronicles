@@ -123,7 +123,7 @@ The Stage 18 branch introduces an explicit observer-owned belief ledger:
 - Read/query operations and explicit thread-status transitions.
 - Simulation commands and notifications.
 
-The belief ledger does **not** establish whether a proposition is true. It does not perform perception, evidence weighting, Bayesian updates, rumor propagation, belief revision, appraisal, salience, emotional response, or decision-making. Those are future systems.
+The belief ledger does **not** establish whether a proposition is true. It does not perform perception, evidence weighting, Bayesian updates, rumor propagation, automatic belief revision, appraisal, salience, emotional response, or decision-making. Those are future systems.
 
 ### Perception records — Stage 19
 
@@ -156,13 +156,39 @@ belief cites both. The caller decides which observations are relevant.
 An observation about an event or cited for its memory must fall on or after
 the event date. A citation for belief acquisition must fall on or before the
 learned date. Same-day links are valid. Memory citations follow the event ID
-through edits to subjective annotations. Later counterevidence and belief
-revision need a separate policy.
+through edits to subjective annotations. Later evidence follows the explicit review policy below.
 
 The observer's ordered set deduplicates retries. Only a new link emits
 `EvidenceLinked`. Use `evidence_for` and `evidence_targets` for stable lookup
 in either direction. Removing an observer drops their links. Older saves
 default to an empty evidence map.
+
+### Explicit belief revision
+
+Stage 20 introduces a proposed review policy for PR review. The caller
+interprets one observation and supplies a direction and normalized confidence.
+No source outranks another automatically. A report can challenge a direct
+signal and vice versa. The core never derives contradiction from free text.
+A reversal negates only the current polarity of the same proposition. A
+different subject, predicate, object or time needs a separate belief.
+
+- Reinforce and weaken require strictly higher and lower confidence respectively.
+  Reverse assigns the supplied confidence to the opposite polarity.
+- A review requires an open thread and the observer's own signal, recorded
+  on or after acquisition and no later than review. Review dates cannot
+  decrease or exceed an initialized world date. Equal dates use version order.
+- One observation can contribute once per belief, across acquisition and
+  revision combined. Acquisition citations and revision history stay separate.
+- The expected version equals the number of accepted reviews. Exact replays
+  return false even after closure. Conflicting or skipped versions fail.
+  Only a new review emits `BeliefRevised` with the resulting version.
+- `belief` retains the acquisition claim. Use `belief_position` for current
+  polarity and confidence, `belief_position_on` for the end of a known day,
+  and `revision_history` or `revision_observations` for the audit trail.
+  Removing an observer clears their history. Old saves start with no reviews.
+
+Automatic source ranking, likelihoods, contradiction detection, trust changes,
+and gameplay triggers remain deferred pending explicit design decisions.
 
 ## 6. Migration stage map
 
@@ -182,7 +208,8 @@ The project has progressed through these foundations:
 | 16 | Observer-specific event memory references | Merged |
 | 17 | Explicit memory consolidation graph | Merged; CI passed |
 | 18 | Observer-specific belief ledger | Merged |
-| 19 | Perception records and evidence links | PR #19, see GitHub Actions for current checks |
+| 19 | Perception records and evidence links | Merged |
+| 20 | Explicit belief revision and history | Stage branch, see GitHub Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -260,9 +287,9 @@ Tests should cover successful transitions, invalid input, no-event-on-failure be
 
 ## 10. Current next work
 
-After Stage 19 is reviewed and validated, the next likely areas are:
+After Stage 20 is reviewed and validated, the next likely areas are:
 
-1. Belief revision and evidence handling, but only after source precedence and contradiction policy are explicitly decided.
+1. Automatic belief revision only after source precedence and contradiction rules are approved.
 2. Perception providers and their policy for committing signals.
 3. Appraisal as a separate explicit layer, with formulas deferred until calibrated.
 4. Relationship learning from explicit evidence and appraisal.

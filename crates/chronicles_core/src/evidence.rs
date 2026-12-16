@@ -51,6 +51,11 @@ impl WorldState {
                 if observation.observed_at > belief.learned_at {
                     return Err(WorldError::EvidenceAfterBelief);
                 }
+                if self.revision_history(observer, id)?.iter().any(|record| {
+                    record.revision.observation_id == link.observation_id
+                }) {
+                    return Err(WorldError::RevisionEvidenceAlreadyUsed);
+                }
             }
         }
         Ok(self.evidence.entry(observer.clone()).or_default().insert(link))

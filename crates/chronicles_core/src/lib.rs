@@ -11,6 +11,8 @@ mod memory_consolidation;
 mod needs;
 mod observation;
 mod relationship;
+mod revision;
+pub use revision::{BeliefPosition, BeliefRevision, RevisionKind, RevisionRecord};
 mod settlement;
 mod world_event;
 use chronicles_time::GameDate;
@@ -128,6 +130,9 @@ pub struct WorldState {
     /// Explicit references scoped to the owner of both endpoints.
     #[serde(default)]
     pub evidence: BTreeMap<CharacterId, std::collections::BTreeSet<EvidenceLink>>,
+    /// Ordered review histories, independent of the original acquisition ledger.
+    #[serde(default)]
+    pub belief_revisions: BTreeMap<CharacterId, BTreeMap<BeliefId, Vec<RevisionRecord>>>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -271,6 +276,18 @@ pub enum WorldError {
     EvidenceBeforeEvent,
     #[error("observation postdates belief acquisition")]
     EvidenceAfterBelief,
+    #[error("revision version conflicts with the accepted history")]
+    RevisionVersionMismatch,
+    #[error("reopen the belief thread before adding a review")]
+    RevisionThreadClosed,
+    #[error("revision evidence predates belief acquisition")]
+    RevisionEvidenceBeforeBelief,
+    #[error("review must follow the signal and previous review and cannot be in the future")]
+    InvalidRevisionDate,
+    #[error("this belief already uses that observation")]
+    RevisionEvidenceAlreadyUsed,
+    #[error("confidence change disagrees with revision direction")]
+    InvalidRevisionDirection,
     #[error("observation already exists with different content: {0:?}")]
     ObservationAlreadyExists(ObservationId),
     #[error("character ID cannot be empty")]
@@ -1005,6 +1022,7 @@ impl WorldState {
         self.beliefs.remove(id);
         self.observations.remove(id);
         self.evidence.remove(id);
+        self.belief_revisions.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());
         Ok(character)
@@ -3100,6 +3118,7 @@ mod observation_tests {
         let legacy: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
         assert!(legacy.observations.is_empty());
         assert!(legacy.evidence.is_empty());
+        assert!(legacy.belief_revisions.is_empty());
     }
 
     #[test]
@@ -3276,5 +3295,172 @@ mod observation_tests {
         assert!(!world.evidence.contains_key(&first));
         assert!(world.evidence_for(&first, &link.target).is_err());
         assert_eq!(world.evidence_for(&second, &link.target).unwrap(), vec![&item]);
+    }
+
+    fn review_world() -> (WorldState, CharacterId, BeliefId) {
+        let mut world = setup();
+        let owner = CharacterId::from("chr_observer");
+        let belief = inferred(&owner);
+        let id = belief.id.clone();
+        world.record_belief(belief).unwrap();
+        for (name, day) in [("early", 4), ("initial", 5), ("seen", 6), ("report", 7), ("later", 8)] {
+            let mut item = observation(name);
+            item.observed_at = date(day);
+            if name == "report" {
+                item.source = ObservationSource::ReportedFrom(CharacterId::from("chr_source"));
+            }
+            world.record_observation(item).unwrap();
+        }
+        (world, owner, id)
+    }
+
+    fn review(version: u64, signal: &str, day: u8, kind: RevisionKind, confidence: f32) -> BeliefRevision {
+        BeliefRevision {
+            expected_version: version,
+            observation_id: ObservationId::from(signal),
+            reviewed_at: date(day),
+            kind,
+            confidence,
+        }
+    }
+
+    #[test]
+    fn review_history_tracks_position_without_rewriting_acquisition() {
+        let (mut world, owner, id) = review_world();
+        let original = inferred(&owner);
+        let initial = BeliefPosition::from(&original);
+        assert_eq!(world.belief_position(&owner, &id), Ok(initial));
+        assert_eq!(world.belief_position_on(&owner, &id, date(4)), Ok(None));
+        let first = review(0, "seen", 6, RevisionKind::Reinforce, 0.9);
+        let second = review(1, "report", 8, RevisionKind::Weaken, 0.2);
+        let third = review(2, "later", 8, RevisionKind::Reverse, 0.8);
+        for request in [first.clone(), second, third] {
+            assert_eq!(world.revise_belief(&owner, &id, request), Ok(true));
+        }
+        assert_eq!(world.revise_belief(&owner, &id, first), Ok(false));
+        assert_eq!(world.belief(&owner, &id), Ok(Some(&original)));
+        assert_eq!(world.belief_position_on(&owner, &id, date(5)), Ok(Some(initial)));
+        let stronger = BeliefPosition { polarity: true, confidence: 0.9 };
+        assert_eq!(world.belief_position_on(&owner, &id, date(7)), Ok(Some(stronger)));
+        let reversed = BeliefPosition { polarity: false, confidence: 0.8 };
+        assert_eq!(world.belief_position_on(&owner, &id, date(8)), Ok(Some(reversed)));
+        assert_eq!(world.belief_position(&owner, &id), Ok(reversed));
+        let history = world.revision_history(&owner, &id).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].position, BeliefPosition { polarity: true, confidence: 0.2 });
+        let signals = world.revision_observations(&owner, &id).unwrap();
+        assert_eq!(signals[0].source, ObservationSource::Direct);
+        assert_eq!(signals[1].source, ObservationSource::ReportedFrom(CharacterId::from("chr_source")));
+        assert!(world.evidence.is_empty());
+        assert!(world.world_events.is_empty());
+        assert!(world.event_memories.is_empty());
+    }
+
+    #[test]
+    fn invalid_confidence_and_direction_leave_no_history() {
+        let (mut world, owner, id) = review_world();
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 1.1] {
+            let request = review(0, "seen", 6, RevisionKind::Reverse, value);
+            assert_eq!(world.revise_belief(&owner, &id, request), Err(WorldError::InvalidBeliefConfidence));
+        }
+        for (kind, value) in [
+            (RevisionKind::Reinforce, 0.4),
+            (RevisionKind::Reinforce, 0.5),
+            (RevisionKind::Weaken, 0.5),
+            (RevisionKind::Weaken, 0.6),
+        ] {
+            let request = review(0, "seen", 6, kind, value);
+            assert_eq!(world.revise_belief(&owner, &id, request), Err(WorldError::InvalidRevisionDirection));
+        }
+        assert!(world.belief_revisions.is_empty());
+        let upper = review(0, "seen", 6, RevisionKind::Reinforce, 1.0);
+        let lower = review(1, "report", 7, RevisionKind::Weaken, 0.0);
+        assert_eq!(world.revise_belief(&owner, &id, upper), Ok(true));
+        assert_eq!(world.revise_belief(&owner, &id, lower), Ok(true));
+    }
+
+    #[test]
+    fn review_validates_dates_and_rejects_stale_or_skipped_versions() {
+        let (mut world, owner, id) = review_world();
+        let early = review(0, "early", 6, RevisionKind::Reverse, 0.5);
+        assert_eq!(world.revise_belief(&owner, &id, early), Err(WorldError::RevisionEvidenceBeforeBelief));
+        for day in [5, 11] {
+            let request = review(0, "seen", day, RevisionKind::Reverse, 0.5);
+            assert_eq!(world.revise_belief(&owner, &id, request), Err(WorldError::InvalidRevisionDate));
+        }
+        let first = review(0, "seen", 8, RevisionKind::Reverse, 0.5);
+        world.revise_belief(&owner, &id, first).unwrap();
+        let before = world.belief_revisions.clone();
+        for version in [0, 2, u64::MAX] {
+            let request = review(version, "report", 8, RevisionKind::Reinforce, 0.6);
+            assert_eq!(world.revise_belief(&owner, &id, request), Err(WorldError::RevisionVersionMismatch));
+        }
+        let late = review(1, "report", 7, RevisionKind::Reverse, 0.5);
+        assert_eq!(world.revise_belief(&owner, &id, late), Err(WorldError::InvalidRevisionDate));
+        let duplicate = review(1, "seen", 9, RevisionKind::Reverse, 0.5);
+        assert_eq!(world.revise_belief(&owner, &id, duplicate), Err(WorldError::RevisionEvidenceAlreadyUsed));
+        assert_eq!(world.belief_revisions, before);
+    }
+
+    #[test]
+    fn acquisition_and_revision_cannot_double_count_same_day_observation() {
+        for acquisition_first in [true, false] {
+            let (mut world, owner, id) = review_world();
+            let request = review(0, "initial", 5, RevisionKind::Weaken, 0.3);
+            let link = EvidenceLink {
+                observation_id: request.observation_id.clone(),
+                target: EvidenceTarget::Belief(id.clone()),
+            };
+            if acquisition_first {
+                world.link_evidence(&owner, link).unwrap();
+                assert_eq!(world.revise_belief(&owner, &id, request), Err(WorldError::RevisionEvidenceAlreadyUsed));
+                assert!(world.belief_revisions.is_empty());
+            } else {
+                world.revise_belief(&owner, &id, request).unwrap();
+                assert_eq!(world.link_evidence(&owner, link), Err(WorldError::RevisionEvidenceAlreadyUsed));
+                assert!(world.evidence.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn closed_threads_allow_retries_and_resume_after_save_reload() {
+        let (mut world, owner, id) = review_world();
+        let first = review(0, "seen", 6, RevisionKind::Reverse, 0.7);
+        world.revise_belief(&owner, &id, first.clone()).unwrap();
+        world.set_belief_thread_status(&owner, &id, BeliefThreadStatus::Closed).unwrap();
+        let json = serde_json::to_string(&world).unwrap();
+        let mut loaded: WorldState = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.belief_revisions, world.belief_revisions);
+        assert_eq!(loaded.revise_belief(&owner, &id, first), Ok(false));
+        let second = review(1, "report", 7, RevisionKind::Reinforce, 0.8);
+        assert_eq!(loaded.revise_belief(&owner, &id, second.clone()), Err(WorldError::RevisionThreadClosed));
+        loaded.set_belief_thread_status(&owner, &id, BeliefThreadStatus::Open).unwrap();
+        assert_eq!(loaded.revise_belief(&owner, &id, second), Ok(true));
+        assert_eq!(loaded.belief_position(&owner, &id), Ok(BeliefPosition { polarity: false, confidence: 0.8 }));
+        let third = review(2, "later", 8, RevisionKind::Reverse, 0.8);
+        assert_eq!(loaded.revise_belief(&owner, &id, third), Ok(true));
+        assert!(loaded.belief_position(&owner, &id).unwrap().polarity);
+    }
+
+    #[test]
+    fn revision_keys_are_observer_local_and_removed_with_owner() {
+        let (mut world, owner, id) = review_world();
+        let other = CharacterId::from("chr_source");
+        let request = review(0, "seen", 6, RevisionKind::Reverse, 0.7);
+        assert_eq!(world.revise_belief(&other, &id, request.clone()), Err(WorldError::BeliefNotFound(id.clone())));
+        world.record_belief(inferred(&other)).unwrap();
+        assert_eq!(world.revise_belief(&other, &id, request.clone()), Err(WorldError::EvidenceObservationNotFound(request.observation_id.clone())));
+        let mut own = observation("seen");
+        own.observer = other.clone();
+        own.observed_at = date(6);
+        world.record_observation(own).unwrap();
+        world.revise_belief(&owner, &id, request.clone()).unwrap();
+        assert!(world.revision_history(&other, &id).unwrap().is_empty());
+        world.revise_belief(&other, &id, request).unwrap();
+        world.remove_character(&owner).unwrap();
+        assert!(!world.belief_revisions.contains_key(&owner));
+        assert_eq!(world.belief_position(&owner, &id), Err(WorldError::CharacterNotFound(owner)));
+        assert_eq!(world.revision_history(&other, &id).unwrap().len(), 1);
     }
 }
