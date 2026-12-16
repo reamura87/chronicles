@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 8 — Physical Health Condition Records (foundation).
+Stage 9 — Explicit Health Condition Progression (foundation).
 
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
@@ -38,7 +38,8 @@ relevant data model and calibration are specified.
 
 The current Rust CharacterLife is therefore only a persistent state
 foundation. Physical conditions are now stored as dated, persistent records
-with a broad category, severity, and optional resolution date. This does not
+with a broad category, severity, and optional resolution date. Severity can now be explicitly revised and every change emits a lifecycle
+event. Resolving a condition preserves its history. These operations do not
 automatically change overall health or schedule recovery. chronicles_time
 provides a configurable DailyHazard geometric waiting-time sampler and stable
 keyed deterministic RNG streams. No life-course probabilities are configured
@@ -59,8 +60,19 @@ saves backfill empty condition maps through `migrate_character_life_defaults()`.
 No automatic health damage, recovery, or mortality effect is applied; those
 rules require explicit models and calibration.
 
+## Stage 9 — Explicit condition progression
+
+Active condition severity can be updated through a simulation command. The
+core validates the 1–100 range, rejects no-op updates and resolved conditions,
+and returns the prior severity and current world date. The engine emits a
+`HealthConditionSeverityChanged` event with before/after values. Conditions
+must be created active; resolution is a separate dated transition. Severity
+remains descriptive and can move in either direction; no recovery speed,
+health delta, or probability is assumed.
+
 ## Not yet migrated
 - [x] Persistent physical condition records and explicit resolution state
+- [x] Explicit condition severity progression with validated command/event
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
 - [x] Date-based life-course scheduler, engine commands/events, deterministic due processing, and stale-event cancellation
 - [ ] Per-era/per-individual mortality, fertility, illness, recovery, and lifespan configuration
@@ -80,7 +92,7 @@ newborn date validation, initial health, health bounds, one-time death,
 command handling, event emission, keyed RNG repeatability, hazard-rate
 validation and waiting-time determinism, scheduler ordering/rescheduling/cancellation,
 engine-level due-event dispatch, physical condition validation/recording/resolution,
-and engine command/event integration.
+and engine command/event integration, including severity progression and invalid-update rejection.
 Run `cargo fmt --all -- --check`, `cargo check --workspace`,
 `cargo test --workspace`, and `cargo clippy --workspace --all-targets`
 locally before merging. Remote source edits do not establish that these
