@@ -226,7 +226,8 @@ session-continuity checklist.
 - [x] Shared world-level factual event records with stable IDs and deduplication
 - [x] Explicit observer-owned memory consolidation records, source graph, idempotent writes, expansion, reverse lookup, and metrics
 - [x] Observer-specific typed belief ledger with provenance, source references, explicit thread status, and persistence
-- [ ] Relationship learning/update rules, appraisal attribution, belief revision, evidence weighting, perception, appraisal, automatic memory selection, salience, decay, social networks, and derived labels
+- [ ] Relationship learning/update rules, appraisal attribution, belief revision, evidence weighting, geometric/attentional perception, appraisal, automatic memory selection, salience, decay, social networks, and derived labels
+- [x] Observer-owned perception records with source, channel, chronology, subject references, and explicit command/event integration
 - [ ] Family unions, households, obligations, and inheritance
 - [x] Persistent directed kinship parentage graph (biological, adoptive, foster)
 - [x] Persistent food, water, and sleep satisfaction state with explicit command/event transitions
@@ -246,7 +247,7 @@ newborn date validation, initial health, health bounds, one-time death,
 command handling, event emission, keyed RNG repeatability, hazard-rate
 validation and waiting-time determinism, scheduler ordering/rescheduling/cancellation,
 engine-level due-event dispatch, physical condition validation/recording/resolution,
-and engine command/event integration, including severity progression and invalid-update rejection. Belief tests cover typed proposition references, provenance, confidence bounds, chronology, idempotency, observer isolation, explicit thread transitions, serialization, and legacy-save compatibility. Memory consolidation tests cover source validation, observer isolation, idempotent retries, chronology, immutable source preservation, nested graph traversal, stable expansion order, reverse lookup, graph statistics, serialization, and legacy-save compatibility. Biological need bounds, initialization, migration, explicit updates, and command/event integration are covered by the Stage 10 tests.
+and engine command/event integration, including severity progression and invalid-update rejection. Belief tests cover typed proposition references, provenance, confidence bounds, chronology, idempotency, observer isolation, explicit thread transitions, serialization, and legacy-save compatibility. Observation tests cover provenance, sensory-channel metadata, subject/source validation, chronology, idempotency, stable queries, observer isolation, serialization, legacy-save compatibility, and command/event integration. Memory consolidation tests cover source validation, observer isolation, idempotent retries, chronology, immutable source preservation, nested graph traversal, stable expansion order, reverse lookup, graph statistics, serialization, and legacy-save compatibility. Biological need bounds, initialization, migration, explicit updates, and command/event integration are covered by the Stage 10 tests.
 The `.github/workflows/ci.yml` workflow now runs formatting, workspace
 compilation, tests, and Clippy with warnings denied on pushes and pull requests.
 A source edit or an open PR is not evidence of a passing run; the GitHub Actions
