@@ -57,6 +57,7 @@ impl CharacterLife {
 pub struct WorldState {
     pub date: Option<GameDate>,
     pub characters: BTreeMap<CharacterId, Character>,
+    #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
 }
 
