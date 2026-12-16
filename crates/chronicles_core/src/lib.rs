@@ -245,8 +245,12 @@ impl WorldState {
     }
 
     pub fn children_of(&self, parent: &CharacterId) -> Result<Vec<Parentage>, WorldError> {
-        let children = self.parentage.get(parent).ok_or_else(|| WorldError::CharacterNotFound(parent.clone()))?;
-        Ok(children.iter().map(|(child, kind)| Parentage { parent: parent.clone(), child: child.clone(), kind: *kind }).collect())
+        self.character(parent)?;
+        Ok(self.parentage.get(parent).into_iter().flat_map(|children| {
+            children.iter().map(|(child, kind)| Parentage {
+                parent: parent.clone(), child: child.clone(), kind: *kind,
+            })
+        }).collect())
     }
 
     fn has_parentage_path(&self, start: &CharacterId, target: &CharacterId) -> bool {
@@ -998,5 +1002,65 @@ mod tests {
     fn old_world_saves_without_village_map_still_deserialize() {
         let world: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
         assert!(world.villages.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod kinship_tests {
+    use super::*;
+
+    fn date(year: i64) -> GameDate { GameDate::new(year, 1, 1).unwrap() }
+    fn character(id: &str, year: i64) -> Character {
+        Character { id: CharacterId::from(id), name: id.into(), birth_date: date(year), home_village: None }
+    }
+
+    #[test]
+    fn parentage_is_directed_and_queries_are_deterministic() {
+        let mut world = WorldState { date: Some(date(30)), ..Default::default() };
+        world.add_character(character("chr_parent_b", 1)).unwrap();
+        world.add_character(character("chr_parent_a", 1)).unwrap();
+        world.add_character(character("chr_child", 10)).unwrap();
+        world.add_parentage(&CharacterId::from("chr_parent_b"), &CharacterId::from("chr_child"), KinshipKind::Biological).unwrap();
+        world.add_parentage(&CharacterId::from("chr_parent_a"), &CharacterId::from("chr_child"), KinshipKind::Adoptive).unwrap();
+        let parents = world.parents_of(&CharacterId::from("chr_child")).unwrap();
+        assert_eq!(parents.iter().map(|p| p.parent.0.as_str()).collect::<Vec<_>>(), vec!["chr_parent_a", "chr_parent_b"]);
+        assert_eq!(world.children_of(&CharacterId::from("chr_parent_b")).unwrap()[0].child, CharacterId::from("chr_child"));
+        assert!(world.children_of(&CharacterId::from("chr_child")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parentage_rejects_self_duplicate_cycles_and_invalid_biological_chronology() {
+        let mut world = WorldState { date: Some(date(30)), ..Default::default() };
+        for (id, year) in [("chr_a", 1), ("chr_b", 10), ("chr_c", 20)] {
+            world.add_character(character(id, year)).unwrap();
+        }
+        let a = CharacterId::from("chr_a");
+        let b = CharacterId::from("chr_b");
+        let c = CharacterId::from("chr_c");
+        assert_eq!(world.add_parentage(&a, &a, KinshipKind::Biological), Err(WorldError::ParentageSelfReference));
+        world.add_parentage(&a, &b, KinshipKind::Biological).unwrap();
+        assert_eq!(world.add_parentage(&a, &b, KinshipKind::Biological), Err(WorldError::ParentageAlreadyExists { parent: a.clone(), child: b.clone() }));
+        world.add_parentage(&b, &c, KinshipKind::Foster).unwrap();
+        assert_eq!(world.add_parentage(&c, &a, KinshipKind::Adoptive), Err(WorldError::ParentageWouldCreateCycle { parent: c.clone(), child: a.clone() }));
+        assert_eq!(world.add_parentage(&c, &a, KinshipKind::Biological), Err(WorldError::BiologicalParentBornAfterChild));
+    }
+
+    #[test]
+    fn removing_character_cleans_up_incident_parentage_edges() {
+        let mut world = WorldState { date: Some(date(30)), ..Default::default() };
+        world.add_character(character("chr_parent", 1)).unwrap();
+        world.add_character(character("chr_child", 10)).unwrap();
+        let parent = CharacterId::from("chr_parent");
+        let child = CharacterId::from("chr_child");
+        world.add_parentage(&parent, &child, KinshipKind::Biological).unwrap();
+        world.remove_character(&parent).unwrap();
+        assert!(world.parentage.is_empty());
+        assert!(world.parents_of(&child).unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_world_saves_without_parentage_still_deserialize() {
+        let world: WorldState = serde_json::from_str(r#"{"date":null,"characters":{}}"#).unwrap();
+        assert!(world.parentage.is_empty());
     }
 }
