@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 
 use chronicles_ids::{CharacterId, HealthConditionId, VillageId};
 
+mod kinship;
 mod needs;
 mod settlement;
 use chronicles_time::GameDate;
+pub use kinship::{KinshipKind, Parentage};
 pub use needs::{BiologicalNeedKind, BiologicalNeeds};
 use serde::{Deserialize, Serialize};
 pub use settlement::{Village, VillageStatus, VillageTier};
@@ -88,6 +90,9 @@ pub struct WorldState {
     /// Persistent settlements keyed by their world-stable IDs.
     #[serde(default)]
     pub villages: BTreeMap<VillageId, Village>,
+    /// Directed persistent parent-to-child links. Missing in older saves.
+    #[serde(default)]
+    pub parentage: BTreeMap<CharacterId, BTreeMap<CharacterId, KinshipKind>>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -109,6 +114,14 @@ pub enum WorldError {
     VillageAlreadyExists(VillageId),
     #[error("village not found: {0:?}")]
     VillageNotFound(VillageId),
+    #[error("a character cannot be their own parent")]
+    ParentageSelfReference,
+    #[error("parentage already exists from {parent:?} to {child:?}")]
+    ParentageAlreadyExists { parent: CharacterId, child: CharacterId },
+    #[error("parentage from {parent:?} to {child:?} would create a lineage cycle")]
+    ParentageWouldCreateCycle { parent: CharacterId, child: CharacterId },
+    #[error("a biological parent cannot be born after their child")]
+    BiologicalParentBornAfterChild,
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
@@ -207,6 +220,45 @@ impl WorldState {
         Ok(previous)
     }
 
+    /// Records one directed parentage fact. All kinds are checked for cycles;
+    /// biological links additionally respect birth chronology.
+    pub fn add_parentage(&mut self, parent: &CharacterId, child: &CharacterId, kind: KinshipKind) -> Result<(), WorldError> {
+        if parent == child { return Err(WorldError::ParentageSelfReference); }
+        let parent_record = self.character(parent)?;
+        let child_record = self.character(child)?;
+        if kind == KinshipKind::Biological && parent_record.birth_date > child_record.birth_date { return Err(WorldError::BiologicalParentBornAfterChild); }
+        if self.parentage.get(parent).is_some_and(|children| children.contains_key(child)) {
+            return Err(WorldError::ParentageAlreadyExists { parent: parent.clone(), child: child.clone() });
+        }
+        if self.has_parentage_path(child, parent) {
+            return Err(WorldError::ParentageWouldCreateCycle { parent: parent.clone(), child: child.clone() });
+        }
+        self.parentage.entry(parent.clone()).or_default().insert(child.clone(), kind);
+        Ok(())
+    }
+
+    pub fn parents_of(&self, child: &CharacterId) -> Result<Vec<Parentage>, WorldError> {
+        self.character(child)?;
+        Ok(self.parentage.iter().filter_map(|(parent, children)| children.get(child).map(|kind| Parentage {
+            parent: parent.clone(), child: child.clone(), kind: *kind,
+        })).collect())
+    }
+
+    pub fn children_of(&self, parent: &CharacterId) -> Result<Vec<Parentage>, WorldError> {
+        let children = self.parentage.get(parent).ok_or_else(|| WorldError::CharacterNotFound(parent.clone()))?;
+        Ok(children.iter().map(|(child, kind)| Parentage { parent: parent.clone(), child: child.clone(), kind: *kind }).collect())
+    }
+
+    fn has_parentage_path(&self, start: &CharacterId, target: &CharacterId) -> bool {
+        let mut pending = vec![start.clone()];
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(current) = pending.pop() {
+            if &current == target { return true; }
+            if !visited.insert(current.clone()) { continue; }
+            if let Some(children) = self.parentage.get(&current) { pending.extend(children.keys().cloned()); }
+        }
+        false
+    }
     pub fn add_character(&mut self, character: Character) -> Result<(), WorldError> {
         if character.id.0.trim().is_empty() {
             return Err(WorldError::InvalidCharacterId);
@@ -246,6 +298,9 @@ impl WorldState {
         self.character_life.remove(id);
         self.health_conditions.remove(id);
         self.biological_needs.remove(id);
+        self.parentage.remove(id);
+        for children in self.parentage.values_mut() { children.remove(id); }
+        self.parentage.retain(|_, children| !children.is_empty());
         Ok(character)
     }
 
