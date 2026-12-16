@@ -2513,7 +2513,7 @@ mod belief_ledger_tests {
     fn observer_local_ids_can_be_reused_by_different_observers() {
         let mut world = setup();
         let shared_id = BeliefId::from("bel_local_namespace");
-        let mut first = belief("bel_local_namespace");
+        let first = belief("bel_local_namespace");
         let mut second = belief("bel_local_namespace");
         second.observer = CharacterId::from("chr_source");
         second.provenance = BeliefProvenance::Inferred;
