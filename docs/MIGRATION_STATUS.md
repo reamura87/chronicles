@@ -42,6 +42,10 @@ waiting-time sampler and stable keyed deterministic RNG streams, so one
 character's random stream does not depend on population iteration order. No
 life-course probabilities are configured yet. The engine does not yet simulate
 natural mortality, illness, injury, recovery, fertility, or scheduled events.
+## Stage 7 — Life-course event scheduling foundation
+
+`chronicles_sim::LifeCourseScheduler` stores explicit date-based checks for mortality, fertility, illness, and recovery. It supports deterministic ordering, replacement when a check is rescheduled, cancellation by character and event kind, and draining all events due through a date. These are evaluation requests only: the scheduler does not decide outcomes, invent probabilities, or mutate character state. Era/person-specific rates and condition models must be supplied before automatic life-course outcomes are enabled.
+
 ## Not yet migrated
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
 - [ ] Life-course event scheduler and per-era/per-individual mortality, fertility, and lifespan configuration
