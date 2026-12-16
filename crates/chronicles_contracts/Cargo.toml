@@ -1,0 +1,9 @@
+[package]
+name = "chronicles_contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+chronicles_ids = { path = "../chronicles_ids" }

@@ -1,0 +1,11 @@
+[package]
+name = "chronicles_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+chronicles_ids = { path = "../chronicles_ids" }
+chronicles_contracts = { path = "../chronicles_contracts" }

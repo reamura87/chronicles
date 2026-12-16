@@ -1,0 +1,9 @@
+[package]
+name = "chronicles_game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy.workspace = true
+chronicles_core = { path = "../../crates/chronicles_core" }
