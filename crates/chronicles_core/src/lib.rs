@@ -577,7 +577,7 @@ mod tests {
         let id = CharacterId::from("chr_needs");
         world.add_character(sample_character("chr_needs")).unwrap();
         assert_eq!(world.biological_needs(&id).unwrap(), &BiologicalNeeds::default());
-        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 0), Ok(100));
+        assert_eq!(world.set_biological_need_level(&id, BiologicalNeedKind::Food, 0), Ok((today, 100)));
         let needs = world.biological_needs(&id).unwrap();
         assert_eq!(needs.food, 0);
         assert_eq!(needs.water, 100);
