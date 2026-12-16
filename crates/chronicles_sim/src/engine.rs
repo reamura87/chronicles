@@ -92,6 +92,14 @@ impl SimulationEngine {
                 self.world.set_character_health(&character, health)?;
                 self.events.push_back(WorldEvent::CharacterHealthChanged { character, health });
             }
+            SimulationCommand::AddHealthCondition { character, condition } => {
+                self.world.add_health_condition(&character, condition.clone())?;
+                self.events.push_back(WorldEvent::HealthConditionAdded { character, condition });
+            }
+            SimulationCommand::ResolveHealthCondition { character, condition_id } => {
+                let date = self.world.resolve_health_condition(&character, &condition_id)?;
+                self.events.push_back(WorldEvent::HealthConditionResolved { character, condition_id, date });
+            }
             SimulationCommand::KillCharacter(id) => {
                 let date = self.world.kill_character(&id)?;
                 self.life_course.cancel_character(&id);
@@ -426,6 +434,64 @@ mod tests {
         assert_eq!(events.iter().filter(|event| matches!(
             event, WorldEvent::LifeCourseEventCancelled { .. }
         )).count(), 1);
+    }
+
+
+    #[test]
+    fn health_condition_commands_update_world_and_emit_events() {
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_condition_command");
+        let condition_id = chronicles_ids::HealthConditionId::from("cond_command");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_condition_command"))).unwrap();
+        engine.drain_events();
+
+        let condition = chronicles_core::HealthCondition {
+            id: condition_id.clone(),
+            kind: chronicles_core::HealthConditionKind::Illness,
+            severity: 42,
+            onset_date: engine.date(),
+            resolved_date: None,
+        };
+        engine.execute(SimulationCommand::AddHealthCondition {
+            character: character.clone(),
+            condition: condition.clone(),
+        }).unwrap();
+        assert!(engine.drain_events().contains(&WorldEvent::HealthConditionAdded {
+            character: character.clone(),
+            condition,
+        }));
+
+        let date = engine.date();
+        engine.execute(SimulationCommand::ResolveHealthCondition {
+            character: character.clone(),
+            condition_id: condition_id.clone(),
+        }).unwrap();
+        assert!(engine.drain_events().contains(&WorldEvent::HealthConditionResolved {
+            character,
+            condition_id,
+            date,
+        }));
+    }
+
+    #[test]
+    fn invalid_health_condition_command_does_not_emit_event() {
+        let mut engine = create_engine();
+        let character = CharacterId::from("chr_invalid_condition_command");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("chr_invalid_condition_command"))).unwrap();
+        engine.drain_events();
+
+        let condition = chronicles_core::HealthCondition {
+            id: chronicles_ids::HealthConditionId::from("cond_invalid_command"),
+            kind: chronicles_core::HealthConditionKind::Injury,
+            severity: 0,
+            onset_date: engine.date(),
+            resolved_date: None,
+        };
+        assert!(engine.execute(SimulationCommand::AddHealthCondition {
+            character,
+            condition,
+        }).is_err());
+        assert!(engine.drain_events().is_empty());
     }
 
     #[test]
