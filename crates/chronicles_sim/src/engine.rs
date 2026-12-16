@@ -980,7 +980,7 @@ mod tests {
         let mut child_record = sample_character("chr_child");
         child_record.birth_date = GameDate::new(2026, 1, 1).unwrap();
         engine.execute(SimulationCommand::BirthCharacter(child_record)).unwrap();
-        engine.drain_events();
+        let _ = engine.drain_events();
         engine.execute(SimulationCommand::RecordParentage {
             parent: parent.clone(), child: child.clone(), kind: KinshipKind::Biological,
         }).unwrap();
