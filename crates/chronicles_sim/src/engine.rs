@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::{
     command::SimulationCommand,
     event::WorldEvent,
-    life_course::{LifeCourseEventKind, LifeCourseScheduler},
+    life_course::LifeCourseScheduler,
 };
 
 #[derive(Debug, Error, PartialEq)]
