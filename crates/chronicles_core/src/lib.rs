@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
-use chronicles_ids::{BeliefId, CharacterId, EventId, HealthConditionId, MemoryConsolidationId, VillageId};
+use chronicles_ids::{BeliefId, CharacterId, EventId, HealthConditionId, MemoryConsolidationId, ObservationId, VillageId};
 
 mod belief;
 mod event_memory;
 mod kinship;
 mod memory_consolidation;
 mod needs;
+mod observation;
 mod relationship;
 mod settlement;
 mod world_event;
@@ -16,6 +17,7 @@ pub use event_memory::{EventKnowledgeSource, EventMemory};
 pub use kinship::{KinshipKind, Parentage};
 pub use memory_consolidation::{MemoryConsolidation, MemoryConsolidationSource, MemoryConsolidationStats};
 pub use needs::{BiologicalNeedKind, BiologicalNeeds};
+pub use observation::{Observation, ObservationChannel, ObservationSource};
 pub use relationship::{Impression, SocialRelationship, TrustBeta};
 use serde::{Deserialize, Serialize};
 pub use settlement::{Village, VillageStatus, VillageTier};
@@ -118,6 +120,9 @@ pub struct WorldState {
     /// Observer-specific claims; these are not authoritative world facts.
     #[serde(default)]
     pub beliefs: BTreeMap<CharacterId, BTreeMap<BeliefId, Belief>>,
+    /// Observer-specific perception records; these are not interpreted automatically.
+    #[serde(default)]
+    pub observations: BTreeMap<CharacterId, BTreeMap<ObservationId, Observation>>,
     pub characters: BTreeMap<CharacterId, Character>,
     #[serde(default)]
     pub character_life: BTreeMap<CharacterId, CharacterLife>,
@@ -237,6 +242,22 @@ pub enum WorldError {
     BeliefNotFound(BeliefId),
     #[error("belief thread status is unchanged: {0:?}")]
     BeliefThreadStatusUnchanged(BeliefId),
+    #[error("observation ID cannot be empty")]
+    InvalidObservationId,
+    #[error("observation observer not found: {0:?}")]
+    ObservationObserverNotFound(CharacterId),
+    #[error("observation description cannot be empty")]
+    EmptyObservationDescription,
+    #[error("observation subject does not exist: {0:?}")]
+    ObservationSubjectNotFound(BeliefEntity),
+    #[error("observation source character not found: {0:?}")]
+    ObservationSourceNotFound(CharacterId),
+    #[error("an observer cannot report an observation to themselves")]
+    ObservationSelfSource,
+    #[error("observation date cannot be in the future")]
+    ObservationAfterWorldDate,
+    #[error("observation already exists with different content: {0:?}")]
+    ObservationAlreadyExists(ObservationId),
     #[error("character ID cannot be empty")]
     InvalidCharacterId,
     #[error("character name cannot be empty")]
@@ -644,6 +665,91 @@ impl WorldState {
         Ok(stats)
     }
 
+    /// Records one observer-owned perception without interpreting it as a fact or belief.
+    ///
+    /// Identical retries are no-ops. Conflicting reuse of an observer-local ID is rejected.
+    /// The core does not infer visibility, range, attention, or whether the description is true.
+    pub fn record_observation(&mut self, observation: Observation) -> Result<bool, WorldError> {
+        if observation.id.0.trim().is_empty() {
+            return Err(WorldError::InvalidObservationId);
+        }
+        if let Some(existing) = self.observations.get(&observation.observer)
+            .and_then(|records| records.get(&observation.id))
+        {
+            return if existing == &observation {
+                Ok(false)
+            } else {
+                Err(WorldError::ObservationAlreadyExists(observation.id))
+            };
+        }
+        if !self.characters.contains_key(&observation.observer) {
+            return Err(WorldError::ObservationObserverNotFound(observation.observer));
+        }
+        if observation.description.trim().is_empty() {
+            return Err(WorldError::EmptyObservationDescription);
+        }
+        if self.date.is_some_and(|date| observation.observed_at > date) {
+            return Err(WorldError::ObservationAfterWorldDate);
+        }
+        if let Some(subject) = &observation.subject {
+            let exists = match subject {
+                BeliefEntity::Character(id) => self.characters.contains_key(id),
+                BeliefEntity::Event(id) => self.world_events.contains_key(id),
+                BeliefEntity::Village(id) => self.villages.contains_key(id),
+            };
+            if !exists {
+                return Err(WorldError::ObservationSubjectNotFound(subject.clone()));
+            }
+        }
+        if let ObservationSource::ReportedFrom(source) = &observation.source {
+            if source == &observation.observer {
+                return Err(WorldError::ObservationSelfSource);
+            }
+            if !self.characters.contains_key(source) {
+                return Err(WorldError::ObservationSourceNotFound(source.clone()));
+            }
+        }
+        self.observations.entry(observation.observer.clone())
+            .or_default()
+            .insert(observation.id.clone(), observation);
+        Ok(true)
+    }
+
+    /// Returns an observer's observations in stable ObservationId order.
+    pub fn observations_of(
+        &self,
+        observer: &CharacterId,
+    ) -> Result<Vec<Observation>, WorldError> {
+        self.character(observer)?;
+        Ok(self.observations.get(observer).into_iter()
+            .flat_map(|records| records.values().cloned())
+            .collect())
+    }
+
+    /// Returns observations whose optional subject matches the requested entity.
+    pub fn observations_about(
+        &self,
+        observer: &CharacterId,
+        subject: &BeliefEntity,
+    ) -> Result<Vec<Observation>, WorldError> {
+        self.character(observer)?;
+        Ok(self.observations.get(observer).into_iter()
+            .flat_map(|records| records.values())
+            .filter(|observation| observation.subject.as_ref() == Some(subject))
+            .cloned()
+            .collect())
+    }
+
+    /// Looks up one observer-local observation by its stable ID.
+    pub fn observation(
+        &self,
+        observer: &CharacterId,
+        id: &ObservationId,
+    ) -> Result<Option<&Observation>, WorldError> {
+        self.character(observer)?;
+        Ok(self.observations.get(observer).and_then(|records| records.get(id)))
+    }
+
     /// Records one observer-held proposition without asserting it as world truth.
     ///
     /// Identical retries are no-ops. A conflicting reuse of the same observer-local
@@ -876,6 +982,7 @@ impl WorldState {
         self.event_memories.remove(id);
         self.memory_consolidations.remove(id);
         self.beliefs.remove(id);
+        self.observations.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());
         Ok(character)
@@ -2805,4 +2912,207 @@ mod belief_ledger_tests {
         assert!(world.beliefs.contains_key(&CharacterId::from("chr_source")));
     }
 
+}
+
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    fn date(day: u8) -> GameDate { GameDate::new(2026, 1, day).unwrap() }
+
+    fn character(id: &str) -> Character {
+        Character {
+            id: CharacterId::from(id),
+            name: id.to_owned(),
+            birth_date: date(1),
+            home_village: None,
+        }
+    }
+
+    fn setup() -> WorldState {
+        let mut world = WorldState { date: Some(date(10)), ..WorldState::default() };
+        for id in ["chr_observer", "chr_source", "chr_subject"] {
+            world.add_character(character(id)).unwrap();
+        }
+        world
+    }
+
+    fn observation(id: &str) -> Observation {
+        Observation {
+            id: ObservationId::from(id),
+            observer: CharacterId::from("chr_observer"),
+            subject: Some(BeliefEntity::Character(CharacterId::from("chr_subject"))),
+            description: "A person crossed the settlement square.".to_owned(),
+            channel: ObservationChannel::Visual,
+            source: ObservationSource::Direct,
+            observed_at: date(4),
+        }
+    }
+
+    #[test]
+    fn records_observer_owned_observation_without_changing_world_truth() {
+        let mut world = setup();
+        let item = observation("obs_001");
+        let characters_before = world.characters.clone();
+        let events_before = world.world_events.clone();
+        assert_eq!(world.record_observation(item.clone()), Ok(true));
+        assert_eq!(world.observation(&item.observer, &item.id).unwrap(), Some(&item));
+        assert_eq!(world.characters, characters_before);
+        assert_eq!(world.world_events, events_before);
+    }
+
+    #[test]
+    fn identical_observation_retry_is_idempotent() {
+        let mut world = setup();
+        let item = observation("obs_retry");
+        assert_eq!(world.record_observation(item.clone()), Ok(true));
+        assert_eq!(world.record_observation(item), Ok(false));
+        assert_eq!(world.observations_of(&CharacterId::from("chr_observer")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn conflicting_observer_local_id_is_rejected() {
+        let mut world = setup();
+        let item = observation("obs_collision");
+        world.record_observation(item.clone()).unwrap();
+        let mut changed = item;
+        changed.description = "A different description.".to_owned();
+        assert_eq!(
+            world.record_observation(changed),
+            Err(WorldError::ObservationAlreadyExists(ObservationId::from("obs_collision"))),
+        );
+    }
+
+    #[test]
+    fn observations_are_isolated_between_observers() {
+        let mut world = setup();
+        let mut item = observation("obs_other");
+        item.observer = CharacterId::from("chr_source");
+        item.source = ObservationSource::ReportedFrom(CharacterId::from("chr_observer"));
+        world.record_observation(item).unwrap();
+        assert!(world.observations_of(&CharacterId::from("chr_observer")).unwrap().is_empty());
+        assert_eq!(world.observations_of(&CharacterId::from("chr_source")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejects_empty_id_and_description() {
+        let mut world = setup();
+        assert_eq!(world.record_observation(observation("")), Err(WorldError::InvalidObservationId));
+        let mut item = observation("obs_empty_description");
+        item.description = "  \t ".to_owned();
+        assert_eq!(world.record_observation(item), Err(WorldError::EmptyObservationDescription));
+    }
+
+    #[test]
+    fn observer_and_report_source_must_exist_and_be_distinct() {
+        let mut world = setup();
+        let mut missing_observer = observation("obs_missing_observer");
+        missing_observer.observer = CharacterId::from("chr_missing");
+        assert_eq!(
+            world.record_observation(missing_observer),
+            Err(WorldError::ObservationObserverNotFound(CharacterId::from("chr_missing"))),
+        );
+        let mut self_source = observation("obs_self_source");
+        self_source.source = ObservationSource::ReportedFrom(CharacterId::from("chr_observer"));
+        assert_eq!(world.record_observation(self_source), Err(WorldError::ObservationSelfSource));
+        let mut missing_source = observation("obs_missing_source");
+        missing_source.source = ObservationSource::ReportedFrom(CharacterId::from("chr_missing"));
+        assert_eq!(
+            world.record_observation(missing_source),
+            Err(WorldError::ObservationSourceNotFound(CharacterId::from("chr_missing"))),
+        );
+    }
+
+    #[test]
+    fn subject_references_are_validated() {
+        let mut world = setup();
+        let mut item = observation("obs_missing_subject");
+        item.subject = Some(BeliefEntity::Character(CharacterId::from("chr_missing")));
+        assert_eq!(
+            world.record_observation(item),
+            Err(WorldError::ObservationSubjectNotFound(BeliefEntity::Character(CharacterId::from("chr_missing")))),
+        );
+        let mut no_subject = observation("obs_no_subject");
+        no_subject.subject = None;
+        assert_eq!(world.record_observation(no_subject), Ok(true));
+    }
+
+    #[test]
+    fn observation_cannot_be_dated_after_world_date() {
+        let mut world = setup();
+        let mut item = observation("obs_future");
+        item.observed_at = date(11);
+        assert_eq!(world.record_observation(item), Err(WorldError::ObservationAfterWorldDate));
+    }
+
+    #[test]
+    fn queries_return_stable_id_order_and_filter_subject() {
+        let mut world = setup();
+        for id in ["obs_z", "obs_a", "obs_m"] {
+            world.record_observation(observation(id)).unwrap();
+        }
+        let all = world.observations_of(&CharacterId::from("chr_observer")).unwrap();
+        assert_eq!(
+            all.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),
+            vec![ObservationId::from("obs_a"), ObservationId::from("obs_m"), ObservationId::from("obs_z")],
+        );
+        assert_eq!(
+            world.observations_about(
+                &CharacterId::from("chr_observer"),
+                &BeliefEntity::Character(CharacterId::from("chr_subject")),
+            ).unwrap().len(),
+            3,
+        );
+    }
+
+    #[test]
+    fn observations_round_trip_through_serialization_and_legacy_saves_load() {
+        let mut world = setup();
+        let item = observation("obs_serde");
+        world.record_observation(item.clone()).unwrap();
+        let encoded = serde_json::to_string(&world).unwrap();
+        let decoded: WorldState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.observation(&item.observer, &item.id).unwrap(), Some(&item));
+
+        let legacy: WorldState = serde_json::from_str(r#"{\"date\":null,\"characters\":{}}"#).unwrap();
+        assert!(legacy.observations.is_empty());
+    }
+
+    #[test]
+    fn removing_observer_removes_only_their_observations() {
+        let mut world = setup();
+        world.record_observation(observation("obs_owner")).unwrap();
+        let mut other = observation("obs_other_owner");
+        other.observer = CharacterId::from("chr_source");
+        other.source = ObservationSource::Direct;
+        world.record_observation(other.clone()).unwrap();
+
+        world.remove_character(&CharacterId::from("chr_observer")).unwrap();
+        assert!(!world.observations.contains_key(&CharacterId::from("chr_observer")));
+        assert_eq!(world.observations_of(&other.observer).unwrap(), vec![other]);
+    }
+
+    #[test]
+    fn observations_about_unknown_observer_returns_character_not_found() {
+        let world = setup();
+        assert_eq!(
+            world.observations_about(
+                &CharacterId::from("chr_missing"),
+                &BeliefEntity::Character(CharacterId::from("chr_subject")),
+            ),
+            Err(WorldError::CharacterNotFound(CharacterId::from("chr_missing"))),
+        );
+    }
+
+    #[test]
+    fn failed_observation_write_does_not_mutate_ledger() {
+        let mut world = setup();
+        world.record_observation(observation("obs_valid")).unwrap();
+        let before = world.observations.clone();
+        let mut invalid = observation("obs_invalid");
+        invalid.description.clear();
+        assert_eq!(world.record_observation(invalid), Err(WorldError::EmptyObservationDescription));
+        assert_eq!(world.observations, before);
+    }
 }
