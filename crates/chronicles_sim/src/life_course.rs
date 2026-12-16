@@ -152,6 +152,19 @@ mod tests {
     }
 
     #[test]
+    fn cancel_character_removes_all_of_its_pending_checks() {
+        let mut scheduler = LifeCourseScheduler::default();
+        let id = CharacterId::from("chr_a");
+        scheduler.schedule(date(2), id.clone(), LifeCourseEventKind::MortalityCheck);
+        scheduler.schedule(date(3), id.clone(), LifeCourseEventKind::IllnessCheck);
+        scheduler.schedule(date(3), CharacterId::from("chr_b"), LifeCourseEventKind::RecoveryCheck);
+
+        assert_eq!(scheduler.cancel_character(&id), 2);
+        assert_eq!(scheduler.cancel_character(&id), 0);
+        assert_eq!(scheduler.pending_count(), 1);
+    }
+
+    #[test]
     fn draining_a_date_does_not_remove_future_events() {
         let mut scheduler = LifeCourseScheduler::default();
         scheduler.schedule(date(5), CharacterId::from("chr_a"), LifeCourseEventKind::RecoveryCheck);
