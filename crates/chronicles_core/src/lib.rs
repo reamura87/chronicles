@@ -6,8 +6,8 @@ mod needs;
 mod settlement;
 use chronicles_time::GameDate;
 pub use needs::{BiologicalNeedKind, BiologicalNeeds};
-pub use settlement::{Village, VillageStatus, VillageTier};
 use serde::{Deserialize, Serialize};
+pub use settlement::{Village, VillageStatus, VillageTier};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
