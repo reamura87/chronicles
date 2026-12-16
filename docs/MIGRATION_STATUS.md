@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 5 — Character Life Simulation (foundation).
+Stage 6 — Deterministic Life-course Scheduling (foundation).
 
 Character life data and rules live in `chronicles_core`; orchestration and
 commands/events live in `chronicles_sim`. Age is derived rather than stored,
@@ -37,11 +37,14 @@ outcomes through seeded/keyed randomness and must not invent rates until the
 relevant data model and calibration are specified.
 
 The current Rust CharacterLife is therefore only a persistent state
-foundation. It does not yet simulate natural mortality, illness, injury,
-recovery, fertility, or scheduled life-course events.
+foundation. chronicles_time now provides a configurable DailyHazard geometric
+waiting-time sampler and stable keyed deterministic RNG streams, so one
+character's random stream does not depend on population iteration order. No
+life-course probabilities are configured yet. The engine does not yet simulate
+natural mortality, illness, injury, recovery, fertility, or scheduled events.
 ## Not yet migrated
 - [ ] Natural health changes, illness, injury, recovery, and aging effects
-- [ ] Configurable mortality and lifespan rules
+- [ ] Life-course event scheduler and per-era/per-individual mortality, fertility, and lifespan configuration
 - [ ] Family and relationships
 - [ ] NPC behavior and needs
 - [ ] Population, migration, and settlement
@@ -55,7 +58,8 @@ recovery, fertility, or scheduled life-course events.
 ## Validation status
 Tests cover age calculation, pre-birth age, legacy-save life-state backfill,
 newborn date validation, initial health, health bounds, one-time death,
-command handling, and event emission.
+command handling, event emission, keyed RNG repeatability, and hazard-rate
+validation and waiting-time determinism.
 Run `cargo fmt --all -- --check`, `cargo check --workspace`,
 `cargo test --workspace`, and `cargo clippy --workspace --all-targets`
 locally before merging. Remote source edits do not establish that these
