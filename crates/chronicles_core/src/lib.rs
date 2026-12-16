@@ -8,6 +8,8 @@ mod evidence;
 pub use evidence::{EvidenceLink, EvidenceTarget};
 mod kinship;
 mod memory_consolidation;
+mod movement;
+pub use movement::{GroundPoint, SpatialState, WalkingRoute, WalkingStep};
 mod needs;
 mod observation;
 mod relationship;
@@ -102,6 +104,8 @@ impl HealthCondition {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WorldState {
+    #[serde(default)]
+    pub spatial: BTreeMap<CharacterId, SpatialState>,
     pub date: Option<GameDate>,
     /// Persistent settlements keyed by their world-stable IDs.
     #[serde(default)]
@@ -146,6 +150,12 @@ pub struct WorldState {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WorldError {
+    #[error("character already has a different position: {0:?}")]
+    CharacterAlreadyPlaced(CharacterId),
+    #[error("character needs a position before walking: {0:?}")]
+    CharacterNotPlaced(CharacterId),
+    #[error("walking requires positive speed and nonempty axis-aligned legs")]
+    InvalidWalkingRoute,
     #[error("village ID cannot be empty")]
     InvalidVillageId,
     #[error("village name cannot be empty")]
@@ -1022,6 +1032,7 @@ impl WorldState {
         self.beliefs.remove(id);
         self.observations.remove(id);
         self.evidence.remove(id);
+        self.spatial.remove(id);
         self.belief_revisions.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());
@@ -1242,6 +1253,7 @@ impl WorldState {
             return Err(WorldError::CharacterAlreadyDead(id.clone()));
         }
         life.death_date = Some(date);
+        self.stop_walking(id);
         Ok(date)
     }
 }

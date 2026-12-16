@@ -207,7 +207,7 @@ adds newly visible subjects, skips identical sightings and rejects conflicting
 records before writing any part of that observer's scan. Use a fresh key for
 a new date. No belief, interpretation, memory or world event is inferred.
 
-The static preview shares one position definition with the renderer at ten
+The original Stage 21 preview shares one position definition with the renderer at ten
 integer units per scene unit. Tab changes the inspected resident. V toggles
 2.5 and 4.0 scene units, F toggles one or two attention slots, and B toggles
 a screen between Sena and Aru. These are demonstration settings only.
@@ -216,6 +216,32 @@ The preview samples at startup and on control changes, deferring writes
 while paused. A key per calendar day suppresses repeated sightings within
 that day. Camera movement, selection and idle frames never add observations.
 The screen uses its center line for sight checks. The landmark is scenery.
+
+### Stage 22 — Walking and encounters
+
+Spatial state now belongs to WorldState. Old saves default to no positions.
+An initial placement cannot overwrite a different position. Assign a route
+of nonzero axis-aligned legs, with explicit positive integer distance per tick.
+A tick stops at the next waypoint. Repeating routes wrap to the first target.
+Identical active routes preserve progress. A replacement starts at the current
+committed position and cancellation leaves the character there. Death stops
+motion, and removal clears spatial state. Save data includes the route cursor.
+
+Each successful advance completes calendar processing and then walks residents
+in character ID order. The preview issues SampleEncounters after each tick,
+including every intermediate tick at higher speeds. Each directed contact
+produces a visual record on entry. Continued visibility across days stays one
+contact. Re-entry after a lost contact can add a record on a later tick.
+Same-tick repeats share an ID. The contact set is session-local. A fresh
+session starts a new detection pass. The explicit ScanVision command remains
+available for callers supplying their own scenes.
+
+Aru, Sena and Luma follow authored routes at three integer units per tick in
+the preview. Their routes stay clear of the optional sight screen. The screen
+does not implement physical collision. Rendering interpolates toward the next
+step. The HUD and visual scans read committed positions. Space freezes both
+movement and interpolation. No pathfinding, autonomous goal selection,
+continuous collision detection or skeletal animation is included.
 
 ## 6. Migration stage map
 
@@ -237,7 +263,8 @@ The project has progressed through these foundations:
 | 18 | Observer-specific belief ledger | Merged |
 | 19 | Perception records and evidence links | Merged |
 | 20 | Explicit belief revision and history | Merged |
-| 21 | Planar visual perception and preview controls | Stage branch, see GitHub Actions |
+| 21 | Planar visual perception and preview controls | Merged |
+| 22 | Walking routes and dynamic encounters | Stage branch, see GitHub Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -315,7 +342,7 @@ Tests should cover successful transitions, invalid input, no-event-on-failure be
 
 ## 10. Current next work
 
-After Stage 21 is reviewed and validated, the next likely areas are:
+After Stage 22 is reviewed and validated, the next likely areas are:
 
 1. Automatic belief revision only after source precedence and contradiction rules are approved.
 2. Additional sensory channels and condition-dependent attention after calibration.

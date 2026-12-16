@@ -1,7 +1,7 @@
 //! Deterministic visual samples on a horizontal plane. The scene provider
 //! supplies coordinates, opaque segments and an explicit policy per observer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chronicles_core::{
     BeliefEntity, Observation, ObservationChannel, ObservationSource, WorldError, WorldState,
@@ -10,26 +10,7 @@ use chronicles_ids::{CharacterId, ObservationId};
 use chronicles_time::GameDate;
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroundPoint {
-    pub x: i32,
-    pub z: i32,
-}
-
-impl GroundPoint {
-    fn distance_squared(self, other: Self) -> i128 {
-        let dx = i128::from(self.x) - i128::from(other.x);
-        let dz = i128::from(self.z) - i128::from(other.z);
-        dx * dx + dz * dz
-    }
-
-    fn side(self, end: Self, point: Self) -> i128 {
-        let dx = i128::from(end.x) - i128::from(self.x);
-        let dz = i128::from(end.z) - i128::from(self.z);
-        dx * (i128::from(point.z) - i128::from(self.z))
-            - dz * (i128::from(point.x) - i128::from(self.x))
-    }
-}
+pub use chronicles_core::GroundPoint;
 
 /// Closed opaque segment. Touching an endpoint also interrupts sight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +77,13 @@ pub enum PerceptionError {
 }
 
 impl VisualScene {
+    pub fn from_world(world: &WorldState, barriers: Vec<SightBarrier>) -> Self {
+        Self {
+            positions: world.positions().map(|(id, point)| (id.clone(), point)).collect(),
+            barriers,
+        }
+    }
+
     /// A read-only inspection. Return all candidates for diagnostics, but
     /// spend attention only on unobstructed, living subjects in range.
     pub fn inspect(
@@ -152,17 +140,28 @@ impl VisualScene {
         if sample.trim().is_empty() {
             return Err(PerceptionError::EmptySample);
         }
+        let subjects = self.inspect(world, observer, policy)?
+            .into_iter()
+            .filter(|result| result.status == SightStatus::Seen)
+            .map(|result| result.subject);
+        Self::prepare_subjects(world, observer, subjects, sample, date)
+    }
+
+    fn prepare_subjects(
+        world: &WorldState,
+        observer: &CharacterId,
+        subjects: impl Iterator<Item = CharacterId>,
+        sample: &str,
+        date: GameDate,
+    ) -> Result<Vec<Observation>, PerceptionError> {
         let mut pending = Vec::new();
-        for result in self.inspect(world, observer, policy)? {
-            if result.status != SightStatus::Seen {
-                continue;
-            }
+        for subject in subjects {
             // Length-prefix the sample to allow separators in both IDs.
-            let id = ObservationId(format!("visual:{}:{}:{}", sample.len(), sample, result.subject.0));
+            let id = ObservationId(format!("visual:{}:{}:{}", sample.len(), sample, subject.0));
             let observation = Observation {
                 id,
                 observer: observer.clone(),
-                subject: Some(BeliefEntity::Character(result.subject)),
+                subject: Some(BeliefEntity::Character(subject)),
                 description: "A person was in view.".to_owned(),
                 channel: ObservationChannel::Visual,
                 source: ObservationSource::Direct,
@@ -175,5 +174,46 @@ impl VisualScene {
             }
         }
         Ok(pending)
+    }
+}
+
+/// Runtime continuity for directed sight contacts. A new session starts
+/// with an empty set. Only the resulting observations are historical data.
+#[derive(Debug, Default)]
+pub(crate) struct Contacts(BTreeSet<(CharacterId, CharacterId)>);
+
+impl Contacts {
+    pub fn forget(&mut self, character: &CharacterId) {
+        self.0.retain(|(a, b)| a != character && b != character);
+    }
+
+    /// Inspect the same immutable snapshot for every observer. A failed
+    /// preflight leaves both the old contacts and observation ledger intact.
+    pub fn prepare(
+        &self,
+        world: &WorldState,
+        scene: &VisualScene,
+        policy: VisualPolicy,
+        tick: u64,
+        date: GameDate,
+    ) -> Result<(Self, Vec<Observation>), PerceptionError> {
+        let mut next = Self::default();
+        let mut pending = Vec::new();
+        let sample = format!("encounter-{}-{}-{}-{tick}", date.year, date.month, date.day);
+        for observer in scene.positions.keys() {
+            if !world.character_life(observer)?.is_alive() {
+                continue;
+            }
+            let entering = scene.inspect(world, observer, policy)?.into_iter()
+                .filter(|item| item.status == SightStatus::Seen)
+                .filter_map(|item| {
+                    let pair = (observer.clone(), item.subject);
+                    let fresh = !self.0.contains(&pair);
+                    next.0.insert(pair.clone());
+                    fresh.then_some(pair.1)
+                });
+            pending.extend(VisualScene::prepare_subjects(world, observer, entering, &sample, date)?);
+        }
+        Ok((next, pending))
     }
 }

@@ -23,6 +23,7 @@ pub struct SimulationEngine {
     rng: DeterministicRng,
     life_course: LifeCourseScheduler,
     events: VecDeque<WorldEvent>,
+    contacts: crate::perception::Contacts,
 }
 
 impl SimulationEngine {
@@ -38,6 +39,7 @@ impl SimulationEngine {
             rng: DeterministicRng::new(seed),
             life_course: LifeCourseScheduler::default(),
             events: VecDeque::new(),
+            contacts: crate::perception::Contacts::default(),
         }
     }
 
@@ -154,6 +156,27 @@ impl SimulationEngine {
                     self.events.push_back(WorldEvent::EvidenceLinked { observer, link });
                 }
             }
+            SimulationCommand::PlaceCharacter { character, position } => {
+                if self.world.place_character(&character, position)? {
+                    self.events.push_back(WorldEvent::CharacterPlaced { character, position });
+                }
+            }
+            SimulationCommand::SetWalkingRoute { character, route } => {
+                let active = route.is_some();
+                if self.world.set_walking_route(&character, route)? {
+                    self.events.push_back(WorldEvent::WalkingRouteChanged { character, active });
+                }
+            }
+            SimulationCommand::SampleEncounters { policy, barriers } => {
+                let scene = crate::perception::VisualScene::from_world(&self.world, barriers);
+                let (next, pending) = self.contacts.prepare(
+                    &self.world, &scene, policy, self.tick(), self.date(),
+                )?;
+                for observation in pending {
+                    self.execute(SimulationCommand::RecordObservation(observation))?;
+                }
+                self.contacts = next;
+            }
             SimulationCommand::ScanVision { observer, scene, policy, sample } => {
                 let pending = scene.prepare(&self.world, &observer, policy, &sample, self.date())?;
                 for observation in pending {
@@ -265,6 +288,7 @@ impl SimulationEngine {
             SimulationCommand::KillCharacter(id) => {
                 let date = self.world.kill_character(&id)?;
                 self.life_course.cancel_character(&id);
+                self.contacts.forget(&id);
                 self.events.push_back(WorldEvent::CharacterDied {
                     character: id,
                     date,
@@ -298,6 +322,7 @@ impl SimulationEngine {
             SimulationCommand::RemoveCharacter(id) => {
                 self.world.remove_character(&id)?;
                 self.life_course.cancel_character(&id);
+                self.contacts.forget(&id);
                 self.events
                     .push_back(WorldEvent::CharacterRemoved { character: id });
             }
@@ -338,6 +363,9 @@ impl SimulationEngine {
             }
         }
 
+        for (character, step) in self.world.advance_walking() {
+            self.events.push_back(WorldEvent::CharacterStepped { character, step });
+        }
         true
     }
 

@@ -3,7 +3,7 @@ mod vision;
 use vision::{PreviewVision, scene_units};
 use chronicles_sim::perception::GroundPoint;
 use bevy::prelude::*;
-use chronicles_core::Character;
+use chronicles_core::{Character, WalkingRoute};
 use chronicles_ids::CharacterId;
 use chronicles_sim::{SimulationCommand, SimulationEngine};
 use chronicles_time::GameDate;
@@ -15,6 +15,7 @@ struct ResidentPreview {
     name: &'static str,
     birth_year: i64,
     position: GroundPoint,
+    waypoints: &'static [GroundPoint],
     color: [f32; 3],
 }
 
@@ -24,6 +25,7 @@ const RESIDENTS: [ResidentPreview; 3] = [
         name: "Aru",
         birth_year: 1998,
         position: GroundPoint { x: 0, z: 0 },
+        waypoints: &[GroundPoint { x: -35, z: 0 }, GroundPoint { x: 5, z: 0 }],
         color: [0.72, 0.48, 0.30],
     },
     ResidentPreview {
@@ -31,6 +33,7 @@ const RESIDENTS: [ResidentPreview; 3] = [
         name: "Sena",
         birth_year: 2001,
         position: GroundPoint { x: 20, z: 8 },
+        waypoints: &[GroundPoint { x: 40, z: 8 }, GroundPoint { x: 15, z: 8 }],
         color: [0.35, 0.55, 0.78],
     },
     ResidentPreview {
@@ -38,6 +41,11 @@ const RESIDENTS: [ResidentPreview; 3] = [
         name: "Luma",
         birth_year: 1996,
         position: GroundPoint { x: -20, z: 8 },
+        waypoints: &[
+            GroundPoint { x: -20, z: 16 },
+            GroundPoint { x: 5, z: 16 },
+            GroundPoint { x: -40, z: 16 },
+        ],
         color: [0.72, 0.62, 0.36],
     },
 ];
@@ -63,6 +71,9 @@ struct CameraRig {
 #[derive(Component)]
 struct SimulationHud;
 
+#[derive(Component)]
+struct ResidentVisual(CharacterId);
+
 fn preview_engine() -> SimulationEngine {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
     let mut simulation = SimulationEngine::new(start_date, 0xC17A_A001, 4);
@@ -77,6 +88,18 @@ fn preview_engine() -> SimulationEngine {
                 home_village: None,
             }))
             .expect("preview resident should be valid");
+        simulation.execute(SimulationCommand::PlaceCharacter {
+            character: CharacterId::from(resident.id),
+            position: resident.position,
+        }).expect("resident has a unique starting point");
+        simulation.execute(SimulationCommand::SetWalkingRoute {
+            character: CharacterId::from(resident.id),
+            route: Some(WalkingRoute {
+                waypoints: resident.waypoints.to_vec(),
+                units_per_tick: 3,
+                repeat: true,
+            }),
+        }).expect("preview path uses valid axis-aligned legs");
     }
 
     simulation
@@ -103,8 +126,9 @@ fn main() {
                 change_speed,
                 select_resident,
                 control_camera,
-                advance_simulation,
                 vision::update_vision,
+                advance_simulation,
+                render_residents,
                 refresh_hud,
             )
                 .chain(),
@@ -146,6 +170,7 @@ fn setup_scene(
     let resident_mesh = meshes.add(Capsule3d::new(0.32, 0.48));
     for resident in RESIDENTS {
         commands.spawn((
+            ResidentVisual(CharacterId::from(resident.id)),
             Mesh3d(resident_mesh.clone()),
             MeshMaterial3d(materials.add(Color::srgb(
                 resident.color[0],
@@ -159,6 +184,7 @@ fn setup_scene(
             ),
         ));
         commands.spawn((
+            ResidentVisual(CharacterId::from(resident.id)),
             Text2d::new(resident.name),
             TextFont {
                 font_size: 24.0,
@@ -256,6 +282,7 @@ fn control_camera(
 }
 
 fn advance_simulation(
+    mut vision: ResMut<PreviewVision>,
     time: Res<Time>,
     mut accumulator: ResMut<TickAccumulator>,
     speed: Res<SimulationSpeed>,
@@ -268,7 +295,33 @@ fn advance_simulation(
     accumulator.0 += time.delta_secs() * f32::from(speed.0.max(1));
     while accumulator.0 >= TICK_SECONDS {
         accumulator.0 -= TICK_SECONDS;
-        session.0.advance();
+        if session.0.advance() {
+            vision.sample_tick(&mut session.0);
+        }
+        // The preview reads world state directly and has no event consumers.
+        session.0.drain_events();
+    }
+}
+
+/// Smooth only the presentation. Pausing freezes the accumulator, while
+/// sight, observations and HUD positions use completed integer steps.
+fn render_residents(
+    session: Res<SimulationSession>,
+    accumulator: Res<TickAccumulator>,
+    mut visuals: Query<(&ResidentVisual, &mut Transform)>,
+) {
+    let fraction = (accumulator.0 / TICK_SECONDS).clamp(0.0, 1.0);
+    for (resident, mut transform) in &mut visuals {
+        let Some(state) = session.0.world().spatial_state(&resident.0) else {
+            continue;
+        };
+        let from = state.position();
+        let to = state.next_position();
+        let start = Vec2::new(scene_units(from.x), scene_units(from.z));
+        let end = Vec2::new(scene_units(to.x), scene_units(to.z));
+        let point = start.lerp(end, fraction);
+        transform.translation.x = point.x;
+        transform.translation.z = point.y;
     }
 }
 
@@ -337,4 +390,78 @@ fn refresh_hud(
         roster,
         details,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn preview(speed: u8) -> App {
+        let mut app = App::new();
+        app.insert_resource(SimulationSession(preview_engine()))
+            .insert_resource(SimulationSpeed(speed))
+            .insert_resource(Time::<()>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<PreviewVision>()
+            .init_resource::<TickAccumulator>()
+            .add_systems(Update, (vision::update_vision, advance_simulation, render_residents).chain());
+        for height in [0.82, 1.75] {
+            app.world_mut().spawn((
+                ResidentVisual(CharacterId::from(RESIDENTS[0].id)),
+                Transform::from_xyz(0.0, height, 0.0),
+            ));
+        }
+        app
+    }
+
+    fn frame(app: &mut App, millis: u64) {
+        app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(millis));
+        app.update();
+    }
+
+    #[test]
+    fn presentation_moves_both_markers_without_changing_committed_position() {
+        let mut app = preview(1);
+        frame(&mut app, 250);
+        let session = app.world().resource::<SimulationSession>();
+        assert_eq!(session.0.tick(), 0);
+        let id = CharacterId::from(RESIDENTS[0].id);
+        assert_eq!(session.0.world().spatial_state(&id).unwrap().position(), RESIDENTS[0].position);
+        app.world_mut().resource_mut::<SimulationSession>().0.execute(SimulationCommand::Pause).unwrap();
+        frame(&mut app, 1000);
+        let world = app.world_mut();
+        let mut visuals = world.query::<(&ResidentVisual, &Transform)>();
+        let mut heights = Vec::new();
+        for (_, transform) in visuals.iter(world) {
+            assert!((transform.translation.x + 0.15).abs() < 0.0001);
+            heights.push(transform.translation.y);
+        }
+        heights.sort_by(f32::total_cmp);
+        assert_eq!(heights, vec![0.82, 1.75]);
+        assert_eq!(world.resource::<SimulationSession>().0.tick(), 0);
+    }
+
+    #[test]
+    fn fast_forward_keeps_encounters_from_intermediate_ticks() {
+        let mut normal = preview(1);
+        let mut fast = preview(4);
+        for _ in 0..48 {
+            frame(&mut normal, 500);
+        }
+        for _ in 0..12 {
+            frame(&mut fast, 500);
+        }
+        let a = &normal.world().resource::<SimulationSession>().0;
+        let b = &fast.world().resource::<SimulationSession>().0;
+        assert_eq!(a.tick(), 48);
+        assert_eq!(a.tick(), b.tick());
+        assert_eq!(a.world().spatial, b.world().spatial);
+        assert_eq!(a.world().observations, b.world().observations);
+        let sena = CharacterId::from(RESIDENTS[1].id);
+        let luma = CharacterId::from(RESIDENTS[2].id);
+        assert!(a.world().observations_of(&sena).unwrap().iter().any(|item| {
+            item.subject == Some(chronicles_core::BeliefEntity::Character(luma.clone()))
+        }));
+    }
 }
