@@ -43,8 +43,24 @@ xdotool keyup w
 xdotool key Tab
 sleep 1
 xdotool key p
-expect_hud inspect 'Inspection only'
+expect_hud inspect 'Switch disables achievements'
 grep -Eiq 'Playing Aru' preview-evidence/inspect.txt
+grep -Eiq 'Achievements ON' preview-evidence/inspect.txt
+xdotool key Escape
+sleep 1
+xdotool key Return
+expect_hud cancelled 'Playing Aru'
+grep -Eiq 'Achievements ON' preview-evidence/cancelled.txt
+# A resident can temporarily be inside scenery on a legacy autonomous route.
+for attempt in $(seq 1 6); do
+  xdotool key p
+  expect_hud warning 'Switch disables achievements'
+  xdotool key Return
+  expect_hud switched 'Playing Sena|Path blocked'
+  if grep -Eiq 'Playing Sena' preview-evidence/switched.txt; then break; fi
+done
+grep -Eiq 'Playing Sena' preview-evidence/switched.txt
+grep -Eiq 'Achievements OFF' preview-evidence/switched.txt
 xdotool key space
 expect_hud frozen PAUSED
 xdotool key F5
@@ -53,6 +69,8 @@ test -s "$scratch/saves/player.json"
 xdotool key F9
 expect_hud playerLoaded 'Loaded at tick'
 grep -Eiq 'PAUSED' preview-evidence/playerLoaded.txt
+grep -Eiq 'Playing Sena' preview-evidence/playerLoaded.txt
+grep -Eiq 'Achievements OFF' preview-evidence/playerLoaded.txt
 kill "$pid"
 wait "$pid" || true
 start_preview --market-preview
