@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 32.3 — Earthworks.
+Stage 32.4 — Finite water.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -615,6 +615,12 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 32.4 — Finite water
+
+Direct play owns a closed 81 × 81 water grid. Integer litres move to lower surface heads in two passes per world tick. A metre-square sample holds one litre per millimetre. Branches share the donor budget. Evaporation moves water to a finite atmospheric reserve. Showers redistribute that reserve to basins and cuts. Default evaporation is 1 mm per 16 ticks, desert 1 mm per 2 ticks. The final 12 of 96 ticks or 3 of 960 ticks are eligible for rain, respectively. These are demonstration rates. Use --desert for the dry scenario and --water-preview for a separate cut-channel slot. F4 shows targeted and total water. Bank vertices are editable, original submerged beds remain protected.
+
+The save contains litres, vapor, climate and clock. Legacy saves initialize once from seed. The renderer interpolates height, normals and moving streaks over the visible chunk window. Deep cells change route obstacles. No crop consumption, drinking supply integration, regional weather generator or groundwater yet. Next: transparent foliage and performance profiling.
 
 ## Stage 32.3 — Earthworks
 

@@ -119,7 +119,7 @@ pub fn interact(control:&mut direct::Control,player:&mut market::Player,
     match engine.gather(&id,node,&control.sites) {
         Ok(receipt)=>{
             control.removed=engine.world().harvest.removed().clone();
-            control.area=direct::area(&control.removed,&control.earth);
+            control.area=direct::area(&control.removed,&control.earth,&control.water);
             player.feedback=match node.source {
                 Source::Tree=>format!("Tree felled   +{} wood",receipt.gained.wood),
                 Source::Boulder=>format!("Rock broken   +{} stone",receipt.gained.stone),

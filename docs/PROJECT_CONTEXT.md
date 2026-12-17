@@ -517,6 +517,12 @@ Direct play now uses one bounded 80 m valley anchored to the preview seed. Hold 
 
 Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of paving. Save only the edited coordinates and rebuild affected chunks. The material is cosmetic. Earthworks, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
 
+### Stage 32.4 — Finite water
+
+Direct play owns a closed 81 × 81 water grid. Integer litres move to lower surface heads in two passes per world tick. A metre-square sample holds one litre per millimetre. Branches share the donor budget. Evaporation moves water to a finite atmospheric reserve. Showers redistribute that reserve to basins and cuts. Default evaporation is 1 mm per 16 ticks, desert 1 mm per 2 ticks. The final 12 of 96 ticks or 3 of 960 ticks are eligible for rain, respectively. These are demonstration rates. Use --desert for the dry scenario and --water-preview for a separate cut-channel slot. F4 shows targeted and total water. Bank vertices are editable, original submerged beds remain protected.
+
+The save contains litres, vapor, climate and clock. Legacy saves initialize once from seed. The renderer interpolates height, normals and moving streaks over the visible chunk window. Deep cells change route obstacles. No crop consumption, drinking supply integration, regional weather generator or groundwater yet. Next: transparent foliage and performance profiling.
+
 ### Stage 32.3 — Earthworks
 
 F4 toggles earthworks. Arrow keys aim at a vertex two metres from the rounded player position. E cuts, R fills. Each action moves 0.25 m³ in a shared soil reserve inferred from the sparse signed height offsets, up to ±3 m at each interior vertex. Market, wet cells and perimeter are protected. Dry cuts do not generate water. Flow is deferred to 32.4.
@@ -569,6 +575,7 @@ The project has progressed through these foundations:
 | 31.3 | Portrait refinement | Merged #36 |
 | 31.4 | Secondary motion and skin | Merged #37 |
 | 32 | Generated valley, chunk streaming, terrain IK and obstacle routing | Merged #38 |
+| 32.4 | Finite water and animated flow | See PR and Actions |
 | 32.3 | Persistent cut and fill | See PR and Actions |
 | 32.2 | Stone axe and frame recipes | See PR and Actions |
 | 32.1 | Persistent harvesting and individual materials | See PR and Actions |
@@ -657,7 +664,7 @@ persist across eras. The Sims reference concerns life activities.
 
 Priority order after Stage 31:
 
-- Next: 32.2 material use and crafting, 32.3 earthworks, 32.4 irrigation. Retain batched chunk rendering and plan cutout PNG foliage. Birth regions and larger-world streaming remain open.
+- Next: 32.5 vegetation and profiling. Retain batched chunk rendering and plan cutout PNG foliage. Birth regions and larger-world streaming remain open.
 
 Consult the [Godot code map](https://github.com/reamura87/the-chronicles/blob/main/docs/CODE_MAP.md),
 especially WorldPopulation, NPCPortraitGenerator, WorldGen and WorldEnvironment.

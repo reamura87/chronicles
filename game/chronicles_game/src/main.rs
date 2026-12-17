@@ -1,5 +1,7 @@
 use bevy::render::view::RenderLayers;
 mod gathering;
+mod hydro;
+mod water_view;
 mod terrain;
 mod landscape;
 mod studio;
@@ -138,10 +140,30 @@ fn main() {
             simulation.drain_events();
             app.insert_resource(save::Slot{directory:"saves/grove".into(),..default()});
         }
+        if std::env::args().any(|arg|arg=="--desert") {
+            control.water.desert=true;
+            app.insert_resource(save::Slot{directory:"saves/desert".into(),..default()});
+        }
+        if std::env::args().any(|arg|arg=="--water-preview") {
+            control.direction=GroundPoint{x:1,z:0};
+            control.walk(0,&mut simulation,7.);
+            control.direction=GroundPoint{x:0,z:0};
+            control.trail=None;
+            control.aim=Some((0,-2));
+            // Cut a descending trench from the west river bank towards a field.
+            for x in (11..=22).rev() {
+                if control.water.at(x,-3)>0 {continue;}
+                let grade= -0.46-0.16*(17-x) as f32;
+                while control.earth.vertex(x,-3)>grade && control.earth.change((x,-3),false).is_ok() {}
+            }
+            for _ in 0..9 {let _=control.earth.change((14,-2),false);}
+            control.area=direct::area(&control.removed,&control.earth,&control.water);
+            app.insert_resource(save::Slot{directory:"saves/water".into(),..default()});
+        }
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
-        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,landscape::cursor).after(direct::follow));
+        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,landscape::cursor,water_view::draw).after(direct::follow));
     }
     app.add_plugins(DefaultPlugins)
         .insert_resource(ClearColor(Color::srgb(0.53, 0.71, 0.81)))
@@ -386,6 +408,10 @@ fn advance_simulation(
         if accumulator.0 < TICK_SECONDS { break; }
         accumulator.0 = 0.0;
         if needs::advance(&mut session.0,motor.as_ref().map(|m|&m.area)) {
+            if let Some(c)=motor.as_deref_mut()
+                && c.water.advance(&c.earth,&mut c.motion) {
+                c.area=direct::area(&c.removed,&c.earth,&c.water);
+            }
             needs::pack_spares(&mut session.0);
             travel::arrive(&mut session.0, &mut player);
             needs::plan(&mut session.0, player.index, player.trip != travel::Trip::Auto);

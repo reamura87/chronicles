@@ -128,7 +128,7 @@ impl Region {
         out
     }
 
-    pub fn area(self,mut obstacles:Vec<WalkRect>,removed:&gathering::Sites, earth:&Earth)->WalkArea {
+    pub fn area(self,mut obstacles:Vec<WalkRect>,removed:&gathering::Sites, earth:&Earth,water:&hydro::Water)->WalkArea {
         let limit=LIMIT/10;
         // Merge contiguous unsafe cells into a single run for each row.
         for z in -limit..limit {
@@ -137,7 +137,7 @@ impl Region {
                 let ys=earth.corners(x,z);
                 let low=ys.into_iter().fold(f32::INFINITY,f32::min);
                 let high=ys.into_iter().fold(f32::NEG_INFINITY,f32::max);
-                if x<limit && (!dry(x,z) || high-low>0.87) {
+                if x<limit && (water.blocked(x,z) || high-low>0.87) {
                     run.get_or_insert(x);
                 } else if let Some(left)=run.take() {
                     obstacles.push(WalkRect{min:GroundPoint{x:left*10-2,z:z*10-2},
@@ -308,9 +308,9 @@ impl Earth {
         interpolate(x,z,|i,j|self.vertex(i,j))
     }
 
-    pub fn camera_floor(&self,x:f32,z:f32)->f32 {
+    pub fn camera_floor(&self,x:f32,z:f32,water:&hydro::Water)->f32 {
         let y=self.height(x,z);
-        if y<WATER && !dry(x.floor() as i32,z.floor() as i32) {WATER} else {y}
+        y+interpolate(x,z,|i,j|water.at(i,j) as f32*0.001)
     }
 
     fn corners(&self,x:i32,z:i32)->[f32;4] {
@@ -325,7 +325,7 @@ impl Earth {
 
     fn allowed(x:i32,z:i32)->bool {
         x.unsigned_abs().max(z.unsigned_abs())<40 && x*x+z*z>=49
-            && dry(x,z) && dry(x-1,z) && dry(x,z-1) && dry(x-1,z-1)
+            && base(x,z)>WATER
     }
 
     pub fn valid(&self)->bool {
@@ -394,10 +394,10 @@ mod earth_tests {
         assert_eq!(earth.soil(),0);
         assert!(earth.valid());
         assert!((earth.height(8.5,0.)-LAND.height(8.5,0.)+0.75).abs()<0.0001);
-        assert_eq!(earth.camera_floor(-19.,-7.),WATER);
-        assert_eq!(earth.camera_floor(8.,0.),earth.vertex(8,0));
-        assert_eq!(earth.camera_floor(11.,0.),earth.vertex(11,0));
-        let area=direct::area(&default(),&earth);
+        assert!((earth.camera_floor(-19.,-7.,&default())-WATER).abs()<0.001);
+        assert_eq!(earth.camera_floor(8.,0.,&default()),earth.vertex(8,0));
+        assert_eq!(earth.camera_floor(11.,0.,&default()),earth.vertex(11,0));
+        let area=direct::area(&default(),&earth,&default());
         assert!(!area.open(p));
         assert!(!area.open(GroundPoint{x:110,z:0}));
         let goal=GroundPoint{x:135,z:0};

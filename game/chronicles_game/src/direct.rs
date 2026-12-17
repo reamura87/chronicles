@@ -16,6 +16,8 @@ pub(super) struct Control {
     pub sites:gathering::Sites,
     pub removed:gathering::Sites,
     pub action:gathering::Action,
+    pub water:hydro::Water,
+    pub motion:hydro::Motion,
     pub earth:terrain::Earth,
     pub aim:Option<(i32,i32)>,
     pub paving:terrain::Paving,
@@ -31,7 +33,7 @@ pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
     }
 }
 
-pub(super) fn area(removed:&gathering::Sites,earth:&terrain::Earth)->WalkArea {
+pub(super) fn area(removed:&gathering::Sites,earth:&terrain::Earth,water:&hydro::Water)->WalkArea {
         // In tenths of a scene unit. Include capsule clearance. Props sit
         // 0.85 scene units behind each interaction point in spawn_sites.
         let mut obstacles = vec![rect(0, -30, 9, 9)];
@@ -44,7 +46,7 @@ pub(super) fn area(removed:&gathering::Sites,earth:&terrain::Earth)->WalkArea {
             let p = site.position;
             obstacles.push(rect(p.x, p.z - 9, width, depth));
         }
-        terrain::LAND.area(obstacles,removed,earth)
+        terrain::LAND.area(obstacles,removed,earth,water)
 }
 
 impl Default for Control {
@@ -52,10 +54,11 @@ impl Default for Control {
         Self {
             history: Default::default(),
             pending: None,
+            water:default(),motion:default(),
             earth:default(),
             aim:None,
             paving:default(),
-            area: area(&default(),&default()),
+            area: area(&default(),&default(),&default()),
             sites:gathering::catalog(),
             removed:default(),
             action:default(),
@@ -203,7 +206,7 @@ impl Control {
         let Some(tile)=self.target(at.position()) else {return "Choose a target"};
         let mut next=self.earth.clone();
         if let Err(reason)=next.change(tile,fill) {return reason;}
-        let area=area(&self.removed,&next);
+        let area=area(&self.removed,&next,&self.water);
         for resident in RESIDENTS {
             if let Some(state)=engine.world().spatial_state(&CharacterId::from(resident.id))
                 && !area.open(state.position()) && self.area.open(state.position()) {
@@ -286,6 +289,10 @@ pub(super) fn refresh(
             if let Some((i,j))=control.target(p) {
                 text.0.push_str(&format!("\nEarthworks   Soil {}   Target {i}/{j}\nLevel {:+.2} m   Change {:+.2} m\nArrows aim   E Dig   R Fill   F4 Exit",
                     control.earth.soil(),control.earth.vertex(i,j),f32::from(control.earth.steps(i,j))*0.25));
+                let climate=if control.water.desert {"Desert"} else {"Valley"};
+                text.0.push_str(&format!("\nWater {} L   Pool {} L   {}\n{}   Rain {} L/tick",
+                    control.water.at(i,j),control.water.total(),
+                    if control.water.at(i,j)==0 {"Dry"} else {"Wet"},climate,control.motion.rain));
                 return;
             }
             let inventory=gathering::hint(&session.0,&control,player.index,p);

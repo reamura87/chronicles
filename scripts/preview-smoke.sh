@@ -229,6 +229,18 @@ sleep 1
 capture grading
 kill "$pid"
 wait "$pid" || true
+start_preview --water-preview
+expect_hud channel 'Earthworks'
+for i in $(seq -w 1 36); do
+  capture "flow-$i"
+  sleep 0.08
+done
+xdotool key F5
+expect_hud watersaved 'Saved at tick'
+xdotool key F9
+expect_hud waterloaded 'Loaded at tick'
+kill "$pid"
+wait "$pid" || true
 start_preview --market-preview
 expect_hud running RUNNING
 expect_hud clock 'Day clock'
