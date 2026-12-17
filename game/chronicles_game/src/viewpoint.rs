@@ -9,6 +9,8 @@ pub struct View {
     pitch: f32,
     mode: Mode,
     full_length: bool,
+    frame: Option<u8>,
+    clock:f32,
 }
 
 #[derive(Clone,Copy,Default,Eq,PartialEq)]
@@ -19,6 +21,17 @@ pub fn look(keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<Vie
         else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
         else {Mode::Iso};
     view.full_length=mode==Mode::Portrait && keys.pressed(KeyCode::ShiftLeft);
+    if !view.full_length {
+        view.frame=None;
+        view.clock=0.;
+    } else if keys.just_pressed(KeyCode::Period) {
+        view.frame=Some(view.frame.map_or(0,|f|(f+1)%24));
+    } else if keys.pressed(KeyCode::KeyG) {
+        view.frame=None;
+        view.clock=(view.clock+time.delta_secs()*1.4).fract();
+    } else {
+        view.clock=0.;
+    }
     if mode!=view.mode {
         view.mode=mode;
         view.yaw=0.;
@@ -51,6 +64,13 @@ fn boom(focus: Vec3, ray: Vec3, requested: f32) -> f32 {
         if near>far { return requested; }
     }
     near.max(0.12)
+}
+
+impl View {
+    pub fn study(&self) -> Option<f32> {
+        if !self.full_length {return None;}
+        self.frame.map(|f|f32::from(f)/24.).or_else(||(self.clock>0.).then_some(self.clock))
+    }
 }
 
 pub fn sync(
@@ -97,7 +117,7 @@ pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
         text.0.push_str(match view.mode {
             Mode::Iso=>"\nIsometric   T View   I Portrait",
             Mode::Shoulder=>"\nThird person   Arrows to look",
-            Mode::Portrait if view.full_length=>"\nFull body   Arrows to orbit",
+            Mode::Portrait if view.full_length=>"\nFull body   G Walk   . Step",
             Mode::Portrait=>"\nPortrait   Arrows to orbit   Shift Full",
         });
     }

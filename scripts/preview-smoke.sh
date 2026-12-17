@@ -55,7 +55,19 @@ xdotool key space
 expect_hud still PAUSED
 xdotool keydown Shift_L
 expect_hud aruBody 'Full body'
+# Sample a full IK cycle on a stationary root in the inspection camera.
+xdotool keydown Right
+sleep 0.62
+xdotool keyup Right
+for step in $(seq -w 0 23); do
+  xdotool key period
+  sleep 1
+  capture "stride-$step"
+done
 xdotool keyup Shift_L
+xdotool keyup i
+sleep 1
+xdotool keydown i
 sleep 1
 xdotool key Tab
 expect_hud senaFace 'Inspect Sena'

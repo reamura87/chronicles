@@ -167,8 +167,9 @@ impl Plugin for PreviewControls {
                 travel::marker.run_if(legacy_controls),
                 figure::populate.run_if(resource_exists::<Assets<Mesh>>),
                 render_residents,
+                viewpoint::look.run_if(resource_exists::<direct::Control>),
                 figure::animate,
-                (viewpoint::look,viewpoint::isolate,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
+                (viewpoint::isolate,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
@@ -1330,5 +1331,21 @@ mod tests {
         assert_eq!(visible(&mut app),1);
         keys(&mut app,&[],0);
         assert_eq!(visible(&mut app),3);
+    }
+
+    #[test]
+    fn inspecting_the_stride_is_reversible_and_does_not_advance_a_paused_save() {
+        let mut app=direct_app();
+        keys(&mut app,&[KeyCode::Space],0);
+        let before=save::encode(app.world()).unwrap();
+        for frame in 0..=24 {
+            keys(&mut app,&[KeyCode::KeyI,KeyCode::ShiftLeft,KeyCode::Period],50);
+            assert_eq!(app.world().resource::<viewpoint::View>().study(),Some((frame%24) as f32/24.));
+        }
+        keys(&mut app,&[KeyCode::KeyI,KeyCode::ShiftLeft,KeyCode::KeyG],100);
+        assert!(app.world().resource::<viewpoint::View>().study().unwrap()>0.);
+        keys(&mut app,&[],50);
+        assert_eq!(app.world().resource::<viewpoint::View>().study(),None);
+        assert_eq!(before,save::encode(app.world()).unwrap());
     }
 }

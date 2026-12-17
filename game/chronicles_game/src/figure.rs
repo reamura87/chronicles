@@ -399,7 +399,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
     }
 }
 
-pub(super) fn animate(time: Res<Time>,session:Res<SimulationSession>,
+pub(super) fn animate(view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
     mut roots:Query<(&mut Transform,&mut Pose),Without<Part>>,
     mut pieces:Query<(&ChildOf,&Part,&mut Transform),Without<Pose>>) {
     for (mut t,mut pose) in &mut roots {
@@ -427,7 +427,8 @@ pub(super) fn animate(time: Res<Time>,session:Res<SimulationSession>,
             }
         }
         pose.previous=position;
-        pose.walk=gait::Walk::sample(pose.phase,pose.motion,pose.profile.broad);
+        let (phase,weight)=view.study().map_or((pose.phase,pose.motion),|phase|(phase,1.));
+        pose.walk=gait::Walk::sample(phase,weight,pose.profile.broad);
         t.translation=pose.display;
         t.rotation=Quat::from_rotation_y(pose.facing);
     }
