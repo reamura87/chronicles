@@ -142,6 +142,22 @@ pub(super) fn input(
         player.feedback = gathering::craft(&mut session.0, player.index, key).into();
         return;
     }
+    if control.pending.is_none() && !keys.pressed(KeyCode::KeyE)
+        && (keys.just_pressed(KeyCode::Digit8) || keys.just_pressed(KeyCode::Digit9))
+    {
+        use chronicles_core::{ResourceError, harvest::Source};
+        let wood = keys.just_pressed(KeyCode::Digit8);
+        let source = if wood { Source::Tree } else { Source::Boulder };
+        player.feedback = match session.0.buy_material(&actor(player.index), &actor(2), source) {
+            Ok(()) if wood => "Bought wood",
+            Ok(()) => "Bought stone",
+            Err(ResourceError::SoldOut) => "Out of stock",
+            Err(ResourceError::InsufficientFunds) => "Need one coin",
+            Err(ResourceError::SelfTrade) => "Cannot buy from yourself",
+            Err(_) => "Meet seller at stall",
+        }.into();
+        return;
+    }
     let eat = keys.just_pressed(KeyCode::KeyC);
     if keys.just_pressed(KeyCode::KeyR) {
         if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
@@ -242,8 +258,10 @@ fn panel(
     let Ok(levels) = world.biological_needs(&id) else { return "Player unavailable".into() };
     let bag = world.resources.carried(&id);
     let money = world.resources.balance(&id).unwrap_or_default();
+    let stock = world.harvest.carried(&actor(2));
+    let offers = format!("E  Buy food at stall\n8 Wood {}  9 Stone {}  (1 coin)", stock.wood, stock.stone);
     let prompt = match nearby(player.index, engine).map(|site| site.kind) {
-        Some(BiologicalNeedKind::Food) => "E  Buy food at stall",
+        Some(BiologicalNeedKind::Food) => offers.as_str(),
         Some(BiologicalNeedKind::Water) => "E  Drink water",
         Some(BiologicalNeedKind::Sleep) => "E  Rest",
         None if at.z == -20 && at.x.unsigned_abs() <= 9 => "Landmark boundary",

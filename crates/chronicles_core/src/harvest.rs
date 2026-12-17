@@ -46,7 +46,7 @@ pub struct HarvestLedger {
     #[serde(default)]
     products: BTreeMap<CharacterId, craft::Goods>,
     removed:BTreeSet<NodeId>,
-    carried:BTreeMap<CharacterId,Materials>,
+    pub(crate) carried:BTreeMap<CharacterId,Materials>,
 }
 
 impl HarvestLedger {

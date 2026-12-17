@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 32.1 — Finite trees and stone.
+Stage 32.2 — Stone tools and wall frames.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -618,7 +618,7 @@ Legacy previews keep the original camera for click-to-ground tests.
 
 ## Stage 32.2 — Stone tools and wall frames
 
-Direct play uses 5 for a handle (one wood), 6 for a stone axe (one handle and one stone), 7 for a wall frame (two wood and one stone, requires a reusable axe). Owning an axe halves tree time to 0.6 s. The world defaults to StoneTools for old saves and the demo. Handwork only allows handles. A full technology tree and placement remain future work. Products belong to the crafter and count against harvested inputs during save validation. The grove smoke test checks rejection, crafting and a process restart.
+Direct play uses 5 for a handle (one wood), 6 for a stone axe (one handle and one stone), 7 for a wall frame (two wood and one stone, requires a reusable axe). Owning an axe halves tree time to 0.6 s. The world defaults to StoneTools for old saves and the demo. Handwork only allows handles. A full technology tree and placement remain future work. At the market use 8 for wood or 9 for stone at one coin per unit when both parties are inside the stall and the seller has gathered stock. No automatic restocking. Products belong to the crafter and count against harvested inputs during save validation. The grove smoke test checks rejection, crafting and a process restart.
 
 ## Stage 32.1 — Finite trees and stone
 

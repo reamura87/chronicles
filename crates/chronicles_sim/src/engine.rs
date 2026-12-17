@@ -115,6 +115,17 @@ impl SimulationEngine {
         self.world.date.expect("simulation world always has a date")
     }
 
+    pub fn buy_material(&mut self, buyer: &chronicles_ids::CharacterId,
+        seller: &chronicles_ids::CharacterId, source: chronicles_core::harvest::Source)
+        -> Result<(), chronicles_core::ResourceError> {
+        if self.is_paused() { return Err(chronicles_core::ResourceError::TradingPaused); }
+        self.world.buy_material(buyer, seller, source)?;
+        self.events.push_back(WorldEvent::MaterialBought {
+            buyer: buyer.clone(), seller: seller.clone(), source,
+        });
+        Ok(())
+    }
+
     pub fn craft(&mut self, actor: &chronicles_ids::CharacterId,
         recipe: chronicles_core::harvest::craft::Recipe)
         -> Result<chronicles_core::harvest::craft::Crafted, chronicles_core::harvest::craft::CraftError> {
