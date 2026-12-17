@@ -172,7 +172,7 @@ impl Plugin for PreviewControls {
                 viewpoint::look.run_if(resource_exists::<direct::Control>),
                 (figure::animate,direct::follow.run_if(resource_exists::<direct::Control>)).chain(),
                 figure::fit_hem.run_if(resource_exists::<Assets<Mesh>>),
-                (viewpoint::isolate,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
+                (viewpoint::isolate,viewpoint::sync,viewpoint::lighting).chain().run_if(resource_exists::<direct::Control>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
@@ -215,6 +215,14 @@ fn setup_scene(
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, -0.5, 0.0)),
     ));
 
+    // A camera-relative bounce light is enabled only while inspecting.
+    commands.spawn((
+        viewpoint::PortraitFill,
+        RenderLayers::layer(1),
+        DirectionalLight { color: Color::srgb(1.,0.90,0.85),illuminance:0.,shadows_enabled:false,..default() },
+        Transform::default(),
+    ));
+
     // Soft cool edge light separates the hair and shoulders from the sky.
     commands.spawn((
         RenderLayers::layer(0).with(1),
@@ -228,7 +236,7 @@ fn setup_scene(
     ));
 
     commands.spawn((
-        RenderLayers::layer(0).with(1),
+        RenderLayers::layer(0),
         Mesh3d(meshes.add(Plane3d::default().mesh().size(24.0, 24.0))),
         MeshMaterial3d(materials.add(Color::srgb(0.20, 0.34, 0.19))),
     ));

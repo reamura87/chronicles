@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 31.2 — Character studio and camera tracking.
+Stage 31.3 — Portrait refinement.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -615,6 +615,10 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 31.3 — Portrait refinement
+
+Portrait inspection uses a neutral background and a camera-relative bounce light. The world camera restores the normal clear colour and disables that light. The keyed appearance, save format and IK remain unchanged. The eyelid folds follow the eye controls. Two layers of tapered hair and a continuous fabric yoke replace the old fringe and angular trim. Check all five hairstyles at slider endpoints and inspect the three residents in the Linux preview. Crowd performance and animation driven by emotional state are still open.
 
 ## Stage 31.2 — Character studio and camera tracking
 

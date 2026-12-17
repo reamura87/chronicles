@@ -503,6 +503,10 @@ a later portrait task following the Godot NPCPortraitGenerator reference.
 
 F2 pauses direct play for 16 sliders. Drag or use arrows, Tab to inspect, H for body, Home to clear this override, F5/F9 for the slot. Save v3 carries visual overrides by ID. Identity, control and succession are unchanged. Founder features use keyed lineage and region inputs (demo groups until world generation supplies birth data). Parametric facial layers share a surface and the material atlas derives tangent normals from procedural height. The chase target and actor use the same displayed step. Verify the studio, legacy saves and movement at multiple frame intervals before merging. Terrain and real birthplace assignment remain open.
 
+### Stage 31.3 — Portrait refinement
+
+Portrait inspection uses a neutral background and a camera-relative bounce light. The world camera restores the normal clear colour and disables that light. The keyed appearance, save format and IK remain unchanged. The eyelid folds follow the eye controls. Two layers of tapered hair and a continuous fabric yoke replace the old fringe and angular trim. Check all five hairstyles at slider endpoints and inspect the three residents in the Linux preview. Crowd performance and animation driven by emotional state are still open.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -535,7 +539,8 @@ The project has progressed through these foundations:
 | 30 | Player identity, eligibility and succession | Merged, PR #31 |
 | 31 | Procedural figures and temporary cameras | Merged, PR #33 |
 | 31.1 | Material atlases and leg IK | Merged #34 |
-| 31.2 | Procedural face, studio and tracking | See PR and Actions |
+| 31.2 | Procedural face, studio and tracking | Merged #35 |
+| 31.3 | Portrait refinement | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 

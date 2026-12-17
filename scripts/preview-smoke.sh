@@ -7,7 +7,7 @@ mkdir -p preview-evidence
 binary="$PWD/target/debug/chronicles_game"
 scratch=$(mktemp -d)
 start_preview() {
-( cd "$scratch" && exec "$binary" "$@" ) >>preview-evidence/game.log 2>&1 &
+( cd "$scratch" && exec nice -n 5 "$binary" "$@" ) >>preview-evidence/game.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; rm -rf "$scratch"; tail -40 preview-evidence/game.log' EXIT
 for attempt in $(seq 1 60); do
@@ -178,16 +178,18 @@ sleep 1
 xdotool key Tab
 expect_hud selected 'SELECTED.*Sena'
 grep -Eiq 'Speed.*4[xX]' preview-evidence/selected.txt
+# A software renderer may need multiple seconds to present a frame.
+# Keep the input held until the paused scene changes, bounded by eight polls.
+convert preview-evidence/selected.png -gravity East -crop 50%x100%+0+0 +repage preview-evidence/selected-scene.png
 xdotool keydown d keydown q
-sleep 1
-xdotool keyup d keyup q
-sleep 2
-capture moved
-# Compare the scene outside the HUD while simulation time is frozen.
-for name in selected moved; do
-  convert "preview-evidence/$name.png" -gravity East -crop 50%x100%+0+0 +repage "preview-evidence/$name-scene.png"
+for attempt in $(seq 1 8); do
+  sleep 1
+  capture moved
+  convert preview-evidence/moved.png -gravity East -crop 50%x100%+0+0 +repage preview-evidence/moved-scene.png
+  delta=$(convert preview-evidence/{selected,moved}-scene.png -compose difference -composite -colorspace Gray -format '%[fx:mean]' info:)
+  if awk -v d="$delta" 'BEGIN {exit !(d > 0.001)}'; then break; fi
 done
-delta=$(convert preview-evidence/{selected,moved}-scene.png -compose difference -composite -colorspace Gray -format '%[fx:mean]' info:)
+xdotool keyup d keyup q
 echo "Mean camera difference: $delta"
 awk -v d="$delta" 'BEGIN {exit !(d > 0.001)}'
 xdotool key space
