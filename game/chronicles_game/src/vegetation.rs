@@ -83,16 +83,16 @@ impl Tree {
             let size=self.prop.size*(0.92+0.27*self.random(580+i as u64))
                 *if desert {0.76} else {1.0};
             let light=tint*(0.64+0.55*t);
-            let anchor=a.lerp(b,0.46)-Vec3::Y*0.072*self.prop.size;
-            let length=if near {1.} else {1.24};
+            let anchor=a.lerp(b,0.31)-Vec3::Y*0.072*self.prop.size;
+            let length=if near {1.18} else {1.41};
             out.card(anchor,(dir*0.86+Vec3::Y*(0.53+0.35*t))*size*length,
-                side*size*0.68*length,light);
+                side*size*0.71*length,light);
             if near {
-                out.card(anchor,(dir*0.68+side*0.49+Vec3::Y*0.69)*size,
-                    (side-dir*0.66+Vec3::Y*0.24)*0.46*size,light*1.09);
+                out.card(anchor,(dir*0.58+side*0.53+Vec3::Y*0.84)*size,
+                    (side-dir*0.66+Vec3::Y*0.24)*0.57*size,light*1.09);
                 if !desert {
-                    out.card(b-dir*0.22*size,(dir*0.59-side*0.34+Vec3::Y*0.19)*size,
-                        (side+Vec3::Y*0.44)*0.55*size,light*0.87);
+                    out.card(b-dir*0.34*size,(dir*0.66-side*0.52+Vec3::Y*0.39)*size,
+                        (side+Vec3::Y*0.44)*0.64*size,light*0.87);
                 }
             }
         }
@@ -163,7 +163,8 @@ pub fn stream(chunks:Res<landscape::Chunks>,control:Res<direct::Control>,rig:Res
     let desert=control.water.desert;
     let material=cache.material.get_or_insert_with(||materials.add(StandardMaterial {
         base_color_texture:Some(images.add(texture())),alpha_mode:AlphaMode::Mask(0.42),
-        cull_mode:None,double_sided:true,perceptual_roughness:0.87,..default()
+        cull_mode:None,double_sided:true,perceptual_roughness:0.87,
+        emissive:LinearRgba::rgb(0.018,0.031,0.009),..default()
     })).clone();
     cache.live.retain(|id,_|chunks.live.values().any(|v|v==id));
     for (&key,&parent) in &chunks.live {
