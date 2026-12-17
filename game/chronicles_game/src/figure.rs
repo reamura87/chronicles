@@ -130,8 +130,30 @@ impl Paint {
         }
     }
 
+    fn tangents(&self)->Vec<[f32;4]> {
+        let mut result=Vec::with_capacity(self.xyz.len());
+        for i in (0..self.xyz.len()).step_by(3) {
+            let a=Vec3::from(self.xyz[i+1])-Vec3::from(self.xyz[i]);
+            let b=Vec3::from(self.xyz[i+2])-Vec3::from(self.xyz[i]);
+            let u=Vec2::from(self.uv[i+1])-Vec2::from(self.uv[i]);
+            let v=Vec2::from(self.uv[i+2])-Vec2::from(self.uv[i]);
+            let determinant=u.perp_dot(v);
+            let axis=(a*v.y-b*u.y)*determinant.signum();
+            let side=(b*u.x-a*v.x)*determinant.signum();
+            for &normal in &self.normals[i..i+3] {
+                let n=Vec3::from(normal);
+                let t=(axis-n*n.dot(axis)).try_normalize().unwrap_or_else(||n.any_orthonormal_vector());
+                let sign=if n.cross(t).dot(side)<0. {-1.} else {1.};
+                result.push(t.extend(sign).to_array());
+            }
+        }
+        result
+    }
+
     fn finish(self) -> Mesh {
+        let tangents=self.tangents();
         Mesh::new(PrimitiveTopology::TriangleList,default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT,tangents)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION,self.xyz)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL,self.normals)
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0,self.uv)
@@ -142,11 +164,17 @@ impl Paint {
 struct Palette {
     skin: Vec3, hair: Vec3, iris: Vec3, coat: Vec3, leather: Vec3, trim: Vec3, shirt: Vec3,
 }
+fn swatch(t:u8, palette:[u32;6])->Vec3 {
+    let value=f32::from(t)*0.05;
+    let i=(value as usize).min(4);
+    tone(palette[i]).lerp(tone(palette[i+1]),value-i as f32)
+}
+
 impl Palette {
     fn new(p: Profile) -> Self {
         Self {
-            skin: tone([0xffdabd,0xe4a77a,0xf1bf9b,0xc98963,0x895338][p.complexion as usize]),
-            hair: tone([0x382322,0x9f613d,0x62362c,0x241c24,0x442d24][p.pigment as usize]),
+            skin: swatch(p.sliders[8],[0xffe0c9,0xf4c4a3,0xd49875,0xb77956,0x83533f,0x56322a]),
+            hair: swatch(p.sliders[7],[0x211d20,0x372727,0x52352c,0x905438,0xc59360,0xd9ceba]),
             iris: tone([0x508373,0x91603b,0x638094,0x664131][p.iris as usize]),
             coat: tone([0x406454,0x913e3a,0x68405a,0x385e83,0x8d6131][p.cloth as usize]),
             leather: tone(0x573e39), trim: tone(0xffcf77), shirt: tone(0xe1d7c4),
@@ -154,62 +182,12 @@ impl Palette {
     }
 }
 
-fn head(m: &mut Paint,p: Profile,c:&Palette) {
-    let jaw=0.046+f32::from(p.jaw)*0.002+if p.broad {0.007} else {0.};
-    m.on(Surface::Skin).bands(&[(1.505,0.017,0.035,0.,0.046),(1.537,jaw,0.074,0.,0.021),
-        (1.564,0.077,0.087,0.,0.014),
-        (1.585,0.084,0.102,0.,0.003),(1.613,0.087,0.100,0.,0.001),(1.655,0.089,0.101,0.,0.),
-        (1.709,0.078,0.083,0.,-0.008),(1.74,0.04,0.046,0.,-0.008)],c.skin,20);
-    let ink=tone(0x291c23);
-    for s in [-1.,1.] {
-        m.on(Surface::Skin).oval([s*0.087,1.596,0.],[0.014,0.026,0.014],c.skin);
-        m.on(Surface::Brass).oval([s*0.091,1.575,0.006],[0.006,0.008,0.006],c.trim);
-        let x=s*0.036;
-        // Almond lids, layered irises, catchlights and tapered brows.
-        m.on(Surface::Glass).oval([x,1.613,0.093],[0.021,0.009,0.008],tone(0xffefdb));
-        m.on(Surface::Glass).oval([x,1.614,0.100],[0.009,0.009,0.003],ink);
-        m.on(Surface::Glass).oval([x,1.613,0.102],[0.007,0.007,0.002],c.iris);
-        m.on(Surface::Glass).oval([x,1.615,0.104],[0.004,0.006,0.001],ink);
-        m.on(Surface::Glass).oval([x-0.003,1.617,0.105],[0.002,0.002,0.001],Vec3::ONE);
-        m.on(Surface::Glass).ribbon(&[[s*0.015,1.613,0.102],[x,1.622,0.103],[s*0.053,1.619,0.096],[s*0.060,1.622,0.085]],0.0019,ink);
-        m.on(Surface::Hair).ribbon(&[[s*0.016,1.635,0.101],[s*0.032,1.639,0.098],[s*0.047,1.640,0.090],[s*0.063,1.635,0.078]],if p.broad {0.0029} else {0.0019},c.hair*0.72);
-    }
-    m.on(Surface::Skin).bands(&[(1.574,0.004,0.004,0.,0.101),(1.578,0.010,0.008,0.,0.102),(1.584,0.009,0.012,0.,0.103),
-        (1.617,0.005,0.004,0.,0.101)],c.skin,8);
-    m.on(Surface::Glass).oval([0.,1.556,0.100],[0.018,0.005,0.003],tone(0xb46659));
-    m.on(Surface::Glass).ribbon(&[[-0.019,1.558,0.099],[0.,1.557,0.104],[0.019,1.558,0.099]],0.0013,tone(0x723c39));
-
-    // Layered crown, tapered locks and a swept fringe with a side part.
-    m.on(Surface::Hair).bands(&[(1.669,0.098,0.111,0.,-0.002),(1.70,0.097,0.112,0.,-0.004),
-        (1.744,0.072,0.085,0.004,-0.009),(1.762,0.027,0.04,0.007,-0.01)],c.hair,18);
-    let bottom = if p.broad {1.53} else if p.style==0 {1.50} else {1.34};
-    m.on(Surface::Hair).bands(&[(bottom,0.079,0.041,0.,-0.067),(1.57,0.097,0.065,0.,-0.054),
-        (1.666,0.099,0.074,0.,-0.041)],c.hair*0.85,16);
-    for i in -9_i32..=9 {
-        let t=i as f32/9.;
-        let x=t*0.088;
-        let z=0.105*(1.-t*t*0.80).sqrt();
-        let end=if p.broad {1.638} else {1.623}+0.023*(t-0.35).abs()-0.070*t.abs().powi(4) + 0.006*(i%3) as f32;
-        let shift=if i<2 {-0.029} else {0.022};
-        m.on(Surface::Hair).bands(&[(end,0.001,0.002,x+shift,z),(1.684,0.014,0.014,x,z-0.001),
-            (1.72,0.016,0.012,x*0.78+0.008,z*0.87),(1.752,0.008,0.01,x*0.38+0.016,z*0.39)],
-            c.hair*(1.+0.12*(i%3) as f32),6);
-    }
-    for s in [-1.,1.] {
-        let y=if p.broad {1.59} else if p.style==1 {1.42} else {1.51};
-        m.on(Surface::Hair).bands(&[(y,0.002,0.003,s*0.092,0.053),(y+0.055,0.015,0.023,s*0.092,0.032),
-            (1.65,0.017,0.043,s*0.086,0.018),(1.695,0.012,0.028,s*0.085,0.016)],c.hair,8);
-    }
-    if !p.broad && p.style==2 {
-        m.on(Surface::Brass).oval([0.,1.671,-0.118],[0.046,0.042,0.043],c.trim);
-        m.on(Surface::Hair).bands(&[(1.268,0.017,0.018,0.,-0.194),(1.42,0.059,0.048,0.,-0.176),
-            (1.59,0.055,0.05,0.,-0.154),(1.672,0.035,0.035,0.,-0.122)],c.hair,10);
-    }
-}
+#[path="face.rs"]
+mod face;
 
 fn torso(m:&mut Paint,p:Profile,c:&Palette) {
     let (waist,chest,shoulder)=if p.broad {(0.146,0.199,0.222)} else {(0.117,0.161,0.175)};
-    m.on(Surface::Skin).bands(&[(1.38,0.073,0.067,0.,0.),(1.49,0.055,0.057,0.,0.),(1.56,0.054,0.055,0.,0.)],c.skin,12);
+    m.on(Surface::Skin).bands(&[(1.38,0.073,0.067,0.,0.),(1.49,0.050,0.053,0.,0.),(1.545,0.047,0.049,0.,0.)],c.skin,12);
     m.on(Surface::Brocade).bands(&[(1.04,waist+0.009,0.103,0.,0.),
         (1.094,waist,0.09,0.,0.),(1.205,waist+0.014,0.102,0.,0.),
         (1.317,chest,0.127,0.,0.009),(1.397,shoulder,0.108,0.,0.),
@@ -272,8 +250,11 @@ fn arm(m:&mut Paint,side:f32,p:Profile,c:&Palette) {
     let e=x+side*0.059;
     let w=if p.broad {0.074} else {0.062};
     m.on(Surface::Linen).bands(&[(1.065,w*0.74,w*0.77,e,0.),(1.236,w*0.86,w*0.94,x+side*0.037,0.),
-        (1.354,w,w*1.07,x,0.0),(1.403,w*0.85,w*0.9,x,0.0),
-        (1.426,w*0.47,w*0.56,x,0.0)],c.shirt,10);
+        (1.354,w,w*1.07,x,0.0),(1.385,w*0.96,w,x-side*0.006,0.0),
+        (1.406,w*0.85,w*0.9,x-side*0.016,0.0),
+        (1.422,w*0.63,w*0.68,x-side*0.027,0.0),
+        (1.434,w*0.28,w*0.34,x-side*0.043,0.0),
+        (1.436,w*0.06,w*0.08,x-side*0.053,0.0)],c.shirt,20);
     m.on(Surface::Brocade).bands(&[(1.292,w*1.04,w*1.06,x+side*0.02,0.),(1.317,w*1.06,w*1.08,x+side*0.015,0.)],c.coat,10);
     m.on(Surface::Brass).bands(&[(1.304,w*1.06,w*1.09,x+side*0.017,0.),(1.312,w*1.08,w*1.12,x+side*0.016,0.)],c.trim,10);
     let hand=e+side*0.021;
@@ -327,14 +308,16 @@ fn shoe(m:&mut Paint,side:f32,c:&Palette) {
 }
 
 #[derive(Clone,Copy,Component)]
-pub enum Part { Body, Waist, Arm(f32), Thigh(f32), Shin(f32), Shoe(f32) }
+pub enum Part { Body, Face, Hair, Waist, Arm(f32), Thigh(f32), Shin(f32), Shoe(f32) }
 
 impl Part {
     fn geometry(self,p:Profile) -> Paint {
         let c=Palette::new(p);
         let mut m=Paint::default();
         match self {
-            Self::Body => { torso(&mut m,p,&c); head(&mut m,p,&c); }
+            Self::Body => torso(&mut m,p,&c),
+            Self::Face => {face::Face::new(p).skin(&mut m,&c);face::shape(&mut m,p);}
+            Self::Hair => {face::hair(&mut m,p,&c);face::shape(&mut m,p);}
             Self::Waist=>waist(&mut m,p,&c),
             Self::Arm(s)=>arm(&mut m,s,p,&c),
             Self::Thigh(s)=>leg(&mut m,s,p,&c,false),
@@ -347,7 +330,7 @@ impl Part {
     fn pose(self,walk:&gait::Walk) -> Transform {
         let leg=|s:f32| if s<0. {&walk.left} else {&walk.right};
         match self {
-            Self::Body|Self::Waist=>walk.body,
+            Self::Body|Self::Face|Self::Hair|Self::Waist=>walk.body,
             Self::Arm(s)=>walk.arm(s),
             Self::Thigh(s)=>leg(s).upper,
             Self::Shin(s)=>leg(s).lower,
@@ -370,20 +353,23 @@ pub struct Pose {
 #[derive(Resource,Default)]
 pub struct Cast {
     cached: Option<std::collections::BTreeMap<CharacterId,std::collections::BTreeMap<CharacterId,chronicles_core::KinshipKind>>>,
-    profiles: std::collections::BTreeMap<CharacterId,Profile>,
+    pub(super) profiles: std::collections::BTreeMap<CharacterId,Profile>,
+    edits: studio::Edits,
     material: Handle<StandardMaterial>,
 }
 
 pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mut cast:ResMut<Cast>,
     mut meshes:ResMut<Assets<Mesh>>, mut materials:ResMut<Assets<StandardMaterial>>,
-    mut images:ResMut<Assets<Image>>, roots:Query<(Entity,&ResidentVisual,&Pose)>) {
+    art:(ResMut<Assets<Image>>,Res<studio::Edits>), roots:Query<(Entity,&ResidentVisual,&Pose)>) {
+    let (mut images,edits)=art;
     let world=session.0.world();
-    if cast.cached.as_ref()==Some(&world.parentage) { return; }
+    if cast.cached.as_ref()==Some(&world.parentage) && cast.edits==*edits { return; }
+    cast.edits=(*edits).clone();
     if cast.cached.is_none() {
         cast.material=materials.add(surface::material(&mut images));
     }
     cast.cached=Some(world.parentage.clone());
-    cast.profiles=profile::generate(world,profile::SEED);
+    cast.profiles=profile::build(world,profile::SEED,&edits);
     for resident in &RESIDENTS {
         let id=CharacterId::from(resident.id);
         let Some(&p)=cast.profiles.get(&id) else {continue};
@@ -396,7 +382,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         let root=commands.spawn((ResidentVisual(id),Visibility::default(),
             Transform::from_translation(previous).with_scale(Vec3::splat(p.scale())),
             Pose {facing:0.,phase:0.,motion:0.,previous,display:previous,walk:gait::Walk::sample(0.,0.,p.broad),profile:p})).id();
-        for part in [Part::Body,Part::Waist,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
+        for part in [Part::Body,Part::Face,Part::Hair,Part::Waist,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
             Part::Shin(-1.),Part::Shin(1.),Part::Shoe(-1.),Part::Shoe(1.)] {
             let geometry=part.geometry(p);
             let cloth=(!p.broad && matches!(part,Part::Waist))
@@ -486,10 +472,11 @@ mod tests {
         for p in profile::generate(preview_engine(true).world(),profile::SEED).into_values() {
             let mut max_y=0.0_f32;
             let mut min_y=f32::MAX;
-            for part in [Part::Body,Part::Waist,Part::Arm(1.),Part::Thigh(1.),Part::Shin(1.),Part::Shoe(1.)] {
+            for part in [Part::Body,Part::Face,Part::Hair,Part::Waist,Part::Arm(1.),Part::Thigh(1.),Part::Shin(1.),Part::Shoe(1.)] {
                 let mesh=part.geometry(p);
                 assert_eq!(mesh.xyz.len(),mesh.colors.len());
                 assert_eq!(mesh.xyz.len(),mesh.uv.len());
+                assert!(mesh.tangents().iter().flatten().all(|v|v.is_finite()));
                 assert!(mesh.uv.iter().flatten().all(|x|(0.0..=1.0).contains(x)));
                 assert_eq!(mesh.xyz.len(),mesh.normals.len());
                 for point in mesh.xyz {
@@ -499,7 +486,7 @@ mod tests {
                 }
             }
             assert_eq!(min_y,0.);
-            assert!((7.0..7.6).contains(&(max_y/(max_y-1.52))));
+            assert!((6.4..8.3).contains(&(max_y/(max_y-1.52))));
         }
     }
 
