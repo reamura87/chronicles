@@ -1,5 +1,10 @@
 use bevy::render::view::RenderLayers;
 mod gathering;
+mod hydro;
+mod water_view;
+
+#[derive(Resource)]
+struct WaterSurvey;
 mod terrain;
 mod landscape;
 mod studio;
@@ -138,10 +143,29 @@ fn main() {
             simulation.drain_events();
             app.insert_resource(save::Slot{directory:"saves/grove".into(),..default()});
         }
+        if std::env::args().any(|arg|arg=="--desert") {
+            control.water.desert=true;
+            app.insert_resource(save::Slot{directory:"saves/desert".into(),..default()});
+        }
+        if std::env::args().any(|arg|arg=="--water-preview") {
+            control.direction=GroundPoint{x:1,z:0};
+            control.walk(0,&mut simulation,7.);
+            control.direction=GroundPoint{x:0,z:0};
+            control.trail=None;
+            control.aim=Some((0,-2));
+            control.irrigation_preview();
+            app.insert_resource(WaterSurvey);
+            app.insert_resource(save::Slot{directory:"saves/water".into(),..default()});
+        }
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
-        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,landscape::cursor).after(direct::follow));
+        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,landscape::cursor,water_view::draw).after(direct::follow));
+    }
+    // Deterministic capture for software rendering, independent of wall-clock FPS.
+    if std::env::args().any(|arg|arg=="--capture-water") {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1./24.)));
     }
     app.add_plugins(DefaultPlugins)
         .insert_resource(ClearColor(Color::srgb(0.53, 0.71, 0.81)))
@@ -152,7 +176,7 @@ fn main() {
         .init_resource::<ResidentSelection>()
         .insert_resource(CameraRig {
             target: Vec3::new(0.0, 0.0, 0.0),
-            distance: if legacy || patrol {13.} else {19.},
+            distance: if legacy || patrol || std::env::args().any(|arg|arg=="--water-preview") {13.} else {19.},
         })
         .init_resource::<PreviewVision>()
         .add_systems(Startup, (setup_scene, studio::spawn, vision::spawn_screen, needs::spawn_sites))
@@ -386,6 +410,10 @@ fn advance_simulation(
         if accumulator.0 < TICK_SECONDS { break; }
         accumulator.0 = 0.0;
         if needs::advance(&mut session.0,motor.as_ref().map(|m|&m.area)) {
+            if let Some(c)=motor.as_deref_mut()
+                && c.water.advance(&c.earth,&mut c.motion) {
+                c.area=direct::area(&c.removed,&c.earth,&c.water);
+            }
             needs::pack_spares(&mut session.0);
             travel::arrive(&mut session.0, &mut player);
             needs::plan(&mut session.0, player.index, player.trip != travel::Trip::Auto);
@@ -1489,6 +1517,22 @@ mod tests {
         keys(&mut app,&[KeyCode::F9],0);
         assert_eq!(earth(&app).steps(16,0),-1);
         assert_eq!(earth(&app).soil(),1);
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn river_reaches_preview_plot_and_retains_its_balance_after_load() {
+        let mut app=direct_app();
+        let dir=slot_directory(&mut app,"irrigation");
+        app.world_mut().resource_mut::<direct::Control>().irrigation_preview();
+        frame(&mut app,12000);
+        let snapshot=app.world().resource::<direct::Control>().water.clone();
+        assert!(snapshot.field(14,-2).unwrap()>0);
+        assert!(snapshot.valid());
+        keys(&mut app,&[KeyCode::F5],0);
+        frame(&mut app,1500);
+        keys(&mut app,&[KeyCode::F9],0);
+        assert_eq!(snapshot,app.world().resource::<direct::Control>().water);
         let _=std::fs::remove_dir_all(dir);
     }
 

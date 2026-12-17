@@ -16,6 +16,8 @@ pub(super) struct Control {
     pub sites:gathering::Sites,
     pub removed:gathering::Sites,
     pub action:gathering::Action,
+    pub water:hydro::Water,
+    pub motion:hydro::Motion,
     pub earth:terrain::Earth,
     pub aim:Option<(i32,i32)>,
     pub paving:terrain::Paving,
@@ -31,7 +33,7 @@ pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
     }
 }
 
-pub(super) fn area(removed:&gathering::Sites,earth:&terrain::Earth)->WalkArea {
+pub(super) fn area(removed:&gathering::Sites,earth:&terrain::Earth,water:&hydro::Water)->WalkArea {
         // In tenths of a scene unit. Include capsule clearance. Props sit
         // 0.85 scene units behind each interaction point in spawn_sites.
         let mut obstacles = vec![rect(0, -30, 9, 9)];
@@ -44,7 +46,7 @@ pub(super) fn area(removed:&gathering::Sites,earth:&terrain::Earth)->WalkArea {
             let p = site.position;
             obstacles.push(rect(p.x, p.z - 9, width, depth));
         }
-        terrain::LAND.area(obstacles,removed,earth)
+        terrain::LAND.area(obstacles,removed,earth,water)
 }
 
 impl Default for Control {
@@ -52,10 +54,11 @@ impl Default for Control {
         Self {
             history: Default::default(),
             pending: None,
+            water:default(),motion:default(),
             earth:default(),
             aim:None,
             paving:default(),
-            area: area(&default(),&default()),
+            area: area(&default(),&default(),&default()),
             sites:gathering::catalog(),
             removed:default(),
             action:default(),
@@ -150,6 +153,12 @@ pub(super) fn input(
             (KeyCode::ArrowUp,(0,-2)),(KeyCode::ArrowDown,(0,2))] {
             if keys.just_pressed(key) {control.aim=Some(offset);}
         }
+        if keys.just_pressed(KeyCode::KeyG)
+            && let Some(state)=session.0.world().spatial_state(&actor(player.index))
+            && let Some((x,z))=control.target(state.position()) {
+            player.feedback=control.water.toggle(x,z).into();
+            return;
+        }
         let fill=keys.just_pressed(KeyCode::KeyR);
         if fill || keys.just_pressed(KeyCode::KeyE) {
             player.feedback=control.excavate(&session.0,player.index,fill).into();
@@ -194,6 +203,18 @@ pub(super) fn input(
 }
 
 impl Control {
+    pub fn irrigation_preview(&mut self) {
+        // Cut a descending trench from the west river bank towards a field.
+        for x in (11..=22).rev() {
+            if self.water.at(x,-3)>0 {continue;}
+            let grade= -0.46-0.16*(17-x) as f32;
+            while self.earth.vertex(x,-3)>grade && self.earth.change((x,-3),false).is_ok() {}
+        }
+        for _ in 0..9 {let _=self.earth.change((14,-2),false);}
+        self.water.toggle(14,-2);
+        self.area=area(&self.removed,&self.earth,&self.water);
+    }
+
     pub fn target(&self,at:GroundPoint)->Option<(i32,i32)> {
         self.aim.map(|(dx,dz)|((at.x+5).div_euclid(10)+dx,(at.z+5).div_euclid(10)+dz))
     }
@@ -203,7 +224,7 @@ impl Control {
         let Some(tile)=self.target(at.position()) else {return "Choose a target"};
         let mut next=self.earth.clone();
         if let Err(reason)=next.change(tile,fill) {return reason;}
-        let area=area(&self.removed,&next);
+        let area=area(&self.removed,&next,&self.water);
         for resident in RESIDENTS {
             if let Some(state)=engine.world().spatial_state(&CharacterId::from(resident.id))
                 && !area.open(state.position()) && self.area.open(state.position()) {
@@ -286,6 +307,12 @@ pub(super) fn refresh(
             if let Some((i,j))=control.target(p) {
                 text.0.push_str(&format!("\nEarthworks   Soil {}   Target {i}/{j}\nLevel {:+.2} m   Change {:+.2} m\nArrows aim   E Dig   R Fill   F4 Exit",
                     control.earth.soil(),control.earth.vertex(i,j),f32::from(control.earth.steps(i,j))*0.25));
+                let field=control.water.field(i,j).map_or_else(||"G Mark plot".to_owned(),
+                    |v|format!("Field {v}/120 L"));
+                let climate=if control.water.desert {"Desert"} else {"Valley"};
+                text.0.push_str(&format!("\nWater {} L   Pool {} L   {}\n{}   Rain {} L/tick   {field}",
+                    control.water.at(i,j),control.water.total(),
+                    if control.water.at(i,j)==0 {"Dry"} else {"Wet"},climate,control.motion.rain));
                 return;
             }
             let inventory=gathering::hint(&session.0,&control,player.index,p);

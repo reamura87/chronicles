@@ -7,14 +7,14 @@ use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 
 #[derive(Default)]
-struct Batch {
+pub(super) struct Batch {
     positions:Vec<[f32;3]>,
     normals:Vec<[f32;3]>,
     colors:Vec<[f32;4]>,
 }
 
 impl Batch {
-    fn vertex(&mut self,p:Vec3,n:Vec3,c:Vec3) {
+    pub(super) fn vertex(&mut self,p:Vec3,n:Vec3,c:Vec3) {
         self.positions.push(p.to_array());
         self.normals.push(n.to_array());
         self.colors.push(c.extend(1.).to_array());
@@ -23,7 +23,7 @@ impl Batch {
         let n=(b-a).cross(c-a).normalize_or_zero();
         for p in [a,b,c] {self.vertex(p,n,color);}
     }
-    fn mesh(self)->Mesh {
+    pub(super) fn mesh(self)->Mesh {
         Mesh::new(PrimitiveTopology::TriangleList,default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION,self.positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL,self.normals)
@@ -143,15 +143,6 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
                 let (p,n,c)=grid[idx];
                 let tint=Vec3::new(0.34,0.32,0.27)*(0.8+0.39*LAND.hash(x,z,71));
                 m.vertex(p,n,if paved {tint} else {c});
-            }
-            if !terrain::dry(x,z) {
-                for idx in indices {
-                    let (mut p,_,_)=grid[idx];
-                    let depth=smooth((WATER-p.y)*2.4);
-                    let water=Vec3::new(0.086,0.42,0.37).lerp(Vec3::new(0.024,0.18,0.245),depth);
-                    p.y=WATER;
-                    m.vertex(p,Vec3::Y,water*(0.94+0.12*(p.x*2.8+p.z*0.8).sin()));
-                }
             }
             if !paved && LAND.hash(x,z,30)>0.48 {m.grass(x,z,earth);}
         }
