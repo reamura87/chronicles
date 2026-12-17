@@ -1,6 +1,5 @@
 //! Analytic two-link IK in the local sagittal plane (+Z forward).
-//! This client has a flat floor. Ankle targets and ground offsets can later
-//! come from terrain without changing the joint solver or the world model.
+//! Foot elevations are offsets in local metres relative to the root.
 use bevy::prelude::*;
 
 pub const HIP: f32 = 0.91;
@@ -58,13 +57,33 @@ pub struct Walk {
 
 impl Walk {
     pub fn sample(phase:f32,motion:f32,broad:bool) -> Self {
+        Self::on_ground(phase,motion,broad,|_,_|0.)
+    }
+
+    pub fn on_ground(phase:f32,motion:f32,broad:bool,height:impl Fn(f32,f32)->f32)->Self {
         let stride=stride(broad);
-        let targets=[-1.,1.].map(|s|step(phase,s,stride)*motion);
+        let feet=[-1.,1.].map(|s|{
+            let mut p=step(phase,s,stride)*motion;
+            let x=s*0.092;
+            // Estimate a contact plane across the shoe, not just at the heel.
+            let dx=(height(x+0.05,p.z)-height(x-0.05,p.z))/0.10;
+            let dz=(height(x,p.z+0.18)-height(x,p.z-0.08))/0.26;
+            let normal=Vec3::new(-dx,1.,-dz).normalize();
+            p.y+=height(x,p.z)+ANKLE*(1./normal.y-1.);
+            (p,x,normal)
+        });
+        let targets=feet.map(|(p,_,_)|p);
         let extent=targets[0].z.abs().max(targets[1].z.abs());
         let length=FEMUR+CALF;
-        let drop=length-(length*length-extent*extent).max(0.).sqrt()+0.001;
+        let drop=length-(length*length-extent*extent).max(0.).sqrt()+0.001
+            -targets[0].y.min(targets[1].y);
         let hip=Vec3::Y*(HIP-drop);
-        let [left,right]=targets.map(|p|solve(hip,Vec3::Y*ANKLE+p));
+        let [left,right]=feet.map(|(p,x,n)| {
+            let mut leg=solve(hip,Vec3::Y*ANKLE+p);
+            let joint=leg.shoe.transform_point(Vec3::new(x,ANKLE,0.));
+            leg.shoe.rotate_around(joint,Quat::from_rotation_arc(Vec3::Y,n));
+            leg
+        });
         let swing=(targets[1].z-targets[0].z)*1.75;
         let mut body=Transform::from_translation(Vec3::NEG_Y*drop);
         body.rotation=Quat::from_rotation_y(swing*0.058);
@@ -105,6 +124,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tilted_soles_touch_the_slope_at_both_ends() {
+        let slope=|x:f32,z:f32| x*0.17+z*0.29;
+        let walk=Walk::on_ground(0.,0.,false,slope);
+        for (leg,x) in [(&walk.left,-0.092),(&walk.right,0.092)] {
+            for z in [-0.08,0.18] {
+                let p=leg.shoe.transform_point(Vec3::new(x,0.,z));
+                assert!((p.y-slope(p.x,p.z)).abs()<0.0001);
+            }
+        }
+    }
+
+    #[test]
+    fn standing_shoes_meet_independent_heights() {
+        let walk=Walk::on_ground(0.,0.,false,|x,_|if x<0. {-0.04} else {0.04});
+        assert!((walk.left.shoe.translation.y+0.04).abs()<0.0001);
+        assert!((walk.right.shoe.translation.y-0.04).abs()<0.0001);
     }
 
     #[test]

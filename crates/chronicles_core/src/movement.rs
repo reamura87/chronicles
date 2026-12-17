@@ -1,6 +1,7 @@
 //! Fixed-step movement in the same integer plane used by perception.
 
 mod visits;
+mod navigation;
 pub use visits::{NeedSite, NeedVisit, VisitOutcome, VisitPhase, choose_need_site};
 
 use chronicles_ids::CharacterId;
@@ -117,10 +118,11 @@ impl SpatialState {
         self.cursor = 0;
     }
 
-    fn advance(&mut self) -> Option<WalkingStep> {
+    fn advance(&mut self,area:Option<&WalkArea>) -> Option<WalkingStep> {
         let target = self.destination()?;
         let from = self.position;
-        let to = self.next_position();
+        let to = self.next_position_in(area);
+        if from==to {return None;}
         self.position = to;
         if let Some(visit) = self.visit {
             if visit.phase == VisitPhase::Returning && to == visit.origin {
@@ -269,13 +271,17 @@ impl WorldState {
     /// Step each resident once in stable ID order. The caller samples
     /// perception only after this complete pass.
     pub fn advance_walking(&mut self) -> Vec<(CharacterId, WalkingStep)> {
+        self.advance_walking_in(None)
+    }
+
+    pub fn advance_walking_in(&mut self,area: Option<&WalkArea>) -> Vec<(CharacterId, WalkingStep)> {
         let mut steps = Vec::new();
         for (id, state) in &mut self.spatial {
             if !self.character_life.get(id).is_some_and(|life| life.is_alive()) {
                 state.stop();
                 continue;
             }
-            if let Some(step) = state.advance() {
+            if let Some(step) = state.advance(area) {
                 steps.push((id.clone(), step));
             }
         }

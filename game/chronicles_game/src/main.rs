@@ -1,4 +1,6 @@
 use bevy::render::view::RenderLayers;
+mod terrain;
+mod landscape;
 mod studio;
 mod surface;
 mod gait;
@@ -124,6 +126,9 @@ fn main() {
         app.insert_resource(direct::initialize(&mut simulation))
             .init_resource::<direct::Control>();
     }
+    if !legacy && !patrol {
+        app.init_resource::<landscape::Chunks>().add_systems(Update,landscape::stream.after(direct::follow));
+    }
     app.add_plugins(DefaultPlugins)
         .insert_resource(ClearColor(Color::srgb(0.53, 0.71, 0.81)))
         .insert_resource(AmbientLight { color: Color::srgb(1.0,0.94,0.89), brightness: 390.0, ..default() })
@@ -133,7 +138,7 @@ fn main() {
         .init_resource::<ResidentSelection>()
         .insert_resource(CameraRig {
             target: Vec3::new(0.0, 0.0, 0.0),
-            distance: 13.0,
+            distance: if legacy || patrol {13.} else {19.},
         })
         .init_resource::<PreviewVision>()
         .add_systems(Startup, (setup_scene, studio::spawn, vision::spawn_screen, needs::spawn_sites))
@@ -184,6 +189,7 @@ impl Plugin for PreviewControls {
 }
 
 fn setup_scene(
+    control:Option<Res<direct::Control>>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -235,12 +241,14 @@ fn setup_scene(
         Transform::from_xyz(4.,3.,-5.).looking_at(Vec3::ZERO,Vec3::Y),
     ));
 
+    if control.is_none() {
     commands.spawn((
         RenderLayers::layer(0),
         Mesh3d(meshes.add(Plane3d::default().mesh().size(24.0, 24.0))),
         MeshMaterial3d(materials.add(Color::srgb(0.20, 0.34, 0.19))),
     ));
 
+    }
     // A simple settlement landmark gives the preview a readable spatial anchor.
     commands.spawn((
         Mesh3d(meshes.add(Cuboid::new(1.2, 1.8, 1.2))),
@@ -363,7 +371,7 @@ fn advance_simulation(
         remaining -= slice;
         if accumulator.0 < TICK_SECONDS { break; }
         accumulator.0 = 0.0;
-        if needs::advance(&mut session.0) {
+        if needs::advance(&mut session.0,motor.as_ref().map(|m|&m.area)) {
             needs::pack_spares(&mut session.0);
             travel::arrive(&mut session.0, &mut player);
             needs::plan(&mut session.0, player.index, player.trip != travel::Trip::Auto);
@@ -377,6 +385,7 @@ fn advance_simulation(
 /// Smooth only the presentation. Pausing freezes the accumulator, while
 /// sight, observations and HUD positions use completed integer steps.
 fn render_residents(
+    motor:Option<Res<direct::Control>>,
     session: Res<SimulationSession>,
     accumulator: Res<TickAccumulator>,
     mut visuals: Query<(&ResidentVisual, &mut Transform)>,
@@ -387,7 +396,7 @@ fn render_residents(
             continue;
         };
         let from = state.position();
-        let to = state.next_position();
+        let to = state.next_position_in(motor.as_ref().map(|m|&m.area));
         let start = Vec2::new(scene_units(from.x), scene_units(from.z));
         let end = Vec2::new(scene_units(to.x), scene_units(to.z));
         let point = start.lerp(end, fraction);
@@ -1101,8 +1110,8 @@ mod tests {
         keys(&mut app, &[KeyCode::KeyW, KeyCode::KeyD], 500);
         assert_eq!(where_is(&app, 0), GroundPoint { x: 0, z: -20 });
         keys(&mut app, &[KeyCode::KeyD], 600);
-        keys(&mut app, &[KeyCode::KeyW], 5500);
-        assert_eq!(where_is(&app, 0), GroundPoint { x: 12, z: -116 });
+        keys(&mut app, &[KeyCode::KeyW], 20000);
+        assert_eq!(where_is(&app, 0), GroundPoint { x: 12, z: -terrain::LIMIT });
     }
 
     #[test]
@@ -1421,5 +1430,32 @@ mod tests {
             assert_eq!(levels,vec![expected;3]);
             assert_eq!(before,save::encode(world).unwrap());
         }
+    }
+
+    #[test]
+    fn saved_crossing_restores_the_same_chunk_and_floor() {
+        let mut app=direct_app();
+        let dir=slot_directory(&mut app,"terrain");
+        keys(&mut app,&[KeyCode::KeyD],9500);
+        let at=where_is(&app,0);
+        assert_eq!(at,GroundPoint{x:190,z:0});
+        let sample=|p:GroundPoint|{
+            let (x,z)=(scene_units(p.x),scene_units(p.z));
+            (terrain::chunk(x,z),terrain::LAND.height(x,z))
+        };
+        let before=sample(at);
+        assert_eq!(before.0,(1,0));
+        keys(&mut app,&[KeyCode::KeyR],0);
+        assert!(hud(&mut app).contains("Path paved"));
+        keys(&mut app,&[KeyCode::F5],0);
+        keys(&mut app,&[KeyCode::KeyR],0);
+        assert!(app.world().resource::<direct::Control>().paving.0.is_empty());
+        keys(&mut app,&[KeyCode::KeyA],3000);
+        assert_ne!(sample(where_is(&app,0)),before);
+        keys(&mut app,&[KeyCode::F9],0);
+        assert_eq!(where_is(&app,0),at);
+        assert_eq!(sample(at),before);
+        assert!(app.world().resource::<direct::Control>().paving.0.contains(&(19,0)));
+        let _=std::fs::remove_dir_all(dir);
     }
 }

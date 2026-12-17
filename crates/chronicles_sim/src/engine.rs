@@ -459,6 +459,11 @@ impl SimulationEngine {
     /// Apply costs before arrival service, so a drink on this step restores
     /// the advertised satisfaction level even after a long walk.
     pub fn advance_with_needs(&mut self, policy: crate::metabolism::NeedPolicy) -> bool {
+        self.advance_in(policy,None)
+    }
+
+    /// A scenario can share one obstacle map between manual and autonomous steps.
+    pub fn advance_in(&mut self,policy:crate::metabolism::NeedPolicy,area:Option<&chronicles_core::WalkArea>)->bool {
         let day_completed = self.clock.advance();
 
         if self.clock.paused() || self.clock.tick() == 0 {
@@ -491,7 +496,7 @@ impl SimulationEngine {
         }
 
         let mut moved = std::mem::take(&mut self.direct_steps);
-        for (character, step) in self.world.advance_walking() {
+        for (character, step) in self.world.advance_walking_in(area) {
             if policy.walking_extra != crate::metabolism::NeedCost::default() && step.from != step.to {
                 moved.insert(character.clone());
             }

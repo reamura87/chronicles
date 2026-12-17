@@ -13,12 +13,13 @@ pub(super) struct Control {
     pub history: identity::History,
     pub pending: Option<(usize, identity::Transition)>,
     pub area: WalkArea,
+    pub paving:terrain::Paving,
     pub direction: GroundPoint,
     pub fraction: f64,
     pub trail: Option<GroundPoint>,
 }
 
-fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
+pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
     WalkRect {
         min: GroundPoint { x: x - dx, z: z - dz },
         max: GroundPoint { x: x + dx, z: z + dz },
@@ -42,7 +43,8 @@ impl Default for Control {
         Self {
             history: Default::default(),
             pending: None,
-            area: WalkArea { bounds: rect(0, 0, 116, 116), obstacles },
+            paving:default(),
+            area: terrain::LAND.area(obstacles),
             direction: GroundPoint { x: 0, z: 0 },
             fraction: 0.0,
             trail: None,
@@ -57,6 +59,11 @@ pub(super) fn actor(index: usize) -> CharacterId {
 pub(super) fn initialize(engine: &mut SimulationEngine) -> market::Player {
     engine.execute(SimulationCommand::SetWalkingRoute { character: actor(0), route: None })
         .expect("the starting player is alive and placed");
+    // The old patrol turned inside the west bed. Pass behind both beds.
+    engine.execute(SimulationCommand::SetWalkingRoute {character:actor(2),route:Some(WalkingRoute{
+        waypoints:vec![GroundPoint{x:-20,z:28},GroundPoint{x:5,z:28},GroundPoint{x:-40,z:28}],
+        units_per_tick:3,repeat:true,
+    })}).expect("valid south patrol");
     market::Player { index: 0, trip: travel::Trip::Hold, feedback: String::new() }
 }
 
@@ -115,7 +122,11 @@ pub(super) fn input(
     rig.distance = (rig.distance + zoom as f32 * time.delta_secs() * 8.0).clamp(5.0, 28.0);
     if !identity::alive(&session.0, &actor(player.index)) || session.0.is_paused() { return; }
     let eat = keys.just_pressed(KeyCode::KeyC);
-    if eat || keys.just_pressed(KeyCode::KeyE) {
+    if keys.just_pressed(KeyCode::KeyR) {
+        if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
+            player.feedback=control.paving.toggle(state.position()).into();
+        }
+    } else if eat || keys.just_pressed(KeyCode::KeyE) {
         player.feedback = act(player.index, &mut session.0, eat).map(String::from).unwrap_or_else(|e| e);
     } else if direction.x != 0 || direction.z != 0 {
         player.feedback.clear();
@@ -185,6 +196,14 @@ pub(super) fn refresh(
 ) {
     if let Ok(mut text) = hud.single_mut() {
         text.0 = panel(&session.0, selection.0, speed.0.max(1), &player, &slot.message, control.history.disabled);
+        if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
+            let p=state.position();
+            let (x,z)=(scene_units(p.x),scene_units(p.z));
+            let y=terrain::LAND.height(x,z);
+            let (i,j)=terrain::chunk(x,z);
+            let name=terrain::LAND.biome(x,z,y).name();
+            text.0.push_str(&format!("\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave"));
+        }
     }
 }
 

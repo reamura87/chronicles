@@ -511,6 +511,12 @@ Portrait inspection uses a neutral background and a camera-relative bounce light
 
 A visual-only clock per actor drives staggered blinks, breathing, head turns and secondary motion of the outer locks. Eyes and locks have their own mesh, with the scalp attached to the skull. Eye geometry changes only when the eyelid level changes. The waist, leg IK, camera target, world seed and save v3 stay independent. Pausing holds the motion clock. Studio mode presents the slider baseline. Hold B in the studio or portrait lens to inspect eyelid closure and release to return. Skin uses seeded cheek pigmentation, warmth and fine roughness. Automatic emotional acting and dense-crowd performance remain unverified.
 
+### Stage 32 — Seeded terrain and environment
+
+Direct play now uses one bounded 80 m valley anchored to the preview seed. Hold F3 to survey the valley. Follow the east-west track east across the dry river crossing. The lake lies northwest. Load 5 × 5 chunks around the active player with 16 × 16 one-metre cells per chunk. Shared integer borders and the same triangle split drive presentation, camera clearance and ankle offsets. The town and service points stay level. A shared WalkArea includes wet cells, steep cells, solid props and furniture. Constrained walking is opt-in for the engine. The legacy previews keep their plane and original rules.
+
+Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of paving. Save only the edited coordinates and rebuild affected chunks. The material is cosmetic. Earthworks, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -545,7 +551,8 @@ The project has progressed through these foundations:
 | 31.1 | Material atlases and leg IK | Merged #34 |
 | 31.2 | Procedural face, studio and tracking | Merged #35 |
 | 31.3 | Portrait refinement | Merged #36 |
-| 31.4 | Secondary motion and skin | See PR and Actions |
+| 31.4 | Secondary motion and skin | Merged #37 |
+| 32 | Generated valley, chunk streaming, terrain IK and obstacle routing | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -631,9 +638,7 @@ persist across eras. The Sims reference concerns life activities.
 
 Priority order after Stage 31:
 
-- Stage 32: procedural terrain and environment. Propose seeded elevation,
-  water, biomes, vegetation, spawn validation and collision geometry derived
-  from the generated world instead of fixed preview coordinates.
+- Stage 32 follow-up: earthworks, birth regions and larger-world streaming.
 
 Consult the [Godot code map](https://github.com/reamura87/the-chronicles/blob/main/docs/CODE_MAP.md),
 especially WorldPopulation, NPCPortraitGenerator, WorldGen and WorldEnvironment.
