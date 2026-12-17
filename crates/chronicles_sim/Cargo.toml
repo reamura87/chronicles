@@ -3,6 +3,7 @@ rust-version.workspace = true
 name = "chronicles_sim"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 chronicles_time = { version = "0.1.0", path = "../chronicles_time" }

@@ -28,3 +28,8 @@ Simulation crates must not depend on Bevy. Bevy entities are runtime representat
 never persistent identities. Rulesets and save formats must be versioned.
 
 This is a foundation scaffold, not a completed port of the Godot game.
+
+## License
+
+The Chronicles Rust Foundation is licensed under the [GNU General Public License](LICENSE),
+version 3 or (at your option) any later version (`GPL-3.0-or-later`).
