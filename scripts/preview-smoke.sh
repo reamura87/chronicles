@@ -59,7 +59,9 @@ xdotool keyup i
 xdotool key F2
 sleep 3
 capture studio
-xdotool mousemove --window "$window" 247 99 click 1
+xdotool mousemove --window "$window" 247 99 mousedown 1
+sleep 1
+xdotool mouseup 1
 sleep 2
 capture edited
 xdotool key Home

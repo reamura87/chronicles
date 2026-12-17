@@ -140,8 +140,8 @@ impl Paint {
             let determinant=u.perp_dot(v);
             let axis=(a*v.y-b*u.y)*determinant.signum();
             let side=(b*u.x-a*v.x)*determinant.signum();
-            for j in i..i+3 {
-                let n=Vec3::from(self.normals[j]);
+            for &normal in &self.normals[i..i+3] {
+                let n=Vec3::from(normal);
                 let t=(axis-n*n.dot(axis)).try_normalize().unwrap_or_else(||n.any_orthonormal_vector());
                 let sign=if n.cross(t).dot(side)<0. {-1.} else {1.};
                 result.push(t.extend(sign).to_array());

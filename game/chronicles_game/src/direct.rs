@@ -155,11 +155,13 @@ pub fn interpolate(control:Res<Control>,player:Res<market::Player>,
     }
 }
 
+type ActorFilter=(With<figure::Pose>,Without<travel::Destination>);
+
 pub(super) fn follow(
     player: Res<market::Player>,
     session: Res<SimulationSession>,
     mut rig: ResMut<CameraRig>,
-    roots:Query<(&ResidentVisual,&Transform),(With<figure::Pose>,Without<travel::Destination>)>,
+    roots:Query<(&ResidentVisual,&Transform),ActorFilter>,
     mut marker: Query<(&mut Transform, &mut Visibility), With<travel::Destination>>,
 ) {
     let Some(state) = session.0.world().spatial_state(&actor(player.index)) else { return };
