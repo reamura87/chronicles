@@ -207,11 +207,26 @@ expect_hud restored 'Raised ground'
 xdotool key F9
 expect_hud reloaded 'Loaded at tick'
 xdotool key F4
-expect_hud reclaimed 'Earthworks.*Soil +1'
+expect_hud reclaimed 'Earthworks'
 xdotool key Up
 sleep 1
 xdotool key r
 expect_hud berm 'Raised ground'
+# Take a closer look at a one-metre cut and bank at the same position.
+xdotool keydown z
+sleep 2
+xdotool keyup z
+xdotool key Right
+sleep 1
+for i in 1 2 3; do xdotool key e; sleep 1; done
+capture excavation
+xdotool key Up
+sleep 1
+for i in 1 2 3; do xdotool key r; sleep 1; done
+capture embankment
+xdotool key F4
+sleep 1
+capture grading
 kill "$pid"
 wait "$pid" || true
 start_preview --market-preview

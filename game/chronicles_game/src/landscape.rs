@@ -209,14 +209,19 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
 pub struct Marker;
 
 pub fn cursor(mut commands:Commands,control:Res<direct::Control>,player:Res<market::Player>,
-    session:Res<SimulationSession>,mut marker:Query<&mut Transform,With<Marker>>,
+    session:Res<SimulationSession>,mut marker:Query<(&mut Transform,&mut Visibility),With<Marker>>,
     mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<StandardMaterial>>) {
     let target=session.0.world().spatial_state(&direct::actor(player.index))
         .and_then(|s|control.target(s.position()));
-    let transform=target.map_or_else(||Transform::from_scale(Vec3::ZERO),|(x,z)|
-        Transform::from_xyz(x as f32,control.earth.vertex(x,z)+0.24,z as f32));
-    if let Ok(mut t)=marker.single_mut() {*t=transform;}
-    else if target.is_some() {
+    let Some((x,z))=target else {
+        if let Ok((_,mut visible))=marker.single_mut() {*visible=Visibility::Hidden;}
+        return;
+    };
+    let transform=Transform::from_xyz(x as f32,control.earth.vertex(x,z)+0.24,z as f32);
+    if let Ok((mut t,mut visible))=marker.single_mut() {
+        *t=transform;
+        *visible=Visibility::Inherited;
+    } else {
         let mut m=Batch::default();
         for i in 0..4 {
             let point=|n:i32| {

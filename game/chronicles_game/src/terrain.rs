@@ -258,8 +258,21 @@ impl Paving {
     }
 }
 
+// Cache only immutable seed heights. Editing a vertex never invalidates
+// these samples, and rebuilding collision doesn't rerun the noise fields.
+fn base(x:i32,z:i32)->f32 {
+    const EXTENT:i32=LIMIT/10+2;
+    const WIDTH:i32=2*EXTENT+1;
+    static GRID:std::sync::LazyLock<Vec<f32>>=std::sync::LazyLock::new(|| {
+        (-EXTENT..=EXTENT).flat_map(|j|(-EXTENT..=EXTENT).map(move |i|LAND.vertex(i,j))).collect()
+    });
+    if (-EXTENT..=EXTENT).contains(&x) && (-EXTENT..=EXTENT).contains(&z) {
+        GRID[((z+EXTENT)*WIDTH+x+EXTENT) as usize]
+    } else {LAND.vertex(x,z)}
+}
+
 pub fn dry(x:i32,z:i32)->bool {
-    [LAND.vertex(x,z),LAND.vertex(x+1,z),LAND.vertex(x,z+1),LAND.vertex(x+1,z+1)]
+    [base(x,z),base(x+1,z),base(x,z+1),base(x+1,z+1)]
         .into_iter().all(|h|h>WATER)
 }
 
@@ -288,11 +301,16 @@ impl Earth {
     }
 
     pub fn vertex(&self,x:i32,z:i32)->f32 {
-        LAND.vertex(x,z)+0.25*f32::from(self.steps(x,z))
+        base(x,z)+0.25*f32::from(self.steps(x,z))
     }
 
     pub fn height(&self,x:f32,z:f32)->f32 {
         interpolate(x,z,|i,j|self.vertex(i,j))
+    }
+
+    pub fn camera_floor(&self,x:f32,z:f32)->f32 {
+        let y=self.height(x,z);
+        if y<WATER && !dry(x.floor() as i32,z.floor() as i32) {WATER} else {y}
     }
 
     fn corners(&self,x:i32,z:i32)->[f32;4] {
@@ -376,6 +394,9 @@ mod earth_tests {
         assert_eq!(earth.soil(),0);
         assert!(earth.valid());
         assert!((earth.height(8.5,0.)-LAND.height(8.5,0.)+0.75).abs()<0.0001);
+        assert_eq!(earth.camera_floor(-19.,-7.),WATER);
+        assert_eq!(earth.camera_floor(8.,0.),earth.vertex(8,0));
+        assert_eq!(earth.camera_floor(11.,0.),earth.vertex(11,0));
         let area=direct::area(&default(),&earth);
         assert!(!area.open(p));
         assert!(!area.open(GroundPoint{x:110,z:0}));

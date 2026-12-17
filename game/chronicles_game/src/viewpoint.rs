@@ -116,7 +116,7 @@ pub fn sync(control:Res<direct::Control>,
         for i in 1..=32 {
             let d=limit*i as f32/32.;
             let p=focus+ray*d;
-            if p.y<control.earth.height(p.x,p.z)+0.18 {
+            if p.y<control.earth.camera_floor(p.x,p.z)+0.18 {
                 reach=(d-limit/32.).max(0.12);
                 break;
             }
