@@ -517,6 +517,10 @@ Direct play now uses one bounded 80 m valley anchored to the preview seed. Hold 
 
 Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of paving. Save only the edited coordinates and rebuild affected chunks. The material is cosmetic. Earthworks, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
 
+### Stage 32.5 — Procedural vegetation
+
+The original tree anchor, ID and collision footprint remain authoritative. Tapered limbs share the ground mesh. A single embedded cutout PNG and one material serve all tree chunks. Each occupied chunk owns at most one foliage child. The 3 × 3 near region uses three sprays per fork (two in desert), the outer ring one. Replacing a parent after harvest or excavation retires its leaves. Stable hash fields drive stem lean, forks, tint and biome proportions. No changes to saved water, soil or harvest records. Check the grove, foliage and timber captures in Bevy preview. Wind deformation and physical GPU timing remain future work.
+
 ### Stage 32.4 — Finite water
 
 Direct play owns a closed 81 × 81 water grid. Integer litres move to lower surface heads in two passes per world tick. A metre-square sample holds one litre per millimetre. Branches share the donor budget. Evaporation moves water to a finite atmospheric reserve. Showers redistribute that reserve to basins and cuts. Default evaporation is 1 mm per 16 ticks, desert 1 mm per 2 ticks. The final 12 of 96 ticks or 3 of 960 ticks are eligible for rain, respectively. These are demonstration rates. Use --desert for the dry scenario and --water-preview for a separate cut-channel slot. F4 shows targeted and total surface water. G marks a plot. Each plot absorbs up to six litres per tick, stores up to 120 litres and loses moisture to evaporation. Its flag changes from amber to green. Remove a dry plot with G. Bank vertices are editable, original submerged beds remain protected.
@@ -575,6 +579,7 @@ The project has progressed through these foundations:
 | 31.3 | Portrait refinement | Merged #36 |
 | 31.4 | Secondary motion and skin | Merged #37 |
 | 32 | Generated valley, chunk streaming, terrain IK and obstacle routing | Merged #38 |
+| 32.5 | Procedural wood, cutout foliage and distance detail | See PR and Actions |
 | 32.4 | Finite water and animated flow | See PR and Actions |
 | 32.3 | Persistent cut and fill | See PR and Actions |
 | 32.2 | Stone axe and frame recipes | See PR and Actions |

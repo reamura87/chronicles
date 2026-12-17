@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 32.4 — Finite water.
+Stage 32.5 — Procedural vegetation.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -615,6 +615,10 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 32.5 — Procedural vegetation
+
+The original tree anchor, ID and collision footprint remain authoritative. Tapered limbs share the ground mesh. A single embedded cutout PNG and one material serve all tree chunks. Each occupied chunk owns at most one foliage child. The 3 × 3 near region uses three sprays per fork (two in desert), the outer ring one. Replacing a parent after harvest or excavation retires its leaves. Stable hash fields drive stem lean, forks, tint and biome proportions. No changes to saved water, soil or harvest records. Check the grove, foliage and timber captures in Bevy preview. Wind deformation and physical GPU timing remain future work.
 
 ## Stage 32.4 — Finite water
 

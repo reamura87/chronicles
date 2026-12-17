@@ -7,6 +7,7 @@ mod water_view;
 struct WaterSurvey;
 mod terrain;
 mod landscape;
+mod vegetation;
 mod studio;
 mod surface;
 mod gait;
@@ -160,7 +161,7 @@ fn main() {
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
-        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,landscape::cursor,water_view::draw).after(direct::follow));
+        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,vegetation::stream.after(landscape::stream),landscape::cursor,water_view::draw).after(direct::follow));
     }
     // Deterministic capture for software rendering, independent of wall-clock FPS.
     if std::env::args().any(|arg|arg=="--capture-water") {

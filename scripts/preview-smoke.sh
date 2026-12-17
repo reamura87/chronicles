@@ -157,6 +157,11 @@ start_preview --harvest-preview
 expect_hud grove 'Chop tree'
 sleep 2
 capture grove
+xdotool keydown t
+sleep 3
+capture foliage
+xdotool keyup t
+sleep 1
 xdotool keydown e
 expect_hud timber 'Tree felled'
 xdotool keyup e
