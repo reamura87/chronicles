@@ -58,12 +58,13 @@ expect_hud still PAUSED
 xdotool keyup i
 xdotool key F2
 sleep 3
-capture studio
+expect_hud studio 'CHARACTER STUDIO'
 xdotool mousemove --window "$window" 247 99 mousedown 1
 sleep 1
 xdotool mouseup 1
 sleep 2
 capture edited
+if cmp -s preview-evidence/studio.png preview-evidence/edited.png; then exit 1; fi
 xdotool key Home
 sleep 1
 xdotool key F2
@@ -109,7 +110,7 @@ xdotool keydown w
 expect_hud landmark 'Landmark boundary'
 xdotool keyup w
 xdotool key Tab
-sleep 1
+expect_hud selectedSena 'Inspect Sena'
 xdotool key p
 expect_hud inspect 'Switch disables achievements'
 grep -Eiq 'Playing Aru' preview-evidence/inspect.txt

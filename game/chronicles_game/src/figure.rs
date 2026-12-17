@@ -250,8 +250,11 @@ fn arm(m:&mut Paint,side:f32,p:Profile,c:&Palette) {
     let e=x+side*0.059;
     let w=if p.broad {0.074} else {0.062};
     m.on(Surface::Linen).bands(&[(1.065,w*0.74,w*0.77,e,0.),(1.236,w*0.86,w*0.94,x+side*0.037,0.),
-        (1.354,w,w*1.07,x,0.0),(1.403,w*0.85,w*0.9,x,0.0),
-        (1.426,w*0.47,w*0.56,x,0.0)],c.shirt,10);
+        (1.354,w,w*1.07,x,0.0),(1.385,w*0.96,w,x-side*0.006,0.0),
+        (1.406,w*0.85,w*0.9,x-side*0.016,0.0),
+        (1.422,w*0.63,w*0.68,x-side*0.027,0.0),
+        (1.434,w*0.28,w*0.34,x-side*0.043,0.0),
+        (1.436,w*0.06,w*0.08,x-side*0.053,0.0)],c.shirt,20);
     m.on(Surface::Brocade).bands(&[(1.292,w*1.04,w*1.06,x+side*0.02,0.),(1.317,w*1.06,w*1.08,x+side*0.015,0.)],c.coat,10);
     m.on(Surface::Brass).bands(&[(1.304,w*1.06,w*1.09,x+side*0.017,0.),(1.312,w*1.08,w*1.12,x+side*0.016,0.)],c.trim,10);
     let hand=e+side*0.021;

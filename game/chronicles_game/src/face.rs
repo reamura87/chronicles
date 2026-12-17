@@ -56,7 +56,7 @@ impl Face {
         let h=((y-1.505)/0.245).clamp(0.,1.);
         let lower=1.-ramp((h-0.23)/0.27);
         let breadth=0.085+if self.p.broad {0.004} else {0.};
-        let jaw=0.91+self.p.value(11)*0.07+if self.p.broad {0.065} else {0.};
+        let jaw=0.83+self.p.value(11)*0.085+if self.p.broad {0.075} else {0.};
         breadth*(4.*h*(1.-h)).max(0.002).powf(0.44)*blend(1.,jaw,lower)
     }
 
@@ -67,14 +67,15 @@ impl Face {
         let d=0.108*(4.*h*(1.-h)).max(0.001).sqrt();
         let front=0.103-0.013*chin-0.012*forehead+self.p.value(4)*0.009*forehead
             -0.022*ramp((y-1.701)/0.05)-0.016*(1.-ramp(h/0.075));
-        (front-d,d)
+        // Center the dome over the neck as the skull closes at its crown.
+        (blend(front-d,-0.006,ramp((y-1.677)/0.063)),d)
     }
 
     fn relief(&self,x:f32,y:f32)->f32 {
         let e=x.abs()-self.spacing;
-        let tip=(0.016+self.p.value(1)*0.007)*gauss(x/0.010,(y-self.nose)/0.009);
+        let tip=(0.013+self.p.value(1)*0.006)*gauss(x/0.011,(y-self.nose)/0.010);
         let bridge=(0.011+self.p.value(1)*0.004)*gauss(x/0.009,(y-self.nose-0.019)/0.027);
-        let nostril=0.006*gauss((x.abs()-0.010)/0.006,(y-self.nose+0.001)/0.005);
+        let nostril=0.0048*gauss((x.abs()-0.010)/0.006,(y-self.nose+0.001)/0.005);
         let socket=-0.006*gauss(e/0.021,(y-self.eye)/0.012);
         let brow=0.004*gauss(e/0.026,(y-self.eye-0.019)/0.009);
         let cheek=0.006*gauss((x.abs()-0.044)/0.025,(y-self.eye+0.021)/0.021);
@@ -115,7 +116,7 @@ impl Face {
 
     fn eye(&self,m:&mut Paint,side:f32,c:&Palette) {
         let size=1.+0.16*self.p.value(10);
-        let aperture=(1.+self.p.value(13)).min(1.38);
+        let aperture=0.86*(1.+self.p.value(13));
         let ink=tone(0x20171a);
         let tilt=self.p.value(12);
         let at=|u:f32| {
@@ -131,11 +132,11 @@ impl Face {
                 let y=mid+(v-0.43)*arch*0.014*aperture*size;
                 let dx=x-self.spacing*side;
                 let dy=y-self.eye-0.001;
-                let r=dx.hypot(dy)/(0.0079*size);
+                let r=dx.hypot(dy)/(0.0084*size);
                 let iris=c.iris*(0.55+0.66*ramp(-dy/0.007)+0.1*(dx.atan2(dy)*17.).sin());
                 let ring=iris.lerp(ink,ramp((r-0.74)*5.));
                 let pupil=ink.lerp(ring,ramp((r-0.39)*9.));
-                let mut shade=pupil.lerp(tone(0xeee4d7),ramp((r-0.97)*8.))*(1.-0.49*ramp((v-0.57)/0.43));
+                let mut shade=pupil.lerp(tone(0xc6b9aa),ramp((r-0.97)*8.))*(1.-0.49*ramp((v-0.57)/0.43));
                 shade+=Vec3::splat(gauss((dx+0.0028)/0.0016,(dy-0.0026)/0.0013)*1.55);
                 (Vec3::new(x,y,self.front(x,y)+0.0006+0.004*arch*(v*PI).sin()),shade)
             });
@@ -165,9 +166,9 @@ impl Face {
         patch(m,Surface::Skin,44,14,|u,v|{
             let t=u*2.-1.;
             let w=1.-t*t;
-            let x=t*(0.021+0.002*smile);
+            let x=t*(0.023+0.002*smile);
             let center=1.548+0.006*smile*t*t;
-            let h=(v*2.-1.)*(0.005+open);
+            let h=(v*2.-1.)*(0.0056+open);
             let y=center+h*w+0.0012*gauss((t.abs()-0.32)/0.2,(v-0.84)/0.3);
             let split=ramp((h.abs()-open-0.00045)/0.00065);
             let tint=tone(0x3b1e23).lerp(rose*if v>0.5 {0.78} else {1.12},split);
@@ -188,15 +189,15 @@ pub(super) fn hair(m:&mut Paint,p:Profile,c:&Palette) {
         let angle=a+(1.-v)*(0.12+0.055*(a*3.).sin());
         let side=ramp((angle.abs()-0.45)/0.82);
         let fringe=1.656+0.022*(-((angle-part)/0.23).powi(2)).exp();
-        let end=blend(fringe,1.635-length,side)+0.004*(a*21.).sin();
+        let end=blend(fringe,1.635-length,side)+0.008*(a*21.).sin();
         let y=blend(end,1.767,v);
         let above=((y-1.645)/0.122).clamp(0.,1.);
         let round=(1.-above*above).max(0.).sqrt();
         let lock=(angle*26.+v*4.).cos();
         let taper=0.94+0.06*ramp(v/0.22)+0.012*lock;
         let forehead=p.value(4)*0.009*angle.cos().max(0.);
-        Vec3::new(0.100*round*angle.sin()*taper,y,
-            -0.006+(0.125+forehead)*round*angle.cos()*taper-0.021*side*(1.-v))
+        Vec3::new(0.104*round*angle.sin()*taper,y,
+            -0.006+(0.130+forehead)*round*angle.cos()*taper-0.021*side*(1.-v))
     };
     patch(m,Surface::Hair,100,24,|u,v|{
         let a=TAU*(u-0.5);
@@ -209,7 +210,7 @@ pub(super) fn hair(m:&mut Paint,p:Profile,c:&Palette) {
         let a=i as f32*0.106;
         let sweep=if a<part {-0.25} else {0.24};
         let side=ramp((a.abs()-0.45)/0.76);
-        let drop=0.023+0.012*(i as f32*5.1).sin()+side*0.016;
+        let drop=0.024+0.012*(i as f32*5.1).sin()+side*0.032;
         patch(m,Surface::Hair,6,12,|u,v|{
             let t=u*2.-1.;
             let theta=a+sweep*(1.-v).powi(2)+t*0.103*(0.015+(PI*v*0.93).sin().max(0.).sqrt());
