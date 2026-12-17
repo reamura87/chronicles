@@ -30,6 +30,8 @@ pub struct SimulationEngine {
     #[serde(skip)]
     events: VecDeque<WorldEvent>,
     contacts: crate::perception::Contacts,
+    #[serde(default)]
+    direct_steps: std::collections::BTreeSet<chronicles_ids::CharacterId>,
 }
 
 #[derive(serde::Deserialize)]
@@ -40,17 +42,22 @@ struct EngineCheckpoint {
     rng: DeterministicRng,
     life_course: Vec<crate::ScheduledLifeCourseEvent>,
     contacts: crate::perception::Contacts,
+    #[serde(default)]
+    direct_steps: std::collections::BTreeSet<chronicles_ids::CharacterId>,
 }
 
 impl TryFrom<EngineCheckpoint> for SimulationEngine {
     type Error = &'static str;
 
     fn try_from(data: EngineCheckpoint) -> Result<Self, Self::Error> {
-        let EngineCheckpoint { world, clock, rng, life_course, contacts } = data;
+        let EngineCheckpoint { world, clock, rng, life_course, contacts, direct_steps } = data;
         let today = world.date.ok_or("missing world date")?;
         let valid_date = |d: GameDate| GameDate::new(d.year, d.month, d.day).is_ok();
         if !clock.is_consistent() || !valid_date(today) || today.year == i64::MAX {
             return Err("invalid clock or date");
+        }
+        if direct_steps.iter().any(|id| !world.spatial.contains_key(id)) {
+            return Err("unplaced direct walker");
         }
         if !contacts.valid_for(&world) {
             return Err("invalid sight contact");
@@ -77,7 +84,7 @@ impl TryFrom<EngineCheckpoint> for SimulationEngine {
             }
             scheduler.schedule(check.date, check.character, check.kind);
         }
-        Ok(Self { world, clock, rng, life_course: scheduler, events: VecDeque::new(), contacts })
+        Ok(Self { world, clock, rng, life_course: scheduler, events: VecDeque::new(), contacts, direct_steps })
     }
 }
 
@@ -99,6 +106,7 @@ impl SimulationEngine {
             life_course: LifeCourseScheduler::default(),
             events: VecDeque::new(),
             contacts: crate::perception::Contacts::default(),
+            direct_steps: Default::default(),
         }
     }
 
@@ -226,6 +234,18 @@ impl SimulationEngine {
                             kind: kind.need(),
                             previous_level,
                             level: *target_level,
+                            date: receipt.date,
+                        });
+                    }
+                    if let (
+                        chronicles_core::ResourceAction::UseSite { character, site },
+                        Some(previous_level),
+                    ) = (&receipt.order.action, receipt.previous_level) {
+                        self.events.push_back(WorldEvent::BiologicalNeedLevelChanged {
+                            character: character.clone(),
+                            kind: site.kind,
+                            previous_level,
+                            level: site.target_level,
                             date: receipt.date,
                         });
                     }
@@ -402,6 +422,7 @@ impl SimulationEngine {
             }
             SimulationCommand::RemoveCharacter(id) => {
                 self.world.remove_character(&id)?;
+                self.direct_steps.remove(&id);
                 self.life_course.cancel_character(&id);
                 self.contacts.forget(&id);
                 self.events
@@ -410,6 +431,23 @@ impl SimulationEngine {
         }
 
         Ok(())
+    }
+
+    /// Multiple motor steps between world ticks count as a single active
+    /// walking interval. A blocked or paused attempt has no side effects.
+    pub fn step_controlled(
+        &mut self,
+        actor: &chronicles_ids::CharacterId,
+        delta: chronicles_core::GroundPoint,
+        area: &chronicles_core::WalkArea,
+    ) -> Result<bool, SimulationError> {
+        if self.is_paused() { return Ok(false); }
+        let Some(step) = self.world.step_controlled(actor, delta, area)? else {
+            return Ok(false);
+        };
+        self.direct_steps.insert(actor.clone());
+        self.events.push_back(WorldEvent::CharacterStepped { character: actor.clone(), step });
+        Ok(true)
     }
 
     /// Legacy scenarios have no implicit biological clock.
@@ -452,7 +490,7 @@ impl SimulationEngine {
             }
         }
 
-        let mut moved = std::collections::BTreeSet::new();
+        let mut moved = std::mem::take(&mut self.direct_steps);
         for (character, step) in self.world.advance_walking() {
             if policy.walking_extra != crate::metabolism::NeedCost::default() && step.from != step.to {
                 moved.insert(character.clone());

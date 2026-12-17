@@ -1,4 +1,5 @@
 mod travel;
+mod direct;
 mod save;
 mod market;
 mod needs;
@@ -111,9 +112,15 @@ fn preview_engine(market_day: bool) -> SimulationEngine {
 }
 
 fn main() {
-    let simulation = preview_engine(!std::env::args().any(|arg| arg == "--patrol"));
-    App::new()
-        .add_plugins(DefaultPlugins)
+    let patrol = std::env::args().any(|arg| arg == "--patrol");
+    let legacy = std::env::args().any(|arg| arg == "--market-preview");
+    let mut simulation = preview_engine(!patrol);
+    let mut app = App::new();
+    if !patrol && !legacy {
+        app.insert_resource(direct::initialize(&mut simulation))
+            .init_resource::<direct::Control>();
+    }
+    app.add_plugins(DefaultPlugins)
         .insert_resource(SimulationSession(simulation))
         .init_resource::<TickAccumulator>()
         .init_resource::<SimulationSpeed>()
@@ -131,6 +138,8 @@ fn main() {
 // Exercise exactly the same system order in the window and in regression tests.
 struct PreviewControls;
 
+fn legacy_controls(mode: Option<Res<direct::Control>>) -> bool { mode.is_none() }
+
 impl Plugin for PreviewControls {
     fn build(&self, app: &mut App) {
         app.init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
@@ -141,16 +150,16 @@ impl Plugin for PreviewControls {
                     toggle_pause,
                     change_speed,
                     select_resident,
-                    needs::trigger,
-                    travel::point,
-                    market::input,
-                    control_camera,
+                    (needs::trigger, travel::point, market::input, control_camera)
+                        .chain().run_if(legacy_controls),
+                    direct::input.run_if(resource_exists::<direct::Control>),
                     vision::update_vision,
                     advance_simulation,
                 ).chain().run_if(save::ordinary_frame),
+                direct::follow.run_if(resource_exists::<direct::Control>),
                 sync_camera,
                 vision::sync_screen,
-                travel::marker,
+                travel::marker.run_if(legacy_controls),
                 render_residents,
                 needs::update_supply_display,
                 refresh_hud,
@@ -310,15 +319,17 @@ fn control_camera(
 
 }
 
-fn sync_camera(rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camera3d>>) {
+fn sync_camera(direct: Option<Res<direct::Control>>, rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camera3d>>) {
     if let Ok(mut transform) = camera.single_mut() {
-        let offset = Vec3::new(0.54, 0.54, 0.77) * rig.distance;
+        let offset = if direct.is_some() { Vec3::new(0.0, 0.72, 0.72) }
+            else { Vec3::new(0.54, 0.54, 0.77) } * rig.distance;
         transform.translation = rig.target + offset;
         transform.look_at(rig.target, Vec3::Y);
     }
 }
 
 fn advance_simulation(
+    mut motor: Option<ResMut<direct::Control>>,
     mut player: ResMut<market::Player>,
     mut vision: ResMut<PreviewVision>,
     time: Res<Time>,
@@ -330,9 +341,19 @@ fn advance_simulation(
         return;
     }
 
-    accumulator.0 += time.delta_secs() * f32::from(speed.0.max(1));
-    while accumulator.0 >= TICK_SECONDS {
-        accumulator.0 -= TICK_SECONDS;
+    let scale = f32::from(speed.0.max(1));
+    let mut remaining = time.delta_secs() * scale;
+    // Slice input at world boundaries so each walking interval is charged
+    // once. Faster world time never makes the keyboard harder to control.
+    while remaining > 0.0 {
+        let slice = remaining.min(TICK_SECONDS - accumulator.0);
+        if let Some(control) = motor.as_deref_mut() {
+            control.walk(&mut session.0, slice / scale);
+        }
+        accumulator.0 += slice;
+        remaining -= slice;
+        if accumulator.0 < TICK_SECONDS { break; }
+        accumulator.0 = 0.0;
         if needs::advance(&mut session.0) {
             needs::pack_spares(&mut session.0);
             travel::arrive(&mut session.0, &mut player);
@@ -367,6 +388,7 @@ fn render_residents(
 }
 
 fn refresh_hud(
+    control: Option<Res<direct::Control>>,
     slot: Res<save::Slot>,
     player: Res<market::Player>,
     vision: Res<PreviewVision>,
@@ -380,6 +402,10 @@ fn refresh_hud(
     };
 
     let notice = &slot.message;
+    if control.is_some() {
+        text.0 = direct::panel(&session.0, selection.0, speed.0.max(1), &player.feedback, notice);
+        return;
+    }
     let date = session.0.date();
     let residents: Vec<_> = session.0.world().characters.values().collect();
     let selected = residents.get(selection.0.min(residents.len().saturating_sub(1)));
@@ -1034,5 +1060,119 @@ mod tests {
         keys(&mut app, &[KeyCode::Digit4], 2000);
         assert_eq!(where_is(&app, 0), needs::WEST[0].position);
         assert_eq!(app.world().resource::<SimulationSession>().0.world().resources.purchases().len(), 1);
+    }
+
+    fn direct_app() -> App {
+        let mut app = controls();
+        let mut engine = preview_engine(true);
+        let player = direct::initialize(&mut engine);
+        app.insert_resource(SimulationSession(engine)).insert_resource(player)
+            .init_resource::<direct::Control>();
+        app
+    }
+
+    #[test]
+    fn direct_character_stops_on_release_and_inspection_never_switches_actor() {
+        let mut app = direct_app();
+        keys(&mut app, &[KeyCode::Tab, KeyCode::KeyP, KeyCode::KeyD], 500);
+        assert_eq!(where_is(&app, 0), GroundPoint { x: 10, z: 0 });
+        assert_eq!(app.world().resource::<market::Player>().index, 0);
+        assert_eq!(app.world().resource::<ResidentSelection>().0, 1);
+        assert_eq!(app.world().resource::<CameraRig>().target, Vec3::X);
+        let neighbor = where_is(&app, 1);
+        keys(&mut app, &[KeyCode::KeyG, KeyCode::KeyM, KeyCode::KeyL], 500);
+        assert_ne!(neighbor, where_is(&app, 1));
+        assert_eq!(where_is(&app, 0), GroundPoint { x: 10, z: 0 });
+        assert!(app.world().resource::<SimulationSession>().0.world().resources.purchases().is_empty());
+        keys(&mut app, &[KeyCode::Space, KeyCode::KeyS], 1000);
+        assert_eq!(where_is(&app, 0), GroundPoint { x: 10, z: 0 });
+        assert!(hud(&mut app).contains("Playing Aru"));
+    }
+
+    #[test]
+    fn direct_collision_checks_each_cell_and_world_edges_at_high_speed() {
+        let mut app = direct_app();
+        keys(&mut app, &[KeyCode::KeyW, KeyCode::Digit4], 2000);
+        assert_eq!(where_is(&app, 0), GroundPoint { x: 0, z: -20 });
+        keys(&mut app, &[KeyCode::KeyW, KeyCode::KeyD], 500);
+        assert_eq!(where_is(&app, 0), GroundPoint { x: 0, z: -20 });
+        keys(&mut app, &[KeyCode::KeyD], 600);
+        keys(&mut app, &[KeyCode::KeyW], 5500);
+        assert_eq!(where_is(&app, 0), GroundPoint { x: 12, z: -116 });
+    }
+
+    #[test]
+    fn fixed_motor_matches_split_frames_and_diagonal_speed_is_normalized() {
+        let mut a = direct_app();
+        let mut b = direct_app();
+        keys(&mut a, &[KeyCode::KeyD, KeyCode::KeyS], 1000);
+        for _ in 0..100 { keys(&mut b, &[KeyCode::KeyD, KeyCode::KeyS], 10); }
+        assert_eq!(where_is(&a, 0), GroundPoint { x: 14, z: 14 });
+        assert_eq!(where_is(&a, 0), where_is(&b, 0));
+        keys(&mut b, &[KeyCode::KeyA, KeyCode::KeyD], 500);
+        assert_eq!(where_is(&a, 0), where_is(&b, 0));
+    }
+
+    #[test]
+    fn direct_interactions_require_location_and_do_not_drive_the_character() {
+        let mut app = direct_app();
+        keys(&mut app, &[KeyCode::KeyE], 0);
+        assert!(hud(&mut app).contains("Move closer"));
+        keys(&mut app, &[KeyCode::KeyA], 1600);
+        keys(&mut app, &[KeyCode::KeyW], 600);
+        assert_eq!(where_is(&app, 0), needs::WEST[0].position);
+        keys(&mut app, &[KeyCode::KeyE], 0);
+        assert!(hud(&mut app).contains("Bought one portion"));
+        keys(&mut app, &[KeyCode::KeyC], 0);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.resources.balance(&direct::actor()), Some(5));
+        assert_eq!(world.resources.purchases().len(), 1);
+        assert_eq!(world.biological_needs(&direct::actor()).unwrap().food, 100);
+        keys(&mut app, &[KeyCode::KeyW], 500);
+        assert_eq!(where_is(&app, 0).z, -13);
+    }
+
+    #[test]
+    fn drink_and_rest_apply_at_the_nearby_facility_only() {
+        let mut app = direct_app();
+        keys(&mut app, &[KeyCode::KeyD], 1500);
+        keys(&mut app, &[KeyCode::KeyW], 600);
+        keys(&mut app, &[KeyCode::KeyE], 0);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.biological_needs(&direct::actor()).unwrap().water, 100);
+        assert_eq!(world.resources.stock(needs::EAST[1].position).water, 1);
+        keys(&mut app, &[KeyCode::KeyE], 0);
+        assert_eq!(app.world().resource::<SimulationSession>().0.world()
+            .resources.stock(needs::EAST[1].position).water, 1);
+        keys(&mut app, &[KeyCode::KeyA], 500);
+        keys(&mut app, &[KeyCode::KeyS], 1900);
+        keys(&mut app, &[KeyCode::KeyD], 1100);
+        assert_eq!(where_is(&app, 0), needs::EAST[2].position);
+        keys(&mut app, &[KeyCode::KeyE], 0);
+        assert_eq!(app.world().resource::<SimulationSession>().0.world()
+            .biological_needs(&direct::actor()).unwrap().sleep, 100);
+    }
+
+    #[test]
+    fn direct_save_preserves_fractional_step_and_pending_water_charge() {
+        let mut a = direct_app();
+        let dir = slot_directory(&mut a, "direct");
+        keys(&mut a, &[KeyCode::KeyD], 125);
+        keys(&mut a, &[KeyCode::F5], 0);
+        assert!(dir.join("player.json").is_file());
+        assert!(!dir.join("market.json").exists());
+        let mut b = direct_app();
+        b.world_mut().resource_mut::<save::Slot>().directory = dir.clone();
+        keys(&mut b, &[KeyCode::F9], 500);
+        assert!(hud(&mut b).contains("Loaded at tick 0"));
+        for app in [&mut a, &mut b] {
+            keys(app, &[KeyCode::KeyD], 25);
+            assert_eq!(where_is(app, 0).x, 3);
+            frame(app, 350);
+            assert_eq!(app.world().resource::<SimulationSession>().0.world()
+                .biological_needs(&direct::actor()).unwrap().water, 98);
+        }
+        assert_eq!(save::encode(a.world()).unwrap(), save::encode(b.world()).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

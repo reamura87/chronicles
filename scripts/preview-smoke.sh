@@ -2,9 +2,12 @@
 # Run inside an isolated Xvfb display. Only capture the game window.
 set -euo pipefail
 mkdir -p preview-evidence
-target/debug/chronicles_game >preview-evidence/game.log 2>&1 &
+binary="$PWD/target/debug/chronicles_game"
+scratch=$(mktemp -d)
+start_preview() {
+( cd "$scratch" && exec "$binary" "$@" ) >>preview-evidence/game.log 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true; tail -40 preview-evidence/game.log' EXIT
+trap 'kill "$pid" 2>/dev/null || true; rm -rf "$scratch"; tail -40 preview-evidence/game.log' EXIT
 for attempt in $(seq 1 60); do
   kill -0 "$pid"
   window=$(xdotool search --onlyvisible --pid "$pid" | head -1 || true)
@@ -13,6 +16,7 @@ for attempt in $(seq 1 60); do
 done
 test -n "$window"
 xdotool windowfocus "$window"
+}
 capture() {
   kill -0 "$pid"
   import -window "$window" "preview-evidence/$1.png"
@@ -31,6 +35,27 @@ expect_hud() {
   cat "preview-evidence/$1.txt"
   return 1
 }
+start_preview
+expect_hud direct 'Playing Aru'
+xdotool keydown w
+expect_hud landmark 'Landmark boundary'
+xdotool keyup w
+xdotool key Tab
+sleep 1
+xdotool key p
+expect_hud inspect 'Inspection only'
+grep -Eiq 'Playing Aru' preview-evidence/inspect.txt
+xdotool key space
+expect_hud frozen PAUSED
+xdotool key F5
+expect_hud playerSaved 'Saved at tick'
+test -s "$scratch/saves/player.json"
+xdotool key F9
+expect_hud playerLoaded 'Loaded at tick'
+grep -Eiq 'PAUSED' preview-evidence/playerLoaded.txt
+kill "$pid"
+wait "$pid" || true
+start_preview --market-preview
 expect_hud running RUNNING
 expect_hud clock 'Day clock'
 xdotool key m
@@ -39,7 +64,7 @@ xdotool key space
 expect_hud saving PAUSED
 xdotool key F5
 expect_hud saved 'Saved at tick'
-test -s saves/market.json
+test -s "$scratch/saves/market.json"
 xdotool key space
 expect_hud playing RUNNING
 xdotool key c

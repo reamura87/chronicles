@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const DIRECT: &str = "chronicles-player-v1";
 const FORMAT: &str = "chronicles-preview-v2";
 const LEGACY: &str = "chronicles-preview-v1";
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -25,7 +26,9 @@ impl Default for Slot {
 }
 
 fn path(world: &World) -> PathBuf {
-    let name = if market::enabled(&world.resource::<SimulationSession>().0) {
+    let name = if world.contains_resource::<direct::Control>() {
+        "player.json"
+    } else if market::enabled(&world.resource::<SimulationSession>().0) {
         "market.json"
     } else {
         "patrol.json"
@@ -42,6 +45,7 @@ struct Session<E, V> {
     selected: CharacterId,
     player: CharacterId,
     trip: Option<travel::Trip>,
+    motor: Option<(GroundPoint, f64)>,
     speed: u8,
     remainder: f32,
     target: [f32; 3],
@@ -73,6 +77,7 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         vision: world.resource::<PreviewVision>(),
         selected: actor(world.resource::<ResidentSelection>().0)?,
         player: actor(world.resource::<market::Player>().index)?,
+        motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
         trip: Some(world.resource::<market::Player>().trip),
         speed: world.resource::<SimulationSpeed>().0.max(1),
         remainder: world.resource::<TickAccumulator>().0,
@@ -81,7 +86,7 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
     };
     let payload = serde_json::to_string(&data).map_err(|_| "Cannot encode world")?;
     let bytes = serde_json::to_vec(&Envelope {
-        format: FORMAT.into(), checksum: checksum(payload.as_bytes()), payload,
+        format: if data.motor.is_some() { DIRECT } else { FORMAT }.into(), checksum: checksum(payload.as_bytes()), payload,
     }).map_err(|_| "Cannot encode session")?;
     if bytes.len() > MAX_BYTES { return Err("Save too large"); }
     Ok(bytes)
@@ -119,10 +124,13 @@ fn read_slot(world: &World) -> Result<Vec<u8>, &'static str> {
 
 fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "Invalid save")?;
-    if envelope.format != FORMAT && envelope.format != LEGACY { return Err("Unsupported version"); }
+    if envelope.format != DIRECT && envelope.format != FORMAT && envelope.format != LEGACY { return Err("Unsupported version"); }
     if envelope.checksum != checksum(envelope.payload.as_bytes()) { return Err("Damaged save"); }
     let data: Session<SimulationEngine, PreviewVision> =
         serde_json::from_str(&envelope.payload).map_err(|_| "Invalid session")?;
+    if (envelope.format == DIRECT) != world.contains_resource::<direct::Control>() {
+        return Err("Wrong scenario");
+    }
     let day_ticks = if data.market_day { needs::MARKET_DAY_TICKS } else { 4 };
     if data.market_day != market::enabled(&world.resource::<SimulationSession>().0)
         || data.market_day != market::enabled(&data.engine)
@@ -151,11 +159,26 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let selected = index(&data.selected)?;
     let trip = match (envelope.format.as_str(), data.trip) {
         (LEGACY, None) => travel::Trip::Auto,
-        (FORMAT, Some(trip)) if trip.valid(&data.engine, player) => trip,
+        (FORMAT | DIRECT, Some(trip)) if trip.valid(&data.engine, player) => trip,
         _ => return Err("Invalid destination"),
     };
+    if let Some(control) = world.get_resource::<direct::Control>() {
+        let (direction, fraction) = data.motor.ok_or("Missing movement")?;
+        let p = state.spatial_state(&direct::actor()).ok_or("Missing player")?.position();
+        if player != 0 || !data.market_day || trip != travel::Trip::Hold || !control.area.open(p)
+            || direction.x.unsigned_abs() > 1 || direction.z.unsigned_abs() > 1
+            || !(0.0..1.0).contains(&fraction)
+        {
+            return Err("Invalid player movement");
+        }
+    } else if data.motor.is_some() { return Err("Wrong controls"); }
     // No fallible work after this point. Restore between frames, before
     // visual sync, without advancing the loaded clock or duplicating input.
+    if let Some((direction, fraction)) = data.motor {
+        let mut control = world.resource_mut::<direct::Control>();
+        control.direction = direction;
+        control.fraction = fraction;
+    }
     world.insert_resource(SimulationSession(data.engine));
     world.insert_resource(data.vision);
     world.insert_resource(ResidentSelection(selected));

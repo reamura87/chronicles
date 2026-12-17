@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 28 — Player destinations and arrival actions.
+Stage 29 — One directly controlled resident.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -554,3 +554,22 @@ destination and route before replacing live state. Tests cover cancellation,
 transfer, paused and fast-forward input, service, legacy loading and resuming
 a purchase mid-route. The desktop smoke test exercises right-click, stop,
 walking to the market and returning to automatic movement.
+
+## Stage 29 — One directly controlled resident
+
+The default client starts as Aru. WASD moves the resident, the camera follows,
+Q/Z changes zoom, and Tab only inspects. P does not transfer control. No click
+destination, automatic patrol or remote purchase is accepted in this mode.
+Near the western stall, a water source or a bed, E interacts. C eats a meal.
+F5/F9 use saves/player.json (chronicles-player-v1). The old Stage 28 test
+scene is available with --market-preview and keeps its own saves/market.json.
+The --patrol test scene remains separate. These fixtures are not the design
+for switching player identity during a campaign.
+
+Terrain clearance is supplied by the scenario in grid coordinates. The
+simulation checks each unit step, world boundary, static landmark, stalls,
+water sources and beds. Diagonal movement checks both sides of a corner.
+The motor uses real time and the simulation samples walking costs once per
+active tick. Pending costs and fractional motion survive a checkpoint.
+NPCs retain earlier routes. Dynamic body collisions, NPC pathfinding,
+succession and achievement eligibility are outside this stage.

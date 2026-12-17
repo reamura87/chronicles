@@ -417,6 +417,25 @@ transfer, paused and fast-forward input, service, legacy loading and resuming
 a purchase mid-route. The desktop smoke test exercises right-click, stop,
 walking to the market and returning to automatic movement.
 
+### Stage 29 — One directly controlled resident
+
+The default client starts as Aru. WASD moves the resident, the camera follows,
+Q/Z changes zoom, and Tab only inspects. P does not transfer control. No click
+destination, automatic patrol or remote purchase is accepted in this mode.
+Near the western stall, a water source or a bed, E interacts. C eats a meal.
+F5/F9 use saves/player.json (chronicles-player-v1). The old Stage 28 test
+scene is available with --market-preview and keeps its own saves/market.json.
+The --patrol test scene remains separate. These fixtures are not the design
+for switching player identity during a campaign.
+
+Terrain clearance is supplied by the scenario in grid coordinates. The
+simulation checks each unit step, world boundary, static landmark, stalls,
+water sources and beds. Diagonal movement checks both sides of a corner.
+The motor uses real time and the simulation samples walking costs once per
+active tick. Pending costs and fractional motion survive a checkpoint.
+NPCs retain earlier routes. Dynamic body collisions, NPC pathfinding,
+succession and achievement eligibility are outside this stage.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -444,7 +463,8 @@ The project has progressed through these foundations:
 | 25 | Food market and individual meal choices | Merged, PR #26 |
 | 26 | Time and activity costs | Merged, PR #27 |
 | 27 | Versioned preview sessions | Merged, PR #28 |
-| 28 | Player destinations and arrival actions | See PR and Actions |
+| 28 | Player destinations and arrival actions | Merged, PR #29 |
+| 29 | Direct control and static collisions | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -522,7 +542,25 @@ Tests should cover successful transitions, invalid input, no-event-on-failure be
 
 ## 10. Current next work
 
-After Stage 28 is reviewed and validated, the next likely areas are:
+Creator direction, 17 December 2026. One person is played until death.
+WASD controls that individual. A voluntary switch mid-life disables
+achievements. Death allows continuation as a descendant, or another
+character when there are no descendants. The same world and consequences
+persist across eras. The Sims reference concerns life activities.
+
+Priority order after direct control:
+
+- Stage 30: persistent player identity and achievement eligibility. Separate
+  inspection, voluntary transfer and succession in saves and tests.
+- Stage 31: procedural characters first. Propose seeded appearance, family
+  resemblance, cultural names and consistent portrait/world representations.
+- Stage 32: procedural terrain and environment. Propose seeded elevation,
+  water, biomes, vegetation, spawn validation and collision geometry derived
+  from the generated world instead of fixed preview coordinates.
+
+Consult the [Godot code map](https://github.com/reamura87/the-chronicles/blob/main/docs/CODE_MAP.md),
+especially WorldPopulation, NPCPortraitGenerator, WorldGen and WorldEnvironment.
+Dialogue AI comes after these priorities. Other deferred areas include:
 
 1. Automatic belief revision only after source precedence and contradiction rules are approved.
 2. Additional sensory channels and condition-dependent attention after calibration.

@@ -11,7 +11,7 @@ mod memory_consolidation;
 mod movement;
 pub use movement::{
     GroundPoint, NeedSite, NeedVisit, SpatialState, VisitOutcome, VisitPhase,
-    WalkingRoute, WalkingStep, choose_need_site,
+    WalkArea, WalkRect, WalkingRoute, WalkingStep, choose_need_site,
 };
 mod needs;
 mod observation;
