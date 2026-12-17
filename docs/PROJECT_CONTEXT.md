@@ -389,6 +389,34 @@ water trip and exercise paused sessions, failed writes, rejected loads, RNG
 and scheduled checks. The virtual desktop test saves after a purchase, eats,
 loads and eats the restored serving without another purchase.
 
+### Stage 28 — Player destinations and arrival actions
+
+In market day, Tab inspects and P takes control. Right-click the ground to
+walk to a point on the 24 by 24 preview plane. G walks to the west counter
+to buy one portion at the quoted price. I visits the nearest stocked water
+source and O visits the nearest bed. U drinks carried water. X cancels and
+holds position. L resumes patrol and automatic need planning. A yellow ring
+marks the destination. M remains a local delivery order and C eats a portion.
+Manual movement suspends autonomous visits for the controlled resident only.
+Changing control releases the previous resident to their patrol and ordinary
+NPC policy. An NPC can still purchase independently if hungry.
+
+Movement uses validated X then Z legs and the existing per-tick costs.
+There is no obstacle navigation or collision avoidance. The market uses
+the displayed counter as the arrival point and the existing local trading
+area to validate both parties. No funds or inventory are reserved. Arrival
+submits at most one purchase and rechecks seller, price, funds and stock.
+Facilities use an on-site need visit on the next tick, subject to depletion.
+Water may also supply a spare after competing visits have resolved.
+No travel action changes the patrol-only fixture.
+
+Session v2 includes the manual intent and quoted price. A v1 session with
+no trip resumes in automatic mode. Restoring a v2 trip validates scenario,
+destination and route before replacing live state. Tests cover cancellation,
+transfer, paused and fast-forward input, service, legacy loading and resuming
+a purchase mid-route. The desktop smoke test exercises right-click, stop,
+walking to the market and returning to automatic movement.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -415,7 +443,8 @@ The project has progressed through these foundations:
 | 24 | Finite resources and inventory | Merged, PR #24 |
 | 25 | Food market and individual meal choices | Merged, PR #26 |
 | 26 | Time and activity costs | Merged, PR #27 |
-| 27 | Versioned preview sessions | See PR and Actions |
+| 27 | Versioned preview sessions | Merged, PR #28 |
+| 28 | Player destinations and arrival actions | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -493,7 +522,7 @@ Tests should cover successful transitions, invalid input, no-event-on-failure be
 
 ## 10. Current next work
 
-After Stage 27 is reviewed and validated, the next likely areas are:
+After Stage 28 is reviewed and validated, the next likely areas are:
 
 1. Automatic belief revision only after source precedence and contradiction rules are approved.
 2. Additional sensory channels and condition-dependent attention after calibration.

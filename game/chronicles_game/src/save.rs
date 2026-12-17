@@ -8,7 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const FORMAT: &str = "chronicles-preview-v1";
+const FORMAT: &str = "chronicles-preview-v2";
+const LEGACY: &str = "chronicles-preview-v1";
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Resource)]
@@ -40,6 +41,7 @@ struct Session<E, V> {
     vision: V,
     selected: CharacterId,
     player: CharacterId,
+    trip: Option<travel::Trip>,
     speed: u8,
     remainder: f32,
     target: [f32; 3],
@@ -71,6 +73,7 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         vision: world.resource::<PreviewVision>(),
         selected: actor(world.resource::<ResidentSelection>().0)?,
         player: actor(world.resource::<market::Player>().index)?,
+        trip: Some(world.resource::<market::Player>().trip),
         speed: world.resource::<SimulationSpeed>().0.max(1),
         remainder: world.resource::<TickAccumulator>().0,
         target: rig.target.to_array(),
@@ -116,7 +119,7 @@ fn read_slot(world: &World) -> Result<Vec<u8>, &'static str> {
 
 fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "Invalid save")?;
-    if envelope.format != FORMAT { return Err("Unsupported version"); }
+    if envelope.format != FORMAT && envelope.format != LEGACY { return Err("Unsupported version"); }
     if envelope.checksum != checksum(envelope.payload.as_bytes()) { return Err("Damaged save"); }
     let data: Session<SimulationEngine, PreviewVision> =
         serde_json::from_str(&envelope.payload).map_err(|_| "Invalid session")?;
@@ -146,12 +149,17 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let index = |id: &CharacterId| RESIDENTS.iter().position(|r| r.id == id.0).ok_or("Unknown resident");
     let player = index(&data.player)?;
     let selected = index(&data.selected)?;
+    let trip = match (envelope.format.as_str(), data.trip) {
+        (LEGACY, None) => travel::Trip::Auto,
+        (FORMAT, Some(trip)) if trip.valid(&data.engine, player) => trip,
+        _ => return Err("Invalid destination"),
+    };
     // No fallible work after this point. Restore between frames, before
     // visual sync, without advancing the loaded clock or duplicating input.
     world.insert_resource(SimulationSession(data.engine));
     world.insert_resource(data.vision);
     world.insert_resource(ResidentSelection(selected));
-    world.insert_resource(market::Player { index: player, feedback: String::new() });
+    world.insert_resource(market::Player { index: player, trip, feedback: String::new() });
     world.insert_resource(SimulationSpeed(data.speed));
     world.insert_resource(TickAccumulator(data.remainder));
     world.insert_resource(CameraRig { target: Vec3::from_array(data.target), distance: data.distance });
@@ -177,4 +185,30 @@ pub(super) fn handle(world: &mut World) {
         Err(error) => error.to_owned(),
     };
     world.resource_mut::<Slot>().message = status;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_migrates_to_auto_and_mismatched_destinations_are_rejected_before_swap() {
+        let mut app = crate::tests::market_app();
+        let current = encode(app.world()).unwrap();
+        let mut envelope: Envelope = serde_json::from_slice(&current).unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
+        data.as_object_mut().unwrap().remove("trip");
+        envelope.format = LEGACY.into();
+        envelope.payload = serde_json::to_string(&data).unwrap();
+        envelope.checksum = checksum(envelope.payload.as_bytes());
+        restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert_eq!(current, encode(app.world()).unwrap());
+        data["trip"] = serde_json::json!({"Market":{"price":3}});
+        envelope.format = FORMAT.into();
+        envelope.payload = serde_json::to_string(&data).unwrap();
+        envelope.checksum = checksum(envelope.payload.as_bytes());
+        assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()),
+            Err("Invalid destination"));
+        assert_eq!(current, encode(app.world()).unwrap());
+    }
 }

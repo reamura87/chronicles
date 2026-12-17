@@ -15,6 +15,7 @@ fn id(index: usize) -> CharacterId {
 #[derive(Resource, Default)]
 pub(super) struct Player {
     pub index: usize,
+    pub trip: super::travel::Trip,
     pub feedback: String,
 }
 
@@ -80,10 +81,19 @@ pub(super) fn input(
     if !enabled(engine) {
         return;
     }
-    if keyboard.just_pressed(KeyCode::KeyP) {
+    if keyboard.just_pressed(KeyCode::KeyP) && player.index != selection.0 {
+        if engine.is_paused() && player.trip != super::travel::Trip::Auto {
+            player.feedback = "Resume before transferring".into();
+            return;
+        }
+        if let Err(error) = super::travel::release(engine, &mut player) {
+            player.feedback = error;
+            return;
+        }
         player.index = selection.0;
         player.feedback = "Control transferred".into();
     }
+    if super::travel::keys(&keyboard, engine, &mut player, selection.0) { return; }
     let buy = keyboard.just_pressed(KeyCode::KeyM);
     if !buy && !keyboard.just_pressed(KeyCode::KeyC) {
         return;
@@ -98,6 +108,10 @@ pub(super) fn input(
     }
     let seller = id(2);
     let actor = id(player.index);
+    if buy && matches!(player.trip, super::travel::Trip::Market { .. }) {
+        player.feedback = "Purchase pending at market".into();
+        return;
+    }
     let action = if buy {
         let Some(offer) = quote(engine, &seller) else {
             player.feedback = "Sold out".into();
@@ -120,8 +134,8 @@ pub(super) fn details(engine: &SimulationEngine, selected: usize, player: &Playe
     let balance = ledger.balance(&id(selected)).unwrap_or_default();
     let proceeds = ledger.balance(&id(2)).unwrap_or_default();
     format!(
-        "\nMARKET | {:?} | Coins {} | Playing {}\nLuma: {} left at {} coins | Earned {}\nP: take control   M: buy   C: eat\n{}",
+        "\nMARKET | {:?} | Coins {} | Playing {}\nLuma: {} left at {} coins | Earned {}\nP: control   M: order   C: eat   {}\n{}",
         ROLES[selected], balance, RESIDENTS[player.index].name,
-        stall.remaining, stall.price, proceeds, player.feedback
+        stall.remaining, stall.price, proceeds, player.trip.label(), player.feedback
     )
 }

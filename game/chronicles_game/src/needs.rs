@@ -57,12 +57,12 @@ const fn site(kind: BiologicalNeedKind, x: i32, z: i32) -> NeedSite {
 
 // The two groups stay on their own side of the optional sight screen.
 // Each resident knows three facilities, not every location in the world.
-const WEST: [NeedSite; 3] = [
+pub(super) const WEST: [NeedSite; 3] = [
     site(Food, -32, -12),
     site(Water, -45, 8),
     site(Sleep, -20, 26),
 ];
-const EAST: [NeedSite; 3] = [
+pub(super) const EAST: [NeedSite; 3] = [
     site(Food, 46, -12),
     site(Water, 30, -12),
     site(Sleep, 42, 26),
@@ -129,12 +129,13 @@ pub fn start(engine: &mut SimulationEngine, market_day: bool) {
     for (resident, kind) in RESIDENTS.iter().zip(if market_day { [Food, Food, Sleep] } else { [Food, Water, Sleep] }) {
         set_deficit(engine, CharacterId::from(resident.id), kind);
     }
-    plan(engine, 0);
+    plan(engine, 0, false);
 }
 
-pub fn plan(engine: &mut SimulationEngine, player: usize) {
+pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool) {
     let market = super::market::enabled(engine);
     for (index, resident) in RESIDENTS.iter().enumerate() {
+        if manual && index == player { continue; }
         let character = CharacterId::from(resident.id);
         let world = engine.world();
         if !world.character_life(&character).is_ok_and(|life| life.is_alive()) {
