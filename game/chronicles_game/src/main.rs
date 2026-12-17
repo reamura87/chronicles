@@ -1,3 +1,4 @@
+use bevy::render::view::RenderLayers;
 mod surface;
 mod gait;
 mod profile;
@@ -188,6 +189,7 @@ fn setup_scene(
 ) {
     commands.spawn((
         Camera3d::default(),
+        RenderLayers::default(),
         Transform::from_xyz(7.0, 7.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
@@ -203,6 +205,7 @@ fn setup_scene(
     ));
 
     commands.spawn((
+        RenderLayers::layer(0).with(1),
         DirectionalLight {
             illuminance: 13_000.0,
             shadows_enabled: true,
@@ -213,6 +216,7 @@ fn setup_scene(
 
     // Soft cool edge light separates the hair and shoulders from the sky.
     commands.spawn((
+        RenderLayers::layer(0).with(1),
         DirectionalLight {
             color: Color::srgb(0.74,0.83,1.0),
             illuminance: 4300.0,
@@ -223,6 +227,7 @@ fn setup_scene(
     ));
 
     commands.spawn((
+        RenderLayers::layer(0).with(1),
         Mesh3d(meshes.add(Plane3d::default().mesh().size(24.0, 24.0))),
         MeshMaterial3d(materials.add(Color::srgb(0.20, 0.34, 0.19))),
     ));
@@ -620,7 +625,7 @@ mod tests {
             .init_resource::<TickAccumulator>()
             .add_plugins(PreviewControls);
         app.world_mut().spawn((Text::default(), SimulationHud));
-        app.world_mut().spawn(Camera3d::default());
+        app.world_mut().spawn((Camera3d::default(),RenderLayers::default()));
         app
     }
 
@@ -1329,9 +1334,15 @@ mod tests {
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
                 .filter(|v| **v!=Visibility::Hidden).count()
         };
+        let camera_layers=|app:&mut App| {
+            let world=app.world_mut();
+            world.query_filtered::<&RenderLayers,With<Camera3d>>().single(world).unwrap().clone()
+        };
         assert_eq!(visible(&mut app),1);
+        assert_eq!(camera_layers(&mut app),RenderLayers::layer(1));
         keys(&mut app,&[],0);
         assert_eq!(visible(&mut app),3);
+        assert_eq!(camera_layers(&mut app),RenderLayers::layer(0));
     }
 
     #[test]

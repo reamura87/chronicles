@@ -401,7 +401,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
             let geometry=part.geometry(p);
             let cloth=(!p.broad && matches!(part,Part::Waist))
                 .then(|| Hem {rest:geometry.xyz.clone(), amount:0.});
-            let mut entity=commands.spawn((ChildOf(root),part,Mesh3d(meshes.add(geometry.finish())),
+            let mut entity=commands.spawn((ChildOf(root),part,RenderLayers::layer(0).with(1),Mesh3d(meshes.add(geometry.finish())),
                 MeshMaterial3d(cast.material.clone())));
             if let Some(hem)=cloth { entity.insert(hem); }
         }

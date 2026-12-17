@@ -488,7 +488,7 @@ colours. Rings are rounded, with extra seams, finger shapes and boot lacing.
 
 Hold left Shift + I for full-length inspection. Hold G there to preview the
 walk in place, or tap period to advance by 1/24 cycle. Release inspection
-to restore the actual pose. This can be used while the world is paused.
+to restore the actual pose. The inspection layer excludes foreground props. This can be used while the world is paused.
 
 A two-link solver computes hip, knee and ankle transforms in the local
 sagittal plane. Feet have separate transforms. Planted targets compensate

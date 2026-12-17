@@ -103,7 +103,8 @@ pub fn sync(
     let distance=if view.full_length {2.78*scale}
         else if portrait {0.91} else {3.42};
     let ray=rotation*Vec3::Z;
-    let eye=focus+ray*boom(focus,ray,distance);
+    let reach=if portrait {distance} else {boom(focus,ray,distance)};
+    let eye=focus+ray*reach;
     *t=Transform::from_translation(eye).looking_at(focus,Vec3::Y);
     if !matches!(&*projection,Projection::Perspective(_)) {
         *projection=Projection::Perspective(PerspectiveProjection {
@@ -124,7 +125,13 @@ pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
 }
 
 pub fn isolate(view:Res<View>, selection:Res<ResidentSelection>,
+    mut cameras:Query<&mut RenderLayers,With<Camera3d>>,
     mut roots:Query<(&ResidentVisual,&mut Visibility),With<figure::Pose>>) {
+    // Props remain in the world. Only the inspection lens excludes them.
+    let layers=RenderLayers::layer(usize::from(view.mode==Mode::Portrait));
+    for mut camera in &mut cameras {
+        if *camera!=layers { *camera=layers.clone(); }
+    }
     let inspected=direct::actor(selection.0);
     for (resident,mut visible) in &mut roots {
         let next=if view.mode==Mode::Portrait && resident.0!=inspected {
