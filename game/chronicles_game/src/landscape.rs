@@ -124,7 +124,7 @@ fn ground(x:i32,z:i32)->(Vec3,Vec3,Vec3) {
     (Vec3::new(u,h,v),n,color*light)
 }
 
-fn build(cx:i32,cz:i32)->Batch {
+fn build(cx:i32,cz:i32,paving:&terrain::Paving)->Batch {
     let mut m=Batch::default();
     let mut grid=Vec::new();
     for j in 0..=SIDE {
@@ -135,12 +135,14 @@ fn build(cx:i32,cz:i32)->Batch {
         for i in 0..SIDE {
             let k=j as usize*stride+i as usize;
             let indices=[k,k+stride,k+1,k+1,k+stride,k+1+stride];
-            for idx in indices {
-                let (p,n,c)=grid[idx];
-                m.vertex(p,n,c);
-            }
             let x=cx*SIDE+i;
             let z=cz*SIDE+j;
+            let paved=paving.0.contains(&(x,z));
+            for idx in indices {
+                let (p,n,c)=grid[idx];
+                let tint=Vec3::new(0.34,0.32,0.27)*(0.8+0.39*LAND.hash(x,z,71));
+                m.vertex(p,n,if paved {tint} else {c});
+            }
             if indices.iter().any(|&idx|grid[idx].0.y<=WATER) {
                 for idx in indices {
                     let (mut p,_,_)=grid[idx];
@@ -150,7 +152,7 @@ fn build(cx:i32,cz:i32)->Batch {
                     m.vertex(p,Vec3::Y,water*(0.94+0.12*(p.x*2.8+p.z*0.8).sin()));
                 }
             }
-            if LAND.hash(x,z,30)>0.48 {m.grass(x,z);}
+            if !paved && LAND.hash(x,z,30)>0.48 {m.grass(x,z);}
         }
     }
     for prop in LAND.props(cx,cz) {m.feature(prop);}
@@ -159,13 +161,22 @@ fn build(cx:i32,cz:i32)->Batch {
 
 #[derive(Resource,Default)]
 pub struct Chunks {
+    paving:terrain::Paving,
     live:BTreeMap<(i32,i32),Entity>,
     material:Option<Handle<StandardMaterial>>,
 }
 
-pub fn stream(mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,
+pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,
     mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<StandardMaterial>>) {
     let (x,z)=terrain::chunk(rig.target.x,rig.target.z);
+    if chunks.paving!=control.paving {
+        let dirty:std::collections::BTreeSet<_>=chunks.paving.0.symmetric_difference(&control.paving.0)
+            .map(|&(a,b)|(a.div_euclid(SIDE),b.div_euclid(SIDE))).collect();
+        for key in dirty {
+            if let Some(entity)=chunks.live.remove(&key) {commands.entity(entity).despawn();}
+        }
+        chunks.paving=control.paving.clone();
+    }
     let material=chunks.material.get_or_insert_with(||materials.add(StandardMaterial{
         perceptual_roughness:0.91,double_sided:true,cull_mode:None,..default()
     })).clone();
@@ -177,7 +188,7 @@ pub fn stream(mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>
     for i in x-2..=x+2 {
         for j in z-2..=z+2 {
             chunks.live.entry((i,j)).or_insert_with(||commands.spawn((
-                Mesh3d(meshes.add(build(i,j).mesh())),MeshMaterial3d(material.clone()),
+                Mesh3d(meshes.add(build(i,j,&control.paving).mesh())),MeshMaterial3d(material.clone()),
                 Transform::default(),Name::new(format!("Region {i} {j}"))
             )).id());
         }
@@ -188,10 +199,32 @@ pub fn stream(mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>
 mod tests {
     use super::*;
     #[test]
+    fn streaming_retires_one_strip_and_only_refreshes_changed_tiles() {
+        let mut app=App::new();
+        app.init_resource::<Chunks>().init_resource::<direct::Control>()
+            .init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>()
+            .insert_resource(CameraRig{target:Vec3::ZERO,distance:19.})
+            .add_systems(Update,stream);
+        app.update();
+        let initial=app.world().resource::<Chunks>().live.clone();
+        assert_eq!(initial.len(),25);
+        app.world_mut().resource_mut::<CameraRig>().target.x=16.;
+        app.update();
+        let now=app.world().resource::<Chunks>().live.clone();
+        assert_eq!(now.len(),25);
+        assert_eq!(initial.values().filter(|id|app.world().get_entity(**id).is_ok()).count(),20);
+        app.world_mut().resource_mut::<direct::Control>().paving.toggle(GroundPoint{x:160,z:0});
+        app.update();
+        let after=&app.world().resource::<Chunks>().live;
+        assert_ne!(now[&(1,0)],after[&(1,0)]);
+        assert_eq!(now[&(0,0)],after[&(0,0)]);
+    }
+
+    #[test]
     fn rebuilding_after_eviction_preserves_geometry_and_colours() {
-        let a=build(-1,0);
-        let _neighbor=build(0,0);
-        let b=build(-1,0);
+        let a=build(-1,0,&default());
+        let _neighbor=build(0,0,&default());
+        let b=build(-1,0,&default());
         assert_eq!(a.positions,b.positions);
         assert_eq!(a.colors,b.colors);
         assert_eq!(a.positions.len(),a.normals.len());

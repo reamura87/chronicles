@@ -51,6 +51,8 @@ struct Session<E, V> {
     history: Option<identity::History>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     looks: Option<studio::Edits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paving: Option<terrain::Paving>,
     motor: Option<(GroundPoint, f64)>,
     speed: u8,
     remainder: f32,
@@ -86,6 +88,8 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         history: world.get_resource::<direct::Control>().map(|c| c.history),
         looks: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<studio::Edits>())
             .filter(|e|!e.0.is_empty()).cloned(),
+        paving:world.get_resource::<direct::Control>().map(|c|&c.paving)
+            .filter(|v|!v.0.is_empty()).cloned(),
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
         trip: Some(world.resource::<market::Player>().trip),
         speed: world.resource::<SimulationSpeed>().0.max(1),
@@ -171,6 +175,8 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         && (envelope.format!=DIRECT || edits.0.iter().any(|(id,v)|index(id).is_err() || v.iter().any(|&x|x>100))) {
         return Err("Invalid appearance");
     }
+    if let Some(layer)=&data.paving
+        && (envelope.format!=DIRECT || !layer.valid()) {return Err("Invalid paving");}
     let history = match (envelope.format.as_str(), data.history) {
         (DIRECT | V2, Some(h)) if h.valid(player) => h,
         (DIRECT_V1, None) if player == 0 => identity::History::default(),
@@ -196,6 +202,7 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     // visual sync, without advancing the loaded clock or duplicating input.
     if let Some((direction, fraction)) = data.motor {
         let mut control = world.resource_mut::<direct::Control>();
+        control.paving=data.paving.unwrap_or_default();
         control.trail=None;
         control.pending = None;
         control.history = history;

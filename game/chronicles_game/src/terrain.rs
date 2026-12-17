@@ -240,3 +240,29 @@ mod tests {
         }
     }
 }
+
+// Sparse authored layer. Save coordinates, never the generated mesh.
+#[derive(Clone,Debug,Default,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct Paving(pub std::collections::BTreeSet<(i32,i32)>);
+
+impl Paving {
+    pub fn valid(&self)->bool {
+        self.0.iter().all(|&(x,z)| {
+            let range=-LIMIT/10..LIMIT/10;
+            range.contains(&x) && range.contains(&z) && dry(x,z)
+        })
+    }
+
+    pub fn toggle(&mut self,at:GroundPoint)->&'static str {
+        let tile=(at.x.div_euclid(10),at.z.div_euclid(10));
+        if self.0.remove(&tile) {return "Paving removed";}
+        if tile.0>=LIMIT/10 || tile.1>=LIMIT/10 || !dry(tile.0,tile.1) {return "Choose dry land";}
+        self.0.insert(tile);
+        "Path paved"
+    }
+}
+
+fn dry(x:i32,z:i32)->bool {
+    [LAND.vertex(x,z),LAND.vertex(x+1,z),LAND.vertex(x,z+1),LAND.vertex(x+1,z+1)]
+        .into_iter().all(|h|h>WATER)
+}

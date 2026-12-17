@@ -620,7 +620,7 @@ Legacy previews keep the original camera for click-to-ground tests.
 
 Direct play now uses one bounded 80 m valley anchored to the preview seed. Hold F3 to survey the valley. Follow the east-west track east across the dry river crossing. The lake lies northwest. Load 5 × 5 chunks around the active player with 16 × 16 one-metre cells per chunk. Shared integer borders and the same triangle split drive presentation, camera clearance and ankle offsets. The town and service points stay level. A shared WalkArea includes wet cells, steep cells, solid props and furniture. Constrained walking is opt-in for the engine. The legacy previews keep their plane and original rules.
 
-Keep terrain v1 deterministic for existing v3 slots. World edits, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
+Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of paving. Save only the edited coordinates and rebuild affected chunks. The material is cosmetic. Earthworks, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
 
 ## Stage 31.4 — Character motion and skin
 

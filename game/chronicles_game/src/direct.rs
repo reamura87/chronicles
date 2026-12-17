@@ -13,6 +13,7 @@ pub(super) struct Control {
     pub history: identity::History,
     pub pending: Option<(usize, identity::Transition)>,
     pub area: WalkArea,
+    pub paving:terrain::Paving,
     pub direction: GroundPoint,
     pub fraction: f64,
     pub trail: Option<GroundPoint>,
@@ -42,6 +43,7 @@ impl Default for Control {
         Self {
             history: Default::default(),
             pending: None,
+            paving:default(),
             area: terrain::LAND.area(obstacles),
             direction: GroundPoint { x: 0, z: 0 },
             fraction: 0.0,
@@ -120,7 +122,11 @@ pub(super) fn input(
     rig.distance = (rig.distance + zoom as f32 * time.delta_secs() * 8.0).clamp(5.0, 28.0);
     if !identity::alive(&session.0, &actor(player.index)) || session.0.is_paused() { return; }
     let eat = keys.just_pressed(KeyCode::KeyC);
-    if eat || keys.just_pressed(KeyCode::KeyE) {
+    if keys.just_pressed(KeyCode::KeyR) {
+        if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
+            player.feedback=control.paving.toggle(state.position()).into();
+        }
+    } else if eat || keys.just_pressed(KeyCode::KeyE) {
         player.feedback = act(player.index, &mut session.0, eat).map(String::from).unwrap_or_else(|e| e);
     } else if direction.x != 0 || direction.z != 0 {
         player.feedback.clear();
@@ -196,7 +202,7 @@ pub(super) fn refresh(
             let y=terrain::LAND.height(x,z);
             let (i,j)=terrain::chunk(x,z);
             let name=terrain::LAND.biome(x,z,y).name();
-            text.0.push_str(&format!("\n{name}   {y:.1} m   Chunk {i}/{j}"));
+            text.0.push_str(&format!("\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave"));
         }
     }
 }

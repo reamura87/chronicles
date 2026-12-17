@@ -515,7 +515,7 @@ A visual-only clock per actor drives staggered blinks, breathing, head turns and
 
 Direct play now uses one bounded 80 m valley anchored to the preview seed. Hold F3 to survey the valley. Follow the east-west track east across the dry river crossing. The lake lies northwest. Load 5 × 5 chunks around the active player with 16 × 16 one-metre cells per chunk. Shared integer borders and the same triangle split drive presentation, camera clearance and ankle offsets. The town and service points stay level. A shared WalkArea includes wet cells, steep cells, solid props and furniture. Constrained walking is opt-in for the engine. The legacy previews keep their plane and original rules.
 
-Keep terrain v1 deterministic for existing v3 slots. World edits, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
+Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of paving. Save only the edited coordinates and rebuild affected chunks. The material is cosmetic. Earthworks, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
 
 ## 6. Migration stage map
 
@@ -638,7 +638,7 @@ persist across eras. The Sims reference concerns life activities.
 
 Priority order after Stage 31:
 
-- Stage 32 follow-up: persistent terrain edits, birth regions and larger-world streaming.
+- Stage 32 follow-up: earthworks, birth regions and larger-world streaming.
 
 Consult the [Godot code map](https://github.com/reamura87/the-chronicles/blob/main/docs/CODE_MAP.md),
 especially WorldPopulation, NPCPortraitGenerator, WorldGen and WorldEnvironment.

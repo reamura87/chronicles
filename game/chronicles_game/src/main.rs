@@ -1445,12 +1445,17 @@ mod tests {
         };
         let before=sample(at);
         assert_eq!(before.0,(1,0));
+        keys(&mut app,&[KeyCode::KeyR],0);
+        assert!(hud(&mut app).contains("Path paved"));
         keys(&mut app,&[KeyCode::F5],0);
+        keys(&mut app,&[KeyCode::KeyR],0);
+        assert!(app.world().resource::<direct::Control>().paving.0.is_empty());
         keys(&mut app,&[KeyCode::KeyA],3000);
         assert_ne!(sample(where_is(&app,0)),before);
         keys(&mut app,&[KeyCode::F9],0);
         assert_eq!(where_is(&app,0),at);
         assert_eq!(sample(at),before);
+        assert!(app.world().resource::<direct::Control>().paving.0.contains(&(19,0)));
         let _=std::fs::remove_dir_all(dir);
     }
 }
