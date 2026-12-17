@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run inside an isolated Xvfb display. Only capture the game window.
 set -euo pipefail
+# Avoid competing with software rendering for every core during OCR.
+export OMP_THREAD_LIMIT=1 MAGICK_THREAD_LIMIT=1
 mkdir -p preview-evidence
 binary="$PWD/target/debug/chronicles_game"
 scratch=$(mktemp -d)
@@ -19,13 +21,13 @@ xdotool windowfocus "$window"
 }
 capture() {
   kill -0 "$pid"
-  import -window "$window" "preview-evidence/$1.png"
+  import -window "$window" -define png:compression-level=1 "preview-evidence/$1.png"
 }
 expect_hud() {
   for attempt in $(seq 1 30); do
     sleep 1
     capture "$1"
-    convert "preview-evidence/$1.png" -crop 480x425+0+0 +repage -resize 200% -colorspace Gray -negate png:- |
+    convert "preview-evidence/$1.png" -crop 480x425+0+0 +repage -resize 200% -colorspace Gray -negate pgm:- |
       tesseract stdin stdout --psm 6 >"preview-evidence/$1.txt"
     if grep -Eiq "$2" "preview-evidence/$1.txt"; then
       cat "preview-evidence/$1.txt"
@@ -61,7 +63,7 @@ sleep 0.62
 xdotool keyup Right
 for step in $(seq -w 0 23); do
   xdotool key period
-  sleep 1
+  sleep 0.8
   capture "stride-$step"
 done
 xdotool keyup Shift_L
