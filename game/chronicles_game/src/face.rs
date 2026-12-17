@@ -1,14 +1,14 @@
 //! A continuous facial surface with integrated nose, cheek and socket
 //! displacement. Eyelids and lips use the very same surface coordinates.
 use super::*;
-use std::f32::consts::PI;
+
 
 fn gauss(x:f32,y:f32)->f32 {(-x*x-y*y).exp()}
 fn ramp(x:f32)->f32 {let t=x.clamp(0.,1.);t*t*(3.-2.*t)}
 fn blend(a:f32,b:f32,t:f32)->f32 {a+(b-a)*t}
 
 // A shared lattice keeps both position and shading continuous across quads.
-fn patch(m:&mut Paint,s:Surface,nx:usize,ny:usize,sample:impl Fn(f32,f32)->(Vec3,Vec3)) {
+pub(super) fn patch(m:&mut Paint,s:Surface,nx:usize,ny:usize,sample:impl Fn(f32,f32)->(Vec3,Vec3)) {
     let mut points=Vec::with_capacity((nx+1)*(ny+1));
     for j in 0..=ny {
         for i in 0..=nx {
@@ -56,8 +56,8 @@ impl Face {
         let h=((y-1.505)/0.245).clamp(0.,1.);
         let lower=1.-ramp((h-0.23)/0.27);
         let breadth=0.085+if self.p.broad {0.004} else {0.};
-        let jaw=0.83+self.p.value(11)*0.085+if self.p.broad {0.075} else {0.};
-        breadth*(4.*h*(1.-h)).max(0.002).powf(0.44)*blend(1.,jaw,lower)
+        let jaw=0.77+self.p.value(11)*0.10+if self.p.broad {0.10} else {0.};
+        breadth*(4.*h*(1.-h)).max(0.002).powf(0.49)*blend(1.,jaw,lower)
     }
 
     fn base(&self,y:f32)->(f32,f32) {
@@ -73,14 +73,16 @@ impl Face {
 
     fn relief(&self,x:f32,y:f32)->f32 {
         let e=x.abs()-self.spacing;
-        let tip=(0.013+self.p.value(1)*0.006)*gauss(x/0.011,(y-self.nose)/0.010);
-        let bridge=(0.011+self.p.value(1)*0.004)*gauss(x/0.009,(y-self.nose-0.019)/0.027);
-        let nostril=0.0048*gauss((x.abs()-0.010)/0.006,(y-self.nose+0.001)/0.005);
+        let tip=(0.011+self.p.value(1)*0.005)*gauss(x/0.011,(y-self.nose)/0.012);
+        let bridge=(0.009+self.p.value(1)*0.003)*gauss(x/0.009,(y-self.nose-0.019)/0.027);
+        let nostril=0.0033*gauss((x.abs()-0.010)/0.006,(y-self.nose+0.001)/0.005);
         let socket=-0.006*gauss(e/0.021,(y-self.eye)/0.012);
         let brow=0.004*gauss(e/0.026,(y-self.eye-0.019)/0.009);
         let cheek=0.006*gauss((x.abs()-0.044)/0.025,(y-self.eye+0.021)/0.021);
         let muzzle=0.003*gauss(x/0.026,(y-1.547)/0.012);
-        tip+bridge+nostril+socket+brow+cheek+muzzle
+        let philtrum=0.0015*gauss((x.abs()-0.0035)/0.0023,(y-1.558)/0.006);
+        let chin=0.004*gauss(x/0.026,(y-1.528)/0.010);
+        tip+bridge+nostril+socket+brow+cheek+muzzle+philtrum+chin
     }
 
     fn front(&self,x:f32,y:f32)->f32 {
@@ -101,8 +103,11 @@ impl Face {
             let socket=gauss((x.abs()-self.spacing)/0.024,(y-self.eye-0.003)/0.014);
             let wing=gauss((x.abs()-0.009)/0.004,(y-self.nose+0.004)/0.0027);
             let shade=(0.77+0.23*ramp((y-1.505)/0.06))*(1.-0.33*ramp((y-1.638)/0.048));
+            let temple=ramp((x.abs()-0.057)/0.030);
+            let under_lip=gauss(x/0.015,(y-1.540)/0.003);
+            let shade=shade*(1.-0.18*temple-0.24*under_lip);
             let colour=c.skin*shade*(Vec3::ONE-front*(cheek*Vec3::new(0.01,0.20,0.17)
-                +socket*Vec3::new(0.37,0.45,0.42)+Vec3::splat(wing*0.75)));
+                +socket*Vec3::new(0.48,0.58,0.54)+Vec3::splat(wing*0.61)));
             (Vec3::new(x,y,z),colour)
         });
         for side in [-1.,1.] {
@@ -116,14 +121,14 @@ impl Face {
 
     fn eye(&self,m:&mut Paint,side:f32,c:&Palette) {
         let size=1.+0.16*self.p.value(10);
-        let aperture=0.86*(1.+self.p.value(13));
+        let aperture=0.91*(1.+self.p.value(13));
         let ink=tone(0x20171a);
         let tilt=self.p.value(12);
         let at=|u:f32| {
             let t=2.*u-1.;
             let arch=(1.-t*t).max(0.).powf(0.76);
             let x=self.spacing*side+t*0.019*size;
-            let y=self.eye+0.0017*side*t;
+            let y=self.eye+0.0022*side*t-0.0007*t*t;
             (x,y,arch)
         };
         if aperture>0.025 {
@@ -131,48 +136,60 @@ impl Face {
                 let (x,mid,arch)=at(u);
                 let y=mid+(v-0.43)*arch*0.014*aperture*size;
                 let dx=x-self.spacing*side;
-                let dy=y-self.eye-0.001;
-                let r=dx.hypot(dy)/(0.0084*size);
+                let dy=y-self.eye-0.0015;
+                let r=dx.hypot(dy)/(0.0087*size);
                 let iris=c.iris*(0.55+0.66*ramp(-dy/0.007)+0.1*(dx.atan2(dy)*17.).sin());
                 let ring=iris.lerp(ink,ramp((r-0.74)*5.));
-                let pupil=ink.lerp(ring,ramp((r-0.39)*9.));
-                let mut shade=pupil.lerp(tone(0xc6b9aa),ramp((r-0.97)*8.))*(1.-0.49*ramp((v-0.57)/0.43));
-                shade+=Vec3::splat(gauss((dx+0.0028)/0.0016,(dy-0.0026)/0.0013)*1.55);
+                let pupil=ink.lerp(ring,ramp((r-0.48)*9.));
+                let mut shade=pupil.lerp(tone(0xbcb5ad),ramp((r-0.97)*8.))*(1.-0.62*ramp((v-0.45)/0.55));
+                shade+=Vec3::splat(gauss((dx+0.0028)/0.0016,(dy-0.0026)/0.0013)*2.15);
                 (Vec3::new(x,y,self.front(x,y)+0.0006+0.004*arch*(v*PI).sin()),shade)
             });
         }
+        // The lid fold and waterline follow the same aperture as the iris mask.
         for upper in [true,false] {
+            patch(m,Surface::Skin,32,6,|u,v|{
+                let (x,mid,arch)=at(u);
+                let dist=if upper {0.008} else {-0.006};
+                let offset=if upper {0.007} else {-0.004};
+                let y=mid+arch*(dist*aperture*size+offset*v);
+                let depth=arch*(0.0008+0.0019*(PI*v).sin());
+                let crease=if upper {0.36*gauss((v-0.72)/0.16,0.)} else {0.10*(1.-v)};
+                let col=c.skin*(0.88-crease-0.25*(1.-v));
+                (Vec3::new(x,y,self.front(x,y)+depth),col)
+            });
             patch(m,Surface::Skin,28,3,|u,v|{
                 let (x,mid,arch)=at(u);
-                let (dy,depth)=if upper {(0.008,0.0025)} else {(-0.006,0.00095)};
+                let (dy,depth)=if upper {(0.008,0.0029)} else {(-0.006,0.00068)};
                 let y=mid+dy*arch*aperture*size+(v-0.3)*depth*(0.22+arch);
-                let col=if upper {ink} else {c.skin*0.33};
+                let col=if upper {ink} else {c.skin*0.38};
                 (Vec3::new(x,y,self.front(x,y)+0.00145),col)
             });
         }
         patch(m,Surface::Hair,24,3,|u,v|{
             let t=2.*u-1.;
             let x=self.spacing*side+0.024*t;
-            let y=self.eye+0.016+0.004*(1.-t*t)+tilt*side*t*0.007+
-                (v-0.5)*(0.001+0.005*(1.-t*t));
-            (Vec3::new(x,y,self.front(x,y)+0.0009),c.hair*0.55)
+            let y=self.eye+0.017+0.0045*(1.-t*t)+tilt*side*t*0.007+
+                (v-0.5)*(0.0004+0.0048*(1.-t*t)*(1.-0.42*side*t));
+            (Vec3::new(x,y,self.front(x,y)+0.0009),c.hair*(0.40+0.22*v+0.12*(u*85.).sin()))
         });
     }
 
     fn lips(&self,m:&mut Paint,c:&Palette) {
         let smile=self.p.value(14);
         let open=f32::from(self.p.sliders[15])*0.00012;
-        let rose=c.skin.lerp(tone(0x943945),0.56);
+        let rose=c.skin.lerp(tone(0x8a3540),0.64);
         patch(m,Surface::Skin,44,14,|u,v|{
             let t=u*2.-1.;
             let w=1.-t*t;
             let x=t*(0.023+0.002*smile);
             let center=1.548+0.006*smile*t*t;
-            let h=(v*2.-1.)*(0.0056+open);
-            let y=center+h*w+0.0012*gauss((t.abs()-0.32)/0.2,(v-0.84)/0.3);
+            let h=(v*2.-1.)*(0.0064+open);
+            let y=center+h*w.powf(0.8)+0.0012*gauss((t.abs()-0.32)/0.2,(v-0.84)/0.3);
             let split=ramp((h.abs()-open-0.00045)/0.00065);
             let tint=tone(0x3b1e23).lerp(rose*if v>0.5 {0.78} else {1.12},split);
-            let z=self.front(x,y)+0.00045+0.0036*w*(PI*v).sin();
+            let tint=tint+Vec3::splat(0.092*gauss(t/0.45,(v-0.27)/0.09));
+            let z=self.front(x,y)+0.00065+w*(0.0032*(PI*v).sin()+0.0013*(TAU*v).sin().abs());
             (Vec3::new(x,y,z),tint)
         });
     }
@@ -186,15 +203,15 @@ pub(super) fn hair(m:&mut Paint,p:Profile,c:&Palette) {
     let length=[0.072,0.125,0.193,0.26,0.157][p.style as usize];
     let part=[-0.18,0.22,-0.40,0.04,0.41][p.style as usize];
     let cap=|a:f32,v:f32| {
-        let angle=a+(1.-v)*(0.12+0.055*(a*3.).sin());
+        let angle=a+(1.-v)*(0.12+0.055*(a*3.).sin())+0.035*(v*PI).sin();
         let side=ramp((angle.abs()-0.45)/0.82);
         let fringe=1.656+0.022*(-((angle-part)/0.23).powi(2)).exp();
-        let end=blend(fringe,1.635-length,side)+0.008*(a*21.).sin();
+        let end=blend(fringe,1.635-length,side)+0.003*(a*21.).sin();
         let y=blend(end,1.767,v);
         let above=((y-1.645)/0.122).clamp(0.,1.);
         let round=(1.-above*above).max(0.).sqrt();
         let lock=(angle*26.+v*4.).cos();
-        let taper=0.94+0.06*ramp(v/0.22)+0.012*lock;
+        let taper=0.95+0.05*ramp(v/0.22)+0.008*lock+side*0.045*(v*PI).sin();
         let forehead=p.value(4)*0.009*angle.cos().max(0.);
         Vec3::new(0.104*round*angle.sin()*taper,y,
             -0.006+(0.130+forehead)*round*angle.cos()*taper-0.021*side*(1.-v))
@@ -202,25 +219,31 @@ pub(super) fn hair(m:&mut Paint,p:Profile,c:&Palette) {
     patch(m,Surface::Hair,100,24,|u,v|{
         let a=TAU*(u-0.5);
         let q=cap(a,v);
-        let shade=0.60+0.34*v+0.14*(26.*a+4.*v).cos()+0.21*gauss(0.,(q.y-1.71)/0.016);
+        let shade=0.49+0.28*v+0.10*(26.*a+4.*v).cos()+0.12*gauss(0.,(q.y-1.71)/0.016);
         (q,c.hair*shade)
     });
     // Tapered swept locks follow the skull instead of straight spikes.
-    for i in -14_i32..=14 {
-        let a=i as f32*0.106;
-        let sweep=if a<part {-0.25} else {0.24};
-        let side=ramp((a.abs()-0.45)/0.76);
-        let drop=0.024+0.012*(i as f32*5.1).sin()+side*0.032;
-        patch(m,Surface::Hair,6,12,|u,v|{
-            let t=u*2.-1.;
-            let theta=a+sweep*(1.-v).powi(2)+t*0.103*(0.015+(PI*v*0.93).sin().max(0.).sqrt());
-            let mut q=cap(theta,v*0.79);
-            let normal=Vec3::new(theta.sin(),0.2,theta.cos());
-            q+=normal*(0.001+0.006*(1.-t*t))*(1.-v);
-            q.y-=drop*(1.-v).powi(3);
-            let shade=(0.69+0.20*(i as f32*2.58).sin()+0.26*v)*(1.-0.39*t*t);
-            (q,c.hair*shade)
-        });
+    // Overlapping ribbons have staggered ends and a second, finer layer.
+    for layer in [0.,1.] {
+        for i in -19_i32..=19 {
+            let key=i as f32*4.73+layer*1.7+p.style as f32;
+            let a=i as f32*0.096+layer*0.041;
+            let side=ramp((a.abs()-0.50)/0.79);
+            let sweep=if a<part {-0.26} else {0.24};
+            let drop=(0.029+0.012*key.sin()+side*0.033)*(1.-0.22*layer);
+            let width=blend(0.102,0.036,layer)*(1.+0.22*key.cos());
+            patch(m,Surface::Hair,5,15,|u,v|{
+                let t=u*2.-1.;
+                let curl=0.09*key.sin()*(1.-v).powi(3);
+                let theta=a+sweep*(1.-v).powi(2)+curl+t*width*(0.02+(PI*v).sin().max(0.).powf(0.72));
+                let mut q=cap(theta,v*(0.81+0.07*key.sin()));
+                let normal=Vec3::new(theta.sin(),0.18,theta.cos());
+                q+=normal*(0.002+0.003*layer+0.004*(1.-t*t)+0.002*(key+v*6.).sin())*(1.-v);
+                q.y-=drop*(1.-v).powi(3);
+                let shade=(0.62+0.16*key.sin()+0.19*v+0.12*layer)*(1.-0.35*t*t);
+                (q,c.hair*shade)
+            });
+        }
     }
     if p.style==4 {
         m.on(Surface::Hair).oval([0.,1.672,-0.124],[0.061,0.061,0.056],c.hair);

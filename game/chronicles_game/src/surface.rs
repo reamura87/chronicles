@@ -42,7 +42,7 @@ impl Surface {
             Self::Hair => {
                 let lock=u+0.006*wave(0.65,v);
                 let strand=wave(89.,lock)*0.043+wave(53.,lock)*0.058;
-                (0.79+0.10*wave(14.,lock)+strand-0.09*wave(1.,v),0.54+strand,0.,0.015)
+                (0.79+0.10*wave(14.,lock)+strand-0.09*wave(1.,v),0.63+strand*0.62,0.,0.015)
             }
             Self::Linen => (0.90+0.042*fold+thread*0.039+grain*0.028,0.84+thread*0.05,0.,0.018),
             Self::Brocade => {
@@ -82,12 +82,12 @@ fn normals()->Vec<u8> {
                 let r=f32::from(rgb[1])/255.;
                 let grain=f32::from(mr[1])/255.;
                 heights.push(match strip {
-                    Surface::Skin=>r*0.23+grain*0.36,
+                    Surface::Skin=>r*0.16+grain*0.24,
                     Surface::Linen|Surface::Wool=>r*0.76,
                     Surface::Brocade=>r-grain*0.2,
                     Surface::Leather=>r*0.48,
                     Surface::Brass=>r*0.21,
-                    Surface::Hair=>r*0.36,
+                    Surface::Hair=>r*0.23,
                     Surface::Glass=>0.,
                 });
             }

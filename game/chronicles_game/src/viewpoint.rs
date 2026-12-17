@@ -100,10 +100,10 @@ pub fn sync(
     let yaw=facing+view.yaw+if portrait {0.} else {std::f32::consts::PI};
     let rotation=Quat::from_rotation_y(yaw)*Quat::from_rotation_x(-view.pitch);
     let focus=if view.full_length {center+Vec3::Y*0.89*scale}
-        else if portrait {center+Vec3::Y*1.48*scale}
+        else if portrait {center+Vec3::Y*1.535*scale}
         else {center+Vec3::Y*1.16*scale+rotation*Vec3::X*0.42};
     let distance=if view.full_length {2.78*scale}
-        else if portrait {0.91} else {3.42};
+        else if portrait {0.812*scale} else {3.42};
     let ray=rotation*Vec3::Z;
     let reach=if portrait {distance} else {boom(focus,ray,distance)};
     let eye=focus+ray*reach;
@@ -112,6 +112,24 @@ pub fn sync(
         *projection=Projection::Perspective(PerspectiveProjection {
             fov: 41_f32.to_radians(), near:0.035, ..default()
         });
+    }
+}
+
+#[derive(Component)]
+pub struct PortraitFill;
+
+pub fn lighting(view:Res<View>, mut cameras:Query<(&Transform,&mut Camera),With<Camera3d>>,
+    mut lights:Query<(&mut DirectionalLight,&mut Transform),Without<Camera3d>>,
+    fill:Query<Entity,With<PortraitFill>>) {
+    let Ok((camera,mut lens))=cameras.single_mut() else {return};
+    let portrait=view.mode==Mode::Portrait;
+    lens.clear_color=if portrait {
+        ClearColorConfig::Custom(Color::srgb(0.15,0.18,0.19))
+    } else {ClearColorConfig::Default};
+    if let Ok(id)=fill.single()
+        && let Ok((mut light,mut transform))=lights.get_mut(id) {
+        light.illuminance=if portrait {5200.} else {0.};
+        transform.rotation=camera.rotation*Quat::from_rotation_y(0.40)*Quat::from_rotation_x(0.10);
     }
 }
 
