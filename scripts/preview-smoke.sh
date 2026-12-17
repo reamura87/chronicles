@@ -39,6 +39,12 @@ expect_hud() {
 }
 start_preview
 expect_hud direct 'Playing Aru'
+xdotool keydown F3
+expect_hud terrain 'Terrain overview'
+sleep 2
+capture terrain
+xdotool keyup F3
+expect_hud valley 'Isometric'
 xdotool keydown t
 expect_hud shoulder 'Third person'
 # Let the first perspective pipeline finish compiling before checking the scene.

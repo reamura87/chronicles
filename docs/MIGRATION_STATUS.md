@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 31.4 — Character motion and skin.
+Stage 32 — Seeded terrain and environment.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -615,6 +615,12 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 32 — Seeded terrain and environment
+
+Direct play now uses one bounded 80 m valley anchored to the preview seed. Hold F3 to survey the valley. Follow the east-west track east across the dry river crossing. The lake lies northwest. Load 5 × 5 chunks around the active player with 16 × 16 one-metre cells per chunk. Shared integer borders and the same triangle split drive presentation, camera clearance and ankle offsets. The town and service points stay level. A shared WalkArea includes wet cells, steep cells, solid props and furniture. Constrained walking is opt-in for the engine. The legacy previews keep their plane and original rules.
+
+Keep terrain v1 deterministic for existing v3 slots. World edits, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
 
 ## Stage 31.4 — Character motion and skin
 

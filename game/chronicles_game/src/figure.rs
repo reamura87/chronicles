@@ -499,7 +499,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
     }
 }
 
-pub(super) fn animate(editor:Res<studio::Editor>,view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
+pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Editor>,view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
     mut roots:Query<(&mut Transform,&mut Pose),Without<Part>>,
     mut pieces:Query<(&ChildOf,&Part,&mut Transform),Without<Pose>>) {
     for (mut t,mut pose) in &mut roots {
@@ -528,7 +528,16 @@ pub(super) fn animate(editor:Res<studio::Editor>,view:Res<viewpoint::View>,time:
         }
         pose.previous=position;
         let (phase,weight)=view.study().map_or((pose.phase,pose.motion),|phase|(phase,1.));
-        pose.walk=gait::Walk::sample(phase,weight,pose.profile.broad);
+        pose.walk=if motor.is_some() && !view.portrait() {
+            let at=pose.display;
+            let scale=pose.profile.scale();
+            let rotation=Quat::from_rotation_y(pose.facing);
+            let centre=terrain::LAND.height(at.x,at.z);
+            gait::Walk::on_ground(phase,weight,pose.profile.broad,|x,z|{
+                let sample=at+rotation*Vec3::new(x,0.,z)*scale;
+                (terrain::LAND.height(sample.x,sample.z)-centre)/scale
+            })
+        } else {gait::Walk::sample(phase,weight,pose.profile.broad)};
         let mut clock=pose.idle.time;
         if !session.0.is_paused() && !editor.open {clock+=f64::from(dt);}
         pose.idle=if editor.open {
@@ -536,6 +545,7 @@ pub(super) fn animate(editor:Res<studio::Editor>,view:Res<viewpoint::View>,time:
         } else {Idle::sample(clock,pose.profile.seed,phase,weight)};
         if view.blink_preview {pose.idle.closed=12;}
         t.translation=pose.display;
+        if motor.is_some() {t.translation.y=terrain::LAND.height(t.translation.x,t.translation.z);}
         t.rotation=Quat::from_rotation_y(pose.facing);
     }
     for (parent,part,mut t) in &mut pieces {

@@ -12,6 +12,7 @@ pub struct View {
     frame: Option<u8>,
     clock:f32,
     pub blink_preview:bool,
+    overview:bool,
 }
 
 #[derive(Clone,Copy,Default,Eq,PartialEq)]
@@ -21,6 +22,7 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
     let mode=if editor.open { Mode::Portrait } else if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
         else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
         else {Mode::Iso};
+    view.overview=mode==Mode::Iso && keys.pressed(KeyCode::F3);
     view.blink_preview=mode==Mode::Portrait && keys.pressed(KeyCode::KeyB);
     view.full_length=mode==Mode::Portrait && (keys.pressed(KeyCode::ShiftLeft) || editor.full);
     if !view.full_length {
@@ -69,6 +71,7 @@ fn boom(focus: Vec3, ray: Vec3, requested: f32) -> f32 {
 }
 
 impl View {
+    pub fn portrait(&self)->bool {self.mode==Mode::Portrait}
     pub fn study(&self) -> Option<f32> {
         if !self.full_length {return None;}
         self.frame.map(|f|f32::from(f)/24.).or_else(||(self.clock>0.).then_some(self.clock))
@@ -85,8 +88,8 @@ pub fn sync(
         let active=direct::actor(player.index);
         let center=roots.iter().find(|(r,_,_)|r.0==active)
             .map_or(rig.target,|(_,root,_)|root.translation)+Vec3::Y*0.72;
-        *t=Transform::from_translation(center+Vec3::splat(19.)).looking_at(center,Vec3::Y);
-        let height=rig.distance*0.56;
+        *t=Transform::from_translation(center+Vec3::splat(if view.overview {42.} else {19.})).looking_at(center,Vec3::Y);
+        let height=if view.overview {30.} else {rig.distance*0.56};
         if !matches!(&*projection,Projection::Orthographic(o) if matches!(o.scaling_mode,ScalingMode::FixedVertical{viewport_height} if viewport_height==height)) {
             *projection=Projection::Orthographic(OrthographicProjection {
                 scaling_mode:ScalingMode::FixedVertical {viewport_height:height},
@@ -107,7 +110,19 @@ pub fn sync(
     let distance=if view.full_length {2.78*scale}
         else if portrait {0.812*scale} else {3.42};
     let ray=rotation*Vec3::Z;
-    let reach=if portrait {distance} else {boom(focus,ray,distance)};
+    let reach=if portrait {distance} else {
+        let limit=boom(focus,ray,distance);
+        let mut reach=limit;
+        for i in 1..=32 {
+            let d=limit*i as f32/32.;
+            let p=focus+ray*d;
+            if p.y<terrain::LAND.height(p.x,p.z).max(terrain::WATER)+0.18 {
+                reach=(d-limit/32.).max(0.12);
+                break;
+            }
+        }
+        reach
+    };
     let eye=focus+ray*reach;
     *t=Transform::from_translation(eye).looking_at(focus,Vec3::Y);
     if !matches!(&*projection,Projection::Perspective(_)) {
@@ -138,7 +153,8 @@ pub fn lighting(view:Res<View>, mut cameras:Query<(&Transform,&mut Camera),With<
 pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
     if let Ok(mut text)=hud.single_mut() {
         text.0.push_str(match view.mode {
-            Mode::Iso=>"\nIsometric   T View   I Portrait\nF2 Character studio",
+            Mode::Iso if view.overview=>"\nTerrain overview   Release F3",
+            Mode::Iso=>"\nIsometric   T View   I Portrait\nF2 Studio    F3 Terrain",
             Mode::Shoulder=>"\nThird person   Arrows to look",
             Mode::Portrait if view.blink_preview=>"\nPortrait   Blink preview",
             Mode::Portrait if view.full_length=>"\nFull body   G Walk   . Step",

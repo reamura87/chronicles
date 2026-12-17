@@ -1,6 +1,5 @@
 //! Analytic two-link IK in the local sagittal plane (+Z forward).
-//! This client has a flat floor. Ankle targets and ground offsets can later
-//! come from terrain without changing the joint solver or the world model.
+//! Foot elevations are offsets in local metres relative to the root.
 use bevy::prelude::*;
 
 pub const HIP: f32 = 0.91;
@@ -58,11 +57,21 @@ pub struct Walk {
 
 impl Walk {
     pub fn sample(phase:f32,motion:f32,broad:bool) -> Self {
+        Self::on_ground(phase,motion,broad,|_,_|0.)
+    }
+
+    pub fn on_ground(phase:f32,motion:f32,broad:bool,height:impl Fn(f32,f32)->f32)->Self {
         let stride=stride(broad);
-        let targets=[-1.,1.].map(|s|step(phase,s,stride)*motion);
+        let targets=[-1.,1.].map(|s|{
+            let mut p=step(phase,s,stride)*motion;
+            let x=s*if broad {0.092} else {0.078};
+            p.y+=height(x,p.z);
+            p
+        });
         let extent=targets[0].z.abs().max(targets[1].z.abs());
         let length=FEMUR+CALF;
-        let drop=length-(length*length-extent*extent).max(0.).sqrt()+0.001;
+        let drop=length-(length*length-extent*extent).max(0.).sqrt()+0.001
+            -targets[0].y.min(targets[1].y);
         let hip=Vec3::Y*(HIP-drop);
         let [left,right]=targets.map(|p|solve(hip,Vec3::Y*ANKLE+p));
         let swing=(targets[1].z-targets[0].z)*1.75;
@@ -105,6 +114,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn standing_shoes_meet_independent_heights() {
+        let walk=Walk::on_ground(0.,0.,false,|x,_|if x<0. {-0.04} else {0.04});
+        assert!((walk.left.shoe.translation.y+0.04).abs()<0.0001);
+        assert!((walk.right.shoe.translation.y-0.04).abs()<0.0001);
     }
 
     #[test]

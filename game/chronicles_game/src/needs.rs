@@ -29,9 +29,9 @@ const fn threshold(kind: BiologicalNeedKind) -> u8 {
     }
 }
 
-pub(super) fn advance(engine: &mut SimulationEngine) -> bool {
+pub(super) fn advance(engine: &mut SimulationEngine,area:Option<&chronicles_core::WalkArea>) -> bool {
     if super::market::enabled(engine) {
-        engine.advance_with_needs(MARKET_COST)
+        engine.advance_in(MARKET_COST,area)
     } else {
         engine.advance()
     }
