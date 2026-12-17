@@ -1385,6 +1385,7 @@ mod tests {
     #[test]
     fn studio_edits_survive_a_slot_round_trip() {
         let mut a=direct_app();
+        a.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
         let dir=slot_directory(&mut a,"studio");
         keys(&mut a,&[KeyCode::F2],0);
         keys(&mut a,&[KeyCode::ArrowRight],0);

@@ -122,6 +122,17 @@ pub fn build(world: &WorldState, seed: u64, edits:&studio::Edits) -> std::collec
 mod tests {
     use super::*;
     #[test]
+    fn a_change_of_region_keeps_the_same_inherited_face() {
+        let id=direct::actor(0);
+        let person=|lineage,region| Profile::from_origin(SEED,&id,Origin{lineage,region});
+        let a=person(1,0);
+        assert_eq!(a,person(1,0));
+        assert_ne!(a.seed,person(2,0).seed);
+        assert_eq!(&a.sliders[..6],&person(1,1).sliders[..6]);
+        assert!((1..16).any(|region|a.style!=person(1,region).style));
+    }
+
+    #[test]
     fn seeded_profiles_survive_save_and_inherit_only_from_biological_parents() {
         let mut engine=preview_engine(true);
         let before=generate(engine.world(),SEED);
