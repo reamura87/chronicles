@@ -18,6 +18,8 @@ fn basin(i:usize)->u32 {
 #[serde(deny_unknown_fields)]
 pub struct Water {
     pub litres:Vec<u32>,
+    // None is unworked ground. Some stores irrigation water in the root zone.
+    fields:Vec<Option<u32>>,
     pub vapor:u32,
     pub desert:bool,
     pub clock:u64,
@@ -25,25 +27,45 @@ pub struct Water {
 
 impl Default for Water {
     fn default()->Self {
-        Self{litres:(0..COUNT).map(basin).collect(),vapor:0,desert:false,clock:0}
+        Self{fields:vec![None;COUNT],litres:(0..COUNT).map(basin).collect(),vapor:0,desert:false,clock:0}
     }
 }
 
 #[derive(Default)]
 pub struct Motion {
     pub before:Vec<u32>,
+    pub previous_flux:Vec<[i32;2]>,
     pub flux:Vec<[i32;2]>,
     pub rain:u32,
 }
 
 impl Water {
     pub fn valid(&self)->bool {
-        self.litres.len()==COUNT && self.litres.iter().map(|&v|u64::from(v)).sum::<u64>()
+        self.litres.len()==COUNT && self.fields.len()==COUNT
+            && self.fields.iter().flatten().all(|&n|n<=120)
+            && self.fields.iter().flatten().map(|&n|u64::from(n)).sum::<u64>()
+            +self.litres.iter().map(|&v|u64::from(v)).sum::<u64>()
             +u64::from(self.vapor)==(0..COUNT).map(|i|u64::from(basin(i))).sum::<u64>()
     }
     pub fn at(&self,x:i32,z:i32)->u32 {
         if x.unsigned_abs().max(z.unsigned_abs())>40 {0} else {self.litres[index(x,z)]}
     }
+    pub fn field(&self,x:i32,z:i32)->Option<u32> {
+        if x.unsigned_abs().max(z.unsigned_abs())>=40 {return None;}
+        self.fields[index(x,z)]
+    }
+    pub fn toggle(&mut self,x:i32,z:i32)->&'static str {
+        if x.unsigned_abs().max(z.unsigned_abs())>=40 || x*x+z*z<49 || LAND.vertex(x,z)<=WATER {
+            return "Choose inland ground";
+        }
+        let slot=&mut self.fields[index(x,z)];
+        match slot {
+            None=>{*slot=Some(0);"Irrigation plot marked"}
+            Some(0)=>{*slot=None;"Plot removed"}
+            Some(_)=>"Wait for dry soil",
+        }
+    }
+
     pub fn blocked(&self,x:i32,z:i32)->bool {
         [(x,z),(x+1,z),(x,z+1),(x+1,z+1)].into_iter().any(|(i,j)|self.at(i,j)>=180)
     }
@@ -52,12 +74,13 @@ impl Water {
     pub fn advance(&mut self,earth:&Earth,m:&mut Motion)->bool {
         self.clock=self.clock.wrapping_add(1);
         m.before.clone_from(&self.litres);
+        std::mem::swap(&mut m.previous_flux,&mut m.flux);
         m.flux.clear();
         m.flux.resize(COUNT,[0;2]);
         m.rain=0;
         let period=if self.desert {2} else {16};
         if self.clock.is_multiple_of(period) {
-            for depth in &mut self.litres {
+            for depth in self.litres.iter_mut().chain(self.fields.iter_mut().flatten()) {
                 if *depth>0 {*depth-=1;self.vapor+=1;}
             }
         }
@@ -66,7 +89,7 @@ impl Water {
         let shower=if self.desert {self.clock%960>=957} else {self.clock%96>=84};
         if shower && self.vapor>0 {
             for i in 0..COUNT {
-                if basin(i)>0 || {let (x,z)=point(i);earth.steps(x,z)<0} {
+                if self.fields[i].is_some() || basin(i)>0 || {let (x,z)=point(i);earth.steps(x,z)<0} {
                     let amount=self.vapor.min(if self.desert {1} else {2});
                     self.litres[i]+=amount;
                     self.vapor-=amount;
@@ -76,6 +99,13 @@ impl Water {
             }
         }
         for _ in 0..2 { self.route(earth,m); }
+        for (i,depth) in self.fields.iter_mut().enumerate() {
+            if let Some(stored)=depth {
+                let soak=(120-*stored).min(6).min(self.litres[i]);
+                self.litres[i]-=soak;
+                *stored+=soak;
+            }
+        }
         self.litres.iter().zip(&m.before).any(|(&a,&b)|(a>=180)!=(b>=180))
     }
 
@@ -152,21 +182,26 @@ mod tests {
         for _ in 0..4 {e.change((15,0),false).unwrap();}
         for _ in 0..6 {e.change((16,0),false).unwrap();}
         for _ in 0..8 {e.change((17,0),false).unwrap();}
+        w.toggle(17,0);
         let mut m=Motion::default();
         for _ in 0..6 {w.advance(&e,&mut m);}
         assert!(w.at(17,0)>0);
-        assert_eq!(w.total(),300);
+        let stored=w.field(17,0).unwrap();
+        assert!(stored>0);
+        assert_eq!(w.total()+stored,300);
         for _ in 0..7 {e.change((16,0),true).unwrap();}
         w.litres.fill(0);
         w.litres[index(15,0)]=300;
         for _ in 0..6 {w.advance(&e,&mut m);}
         assert_eq!(w.at(17,0),0);
         assert_eq!(w.at(15,0),300);
+        assert_eq!(w.field(17,0),Some(stored));
     }
 
     #[test]
     fn restore_replays_flux_and_rejects_invented_water() {
         let mut w=Water::default();
+        w.toggle(14,-2);
         let mut m=Motion::default();
         let earth=Earth::default();
         w.clock=80;

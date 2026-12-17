@@ -23,7 +23,8 @@ impl Frame<'_> {
 
     fn current(&self,x:i32,z:i32)->Vec2 {
         let [u,v]=self.c.motion.flux.get(index(x,z)).copied().unwrap_or_default();
-        Vec2::new(u as f32,v as f32)
+        let [a,b]=self.c.motion.previous_flux.get(index(x,z)).copied().unwrap_or_default();
+        Vec2::new(a as f32,b as f32).lerp(Vec2::new(u as f32,v as f32),self.alpha)
     }
 
     fn sample(&self,x:i32,z:i32)->(Vec3,Vec3,Vec3) {
@@ -57,7 +58,7 @@ impl Frame<'_> {
         let side=Vec2::new(-dir.y,dir.x);
         let speed=(v.length()/100.).min(1.);
         let seed=terrain::LAND.hash(x,z,107);
-        let phase=(seed+self.time*(0.5+speed)).fract();
+        let phase=(seed+self.time*0.95).fract();
         let middle=Vec2::splat(0.5)+dir*(phase-0.5)*0.65+side*(seed-0.5)*0.18;
         let pt=|p:Vec2|{
             let [a,b,c,d]=corners.map(|q|q.0);
@@ -88,6 +89,23 @@ impl Frame<'_> {
                             batch.vertex(p,n,c);
                         }
                         self.streak(&mut batch,x,z,&corners);
+                    }
+                }
+            }
+        }
+        // A marked plot retains moisture after the surface drains.
+        for z in -R+1..R {
+            for x in -R+1..R {
+                let Some(stored)=self.c.water.field(x,z) else {continue};
+                let (i,j)=terrain::chunk(x as f32,z as f32);
+                if (i-center.0).abs().max((j-center.1).abs())>2 {continue;}
+                let color=Vec3::new(0.68,0.39,0.09).lerp(Vec3::new(0.16,0.72,0.33),stored as f32/120.);
+                let y=self.c.earth.vertex(x,z)+self.depth(x,z);
+                let p=Vec3::new(x as f32,y+0.2,z as f32);
+                for d in [Vec3::X,Vec3::Z] {
+                    for q in [p-0.025*d-Vec3::Y*0.2,p+0.025*d-Vec3::Y*0.2,p+Vec3::Y*0.26,
+                        p+Vec3::Y*0.25,p+Vec3::Y*0.13,p+0.22*d+Vec3::Y*0.18] {
+                        batch.vertex(q,Vec3::Y,color);
                     }
                 }
             }

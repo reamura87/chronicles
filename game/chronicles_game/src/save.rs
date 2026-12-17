@@ -299,6 +299,8 @@ mod tests {
         let mut envelope: Envelope = serde_json::from_slice(&before).unwrap();
         let mut data: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
         data.as_object_mut().unwrap().remove("history");
+        // Preview v1 predates the basin. Restoring it must recreate seed water.
+        data.as_object_mut().unwrap().remove("water");
         envelope.payload = serde_json::to_string(&data).unwrap();
         envelope.checksum = checksum(envelope.payload.as_bytes());
         assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()),

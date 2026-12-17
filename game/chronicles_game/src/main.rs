@@ -157,6 +157,7 @@ fn main() {
                 while control.earth.vertex(x,-3)>grade && control.earth.change((x,-3),false).is_ok() {}
             }
             for _ in 0..9 {let _=control.earth.change((14,-2),false);}
+            control.water.toggle(14,-2);
             control.area=direct::area(&control.removed,&control.earth,&control.water);
             app.insert_resource(save::Slot{directory:"saves/water".into(),..default()});
         }

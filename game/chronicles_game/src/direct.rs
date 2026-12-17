@@ -153,6 +153,12 @@ pub(super) fn input(
             (KeyCode::ArrowUp,(0,-2)),(KeyCode::ArrowDown,(0,2))] {
             if keys.just_pressed(key) {control.aim=Some(offset);}
         }
+        if keys.just_pressed(KeyCode::KeyG)
+            && let Some(state)=session.0.world().spatial_state(&actor(player.index))
+            && let Some((x,z))=control.target(state.position()) {
+            player.feedback=control.water.toggle(x,z).into();
+            return;
+        }
         let fill=keys.just_pressed(KeyCode::KeyR);
         if fill || keys.just_pressed(KeyCode::KeyE) {
             player.feedback=control.excavate(&session.0,player.index,fill).into();
@@ -289,8 +295,10 @@ pub(super) fn refresh(
             if let Some((i,j))=control.target(p) {
                 text.0.push_str(&format!("\nEarthworks   Soil {}   Target {i}/{j}\nLevel {:+.2} m   Change {:+.2} m\nArrows aim   E Dig   R Fill   F4 Exit",
                     control.earth.soil(),control.earth.vertex(i,j),f32::from(control.earth.steps(i,j))*0.25));
+                let field=control.water.field(i,j).map_or_else(||"G Mark plot".to_owned(),
+                    |v|format!("Field {v}/120 L"));
                 let climate=if control.water.desert {"Desert"} else {"Valley"};
-                text.0.push_str(&format!("\nWater {} L   Pool {} L   {}\n{}   Rain {} L/tick",
+                text.0.push_str(&format!("\nWater {} L   Pool {} L   {}\n{}   Rain {} L/tick   {field}",
                     control.water.at(i,j),control.water.total(),
                     if control.water.at(i,j)==0 {"Dry"} else {"Wet"},climate,control.motion.rain));
                 return;
