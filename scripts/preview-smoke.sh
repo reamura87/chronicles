@@ -27,7 +27,7 @@ expect_hud() {
   for attempt in $(seq 1 30); do
     sleep 1
     capture "$1"
-    convert "preview-evidence/$1.png" -crop 480x425+0+0 +repage -resize 200% -colorspace Gray -negate pgm:- |
+    convert "preview-evidence/$1.png" -crop 480x425+0+0 +repage -resize 200% -colorspace Gray -negate -depth 8 -define png:compression-level=1 png:- |
       tesseract stdin stdout --psm 6 >"preview-evidence/$1.txt"
     if grep -Eiq "$2" "preview-evidence/$1.txt"; then
       cat "preview-evidence/$1.txt"
