@@ -1,0 +1,115 @@
+//! Hold-to-gather is transient input. Only a completed transaction changes
+//! the simulation, the collision map and the affected render chunk.
+use super::*;
+use chronicles_core::harvest::{NodeId,Source};
+use std::collections::BTreeSet;
+
+pub type Sites=BTreeSet<NodeId>;
+
+impl terrain::Prop {
+    pub fn id(self)->NodeId {
+        NodeId{seed:profile::SEED,x:self.x,z:self.z,
+            source:if self.rock {Source::Boulder} else {Source::Tree}}
+    }
+}
+
+pub fn catalog()->Sites {
+    let mut sites=Sites::new();
+    for i in -3..=2 {
+        for j in -3..=2 {
+            for prop in terrain::LAND.props(i,j) {
+                if prop.x.abs().max(prop.z.abs())<=terrain::LIMIT {sites.insert(prop.id());}
+            }
+        }
+    }
+    sites
+}
+
+pub fn chunk(node:NodeId)->(i32,i32) {
+    let span=10*terrain::SIDE;
+    (node.x.div_euclid(span),node.z.div_euclid(span))
+}
+
+#[derive(Default)]
+pub struct Action {
+    target:Option<(usize,NodeId)>,
+    elapsed:f32,
+    released_required:bool,
+}
+
+fn duration(node:NodeId)->f32 {
+    match node.source {Source::Tree=>1.2,Source::Boulder=>0.9}
+}
+
+fn label(node:NodeId)->&'static str {
+    match node.source {Source::Tree=>"Chop tree",Source::Boulder=>"Break rock"}
+}
+
+pub fn hint(engine:&SimulationEngine,control:&direct::Control,index:usize,at:GroundPoint)->String {
+    let ledger=&engine.world().harvest;
+    let bag=ledger.carried(&direct::actor(index));
+    let mut line=format!("Wood {}   Stone {}",bag.wood,bag.stone);
+    if let Some(node)=ledger.nearest(at,&control.sites) {
+        let hint=if node.in_reach(at) {
+            if let Some((_,target))=control.action.target {
+                let percent=(100.*control.action.elapsed/duration(target)) as u32;
+                format!("{}   {percent}%",label(target))
+            } else {format!("Hold E   {}",label(node))}
+        } else {
+            let kind=if node.source==Source::Tree {"Tree"} else {"Rock"};
+            let distance=(at.distance_squared(node.position()) as f32).sqrt()/10.;
+            let dz=node.z-at.z;
+            let dx=node.x-at.x;
+            let ns=if dz>3 {"S"} else if dz< -3 {"W"} else {""};
+            let ew=if dx>3 {"D"} else if dx< -3 {"A"} else {""};
+            format!("{kind} {distance:.1}m  {ns}{ew}")
+        };
+        line.push_str(&format!("   | {hint}"));
+    }
+    line
+}
+
+pub fn interact(control:&mut direct::Control,player:&mut market::Player,
+    engine:&mut SimulationEngine,dt:f32)->bool {
+    if control.action.released_required {return true;}
+    let id=direct::actor(player.index);
+    let Some(state)=engine.world().spatial_state(&id) else {return false};
+    let at=state.position();
+    let Some(node)=engine.world().harvest.nearest(at,&control.sites).filter(|n|n.in_reach(at)) else {
+        control.action=default();
+        return false;
+    };
+    if control.direction.x!=0 || control.direction.z!=0 {
+        control.action=default();
+        player.feedback="Stop moving to gather".into();
+        return true;
+    }
+    let action=&mut control.action;
+    if action.target!=Some((player.index,node)) {
+        action.target=Some((player.index,node));
+        action.elapsed=0.;
+        player.feedback.clear();
+    }
+    action.elapsed+=dt;
+    if action.elapsed+0.00001<duration(node) {return true;}
+    *action=Action{released_required:true,..default()};
+    match engine.gather(&id,node,&control.sites) {
+        Ok(receipt)=>{
+            control.removed=engine.world().harvest.removed().clone();
+            control.area=direct::area(&control.removed);
+            player.feedback=match node.source {
+                Source::Tree=>format!("Tree felled   +{} wood",receipt.gained.wood),
+                Source::Boulder=>format!("Rock broken   +{} stone",receipt.gained.stone),
+            };
+        }
+        Err(_)=>player.feedback="Cannot gather here".into(),
+    }
+    true
+}
+
+pub fn cancel_on_overlay(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>,
+    mut control:ResMut<direct::Control>) {
+    if editor.open || keys.just_pressed(KeyCode::F5) || keys.just_pressed(KeyCode::F9) {
+        control.action=default();
+    }
+}

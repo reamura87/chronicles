@@ -188,20 +188,29 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         (FORMAT | DIRECT | V2 | DIRECT_V1, Some(trip)) if trip.valid(&data.engine, player) => trip,
         _ => return Err("Invalid destination"),
     };
+    let removed=state.harvest.removed();
+    if !direct_mode && !removed.is_empty() {return Err("Wrong harvest scenario");}
+    let mut rebuilt=None;
     if let Some(control) = world.get_resource::<direct::Control>() {
+        if !removed.is_subset(&control.sites) {return Err("Unknown harvest site");}
+        let area=direct::area(removed);
         let (direction, fraction) = data.motor.ok_or("Missing movement")?;
         let p = state.spatial_state(&data.player).ok_or("Missing player")?.position();
-        if !data.market_day || trip != travel::Trip::Hold || !control.area.open(p)
+        if !data.market_day || trip != travel::Trip::Hold || !area.open(p)
             || direction.x.unsigned_abs() > 1 || direction.z.unsigned_abs() > 1
             || !(0.0..1.0).contains(&fraction)
         {
             return Err("Invalid player movement");
         }
+        rebuilt=Some(area);
     } else if data.motor.is_some() { return Err("Wrong controls"); }
     // No fallible work after this point. Restore between frames, before
     // visual sync, without advancing the loaded clock or duplicating input.
     if let Some((direction, fraction)) = data.motor {
         let mut control = world.resource_mut::<direct::Control>();
+        control.area=rebuilt.expect("validated direct movement");
+        control.removed=removed.clone();
+        control.action=default();
         control.paving=data.paving.unwrap_or_default();
         control.trail=None;
         control.pending = None;

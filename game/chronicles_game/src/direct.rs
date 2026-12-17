@@ -13,6 +13,9 @@ pub(super) struct Control {
     pub history: identity::History,
     pub pending: Option<(usize, identity::Transition)>,
     pub area: WalkArea,
+    pub sites:gathering::Sites,
+    pub removed:gathering::Sites,
+    pub action:gathering::Action,
     pub paving:terrain::Paving,
     pub direction: GroundPoint,
     pub fraction: f64,
@@ -26,8 +29,7 @@ pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
     }
 }
 
-impl Default for Control {
-    fn default() -> Self {
+pub(super) fn area(removed:&gathering::Sites)->WalkArea {
         // In tenths of a scene unit. Include capsule clearance. Props sit
         // 0.85 scene units behind each interaction point in spawn_sites.
         let mut obstacles = vec![rect(0, -30, 9, 9)];
@@ -40,11 +42,19 @@ impl Default for Control {
             let p = site.position;
             obstacles.push(rect(p.x, p.z - 9, width, depth));
         }
+        terrain::LAND.area(obstacles,removed)
+}
+
+impl Default for Control {
+    fn default() -> Self {
         Self {
             history: Default::default(),
             pending: None,
             paving:default(),
-            area: terrain::LAND.area(obstacles),
+            area: area(&default()),
+            sites:gathering::catalog(),
+            removed:default(),
+            action:default(),
             direction: GroundPoint { x: 0, z: 0 },
             fraction: 0.0,
             trail: None,
@@ -120,13 +130,17 @@ pub(super) fn input(
     }
     let zoom = held(KeyCode::KeyZ) - held(KeyCode::KeyQ);
     rig.distance = (rig.distance + zoom as f32 * time.delta_secs() * 8.0).clamp(5.0, 28.0);
-    if !identity::alive(&session.0, &actor(player.index)) || session.0.is_paused() { return; }
+    if !keys.pressed(KeyCode::KeyE) || session.0.is_paused() || control.pending.is_some()
+        || !identity::alive(&session.0,&actor(player.index)) {control.action=default();}
+    if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() {return;}
+    if keys.pressed(KeyCode::KeyE) && control.pending.is_none()
+        && gathering::interact(&mut control,&mut player,&mut session.0,time.delta_secs()) {return;}
     let eat = keys.just_pressed(KeyCode::KeyC);
     if keys.just_pressed(KeyCode::KeyR) {
         if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
             player.feedback=control.paving.toggle(state.position()).into();
         }
-    } else if eat || keys.just_pressed(KeyCode::KeyE) {
+    } else if eat || (keys.just_pressed(KeyCode::KeyE) && control.pending.is_none()) {
         player.feedback = act(player.index, &mut session.0, eat).map(String::from).unwrap_or_else(|e| e);
     } else if direction.x != 0 || direction.z != 0 {
         player.feedback.clear();
@@ -202,7 +216,8 @@ pub(super) fn refresh(
             let y=terrain::LAND.height(x,z);
             let (i,j)=terrain::chunk(x,z);
             let name=terrain::LAND.biome(x,z,y).name();
-            text.0.push_str(&format!("\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave"));
+            let inventory=gathering::hint(&session.0,&control,player.index,p);
+            text.0.push_str(&format!("\n{inventory}\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave"));
         }
     }
 }

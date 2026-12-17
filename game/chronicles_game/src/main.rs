@@ -1,4 +1,5 @@
 use bevy::render::view::RenderLayers;
+mod gathering;
 mod terrain;
 mod landscape;
 mod studio;
@@ -123,8 +124,21 @@ fn main() {
     let mut simulation = preview_engine(!patrol);
     let mut app = App::new();
     if !patrol && !legacy {
-        app.insert_resource(direct::initialize(&mut simulation))
-            .init_resource::<direct::Control>();
+        let player=direct::initialize(&mut simulation);
+        let mut control=direct::Control::default();
+        if std::env::args().any(|arg|arg=="--harvest-preview") {
+            // Reproduce the west grove through normal collision-checked steps.
+            for (x,z,seconds) in [(0,-1,0.55),(-1,0,6.55),(0,1,1.25)] {
+                control.direction=GroundPoint{x,z};
+                control.walk(player.index,&mut simulation,seconds);
+            }
+            control.direction=GroundPoint{x:0,z:0};
+            control.trail=None;
+            control.fraction=0.;
+            simulation.drain_events();
+            app.insert_resource(save::Slot{directory:"saves/grove".into(),..default()});
+        }
+        app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
         app.init_resource::<landscape::Chunks>().add_systems(Update,landscape::stream.after(direct::follow));
@@ -158,7 +172,7 @@ impl Plugin for PreviewControls {
             Update,
             (
                 save::handle,
-                studio::input.run_if(resource_exists::<direct::Control>),
+                (studio::input,gathering::cancel_on_overlay).chain().run_if(resource_exists::<direct::Control>),
                 (
                     toggle_pause,
                     change_speed,
@@ -1457,5 +1471,67 @@ mod tests {
         assert_eq!(sample(at),before);
         assert!(app.world().resource::<direct::Control>().paving.0.contains(&(19,0)));
         let _=std::fs::remove_dir_all(dir);
+    }
+
+    fn harvest_bag(app:&App,index:usize)->chronicles_core::harvest::Materials {
+        app.world().resource::<SimulationSession>().0.world().harvest.carried(&direct::actor(index))
+    }
+
+    #[test]
+    fn walk_to_rock_cancel_then_break_and_reload_on_cleared_cell() {
+        use KeyCode::*;
+        let mut a=direct_app();
+        let dir=slot_directory(&mut a,"rock");
+        keys(&mut a,&[KeyD],2800);
+        keys(&mut a,&[KeyS],7500);
+        let rock=GroundPoint{x:56,z:138};
+        assert!(hud(&mut a).contains("Break rock"));
+        assert!(!a.world().resource::<direct::Control>().area.open(rock));
+        keys(&mut a,&[KeyE],600);
+        keys(&mut a,&[],50);
+        keys(&mut a,&[KeyE],400);
+        assert_eq!(harvest_bag(&a,0).stone,0);
+        keys(&mut a,&[KeyE],510);
+        assert_eq!(harvest_bag(&a,0).stone,2);
+        assert_eq!(harvest_bag(&a,1).stone,0);
+        assert!(a.world().resource::<direct::Control>().area.open(rock));
+        keys(&mut a,&[KeyE],1500);
+        assert_eq!(harvest_bag(&a,0).stone,2);
+        let steps=rock.z-where_is(&a,0).z;
+        keys(&mut a,&[KeyS],steps as u64*50);
+        assert_eq!(where_is(&a,0),rock);
+        keys(&mut a,&[F5],0);
+        let mut b=direct_app();
+        b.world_mut().resource_mut::<save::Slot>().directory=dir.clone();
+        keys(&mut b,&[F9],0);
+        assert_eq!(where_is(&b,0),rock);
+        assert_eq!(harvest_bag(&b,0).stone,2);
+        assert!(b.world().resource::<direct::Control>().area.open(rock));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chop_tree_after_walking_around_well_then_restore_an_earlier_save() {
+        use KeyCode::*;
+        let mut a=direct_app();
+        let dir=slot_directory(&mut a,"tree");
+        keys(&mut a,&[KeyW],550);
+        keys(&mut a,&[KeyA],6550);
+        keys(&mut a,&[KeyS],1250);
+        let tree=GroundPoint{x:-127,z:26};
+        assert_eq!(where_is(&a,0),GroundPoint{x:-131,z:14});
+        assert!(hud(&mut a).contains("Chop tree"));
+        keys(&mut a,&[F5],0);
+        keys(&mut a,&[KeyE],1200);
+        assert_eq!(harvest_bag(&a,0).wood,3);
+        assert!(a.world().resource::<direct::Control>().area.open(tree));
+        keys(&mut a,&[KeyS],3000);
+        assert!(hud(&mut a).contains("Break rock"));
+        keys(&mut a,&[KeyE],950);
+        assert_eq!(harvest_bag(&a,0).stone,2);
+        keys(&mut a,&[F9],0);
+        assert_eq!(harvest_bag(&a,0).wood,0);
+        assert!(!a.world().resource::<direct::Control>().area.open(tree));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

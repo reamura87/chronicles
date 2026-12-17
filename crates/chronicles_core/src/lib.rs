@@ -17,6 +17,7 @@ mod needs;
 mod observation;
 mod relationship;
 mod resources;
+pub mod harvest;
 pub use resources::{
     FoodPurchase, FoodStall, Inventory, ProvisionPlan, ResourceAction, ResourceError, ResourceKind, ResourceLedger, ResourceOrder,
     ResourceReceipt, SiteUse,
@@ -114,6 +115,8 @@ impl HealthCondition {
 pub struct WorldState {
     #[serde(default)]
     pub resources: ResourceLedger,
+    #[serde(default)]
+    pub harvest: harvest::HarvestLedger,
     #[serde(default)]
     pub spatial: BTreeMap<CharacterId, SpatialState>,
     pub date: Option<GameDate>,
@@ -1044,6 +1047,7 @@ impl WorldState {
         self.evidence.remove(id);
         self.spatial.remove(id);
         self.resources.remove_owner(id);
+        self.harvest.release(id);
         self.belief_revisions.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());

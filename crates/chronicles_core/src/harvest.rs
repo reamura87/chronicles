@@ -1,0 +1,150 @@
+//! Finite material sources. The region supplies the catalog, while the world
+//! owns depletion and the balances of the individual gatherers.
+use crate::{GroundPoint, WorldState};
+use chronicles_ids::CharacterId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Serialize,Deserialize)]
+pub enum Source { Tree, Boulder }
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeId {
+    pub seed:u64,
+    pub x:i32,
+    pub z:i32,
+    pub source:Source,
+}
+
+impl NodeId {
+    pub fn position(self)->GroundPoint { GroundPoint{x:self.x,z:self.z} }
+    pub fn in_reach(self,p:GroundPoint)->bool {
+        p.distance_squared(self.position())<=16*16
+    }
+}
+
+#[derive(Default,Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Materials {pub wood:u32,pub stone:u32}
+
+impl Source {
+    pub fn yield_amount(self)->Materials {
+        match self {
+            Self::Tree=>Materials{wood:3,stone:0},
+            Self::Boulder=>Materials{wood:0,stone:2},
+        }
+    }
+}
+
+#[derive(Debug,Default,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarvestLedger {
+    removed:BTreeSet<NodeId>,
+    carried:BTreeMap<CharacterId,Materials>,
+}
+
+impl HarvestLedger {
+    pub fn removed(&self)->&BTreeSet<NodeId> {&self.removed}
+    pub fn carried(&self,owner:&CharacterId)->Materials {
+        self.carried.get(owner).copied().unwrap_or_default()
+    }
+    pub(crate) fn release(&mut self,owner:&CharacterId) {self.carried.remove(owner);}
+
+    pub fn nearest(&self,at:GroundPoint,sites:&BTreeSet<NodeId>)->Option<NodeId> {
+        sites.iter().filter(|id|!self.removed.contains(id))
+            .min_by_key(|id|at.distance_squared(id.position())).copied()
+    }
+}
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct HarvestReceipt {
+    pub actor:CharacterId,
+    pub node:NodeId,
+    pub gained:Materials,
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum HarvestError {Paused,Unknown,Unavailable,Depleted,TooFar,Overflow}
+
+impl WorldState {
+    pub fn harvest_valid(&self)->bool {
+        let mut available=(0_u64,0_u64);
+        for id in &self.harvest.removed {
+            let gain=id.source.yield_amount();
+            available.0+=u64::from(gain.wood);
+            available.1+=u64::from(gain.stone);
+        }
+        for (id,bag) in &self.harvest.carried {
+            if !self.characters.contains_key(id) || u64::from(bag.wood)>available.0
+                || u64::from(bag.stone)>available.1 {return false;}
+            available.0-=u64::from(bag.wood);
+            available.1-=u64::from(bag.stone);
+        }
+        true
+    }
+
+    pub fn gather(&mut self,actor:&CharacterId,node:NodeId,sites:&BTreeSet<NodeId>)
+        ->Result<HarvestReceipt,HarvestError> {
+        if !sites.contains(&node) {return Err(HarvestError::Unknown);}
+        if self.harvest.removed.contains(&node) {return Err(HarvestError::Depleted);}
+        if !self.character_life(actor).is_ok_and(|life|life.is_alive()) {
+            return Err(HarvestError::Unavailable);
+        }
+        let at=self.spatial_state(actor).ok_or(HarvestError::Unavailable)?.position();
+        if !node.in_reach(at) {return Err(HarvestError::TooFar);}
+        let gained=node.source.yield_amount();
+        let old=self.harvest.carried(actor);
+        let total=Materials{
+            wood:old.wood.checked_add(gained.wood).ok_or(HarvestError::Overflow)?,
+            stone:old.stone.checked_add(gained.stone).ok_or(HarvestError::Overflow)?,
+        };
+        // Nothing below can reject the transaction.
+        self.harvest.removed.insert(node);
+        self.harvest.carried.insert(actor.clone(),total);
+        Ok(HarvestReceipt{actor:actor.clone(),node,gained})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Character;
+    use chronicles_time::GameDate;
+
+    fn fixture()->(WorldState,CharacterId,NodeId) {
+        let mut world=WorldState::default();
+        let id=CharacterId::from("woodworker");
+        let node=NodeId{seed:71,x:12,z:0,source:Source::Tree};
+        world.add_character(Character{id:id.clone(),name:"Aru".into(),
+            birth_date:GameDate::new(1998,1,1).unwrap(),home_village:None}).unwrap();
+        world.place_character(&id,GroundPoint{x:0,z:0}).unwrap();
+        (world,id,node)
+    }
+
+    #[test]
+    fn no_double_credit_or_reset_when_a_gatherer_leaves() {
+        let (mut world,id,node)=fixture();
+        let sites=BTreeSet::from([node]);
+        let receipt=world.gather(&id,node,&sites).unwrap();
+        assert_eq!(receipt.gained.wood,3);
+        assert_eq!(world.gather(&id,node,&sites),Err(HarvestError::Depleted));
+        assert_eq!(world.harvest.carried(&id),receipt.gained);
+        world.remove_character(&id).unwrap();
+        assert_eq!(world.harvest.carried(&id),Materials::default());
+        assert!(world.harvest.removed().contains(&node));
+    }
+
+    #[test]
+    fn foreign_seed_distance_and_overflow_do_not_consume_nodes() {
+        let (mut world,id,node)=fixture();
+        let far=NodeId{x:17,..node};
+        let sites=BTreeSet::from([node,far]);
+        assert_eq!(world.gather(&id,NodeId{seed:99,..node},&sites),Err(HarvestError::Unknown));
+        assert_eq!(world.gather(&id,far,&sites),Err(HarvestError::TooFar));
+        world.harvest.carried.insert(id.clone(),Materials{wood:u32::MAX,stone:0});
+        assert_eq!(world.gather(&id,node,&sites),Err(HarvestError::Overflow));
+        assert!(world.harvest.removed().is_empty());
+        assert!(!world.harvest_valid());
+    }
+}
