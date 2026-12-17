@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Run inside an isolated Xvfb display. Only capture the game window.
+set -euo pipefail
+mkdir -p preview-evidence
+target/debug/chronicles_game >preview-evidence/game.log 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; tail -40 preview-evidence/game.log' EXIT
+for attempt in $(seq 1 60); do
+  kill -0 "$pid"
+  window=$(xdotool search --onlyvisible --pid "$pid" | head -1 || true)
+  if [[ -n "$window" ]]; then break; fi
+  sleep 1
+done
+test -n "$window"
+xdotool windowfocus "$window"
+capture() {
+  kill -0 "$pid"
+  import -window "$window" "preview-evidence/$1.png"
+}
+expect_hud() {
+  for attempt in $(seq 1 30); do
+    sleep 1
+    capture "$1"
+    convert "preview-evidence/$1.png" -crop 430x280+0+0 +repage -resize 200% -colorspace Gray -negate png:- |
+      tesseract stdin stdout --psm 6 >"preview-evidence/$1.txt"
+    if grep -Eiq "$2" "preview-evidence/$1.txt"; then
+      cat "preview-evidence/$1.txt"
+      return
+    fi
+  done
+  cat "preview-evidence/$1.txt"
+  return 1
+}
+expect_hud running RUNNING
+xdotool key space
+expect_hud paused PAUSED
+xdotool key 4
+sleep 1
+xdotool key Tab
+expect_hud selected 'SELECTED.*Sena'
+grep -Eiq 'Speed.*4[xX]' preview-evidence/selected.txt
+xdotool keydown d keydown q
+sleep 1
+xdotool keyup d keyup q
+sleep 2
+capture moved
+# Compare the scene outside the HUD while simulation time is frozen.
+for name in selected moved; do
+  convert "preview-evidence/$name.png" -gravity East -crop 50%x100%+0+0 +repage "preview-evidence/$name-scene.png"
+done
+delta=$(convert preview-evidence/{selected,moved}-scene.png -compose difference -composite -colorspace Gray -format '%[fx:mean]' info:)
+echo "Mean camera difference: $delta"
+awk -v d="$delta" 'BEGIN {exit !(d > 0.001)}'
+xdotool key space
+expect_hud resumed RUNNING

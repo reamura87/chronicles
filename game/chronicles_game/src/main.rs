@@ -121,7 +121,16 @@ fn main() {
         })
         .init_resource::<PreviewVision>()
         .add_systems(Startup, (setup_scene, vision::spawn_screen, needs::spawn_sites))
-        .add_systems(
+        .add_plugins(PreviewControls)
+        .run();
+}
+
+// Exercise exactly the same system order in the window and in regression tests.
+struct PreviewControls;
+
+impl Plugin for PreviewControls {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
             Update,
             (
                 toggle_pause,
@@ -136,8 +145,8 @@ fn main() {
                 refresh_hud,
             )
                 .chain(),
-        )
-        .run();
+        );
+    }
 }
 
 fn setup_scene(
@@ -548,5 +557,85 @@ mod tests {
         let engine = &app.world().resource::<SimulationSession>().0;
         assert!(needs::supply_details(engine, 0).contains("Local stock   Food 2"));
         assert_eq!(needs::activity(engine.world().spatial_state(&aru).unwrap()), "Seeking food");
+    }
+
+    fn controls() -> App {
+        let mut app = App::new();
+        app.insert_resource(SimulationSession(preview_engine()))
+            .insert_resource(SimulationSpeed(1))
+            .insert_resource(Time::<()>::default())
+            .insert_resource(CameraRig { target: Vec3::ZERO, distance: 13.0 })
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ResidentSelection>()
+            .init_resource::<PreviewVision>()
+            .init_resource::<TickAccumulator>()
+            .add_plugins(PreviewControls);
+        app.world_mut().spawn((Text::default(), SimulationHud));
+        app.world_mut().spawn(Camera3d::default());
+        app
+    }
+
+    fn keys(app: &mut App, input: &[KeyCode], millis: u64) {
+        for &key in input {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+        }
+        frame(app, millis);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+    }
+
+    fn hud(app: &mut App) -> String {
+        let world = app.world_mut();
+        world.query_filtered::<&Text, With<SimulationHud>>().single(world).unwrap().0.clone()
+    }
+
+    #[test]
+    fn pause_preserves_fractional_time_and_speed_changes_take_effect_on_resume() {
+        let mut app = controls();
+        frame(&mut app, 250);
+        let initial = app.world().resource::<SimulationSession>().0.tick();
+        keys(&mut app, &[KeyCode::Space, KeyCode::Digit4], 500);
+        frame(&mut app, 1000);
+        assert!(hud(&mut app).contains("PAUSED   Speed: 4x"));
+        assert_eq!(app.world().resource::<SimulationSession>().0.tick(), initial);
+        keys(&mut app, &[KeyCode::Space], 125);
+        assert_eq!(app.world().resource::<SimulationSession>().0.tick(), initial + 1);
+        keys(&mut app, &[KeyCode::Digit2], 125);
+        assert_eq!(app.world().resource::<SimulationSession>().0.tick(), initial + 2);
+        keys(&mut app, &[KeyCode::Digit1], 250);
+        assert!(hud(&mut app).contains("RUNNING   Speed: 1x"));
+        assert_eq!(app.world().resource::<SimulationSession>().0.tick(), initial + 2);
+    }
+
+    #[test]
+    fn tab_wraps_and_updates_hud_without_advancing_a_paused_world() {
+        let mut app = controls();
+        keys(&mut app, &[KeyCode::Space], 0);
+        for resident in RESIDENTS.iter().cycle().take(4) {
+            let text = hud(&mut app);
+            assert!(text.contains(&format!("SELECTED: {}", resident.name)));
+            assert!(text.contains(&format!("ID: {}", resident.id)));
+            assert!(text.contains("Local stock"));
+            keys(&mut app, &[KeyCode::Tab], 500);
+        }
+    }
+
+    #[test]
+    fn camera_pan_is_normalized_and_zoom_is_bounded_while_paused() {
+        let mut app = controls();
+        keys(&mut app, &[KeyCode::Space, KeyCode::KeyD, KeyCode::KeyW, KeyCode::KeyQ], 1000);
+        let rig = app.world().resource::<CameraRig>();
+        assert!((rig.target.length() - 7.0).abs() < 0.001);
+        assert!(rig.target.x > 0.0 && rig.target.z < 0.0);
+        assert_eq!(rig.distance, 5.0);
+        keys(&mut app, &[KeyCode::KeyQ], 500);
+        assert_eq!(app.world().resource::<CameraRig>().distance, 5.0);
+        keys(&mut app, &[KeyCode::ArrowLeft, KeyCode::ArrowDown], 1000);
+        keys(&mut app, &[KeyCode::KeyE], 4000);
+        let rig = app.world().resource::<CameraRig>();
+        assert!(rig.target.length() < 0.001);
+        assert_eq!(rig.distance, 28.0);
+        let world = app.world_mut();
+        let camera = world.query_filtered::<&Transform, With<Camera3d>>().single(world).unwrap();
+        assert!(camera.translation.distance(Vec3::new(0.54, 0.54, 0.77) * 28.0) < 0.001);
     }
 }
