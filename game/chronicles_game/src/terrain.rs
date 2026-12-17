@@ -95,12 +95,7 @@ impl Region {
     // Same diagonal as landscape::ground. Bilinear interpolation would
     // put the sole above or below the triangles at non-planar cells.
     pub fn height(self,x:f32,z:f32)->f32 {
-        let (i,j)=(x.floor() as i32,z.floor() as i32);
-        let (u,v)=(x-i as f32,z-j as f32);
-        let b=self.vertex(i+1,j);
-        let c=self.vertex(i,j+1);
-        if u+v<=1. {self.vertex(i,j)*(1.-u-v)+u*b+v*c}
-        else {self.vertex(i+1,j+1)*(u+v-1.)+(1.-v)*b+(1.-u)*c}
+        interpolate(x,z,|i,j|self.vertex(i,j))
     }
 
     pub fn biome(self,x:f32,z:f32,y:f32)->Biome {
@@ -133,16 +128,16 @@ impl Region {
         out
     }
 
-    pub fn area(self,mut obstacles:Vec<WalkRect>,removed:&gathering::Sites)->WalkArea {
+    pub fn area(self,mut obstacles:Vec<WalkRect>,removed:&gathering::Sites, earth:&Earth)->WalkArea {
         let limit=LIMIT/10;
         // Merge contiguous unsafe cells into a single run for each row.
         for z in -limit..limit {
             let mut run=None;
             for x in -limit..=limit {
-                let ys=[self.vertex(x,z),self.vertex(x+1,z),self.vertex(x,z+1),self.vertex(x+1,z+1)];
+                let ys=earth.corners(x,z);
                 let low=ys.into_iter().fold(f32::INFINITY,f32::min);
                 let high=ys.into_iter().fold(f32::NEG_INFINITY,f32::max);
-                if x<limit && (low<=WATER || high-low>0.87) {
+                if x<limit && (!dry(x,z) || high-low>0.87) {
                     run.get_or_insert(x);
                 } else if let Some(left)=run.take() {
                     obstacles.push(WalkRect{min:GroundPoint{x:left*10-2,z:z*10-2},
@@ -263,7 +258,134 @@ impl Paving {
     }
 }
 
-fn dry(x:i32,z:i32)->bool {
+pub fn dry(x:i32,z:i32)->bool {
     [LAND.vertex(x,z),LAND.vertex(x+1,z),LAND.vertex(x,z+1),LAND.vertex(x+1,z+1)]
         .into_iter().all(|h|h>WATER)
+}
+
+fn interpolate(x:f32,z:f32,vertex:impl Fn(i32,i32)->f32)->f32 {
+        let (i,j)=(x.floor() as i32,z.floor() as i32);
+        let (u,v)=(x-i as f32,z-j as f32);
+        let b=vertex(i+1,j);
+        let c=vertex(i,j+1);
+        if u+v<=1. {vertex(i,j)*(1.-u-v)+u*b+v*c}
+        else {vertex(i+1,j+1)*(u+v-1.)+(1.-v)*b+(1.-u)*c}
+    }
+
+
+// Ordered sparse vertex deltas, measured in quarter metres. Only interior
+// vertices may change, so each step displaces the same volume (0.25 m³).
+#[derive(Clone,Debug,Default,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct Earth(Vec<(i32,i32,i8)>);
+
+impl Earth {
+    fn find(&self,x:i32,z:i32)->Result<usize,usize> {
+        self.0.binary_search_by_key(&(x,z),|&(i,j,_)|(i,j))
+    }
+
+    pub fn steps(&self,x:i32,z:i32)->i8 {
+        self.find(x,z).map_or(0,|i|self.0[i].2)
+    }
+
+    pub fn vertex(&self,x:i32,z:i32)->f32 {
+        LAND.vertex(x,z)+0.25*f32::from(self.steps(x,z))
+    }
+
+    pub fn height(&self,x:f32,z:f32)->f32 {
+        interpolate(x,z,|i,j|self.vertex(i,j))
+    }
+
+    fn corners(&self,x:i32,z:i32)->[f32;4] {
+        [self.vertex(x,z),self.vertex(x+1,z),self.vertex(x,z+1),self.vertex(x+1,z+1)]
+    }
+
+    pub fn soil(&self)->i32 {
+        -self.0.iter().map(|v|i32::from(v.2)).sum::<i32>()
+    }
+
+    pub fn empty(&self)->bool {self.0.is_empty()}
+
+    fn allowed(x:i32,z:i32)->bool {
+        x.unsigned_abs().max(z.unsigned_abs())<40 && x*x+z*z>=49
+            && dry(x,z) && dry(x-1,z) && dry(x,z-1) && dry(x-1,z-1)
+    }
+
+    pub fn valid(&self)->bool {
+        self.0.iter().all(|&(x,z,d)|Self::allowed(x,z) && (1..=12).contains(&d.unsigned_abs()))
+            && self.0.windows(2).all(|w|(w[0].0,w[0].1)<(w[1].0,w[1].1))
+            && self.soil()>=0
+    }
+
+    pub fn change(&mut self,(x,z):(i32,i32),fill:bool)->Result<(),&'static str> {
+        if !Self::allowed(x,z) {return Err("Protected town, water or border");}
+        if fill && self.soil()==0 {return Err("Dig for soil first");}
+        let d=self.steps(x,z)+if fill {1} else {-1};
+        if d.abs()>12 {return Err("Height limit reached");}
+        match self.find(x,z) {
+            Ok(i) if d==0 => {self.0.remove(i);}
+            Ok(i)=>self.0[i].2=d,
+            Err(i)=>self.0.insert(i,(x,z,d)),
+        }
+        Ok(())
+    }
+
+    // Normals sample one neighbour in each cardinal direction. All chunks
+    // sharing any of these five vertices need a fresh mesh, even after load.
+    pub fn dirty(&self,other:&Self)->std::collections::BTreeSet<(i32,i32)> {
+        let mut out=std::collections::BTreeSet::new();
+        for &(x,z,_) in self.0.iter().chain(&other.0) {
+            if self.steps(x,z)==other.steps(x,z) {continue;}
+            for (i,j) in [(x,z),(x-1,z),(x+1,z),(x,z-1),(x,z+1)] {
+                for a in [i-1,i] {
+                    for b in [j-1,j] {out.insert((a.div_euclid(SIDE),b.div_euclid(SIDE)));}
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod earth_tests {
+    use super::*;
+
+    #[test]
+    fn reject_impossible_layers_and_restore_seed_exactly() {
+        let mut earth=Earth::default();
+        assert!(earth.change((8,0),true).is_err());
+        assert!(earth.change((0,0),false).is_err());
+        assert!(earth.change((-19,-7),false).is_err());
+        assert!(!Earth(vec![(8,0,1)]).valid());
+        assert!(!Earth(vec![(8,0,-1),(8,0,-1)]).valid());
+        assert!(!Earth(vec![(i32::MIN,0,-1)]).valid());
+        for _ in 0..12 {earth.change((8,0),false).unwrap();}
+        assert!(earth.change((8,0),false).is_err());
+        for _ in 0..12 {earth.change((8,0),true).unwrap();}
+        assert!(earth.empty());
+        assert_eq!(earth.height(8.,0.),LAND.height(8.,0.));
+    }
+
+    #[test]
+    fn moving_soil_changes_navigation_and_triangle_samples() {
+        let mut earth=Earth::default();
+        let p=GroundPoint{x:80,z:0};
+        for _ in 0..6 {
+            earth.change((8,0),false).unwrap();
+            earth.change((11,0),true).unwrap();
+        }
+        assert_eq!(earth.soil(),0);
+        assert!(earth.valid());
+        assert!((earth.height(8.5,0.)-LAND.height(8.5,0.)+0.75).abs()<0.0001);
+        let area=direct::area(&default(),&earth);
+        assert!(!area.open(p));
+        assert!(!area.open(GroundPoint{x:110,z:0}));
+        let goal=GroundPoint{x:135,z:0};
+        let mut at=GroundPoint{x:55,z:0};
+        for _ in 0..100 {
+            if at==goal {break;}
+            at=area.next_leg(at,goal,3).unwrap();
+            assert!(area.open(at));
+        }
+        assert_eq!(at,goal);
+    }
 }

@@ -141,7 +141,7 @@ fn main() {
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
-        app.init_resource::<landscape::Chunks>().add_systems(Update,landscape::stream.after(direct::follow));
+        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,landscape::cursor).after(direct::follow));
     }
     app.add_plugins(DefaultPlugins)
         .insert_resource(ClearColor(Color::srgb(0.53, 0.71, 0.81)))
@@ -1470,6 +1470,25 @@ mod tests {
         assert_eq!(where_is(&app,0),at);
         assert_eq!(sample(at),before);
         assert!(app.world().resource::<direct::Control>().paving.0.contains(&(19,0)));
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn earthworks_roundtrip_and_undo_at_chunk_seam() {
+        let mut app=direct_app();
+        let dir=slot_directory(&mut app,"earth");
+        keys(&mut app,&[KeyCode::KeyD],7000);
+        assert_eq!(where_is(&app,0).x,140);
+        keys(&mut app,&[KeyCode::F4],0);
+        keys(&mut app,&[KeyCode::KeyE],0);
+        let earth=|app:&App|app.world().resource::<direct::Control>().earth.clone();
+        assert_eq!(earth(&app).steps(16,0),-1);
+        keys(&mut app,&[KeyCode::F5],0);
+        keys(&mut app,&[KeyCode::KeyR],0);
+        assert!(earth(&app).empty());
+        keys(&mut app,&[KeyCode::F9],0);
+        assert_eq!(earth(&app).steps(16,0),-1);
+        assert_eq!(earth(&app).soil(),1);
         let _=std::fs::remove_dir_all(dir);
     }
 

@@ -78,7 +78,7 @@ impl View {
     }
 }
 
-pub fn sync(
+pub fn sync(control:Res<direct::Control>,
     rig:Res<CameraRig>, view:Res<View>, player:Res<market::Player>, selection:Res<ResidentSelection>,
     roots:Query<(&ResidentVisual,&Transform,&figure::Pose),Without<Camera3d>>,
     mut camera:Query<(&mut Transform,&mut Projection),With<Camera3d>>,
@@ -116,7 +116,7 @@ pub fn sync(
         for i in 1..=32 {
             let d=limit*i as f32/32.;
             let p=focus+ray*d;
-            if p.y<terrain::LAND.height(p.x,p.z).max(terrain::WATER)+0.18 {
+            if p.y<control.earth.height(p.x,p.z)+0.18 {
                 reach=(d-limit/32.).max(0.12);
                 break;
             }

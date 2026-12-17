@@ -517,6 +517,12 @@ Direct play now uses one bounded 80 m valley anchored to the preview seed. Hold 
 
 Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of paving. Save only the edited coordinates and rebuild affected chunks. The material is cosmetic. Earthworks, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
 
+### Stage 32.3 — Earthworks
+
+F4 toggles earthworks. Arrow keys aim at a vertex two metres from the rounded player position. E cuts, R fills. Each action moves 0.25 m³ in a shared soil reserve inferred from the sparse signed height offsets, up to ±3 m at each interior vertex. Market, wet cells and perimeter are protected. Dry cuts do not generate water. Flow is deferred to 32.4.
+
+Direct saves omit unchanged land. The edited surface feeds chunk normals, object placement, root and foot heights, shoulder camera and the shared WalkArea. Rebuild collision on each accepted edit, refresh only affected mesh chunks including neighbouring normals. Keep the original seed for source IDs. Test negative chunk corners, movement, routing, save and restore. The grove smoke test exercises digging, filling and reload.
+
 ### Stage 32.2 — Stone tools and wall frames
 
 Direct play uses 5 for a handle (one wood), 6 for a stone axe (one handle and one stone), 7 for a wall frame (two wood and one stone, requires a reusable axe). Owning an axe halves tree time to 0.6 s. The world defaults to StoneTools for old saves and the demo. Handwork only allows handles. A full technology tree and placement remain future work. At the market use 8 for wood or 9 for stone at one coin per unit when both parties are inside the stall and the seller has gathered stock. No automatic restocking. Products belong to the crafter and count against harvested inputs during save validation. The grove smoke test checks rejection, crafting and a process restart.
@@ -563,6 +569,7 @@ The project has progressed through these foundations:
 | 31.3 | Portrait refinement | Merged #36 |
 | 31.4 | Secondary motion and skin | Merged #37 |
 | 32 | Generated valley, chunk streaming, terrain IK and obstacle routing | Merged #38 |
+| 32.3 | Persistent cut and fill | See PR and Actions |
 | 32.2 | Stone axe and frame recipes | See PR and Actions |
 | 32.1 | Persistent harvesting and individual materials | See PR and Actions |
 

@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 32.2 — Stone tools and wall frames.
+Stage 32.3 — Earthworks.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -615,6 +615,12 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 32.3 — Earthworks
+
+F4 toggles earthworks. Arrow keys aim at a vertex two metres from the rounded player position. E cuts, R fills. Each action moves 0.25 m³ in a shared soil reserve inferred from the sparse signed height offsets, up to ±3 m at each interior vertex. Market, wet cells and perimeter are protected. Dry cuts do not generate water. Flow is deferred to 32.4.
+
+Direct saves omit unchanged land. The edited surface feeds chunk normals, object placement, root and foot heights, shoulder camera and the shared WalkArea. Rebuild collision on each accepted edit, refresh only affected mesh chunks including neighbouring normals. Keep the original seed for source IDs. Test negative chunk corners, movement, routing, save and restore. The grove smoke test exercises digging, filling and reload.
 
 ## Stage 32.2 — Stone tools and wall frames
 
