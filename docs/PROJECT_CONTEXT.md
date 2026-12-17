@@ -308,7 +308,7 @@ Tab selection, HUD refresh, camera movement and zoom limits. The Linux preview
 workflow runs the Bevy binary in Xvfb, reads the HUD before and after key
 events, and compares the scene while paused. See the bevy-preview artifact
 for captures and logs. A virtual display check does not establish native
-Windows performance or direct player control. Stage 25 gameplay is pending.
+Windows performance or direct player control. Stage 25 later added player meal decisions.
 
 ### Stage 25 — Local food market and player meal choices
 
@@ -338,6 +338,32 @@ No global market search, passive decay, travel to a merchant, automated wages,
 production, household sharing, inheritance or UI save/load is implied.
 Control is limited to food decisions. Movement remains autonomous.
 
+### Stage 26 — Time and activity costs
+
+SimulationEngine::advance_with_needs accepts an explicit NeedPolicy. Ordinary
+advance() remains cost-free. Elapsed costs apply to all living residents
+with initialized records, including stationary residents. A change of ground
+position adds walking costs once per tick, including the last step of a route.
+Costs saturate at zero. The engine applies changes in character ID order,
+then food, water and sleep order through existing validated commands. A
+paused clock emits no changes. Arrivals resolve after costs. There is no
+damage, mortality, inferred sickness or hidden fractional state.
+
+Market day is an accelerated fixture with 120 ticks per day (60 real seconds
+at 1x). Each tick costs one point of each satisfaction level. Walking costs
+one additional water point. The automatic planning thresholds are food 40,
+water 25 and sleep 15, inclusive. These values are demo inputs, not calibrated
+rules for any era. The HUD shows simulated time and low levels. An actor may
+finish a pending visit before responding. The player controls food decisions,
+while water and sleep planning continue. H/J/K are optional test shortcuts.
+Initial scripted deficits remain. The patrol fixture retains four ticks per
+day and manual needs.
+
+Regression coverage includes pause, completed steps, idle and dead actors,
+floor suppression, date rollover, arrival event order and one full demo day
+at 1x/2x/4x without forced deficit keys. Saving and restoring the running
+session, scenario configuration and clock is a separate milestone.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -362,7 +388,8 @@ The project has progressed through these foundations:
 | 22 | Walking routes and dynamic encounters | Merged |
 | 23 | Need-driven visits and patrol resumption | Merged |
 | 24 | Finite resources and inventory | Merged, PR #24 |
-| 25 | Food market and individual meal choices | See PR and Actions |
+| 25 | Food market and individual meal choices | Merged, PR #26 |
+| 26 | Time and activity costs | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -440,7 +467,7 @@ Tests should cover successful transitions, invalid input, no-event-on-failure be
 
 ## 10. Current next work
 
-After Stage 25 is reviewed and validated, the next likely areas are:
+After Stage 26 is reviewed and validated, the next likely areas are:
 
 1. Automatic belief revision only after source precedence and contradiction rules are approved.
 2. Additional sensory channels and condition-dependent attention after calibration.

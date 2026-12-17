@@ -355,7 +355,15 @@ impl SimulationEngine {
         Ok(())
     }
 
+    /// Legacy scenarios have no implicit biological clock.
     pub fn advance(&mut self) -> bool {
+        self.advance_with_needs(crate::metabolism::NeedPolicy::default())
+    }
+
+    /// Every completed tick charges elapsed time and actual walking once.
+    /// Apply costs before arrival service, so a drink on this step restores
+    /// the advertised satisfaction level even after a long walk.
+    pub fn advance_with_needs(&mut self, policy: crate::metabolism::NeedPolicy) -> bool {
         let day_completed = self.clock.advance();
 
         if self.clock.paused() || self.clock.tick() == 0 {
@@ -387,8 +395,18 @@ impl SimulationEngine {
             }
         }
 
+        let mut moved = std::collections::BTreeSet::new();
         for (character, step) in self.world.advance_walking() {
+            if policy.walking_extra != crate::metabolism::NeedCost::default() && step.from != step.to {
+                moved.insert(character.clone());
+            }
             self.events.push_back(WorldEvent::CharacterStepped { character, step });
+        }
+        if policy != crate::metabolism::NeedPolicy::default() {
+            let changes = policy.changes(&self.world, &moved);
+            for command in changes {
+                self.execute(command).expect("validated reductions for live residents");
+            }
         }
         for outcome in self.world.resolve_need_visits() {
             if outcome.level != outcome.previous_level {
@@ -1719,5 +1737,116 @@ mod tests {
         ]));
         assert_eq!(engine.world().resources.stock(position).water, 0);
         assert_eq!(engine.world().resources.carried(&character).water, 0);
+    }
+
+    fn activity_policy() -> crate::metabolism::NeedPolicy {
+        use crate::metabolism::{NeedCost, NeedPolicy};
+        NeedPolicy {
+            elapsed: NeedCost { food: 2, water: 1, sleep: 3 },
+            walking_extra: NeedCost { food: 0, water: 4, sleep: 0 },
+        }
+    }
+
+    #[test]
+    fn only_real_steps_cost_extra_and_the_last_step_counts() {
+        use chronicles_core::{GroundPoint, WalkingRoute, BiologicalNeeds};
+        let mut engine = create_engine();
+        let walker = CharacterId::from("walker");
+        let idle = CharacterId::from("idle");
+        for name in ["walker", "idle"] {
+            engine.execute(SimulationCommand::AddCharacter(sample_character(name))).unwrap();
+        }
+        engine.execute(SimulationCommand::PlaceCharacter {
+            character: walker.clone(), position: GroundPoint { x: 0, z: 0 },
+        }).unwrap();
+        engine.execute(SimulationCommand::SetWalkingRoute {
+            character: walker.clone(), route: Some(WalkingRoute {
+                waypoints: vec![GroundPoint { x: 1, z: 0 }], units_per_tick: 1, repeat: false,
+            }),
+        }).unwrap();
+        engine.drain_events();
+        assert!(engine.advance_with_needs(activity_policy()));
+        assert_eq!(engine.world().biological_needs(&walker).unwrap(),
+            &BiologicalNeeds { food: 98, water: 95, sleep: 97 });
+        assert_eq!(engine.world().biological_needs(&idle).unwrap().water, 99);
+        let changes: Vec<_> = engine.drain_events().into_iter().filter_map(|event| {
+            if let WorldEvent::BiologicalNeedLevelChanged { character, kind, .. } = event {
+                Some((character, kind))
+            } else { None }
+        }).collect();
+        assert_eq!(changes.len(), 6);
+        assert_eq!(changes[0], (idle, BiologicalNeedKind::Food));
+        assert_eq!(changes[4], (walker.clone(), BiologicalNeedKind::Water));
+        engine.advance_with_needs(activity_policy());
+        assert_eq!(engine.world().biological_needs(&walker).unwrap().water, 94);
+    }
+
+    #[test]
+    fn legacy_ticks_pause_and_death_do_not_charge_needs() {
+        let mut engine = create_engine();
+        let id = CharacterId::from("paused");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("paused"))).unwrap();
+        engine.advance();
+        engine.execute(SimulationCommand::Pause).unwrap();
+        engine.drain_events();
+        assert!(!engine.advance_with_needs(activity_policy()));
+        assert!(engine.drain_events().is_empty());
+        assert_eq!(engine.tick(), 1);
+        engine.execute(SimulationCommand::Resume).unwrap();
+        engine.execute(SimulationCommand::KillCharacter(id.clone())).unwrap();
+        engine.drain_events();
+        engine.advance_with_needs(activity_policy());
+        assert_eq!(engine.world().biological_needs(&id).unwrap(), &chronicles_core::BiologicalNeeds::default());
+        assert!(!engine.drain_events().iter().any(|e| matches!(e, WorldEvent::BiologicalNeedLevelChanged { .. })));
+    }
+
+    #[test]
+    fn zero_floor_suppresses_duplicate_notifications_and_does_not_damage_health() {
+        use crate::metabolism::{NeedPolicy, NeedCost};
+        let mut engine = create_engine();
+        let id = CharacterId::from("hungry");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("hungry"))).unwrap();
+        engine.drain_events();
+        let policy = NeedPolicy {
+            elapsed: NeedCost { food: 255, ..Default::default() },
+            ..Default::default()
+        };
+        for _ in 0..8 { engine.advance_with_needs(policy); }
+        let levels = engine.world().biological_needs(&id).unwrap();
+        assert_eq!((levels.food, levels.water, levels.sleep), (0, 100, 100));
+        assert_eq!(engine.world().character_life(&id).unwrap().health, 100);
+        assert_eq!(engine.drain_events().iter().filter(|e| matches!(e,
+            WorldEvent::BiologicalNeedLevelChanged { previous_level: 100, level: 0, .. }
+        )).count(), 1);
+    }
+
+    #[test]
+    fn arrival_restores_after_costs_and_emits_both_changes_on_the_new_date() {
+        use chronicles_core::{GroundPoint, NeedSite};
+        let mut engine = create_engine();
+        let id = CharacterId::from("sleepy");
+        let position = GroundPoint { x: 1, z: 0 };
+        engine.execute(SimulationCommand::AddCharacter(sample_character("sleepy"))).unwrap();
+        engine.execute(SimulationCommand::PlaceCharacter { character: id.clone(), position }).unwrap();
+        for _ in 0..3 { engine.advance(); }
+        let kind = BiologicalNeedKind::Sleep;
+        engine.execute(SimulationCommand::SetBiologicalNeedLevel {
+            character: id.clone(), kind, level: 30,
+        }).unwrap();
+        engine.execute(SimulationCommand::SeekNeeds {
+            character: id.clone(), known_sites: vec![NeedSite { position, kind, target_level: 100 }],
+            units_per_tick: 1,
+        }).unwrap();
+        engine.drain_events();
+        engine.advance_with_needs(activity_policy());
+        let tomorrow = GameDate::new(2026, 1, 2).unwrap();
+        let transitions: Vec<_> = engine.drain_events().into_iter().filter_map(|event| match event {
+            WorldEvent::BiologicalNeedLevelChanged {
+                kind: BiologicalNeedKind::Sleep, previous_level, level, date, ..
+            } => Some((previous_level, level, date)),
+            _ => None,
+        }).collect();
+        assert_eq!(transitions, [(30, 27, tomorrow), (27, 100, tomorrow)]);
+        assert_eq!(engine.world().biological_needs(&id).unwrap().sleep, 100);
     }
 }
