@@ -78,7 +78,7 @@ impl View {
     }
 }
 
-pub fn sync(control:Res<direct::Control>,survey:Option<Res<WaterSurvey>>,
+pub fn sync((control,survey):(Res<direct::Control>,Option<Res<WaterSurvey>>),
     rig:Res<CameraRig>, view:Res<View>, player:Res<market::Player>, selection:Res<ResidentSelection>,
     roots:Query<(&ResidentVisual,&Transform,&figure::Pose),Without<Camera3d>>,
     mut camera:Query<(&mut Transform,&mut Projection),With<Camera3d>>,
