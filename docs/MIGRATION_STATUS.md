@@ -620,7 +620,7 @@ Legacy previews keep the original camera for click-to-ground tests.
 
 ## Stage 32.6 — Code-only flora
 
-Supersedes the Stage 32.5 image-based canopy. The Godot reference is autoload/pixel_art/pa_flora.gd. Oak, pine, banyan, birch, ancient tree fern and willow use biome-weighted selection and seeded architecture. A Rust rasterizer generates 24 leaf sprays with transparent gaps in memory from the world seed. No source image is decoded. Terrain clumps and wildflowers are vertex geometry. Reuse one generated atlas and retain 3 × 3 near and 5 × 5 total chunk windows. Tree anchors and saves are unchanged. CI rejects tracked image extensions. Capture previews outside the repo.
+Supersedes the Stage 32.5 image-based canopy. The Godot reference is autoload/pixel_art/pa_flora.gd. Oak, pine, banyan, birch, ancient tree fern and willow use biome-weighted selection and seeded architecture. A Rust rasterizer generates 24 leaf sprays with transparent gaps in memory from the world seed. No source image is decoded. Terrain clumps and wildflowers are vertex geometry. Reuse one generated atlas and retain 3 × 3 near and 5 × 5 total chunk windows. Tree anchors and saves are unchanged. CI rejects tracked image extensions. Capture previews outside the repo. Use --flora-preview for oak, pine and birch and --flora-preview --wet for banyan, tree fern and willow. Both use the same growth functions as world chunks without touching saves.
 
 ## Stage 32.4 — Finite water
 

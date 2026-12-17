@@ -2,7 +2,7 @@
 //! anchor, never from a render entity, load order or the current water level.
 use super::*;
 use landscape::Batch;
-use terrain::{Biome, LAND};
+use terrain::LAND;
 use std::f32::consts::TAU;
 use std::collections::BTreeMap;
 
@@ -23,9 +23,12 @@ struct Tree {
 impl Tree {
     fn new(prop:terrain::Prop,earth:&terrain::Earth,desert:bool)->Self {
         let (x,z)=(scene_units(prop.x),scene_units(prop.z));
-        let base=Vec3::new(x,earth.height(x,z),z);
+        let kind=Species::select(LAND.biome(x,z,LAND.height(x,z)),LAND.hash(prop.x,prop.z,80),desert);
+        Self::grow(prop,Vec3::new(x,earth.height(x,z),z),kind)
+    }
+
+    fn grow(prop:terrain::Prop,base:Vec3,kind:Species)->Self {
         let rand=|k|LAND.hash(prop.x,prop.z,k);
-        let kind=Species::select(LAND.biome(x,z,LAND.height(x,z)),rand(80),desert);
         // Adult height, crown reach, stem radius, pigment, wood and fork count.
         let (h,r,width,leaves,bark,n)=match kind {
             Oak=>(3.85,1.81,0.204,[0.27,0.68,0.075],[0.24,0.119,0.049],15),
@@ -191,16 +194,57 @@ pub struct Cache {
     live:BTreeMap<Entity,(bool,bool,Option<Entity>)>,
 }
 
+fn leaf_material(images:&mut Assets<Image>)->StandardMaterial {
+    StandardMaterial {
+        base_color_texture:Some(images.add(foliage::texture(crate::profile::SEED))),alpha_mode:AlphaMode::Mask(0.38),
+        cull_mode:None,double_sided:true,perceptual_roughness:0.87,
+        emissive:LinearRgba::rgb(0.018,0.031,0.009),..default()
+    }
+}
+
+// Isolated botanical comparison, using the very same builders as the world.
+// Does not instantiate a simulation or touch any player save.
+pub fn gallery(mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,
+    mut materials:ResMut<Assets<StandardMaterial>>,mut images:ResMut<Assets<Image>>) {
+    use bevy::render::camera::ScalingMode;
+    let wet=std::env::args().any(|a|a=="--wet");
+    let kinds=if wet {[Banyan,Fern,Willow]} else {[Oak,Pine,Birch]};
+    let mut wood=Batch::default();
+    let mut leaves=Cards::default();
+    for (i,kind) in kinds.into_iter().enumerate() {
+        let x=(i as f32-1.)*5.1;
+        let prop=terrain::Prop{x:(x*10.) as i32,z:if wet {32} else {1},size:0.99,rock:false,tint:0.28+i as f32*0.24};
+        let tree=Tree::grow(prop,Vec3::X*x,kind);
+        tree.wood(&mut wood);
+        tree.shade(&mut leaves,true,false);
+    }
+    for z in -55..=8 {
+        for x in -12..=12 {
+            for (i,j) in [(0,0),(0,1),(1,0),(1,0),(0,1),(1,1)] {
+                let (u,v)=((x+i) as f32,(z+j) as f32);
+                let tint=LAND.noise(u,v,2.8,82);
+                let p=Vec3::new(u,0.,v);
+                wood.vertex(p,Vec3::Y,Vec3::new(0.24,0.46,0.086).lerp(Vec3::new(0.67,0.79,0.58),tint*0.32+(-v/65.).max(0.)));
+            }
+        }
+    }
+    commands.spawn((Mesh3d(meshes.add(wood.mesh())),MeshMaterial3d(materials.add(StandardMaterial{
+        cull_mode:None,perceptual_roughness:0.92,..default()})),Transform::default()));
+    let mesh=leaves.batch.mesh().with_inserted_attribute(Mesh::ATTRIBUTE_UV_0,leaves.uv);
+    commands.spawn((Mesh3d(meshes.add(mesh)),MeshMaterial3d(materials.add(leaf_material(&mut images))),Transform::default()));
+    commands.spawn((DirectionalLight{illuminance:15500.,shadows_enabled:true,..default()},
+        Transform::from_xyz(5.,9.,4.).looking_at(Vec3::ZERO,Vec3::Y)));
+    commands.spawn((Camera3d::default(),Projection::Orthographic(OrthographicProjection{
+        scaling_mode:ScalingMode::FixedVertical{viewport_height:9.1},..OrthographicProjection::default_3d()}),
+        Transform::from_xyz(0.,7.4,23.).looking_at(Vec3::Y*2.65,Vec3::Y)));
+}
+
 pub fn stream(chunks:Res<landscape::Chunks>,control:Res<direct::Control>,rig:Res<CameraRig>,
     mut commands:Commands,mut cache:Local<Cache>,mut meshes:ResMut<Assets<Mesh>>,
     (mut materials,mut images):(ResMut<Assets<StandardMaterial>>,ResMut<Assets<Image>>)) {
     let (x,z)=terrain::chunk(rig.target.x,rig.target.z);
     let desert=control.water.desert;
-    let material=cache.material.get_or_insert_with(||materials.add(StandardMaterial {
-        base_color_texture:Some(images.add(foliage::texture(crate::profile::SEED))),alpha_mode:AlphaMode::Mask(0.38),
-        cull_mode:None,double_sided:true,perceptual_roughness:0.87,
-        emissive:LinearRgba::rgb(0.018,0.031,0.009),..default()
-    })).clone();
+    let material=cache.material.get_or_insert_with(||materials.add(leaf_material(&mut images))).clone();
     cache.live.retain(|id,_|chunks.live.values().any(|v|v==id));
     for (&key,&parent) in &chunks.live {
         let near=(key.0-x).abs().max((key.1-z).abs())<=1;

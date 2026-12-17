@@ -126,6 +126,13 @@ fn preview_engine(market_day: bool) -> SimulationEngine {
 }
 
 fn main() {
+    if std::env::args().any(|a|a=="--flora-preview") {
+        App::new().add_plugins(DefaultPlugins)
+            .insert_resource(ClearColor(Color::srgb(0.71,0.84,0.86)))
+            .insert_resource(AmbientLight{brightness:560.,..default()})
+            .add_systems(Startup,vegetation::gallery).run();
+        return;
+    }
     if std::env::args().any(|arg|arg=="--profile-region") {
         vegetation::profile();
         return;

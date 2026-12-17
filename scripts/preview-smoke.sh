@@ -169,6 +169,12 @@ grep -Eiq 'Playing Sena' preview-evidence/playerLoaded.txt
 grep -Eiq 'Achievements OFF' preview-evidence/playerLoaded.txt
 kill "$pid"
 wait "$pid" || true
+for group in upland wet; do
+  start_preview --flora-preview "--$group"
+  wait_landscape "$group"
+  kill "$pid"
+  wait "$pid" || true
+done
 start_preview --profile-crossing
 expect_hud westbank 'Playing Aru'
 wait_landscape westbank
