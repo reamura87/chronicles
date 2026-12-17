@@ -36,12 +36,27 @@ impl Paint {
             Vec3::new(x+w*a.sin(),y,z+d*a.cos())
         };
         for i in 0..count {
-            let c = color * (1. - 0.032*((i*7)%3) as f32);
-            for pair in rows.windows(2) {
+            let c = color * (1. - 0.015*((i*7)%3) as f32);
+            for (row,pair) in rows.windows(2).enumerate() {
                 let (a,b)=(point(pair[0],i),point(pair[0],i+1));
                 let (d,e)=(point(pair[1],i),point(pair[1],i+1));
+                // Smooth across neighbouring facets, retaining a little of the
+                // cut plane and a darker painted underside on each piece.
+                let start=self.xyz.len();
                 self.triangle([a,b,d],c);
                 self.triangle([d,b,e],c);
+                for j in start..self.xyz.len() {
+                    let p=Vec3::from(self.xyz[j]);
+                    let k=if p.y==a.y {row} else {row+1};
+                    let side=if p==a || p==d {i} else {i+1};
+                    let tangent=point(rows[k],side+1)-point(rows[k],side+count-1);
+                    let rise=point(rows[(k+1).min(rows.len()-1)],side)-point(rows[k.saturating_sub(1)],side);
+                    let n=tangent.cross(rise).normalize_or_zero();
+                    let flat=Vec3::from(self.normals[j]);
+                    self.normals[j]=flat.lerp(n,0.84).normalize_or_zero().to_array();
+                    let shade=0.76+0.24*k as f32/(rows.len()-1) as f32;
+                    self.colors[j]=(c*shade).extend(1.).to_array();
+                }
             }
             let bottom=rows[0];
             let top=rows[rows.len()-1];
@@ -87,15 +102,16 @@ impl Palette {
             skin: tone([0xffdabd,0xe4a77a,0xf1bf9b,0xc98963,0x895338][p.complexion as usize]),
             hair: tone([0x382322,0x9f613d,0x62362c,0x241c24,0x442d24][p.pigment as usize]),
             iris: tone([0x508373,0x91603b,0x638094,0x664131][p.iris as usize]),
-            coat: tone([0x406454,0x993f38,0x68405a,0x34506b,0x8d6131][p.cloth as usize]),
-            leather: tone(0x392933), trim: tone(0xe2af60), shirt: tone(0xf1e1bc),
+            coat: tone([0x406454,0x773738,0x68405a,0x34506b,0x8d6131][p.cloth as usize]),
+            leather: tone(0x392933), trim: tone(0xd1a86b), shirt: tone(0xe1d7c4),
         }
     }
 }
 
 fn head(m: &mut Paint,p: Profile,c:&Palette) {
-    let jaw=0.054+f32::from(p.jaw)*0.002+if p.broad {0.009} else {0.};
-    m.bands(&[(1.505,0.025,0.039,0.,0.046),(1.531,jaw,0.074,0.,0.021),
+    let jaw=0.049+f32::from(p.jaw)*0.002+if p.broad {0.007} else {0.};
+    m.bands(&[(1.505,0.025,0.039,0.,0.046),(1.537,jaw,0.074,0.,0.021),
+        (1.564,0.077,0.087,0.,0.014),
         (1.593,0.085,0.101,0.,0.003),(1.655,0.089,0.101,0.,0.),
         (1.709,0.078,0.083,0.,-0.008),(1.74,0.04,0.046,0.,-0.008)],c.skin,20);
     let ink=tone(0x291c23);
@@ -110,9 +126,9 @@ fn head(m: &mut Paint,p: Profile,c:&Palette) {
         m.oval([x,1.615,0.104],[0.004,0.006,0.001],ink);
         m.oval([x-0.003,1.617,0.105],[0.002,0.002,0.001],Vec3::ONE);
         m.ribbon(&[[s*0.015,1.613,0.102],[x,1.622,0.103],[s*0.053,1.619,0.096],[s*0.060,1.622,0.085]],0.0019,ink);
-        m.ribbon(&[[s*0.016,1.635,0.101],[s*0.042,1.642,0.093],[s*0.062,1.636,0.078]],if p.broad {0.004} else {0.0026},c.hair*0.72);
+        m.ribbon(&[[s*0.016,1.635,0.101],[s*0.032,1.639,0.098],[s*0.047,1.640,0.090],[s*0.063,1.635,0.078]],if p.broad {0.0029} else {0.0019},c.hair*0.72);
     }
-    m.bands(&[(1.575,0.009,0.008,0.,0.101),(1.583,0.011,0.014,0.,0.104),
+    m.bands(&[(1.574,0.004,0.004,0.,0.101),(1.578,0.010,0.008,0.,0.102),(1.584,0.009,0.012,0.,0.103),
         (1.617,0.005,0.004,0.,0.101)],c.skin,8);
     m.oval([0.,1.556,0.100],[0.018,0.005,0.003],tone(0xb46659));
     m.ribbon(&[[-0.019,1.558,0.099],[0.,1.557,0.104],[0.019,1.558,0.099]],0.0013,tone(0x723c39));
@@ -127,8 +143,8 @@ fn head(m: &mut Paint,p: Profile,c:&Palette) {
         let t=i as f32/6.;
         let x=t*0.088;
         let z=0.105*(1.-t*t*0.80).sqrt();
-        let end=1.644+0.034*(t-0.35).abs()-0.070*t.abs().powi(4);
-        let shift=if i<2 {-0.016} else {0.013};
+        let end=if p.broad {1.638} else {1.623}+0.023*(t-0.35).abs()-0.070*t.abs().powi(4) + 0.006*(i%2) as f32;
+        let shift=if i<2 {-0.029} else {0.022};
         m.bands(&[(end,0.001,0.002,x+shift,z),(1.684,0.018,0.012,x,z-0.001),
             (1.72,0.019,0.014,x*0.78+0.008,z*0.87),(1.752,0.008,0.01,x*0.38+0.016,z*0.39)],
             c.hair*(1.+0.12*(i%3) as f32),6);
@@ -170,6 +186,12 @@ fn torso(m:&mut Paint,p:Profile,c:&Palette) {
     m.bands(&[(1.035,belt+0.008,0.113,0.,0.),(1.09,belt,0.101,0.,0.)],c.leather,16);
     m.oval([0.,1.06,0.109],[0.039,0.029,0.008],c.trim);
     m.oval([0.,1.06,0.116],[0.025,0.017,0.004],c.leather);
+    // A stitched diamond and double piping on the back read in chase view.
+    for s in [-1.,1.] {
+        m.ribbon(&[[0.,1.404,-0.11],[s*0.075,1.314,-0.117],[0.,1.208,-0.109]],0.006,c.trim);
+        m.ribbon(&[[s*0.116,1.4,-0.098],[s*0.105,1.319,-0.109],[s*0.067,1.092,-0.09]],0.008,c.leather);
+    }
+    m.oval([0.,1.31,-0.119],[0.023,0.048,0.008],c.trim);
     if !p.broad {
         let hem=if p.style==0 {0.674} else {0.61};
         m.bands(&[(hem,0.261,0.196,0.,-0.008),(0.86,0.21,0.154,0.,-0.009),
@@ -213,7 +235,7 @@ fn leg(m:&mut Paint,side:f32,p:Profile,c:&Palette,lower:bool) {
     m.bands(&[(0.105,0.044,0.05,x,0.),(0.327,0.067,0.076,x,-0.009),(0.48,0.056,0.064,x,0.014),
         (0.507,0.051,0.057,x,0.012)],if p.broad {pants} else {c.skin},12);
     m.bands(&[(0.069,0.059,0.078,x,0.),(0.149,0.051,0.059,x,-0.004),
-        (0.318,0.075,0.086,x,-0.009),(0.402,0.071,0.08,x,0.)],c.leather,12);
+        (318.0 / 1000.0,0.075,0.086,x,-0.009),(0.402,0.071,0.08,x,0.)],c.leather,12);
     for (y,w) in [(0.143,0.06),(0.368,0.08)] {
         m.bands(&[(y,w,w+0.012,x,-0.004),(y+0.023,w,w+0.012,x,-0.004)],c.coat,12);
         m.oval([x+side*w,y+0.012,0.],[0.008,0.012,0.02],c.trim);

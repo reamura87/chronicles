@@ -46,7 +46,24 @@ capture orbit
 xdotool keyup t
 xdotool keydown i
 expect_hud portrait 'Arrows to orbit'
+xdotool key space
+expect_hud still PAUSED
+xdotool keydown Shift_L
+expect_hud aruBody 'Full body'
+xdotool keyup Shift_L
+sleep 1
+xdotool key Tab
+expect_hud senaFace 'Inspect Sena'
+xdotool keydown Shift_L
+expect_hud senaBody 'Full body'
+xdotool keyup Shift_L
+sleep 1
+xdotool key Tab
+expect_hud lumaFace 'Inspect Luma'
+xdotool key Tab
+expect_hud aruFace 'Inspect Aru'
 xdotool keyup i
+xdotool key space
 expect_hud iso 'Isometric'
 xdotool keydown w
 expect_hud landmark 'Landmark boundary'

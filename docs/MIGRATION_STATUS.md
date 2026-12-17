@@ -610,7 +610,8 @@ demonstration clothes, without a cultural wardrobe or inventory editor.
 Seven articulated mesh pieces form each adult. The default direct-control
 view is orthographic isometric. Q/Z zoom, WASD remains world-aligned.
 Hold T for a perspective view behind the player. Hold I to see the face
-of the Tab-inspected resident. Arrow keys orbit while held. Release to
+of the Tab-inspected resident. Hold left Shift with I for a full-body view.
+Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
-player identity or checkpoint format. No camera occlusion solver yet.
+player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.

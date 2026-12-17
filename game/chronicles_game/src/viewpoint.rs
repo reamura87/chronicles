@@ -8,6 +8,7 @@ pub struct View {
     yaw: f32,
     pitch: f32,
     mode: Mode,
+    full_length: bool,
 }
 
 #[derive(Clone,Copy,Default,Eq,PartialEq)]
@@ -17,6 +18,7 @@ pub fn look(keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<Vie
     let mode=if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
         else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
         else {Mode::Iso};
+    view.full_length=mode==Mode::Portrait && keys.pressed(KeyCode::ShiftLeft);
     if mode!=view.mode {
         view.mode=mode;
         view.yaw=0.;
@@ -27,6 +29,28 @@ pub fn look(keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<Vie
         view.yaw+=axis(KeyCode::ArrowRight,KeyCode::ArrowLeft)*time.delta_secs()*1.8;
         view.pitch=(view.pitch+axis(KeyCode::ArrowDown,KeyCode::ArrowUp)*time.delta_secs()).clamp(-0.22,1.15);
     }
+}
+
+// Keep the near plane clear of the tall landmark. Shorten the boom
+// before its first intersection with a padded box, even if the eye
+// would end up on the far side. The low stalls sit below the focal line.
+fn boom(focus: Vec3, ray: Vec3, requested: f32) -> f32 {
+    let mut near=0_f32;
+    let mut far=requested;
+    for (start,dir,half) in [
+        (focus.x,ray.x,0.70),(focus.y-0.90,ray.y,1.0),(focus.z+3.0,ray.z,0.70)
+    ] {
+        if dir.abs() < 1e-6 {
+            if start.abs()>half {return requested;}
+            continue;
+        }
+        let a=(-half-start)/dir;
+        let b=(half-start)/dir;
+        near=near.max(a.min(b));
+        far=far.min(a.max(b));
+        if near>far { return requested; }
+    }
+    near.max(0.12)
 }
 
 pub fn sync(
@@ -53,10 +77,13 @@ pub fn sync(
         .map_or((rig.target,0.,1.),|(_,root,p)| (root.translation,p.facing,root.scale.y));
     let yaw=facing+view.yaw+if portrait {0.} else {std::f32::consts::PI};
     let rotation=Quat::from_rotation_y(yaw)*Quat::from_rotation_x(-view.pitch);
-    let focus=if portrait {center+Vec3::Y*1.48*scale}
+    let focus=if view.full_length {center+Vec3::Y*0.89*scale}
+        else if portrait {center+Vec3::Y*1.48*scale}
         else {center+Vec3::Y*1.16*scale+rotation*Vec3::X*0.42};
-    let distance=if portrait {0.91} else {3.42};
-    let eye=focus+rotation*Vec3::Z*distance;
+    let distance=if view.full_length {2.78*scale}
+        else if portrait {0.91} else {3.42};
+    let ray=rotation*Vec3::Z;
+    let eye=focus+ray*boom(focus,ray,distance);
     *t=Transform::from_translation(eye).looking_at(focus,Vec3::Y);
     if !matches!(&*projection,Projection::Perspective(_)) {
         *projection=Projection::Perspective(PerspectiveProjection {
@@ -70,7 +97,20 @@ pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
         text.0.push_str(match view.mode {
             Mode::Iso=>"\nIsometric   T View   I Portrait",
             Mode::Shoulder=>"\nThird person   Arrows to look",
-            Mode::Portrait=>"\nPortrait   Arrows to orbit",
+            Mode::Portrait if view.full_length=>"\nFull body   Arrows to orbit",
+            Mode::Portrait=>"\nPortrait   Arrows to orbit   Shift Full",
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn boom_shortens_before_landmark_and_recovers_in_open_space() {
+        let origin=Vec3::Y*1.2;
+        assert!((boom(origin,-Vec3::Z,3.42)-2.3).abs()<0.001);
+        assert_eq!(boom(origin,Vec3::Z,3.42),3.42);
+        assert_eq!(boom(origin+Vec3::X,-Vec3::Z,3.42),3.42);
     }
 }
