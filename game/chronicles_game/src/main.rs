@@ -125,6 +125,10 @@ fn preview_engine(market_day: bool) -> SimulationEngine {
 }
 
 fn main() {
+    if std::env::args().any(|arg|arg=="--profile-region") {
+        vegetation::profile();
+        return;
+    }
     let patrol = std::env::args().any(|arg| arg == "--patrol");
     let legacy = std::env::args().any(|arg| arg == "--market-preview");
     let mut simulation = preview_engine(!patrol);
@@ -143,6 +147,15 @@ fn main() {
             control.fraction=0.;
             simulation.drain_events();
             app.insert_resource(save::Slot{directory:"saves/grove".into(),..default()});
+        }
+        if std::env::args().any(|arg|arg=="--profile-crossing") {
+            control.direction=GroundPoint{x:1,z:0};
+            control.walk(player.index,&mut simulation,6.);
+            control.direction=GroundPoint{x:0,z:0};
+            control.trail=None;
+            simulation.drain_events();
+            app.add_systems(Last,vegetation::frame_cost);
+            app.insert_resource(save::Slot{directory:"saves/crossing".into(),..default()});
         }
         if std::env::args().any(|arg|arg=="--desert") {
             control.water.desert=true;

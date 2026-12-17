@@ -5,6 +5,7 @@ set -euo pipefail
 export OMP_THREAD_LIMIT=1 MAGICK_THREAD_LIMIT=1
 mkdir -p preview-evidence
 binary="$PWD/target/debug/chronicles_game"
+"$binary" --profile-region | tee preview-evidence/profile.txt
 scratch=$(mktemp -d)
 start_preview() {
 ( cd "$scratch" && exec nice -n 5 "$binary" "$@" ) >>preview-evidence/game.log 2>&1 &
@@ -150,6 +151,22 @@ expect_hud playerLoaded 'Loaded at tick'
 grep -Eiq 'PAUSED' preview-evidence/playerLoaded.txt
 grep -Eiq 'Playing Sena' preview-evidence/playerLoaded.txt
 grep -Eiq 'Achievements OFF' preview-evidence/playerLoaded.txt
+kill "$pid"
+wait "$pid" || true
+start_preview --profile-crossing
+expect_hud westbank 'Playing Aru'
+sleep 2
+xdotool keydown d
+for attempt in $(seq 1 60); do
+  sleep 0.5
+  if grep -q '^frame 1 0 ' preview-evidence/game.log; then break; fi
+done
+xdotool keyup d
+sleep 3
+capture eastbank
+grep '^VmRSS:' "/proc/$pid/status" >>preview-evidence/profile.txt
+awk '/^frame / {print}' preview-evidence/game.log >preview-evidence/frames.txt
+grep -q '^frame 1 0 ' preview-evidence/frames.txt
 kill "$pid"
 wait "$pid" || true
 # Walk the west grove, gather both materials, then restore in a new process.

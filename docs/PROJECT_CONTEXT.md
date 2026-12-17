@@ -519,7 +519,7 @@ Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of pav
 
 ### Stage 32.5 — Procedural vegetation
 
-The original tree anchor, ID and collision footprint remain authoritative. Tapered limbs share the ground mesh. A single embedded cutout PNG and one material serve all tree chunks. Each occupied chunk owns at most one foliage child. The 3 × 3 near region uses three sprays per fork (two in desert), the outer ring one. Replacing a parent after harvest or excavation retires its leaves. Stable hash fields drive stem lean, forks, tint and biome proportions. No changes to saved water, soil or harvest records. Check the grove, foliage and timber captures in Bevy preview. Wind deformation and physical GPU timing remain future work.
+The original tree anchor, ID and collision footprint remain authoritative. Tapered limbs share the ground mesh. A single embedded cutout PNG and one material serve all tree chunks. Each occupied chunk owns at most one foliage child. The 3 × 3 near region uses three sprays per fork (two in desert), the outer ring one. Replacing a parent after harvest or excavation retires its leaves. Stable hash fields drive stem lean, forks, tint and biome proportions. No changes to saved water, soil or harvest records. Check the grove, foliage and timber captures in Bevy preview. Run --profile-region to compare full versus adaptive canopy geometry on identical seed chunks and measure initial water mesh generation. The smoke test archives the median of nine CPU samples in profile.txt. These numbers exclude GPU time. Wind deformation and physical GPU timing remain future work.
 
 ### Stage 32.4 — Finite water
 
@@ -669,7 +669,7 @@ persist across eras. The Sims reference concerns life activities.
 
 Priority order after Stage 31:
 
-- Next: 32.5 vegetation and profiling. Retain batched chunk rendering and plan cutout PNG foliage. Birth regions and larger-world streaming remain open.
+- Next: check canopy visibility during close camera movement and measure GPU cost on physical hardware. Birth regions and larger-world streaming remain open.
 
 Consult the [Godot code map](https://github.com/reamura87/the-chronicles/blob/main/docs/CODE_MAP.md),
 especially WorldPopulation, NPCPortraitGenerator, WorldGen and WorldEnvironment.

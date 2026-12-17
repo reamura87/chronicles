@@ -182,6 +182,56 @@ pub fn stream(chunks:Res<landscape::Chunks>,control:Res<direct::Control>,rig:Res
     }
 }
 
+// Use wall time rather than clamped simulation time. These measurements
+// include the virtual display and software renderer when run in CI.
+pub fn frame_cost(rig:Res<CameraRig>,mut last:Local<Option<std::time::Instant>>) {
+    let now=std::time::Instant::now();
+    if let Some(before)=last.replace(now) {
+        let key=terrain::chunk(rig.target.x,rig.target.z);
+        println!("frame {} {} {}",key.0,key.1,now.duration_since(before).as_micros());
+    }
+}
+
+// Opt-in CPU measurements. Compare identical terrain, visibility and seed.
+pub fn profile() {
+    use std::time::Instant;
+    let control=direct::Control::default();
+    let sample=|full:bool|{
+        let mut vertices=0;
+        let mut occupied=0;
+        for i in -2_i32..=2 {
+            for j in -2_i32..=2 {
+                let cards=canopy((i,j),&control,full || i.abs().max(j.abs())<=1);
+                if !cards.uv.is_empty() {
+                    occupied+=1;
+                    let mesh=cards.batch.mesh().with_inserted_attribute(Mesh::ATTRIBUTE_UV_0,cards.uv);
+                    vertices+=std::hint::black_box(mesh).count_vertices();
+                }
+            }
+        }
+        (vertices,occupied)
+    };
+    let mut times=[0_u128;9];
+    for full in [true,false] {
+        let (vertices,occupied)=sample(full);
+        for elapsed in &mut times {
+            let start=Instant::now();
+            assert_eq!(sample(full),(vertices,occupied));
+            *elapsed=start.elapsed().as_micros();
+        }
+        times.sort_unstable();
+        println!("foliage full={full} occupied={occupied} triangles={} median_build_us={}",vertices/3,times[4]);
+    }
+    let mut vertices=0;
+    for (i,elapsed) in times.iter_mut().enumerate() {
+        let start=Instant::now();
+        vertices=water_view::sample_vertices(&control,i as f32/9.);
+        *elapsed=start.elapsed().as_micros();
+    }
+    times.sort_unstable();
+    println!("water triangles={} median_build_us={}",vertices/3,times[4]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +258,21 @@ mod tests {
         for prop in LAND.props(key.0,key.1) {c.removed.insert(prop.id());}
         assert!(canopy(key,&c,true).uv.is_empty());
         assert!(canopy(key,&c,false).uv.is_empty());
+    }
+
+    #[test]
+    fn climate_changes_density_without_changing_anchors() {
+        let mut control=direct::Control::default();
+        let key=(-1,0);
+        let sites=control.sites.clone();
+        let a=canopy(key,&control,true);
+        let b=canopy(key,&control,true);
+        assert_eq!(a.batch.mesh().attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3(),
+            b.batch.mesh().attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3());
+        control.water.desert=true;
+        let dry=canopy(key,&control,true);
+        assert_eq!(dry.uv.len()*3,a.uv.len()*2);
+        assert_eq!(control.sites,sites);
     }
 
     #[test]
