@@ -1,3 +1,6 @@
+mod profile;
+mod figure;
+mod viewpoint;
 mod travel;
 mod direct;
 mod identity;
@@ -22,7 +25,6 @@ struct ResidentPreview {
     birth_year: i64,
     position: GroundPoint,
     waypoints: &'static [GroundPoint],
-    color: [f32; 3],
 }
 
 const RESIDENTS: [ResidentPreview; 3] = [
@@ -32,7 +34,6 @@ const RESIDENTS: [ResidentPreview; 3] = [
         birth_year: 1998,
         position: GroundPoint { x: 0, z: 0 },
         waypoints: &[GroundPoint { x: -35, z: 0 }, GroundPoint { x: 5, z: 0 }],
-        color: [0.72, 0.48, 0.30],
     },
     ResidentPreview {
         id: "chr_preview_002",
@@ -40,7 +41,6 @@ const RESIDENTS: [ResidentPreview; 3] = [
         birth_year: 2001,
         position: GroundPoint { x: 20, z: 8 },
         waypoints: &[GroundPoint { x: 40, z: 8 }, GroundPoint { x: 15, z: 8 }],
-        color: [0.35, 0.55, 0.78],
     },
     ResidentPreview {
         id: "chr_preview_003",
@@ -52,7 +52,6 @@ const RESIDENTS: [ResidentPreview; 3] = [
             GroundPoint { x: 5, z: 16 },
             GroundPoint { x: -40, z: 16 },
         ],
-        color: [0.72, 0.62, 0.36],
     },
 ];
 
@@ -82,7 +81,7 @@ struct ResidentVisual(CharacterId);
 
 fn preview_engine(market_day: bool) -> SimulationEngine {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
-    let mut simulation = SimulationEngine::new(start_date, 0xC17A_A001, if market_day { needs::MARKET_DAY_TICKS } else { 4 });
+    let mut simulation = SimulationEngine::new(start_date, profile::SEED, if market_day { needs::MARKET_DAY_TICKS } else { 4 });
 
     for resident in RESIDENTS {
         simulation
@@ -122,6 +121,8 @@ fn main() {
             .init_resource::<direct::Control>();
     }
     app.add_plugins(DefaultPlugins)
+        .insert_resource(ClearColor(Color::srgb(0.53, 0.71, 0.81)))
+        .insert_resource(AmbientLight { color: Color::srgb(1.0,0.94,0.89), brightness: 390.0, ..default() })
         .insert_resource(SimulationSession(simulation))
         .init_resource::<TickAccumulator>()
         .init_resource::<SimulationSpeed>()
@@ -143,7 +144,8 @@ fn legacy_controls(mode: Option<Res<direct::Control>>) -> bool { mode.is_none() 
 
 impl Plugin for PreviewControls {
     fn build(&self, app: &mut App) {
-        app.init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
+        app.init_resource::<viewpoint::View>().init_resource::<figure::Cast>()
+            .init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
             Update,
             (
                 save::handle,
@@ -158,13 +160,17 @@ impl Plugin for PreviewControls {
                     advance_simulation,
                 ).chain().run_if(save::ordinary_frame),
                 direct::follow.run_if(resource_exists::<direct::Control>),
-                sync_camera,
+                sync_camera.run_if(legacy_controls),
                 vision::sync_screen,
                 travel::marker.run_if(legacy_controls),
+                figure::populate.run_if(resource_exists::<Assets<Mesh>>),
                 render_residents,
+                figure::animate,
+                (viewpoint::look,viewpoint::isolate,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
+                viewpoint::hint.run_if(resource_exists::<direct::Control>),
             )
                 .chain(),
         );
@@ -212,34 +218,6 @@ fn setup_scene(
         MeshMaterial3d(materials.add(Color::srgb(0.48, 0.34, 0.24))),
         Transform::from_xyz(0.0, 0.9, -3.0),
     ));
-
-    let resident_mesh = meshes.add(Capsule3d::new(0.32, 0.48));
-    for resident in RESIDENTS {
-        commands.spawn((
-            ResidentVisual(CharacterId::from(resident.id)),
-            Mesh3d(resident_mesh.clone()),
-            MeshMaterial3d(materials.add(Color::srgb(
-                resident.color[0],
-                resident.color[1],
-                resident.color[2],
-            ))),
-            Transform::from_xyz(
-                scene_units(resident.position.x),
-                0.82,
-                scene_units(resident.position.z),
-            ),
-        ));
-        commands.spawn((
-            ResidentVisual(CharacterId::from(resident.id)),
-            Text2d::new(resident.name),
-            TextFont {
-                font_size: 24.0,
-                ..default()
-            },
-            TextColor(Color::srgb(0.96, 0.94, 0.82)),
-            Transform::from_xyz(scene_units(resident.position.x), 1.75, scene_units(resident.position.z)),
-        ));
-    }
 
     commands
         .spawn((
@@ -321,10 +299,9 @@ fn control_camera(
 
 }
 
-fn sync_camera(direct: Option<Res<direct::Control>>, rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camera3d>>) {
+fn sync_camera(rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camera3d>>) {
     if let Ok(mut transform) = camera.single_mut() {
-        let offset = if direct.is_some() { Vec3::new(0.0, 0.72, 0.72) }
-            else { Vec3::new(0.54, 0.54, 0.77) } * rig.distance;
+        let offset = Vec3::new(0.54, 0.54, 0.77) * rig.distance;
         transform.translation = rig.target + offset;
         transform.look_at(rig.target, Vec3::Y);
     }
@@ -1292,5 +1269,52 @@ mod tests {
         assert!(!identity::alive(engine, &direct::actor(2)));
         assert_eq!(engine.world().children_of(&direct::actor(0)).unwrap()[0].child, direct::actor(1));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn temporary_views_restore_iso_zoom_without_transferring_control() {
+        let mut app=direct_app();
+        let iso=|app:&mut App| {
+            let world=app.world_mut();
+            let (t,p)=world.query_filtered::<(&Transform,&Projection),With<Camera3d>>().single(world).unwrap();
+            assert!(matches!(p,Projection::Orthographic(_)));
+            *t
+        };
+        keys(&mut app,&[KeyCode::KeyQ],150);
+        let original=iso(&mut app);
+        let saved=save::encode(app.world()).unwrap();
+        keys(&mut app,&[KeyCode::KeyT,KeyCode::ArrowRight],0);
+        assert!(hud(&mut app).contains("Third person"));
+        let world=app.world_mut();
+        assert!(matches!(world.query_filtered::<&Projection,With<Camera3d>>().single(world).unwrap(),Projection::Perspective(_)));
+        keys(&mut app,&[KeyCode::KeyI],0);
+        assert!(hud(&mut app).contains("Portrait"));
+        keys(&mut app,&[],0);
+        assert_eq!(original,iso(&mut app));
+        assert_eq!(saved,save::encode(app.world()).unwrap());
+    }
+
+    #[test]
+    fn preview_builds_articulated_figures_once_and_follows_the_inspected_face() {
+        let mut app=direct_app();
+        app.init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
+        keys(&mut app,&[],0);
+        let world=app.world_mut();
+        assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),21);
+        keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
+        let world=app.world_mut();
+        let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
+        assert!((t.translation.x-2.0).abs()<0.001);
+        assert_eq!(world.resource::<market::Player>().index,0);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),21);
+        let visible=|app:&mut App| {
+            let world=app.world_mut();
+            world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
+                .filter(|v| **v!=Visibility::Hidden).count()
+        };
+        assert_eq!(visible(&mut app),1);
+        keys(&mut app,&[],0);
+        assert_eq!(visible(&mut app),3);
     }
 }

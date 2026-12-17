@@ -459,6 +459,25 @@ fixture has no family links by default. Death and kinship are injected
 in tests. This stage implements eligibility, not achievement awards,
 procedural genealogy, time skips or a full estate system.
 
+### Stage 31 — Procedural residents and temporary perspective
+
+The preview uses keyed appearance v1, the scenario seed and stable character
+IDs. Body frame, height, colouring, hair, jaw and clothes vary. Biological
+parentage supplies skin, iris, hair pigment and jaw through the existing
+graph. Names, roles and spawn points are still authored. Profiles regenerate
+on load from the same seed, IDs and graph. Changing the algorithm in future
+requires a compatibility plan for old saves. The palette and cuts are
+demonstration clothes, without a cultural wardrobe or inventory editor.
+
+Seven articulated mesh pieces form each adult. The default direct-control
+view is orthographic isometric. Q/Z zoom, WASD remains world-aligned.
+Hold T for a perspective view behind the player. Hold I to see the face
+of the Tab-inspected resident. Hold left Shift with I for a full-body view.
+Arrow keys orbit while held. Release to
+return to isometric. These temporary views do not change NPC perception,
+player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
+Legacy previews keep the original camera for click-to-ground tests.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -488,7 +507,8 @@ The project has progressed through these foundations:
 | 27 | Versioned preview sessions | Merged, PR #28 |
 | 28 | Player destinations and arrival actions | Merged, PR #29 |
 | 29 | Direct control and static collisions | Merged, PR #30 |
-| 30 | Player identity, eligibility and succession | PR #31, see Actions |
+| 30 | Player identity, eligibility and succession | Merged, PR #31 |
+| 31 | Procedural figures and temporary cameras | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -572,10 +592,8 @@ achievements. Death allows continuation as a descendant, or another
 character when there are no descendants. The same world and consequences
 persist across eras. The Sims reference concerns life activities.
 
-Priority order after Stage 30:
+Priority order after Stage 31:
 
-- Stage 31: procedural characters first. Propose seeded appearance, family
-  resemblance, cultural names and consistent portrait/world representations.
 - Stage 32: procedural terrain and environment. Propose seeded elevation,
   water, biomes, vegetation, spawn validation and collision geometry derived
   from the generated world instead of fixed preview coordinates.

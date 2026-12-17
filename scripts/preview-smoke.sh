@@ -37,6 +37,39 @@ expect_hud() {
 }
 start_preview
 expect_hud direct 'Playing Aru'
+xdotool keydown t
+expect_hud shoulder 'Third person'
+# Let the first perspective pipeline finish compiling before checking the scene.
+sleep 3
+capture shoulder
+contrast=$(convert preview-evidence/shoulder.png -gravity Center -crop 36%x70%+0+0 +repage -colorspace Gray -format '%[fx:standard_deviation]' info:)
+awk -v c="$contrast" 'BEGIN {exit !(c > 0.025)}'
+xdotool keydown Right
+sleep 1
+xdotool keyup Right
+capture orbit
+xdotool keyup t
+xdotool keydown i
+expect_hud portrait 'Arrows to orbit'
+xdotool key space
+expect_hud still PAUSED
+xdotool keydown Shift_L
+expect_hud aruBody 'Full body'
+xdotool keyup Shift_L
+sleep 1
+xdotool key Tab
+expect_hud senaFace 'Inspect Sena'
+xdotool keydown Shift_L
+expect_hud senaBody 'Full body'
+xdotool keyup Shift_L
+sleep 1
+xdotool key Tab
+expect_hud lumaFace 'Inspect Luma'
+xdotool key Tab
+expect_hud aruFace 'Inspect Aru'
+xdotool keyup i
+xdotool key space
+expect_hud iso 'Isometric'
 xdotool keydown w
 expect_hud landmark 'Landmark boundary'
 xdotool keyup w
