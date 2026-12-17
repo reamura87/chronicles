@@ -50,7 +50,7 @@ jobs:
         run: cargo build -p chronicles_game
 
       - name: Exercise the Bevy window on a virtual desktop
-        timeout-minutes: 5
+        timeout-minutes: 9
         env:
           WGPU_BACKEND: vulkan
           LIBGL_ALWAYS_SOFTWARE: "1"

@@ -7,7 +7,7 @@ mkdir -p preview-evidence
 binary="$PWD/target/debug/chronicles_game"
 scratch=$(mktemp -d)
 start_preview() {
-( cd "$scratch" && exec "$binary" "$@" ) >>preview-evidence/game.log 2>&1 &
+( cd "$scratch" && exec nice -n 5 "$binary" "$@" ) >>preview-evidence/game.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; rm -rf "$scratch"; tail -40 preview-evidence/game.log' EXIT
 for attempt in $(seq 1 60); do
