@@ -79,7 +79,7 @@ impl Water {
         m.flux.resize(COUNT,[0;2]);
         m.rain=0;
         let period=if self.desert {2} else {16};
-        if self.clock.is_multiple_of(period) {
+        if self.clock%period==0 {
             for depth in self.litres.iter_mut().chain(self.fields.iter_mut().flatten()) {
                 if *depth>0 {*depth-=1;self.vapor+=1;}
             }

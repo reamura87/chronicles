@@ -231,9 +231,9 @@ kill "$pid"
 wait "$pid" || true
 start_preview --water-preview
 expect_hud channel 'Earthworks'
-for i in $(seq -w 1 36); do
+for i in $(seq -w 1 54); do
   capture "flow-$i"
-  sleep 0.08
+  sleep 0.10
 done
 xdotool key F5
 expect_hud watersaved 'Saved at tick'

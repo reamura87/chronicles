@@ -150,15 +150,7 @@ fn main() {
             control.direction=GroundPoint{x:0,z:0};
             control.trail=None;
             control.aim=Some((0,-2));
-            // Cut a descending trench from the west river bank towards a field.
-            for x in (11..=22).rev() {
-                if control.water.at(x,-3)>0 {continue;}
-                let grade= -0.46-0.16*(17-x) as f32;
-                while control.earth.vertex(x,-3)>grade && control.earth.change((x,-3),false).is_ok() {}
-            }
-            for _ in 0..9 {let _=control.earth.change((14,-2),false);}
-            control.water.toggle(14,-2);
-            control.area=direct::area(&control.removed,&control.earth,&control.water);
+            control.irrigation_preview();
             app.insert_resource(save::Slot{directory:"saves/water".into(),..default()});
         }
         app.insert_resource(player).insert_resource(control);
@@ -175,7 +167,7 @@ fn main() {
         .init_resource::<ResidentSelection>()
         .insert_resource(CameraRig {
             target: Vec3::new(0.0, 0.0, 0.0),
-            distance: if legacy || patrol {13.} else {19.},
+            distance: if legacy || patrol || std::env::args().any(|arg|arg=="--water-preview") {13.} else {19.},
         })
         .init_resource::<PreviewVision>()
         .add_systems(Startup, (setup_scene, studio::spawn, vision::spawn_screen, needs::spawn_sites))
@@ -1516,6 +1508,22 @@ mod tests {
         keys(&mut app,&[KeyCode::F9],0);
         assert_eq!(earth(&app).steps(16,0),-1);
         assert_eq!(earth(&app).soil(),1);
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn river_reaches_preview_plot_and_retains_its_balance_after_load() {
+        let mut app=direct_app();
+        let dir=slot_directory(&mut app,"irrigation");
+        app.world_mut().resource_mut::<direct::Control>().irrigation_preview();
+        frame(&mut app,12000);
+        let snapshot=app.world().resource::<direct::Control>().water.clone();
+        assert!(snapshot.field(14,-2).unwrap()>0);
+        assert!(snapshot.valid());
+        keys(&mut app,&[KeyCode::F5],0);
+        frame(&mut app,1500);
+        keys(&mut app,&[KeyCode::F9],0);
+        assert_eq!(snapshot,app.world().resource::<direct::Control>().water);
         let _=std::fs::remove_dir_all(dir);
     }
 

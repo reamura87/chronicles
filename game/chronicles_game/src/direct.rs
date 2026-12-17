@@ -203,6 +203,18 @@ pub(super) fn input(
 }
 
 impl Control {
+    pub fn irrigation_preview(&mut self) {
+        // Cut a descending trench from the west river bank towards a field.
+        for x in (11..=22).rev() {
+            if self.water.at(x,-3)>0 {continue;}
+            let grade= -0.46-0.16*(17-x) as f32;
+            while self.earth.vertex(x,-3)>grade && self.earth.change((x,-3),false).is_ok() {}
+        }
+        for _ in 0..9 {let _=self.earth.change((14,-2),false);}
+        self.water.toggle(14,-2);
+        self.area=area(&self.removed,&self.earth,&self.water);
+    }
+
     pub fn target(&self,at:GroundPoint)->Option<(i32,i32)> {
         self.aim.map(|(dx,dz)|((at.x+5).div_euclid(10)+dx,(at.z+5).div_euclid(10)+dz))
     }
