@@ -507,6 +507,10 @@ F2 pauses direct play for 16 sliders. Drag or use arrows, Tab to inspect, H for 
 
 Portrait inspection uses a neutral background and a camera-relative bounce light. The world camera restores the normal clear colour and disables that light. The keyed appearance, save format and IK remain unchanged. The eyelid folds follow the eye controls. Two layers of tapered hair and a continuous fabric yoke replace the old fringe and angular trim. Check all five hairstyles at slider endpoints and inspect the three residents in the Linux preview. Crowd performance and animation driven by emotional state are still open.
 
+### Stage 31.4 — Character motion and skin
+
+A visual-only clock per actor drives staggered blinks, breathing, head turns and secondary motion of the outer locks. Eyes and locks have their own mesh, with the scalp attached to the skull. Eye geometry changes only when the eyelid level changes. The waist, leg IK, camera target, world seed and save v3 stay independent. Pausing holds the motion clock. Studio mode presents the slider baseline. Hold B in the studio or portrait lens to inspect eyelid closure and release to return. Skin uses seeded cheek pigmentation, warmth and fine roughness. Automatic emotional acting and dense-crowd performance remain unverified.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -540,7 +544,8 @@ The project has progressed through these foundations:
 | 31 | Procedural figures and temporary cameras | Merged, PR #33 |
 | 31.1 | Material atlases and leg IK | Merged #34 |
 | 31.2 | Procedural face, studio and tracking | Merged #35 |
-| 31.3 | Portrait refinement | See PR and Actions |
+| 31.3 | Portrait refinement | Merged #36 |
+| 31.4 | Secondary motion and skin | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 

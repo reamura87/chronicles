@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 31.3 — Portrait refinement.
+Stage 31.4 — Character motion and skin.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -615,6 +615,10 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 31.4 — Character motion and skin
+
+A visual-only clock per actor drives staggered blinks, breathing, head turns and secondary motion of the outer locks. Eyes and locks have their own mesh, with the scalp attached to the skull. Eye geometry changes only when the eyelid level changes. The waist, leg IK, camera target, world seed and save v3 stay independent. Pausing holds the motion clock. Studio mode presents the slider baseline. Hold B in the studio or portrait lens to inspect eyelid closure and release to return. Skin uses seeded cheek pigmentation, warmth and fine roughness. Automatic emotional acting and dense-crowd performance remain unverified.
 
 ## Stage 31.3 — Portrait refinement
 

@@ -52,7 +52,7 @@ pub fn spawn(mut commands:Commands) {
         commands.spawn((ChildOf(root),place(20.,y,WIDTH,4.),BackgroundColor(Color::srgb(0.19,0.24,0.26))));
         commands.spawn((ChildOf(root),Fill(i),place(20.,y,1.,4.),BackgroundColor(gold),ZIndex(1)));
     }
-    commands.spawn((ChildOf(root),Text::new("Tab: resident   H: face / body\nHome: reset   F5: save   F2: exit"),
+    commands.spawn((ChildOf(root),Text::new("Tab: resident   H: body   B: blink\nHome: reset   F5: save   F2: exit"),
         TextFont{font_size:13.,..default()},TextColor(gold),place(20.,605.,269.,42.)));
 }
 

@@ -106,7 +106,13 @@ impl Face {
             let temple=ramp((x.abs()-0.057)/0.030);
             let under_lip=gauss(x/0.015,(y-1.540)/0.003);
             let shade=shade*(1.-0.18*temple-0.24*under_lip);
-            let colour=c.skin*shade*(Vec3::ONE-front*(cheek*Vec3::new(0.01,0.20,0.17)
+            // Pigment stays in face coordinates as the head moves.
+            let key=(self.p.seed & 0xffff) as f32;
+            let scatter=(x*1723.+key).sin()*(y*1219.-key*0.37).cos();
+            let spots=0.21*ramp((scatter-0.62)/0.36)*cheek;
+            let warmth=0.075*gauss(x/0.016,(y-self.nose)/0.014)
+                +0.060*gauss(x/0.026,(y-1.544)/0.013);
+            let colour=c.skin*shade*(1.-spots)*(Vec3::ONE-Vec3::new(0.,warmth,warmth*0.82))*(Vec3::ONE-front*(cheek*Vec3::new(0.01,0.20,0.17)
                 +socket*Vec3::new(0.48,0.58,0.54)+Vec3::splat(wing*0.61)));
             (Vec3::new(x,y,z),colour)
         });
@@ -114,21 +120,27 @@ impl Face {
             let length=if self.p.origin.lineage==1 {0.042} else {0.025};
             m.on(Surface::Skin).oval([side*0.084,1.595,-0.001],[0.013,length,0.015],c.skin*0.87);
             m.on(Surface::Brass).oval([side*0.088,1.575,0.007],[0.004,0.006,0.004],c.trim);
-            self.eye(m,side,c);
+
         }
         self.lips(m,c);
     }
 
-    fn eye(&self,m:&mut Paint,side:f32,c:&Palette) {
+    pub(super) fn eyes(&self,m:&mut Paint,c:&Palette,blink:f32) {
+        for side in [-1.,1.] { self.eye(m,side,c,blink); }
+    }
+
+    fn eye(&self,m:&mut Paint,side:f32,c:&Palette,blink:f32) {
         let size=1.+0.16*self.p.value(10);
-        let aperture=0.91*(1.+self.p.value(13));
+        let rest=0.91*(1.+self.p.value(13));
+        let aperture=rest*(1.-blink);
         let ink=tone(0x20171a);
         let tilt=self.p.value(12);
         let at=|u:f32| {
             let t=2.*u-1.;
             let arch=(1.-t*t).max(0.).powf(0.76);
             let x=self.spacing*side+t*0.019*size;
-            let y=self.eye+0.0022*side*t-0.0007*t*t;
+            // The upper lid travels farther than the lower one.
+            let y=self.eye+0.0022*side*t-0.0007*t*t-0.0038*arch*blink*rest*size;
             (x,y,arch)
         };
         if aperture>0.025 {
@@ -143,7 +155,7 @@ impl Face {
                 let pupil=ink.lerp(ring,ramp((r-0.48)*9.));
                 let mut shade=pupil.lerp(tone(0xbcb5ad),ramp((r-0.97)*8.))*(1.-0.62*ramp((v-0.45)/0.55));
                 shade+=Vec3::splat(gauss((dx+0.0028)/0.0016,(dy-0.0026)/0.0013)*2.15);
-                (Vec3::new(x,y,self.front(x,y)+0.0006+0.004*arch*(v*PI).sin()),shade)
+                (Vec3::new(x,y,self.front(x,y)+0.0006+0.004*arch*(v*PI).sin()*(1.-blink)),shade)
             });
         }
         // The lid fold and waterline follow the same aperture as the iris mask.
@@ -151,7 +163,8 @@ impl Face {
             patch(m,Surface::Skin,32,6,|u,v|{
                 let (x,mid,arch)=at(u);
                 let dist=if upper {0.008} else {-0.006};
-                let offset=if upper {0.007} else {-0.004};
+                let offset=if upper {0.007+0.0118*rest*size*blink}
+                    else {-0.004-0.0022*rest*size*blink};
                 let y=mid+arch*(dist*aperture*size+offset*v);
                 let depth=arch*(0.0008+0.0019*(PI*v).sin());
                 let crease=if upper {0.36*gauss((v-0.72)/0.16,0.)} else {0.10*(1.-v)};
@@ -162,8 +175,8 @@ impl Face {
                 let (x,mid,arch)=at(u);
                 let (dy,depth)=if upper {(0.008,0.0029)} else {(-0.006,0.00068)};
                 let y=mid+dy*arch*aperture*size+(v-0.3)*depth*(0.22+arch);
-                let col=if upper {ink} else {c.skin*0.38};
-                (Vec3::new(x,y,self.front(x,y)+0.00145),col)
+                let col=if upper {ink} else {(c.skin*0.38).lerp(ink,blink)};
+                (Vec3::new(x,y,self.front(x,y)+if upper {0.00165} else {0.00145}),col)
             });
         }
         patch(m,Surface::Hair,24,3,|u,v|{
@@ -199,7 +212,7 @@ pub(super) fn shape(m:&mut Paint,p:Profile) {
     for v in &mut m.xyz { v[1]=1.505+(v[1]-1.505)*(1.+p.value(5)*0.075); }
 }
 
-pub(super) fn hair(m:&mut Paint,p:Profile,c:&Palette) {
+pub(super) fn hair(m:&mut Paint,p:Profile,c:&Palette,locks:bool) {
     let length=[0.072,0.125,0.193,0.26,0.157][p.style as usize];
     let part=[-0.18,0.22,-0.40,0.04,0.41][p.style as usize];
     let cap=|a:f32,v:f32| {
@@ -216,13 +229,18 @@ pub(super) fn hair(m:&mut Paint,p:Profile,c:&Palette) {
         Vec3::new(0.104*round*angle.sin()*taper,y,
             -0.006+(0.130+forehead)*round*angle.cos()*taper-0.021*side*(1.-v))
     };
+    if !locks {
     patch(m,Surface::Hair,100,24,|u,v|{
         let a=TAU*(u-0.5);
         let q=cap(a,v);
         let shade=0.49+0.28*v+0.10*(26.*a+4.*v).cos()+0.12*gauss(0.,(q.y-1.71)/0.016);
         (q,c.hair*shade)
     });
-    // Tapered swept locks follow the skull instead of straight spikes.
+    if p.style==4 {
+        m.on(Surface::Hair).oval([0.,1.672,-0.124],[0.061,0.061,0.056],c.hair);
+    }
+    return;
+    }
     // Overlapping ribbons have staggered ends and a second, finer layer.
     for layer in [0.,1.] {
         for i in -19_i32..=19 {
@@ -244,8 +262,5 @@ pub(super) fn hair(m:&mut Paint,p:Profile,c:&Palette) {
                 (q,c.hair*shade)
             });
         }
-    }
-    if p.style==4 {
-        m.on(Surface::Hair).oval([0.,1.672,-0.124],[0.061,0.061,0.056],c.hair);
     }
 }

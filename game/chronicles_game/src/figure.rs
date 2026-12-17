@@ -331,7 +331,7 @@ fn shoe(m:&mut Paint,side:f32,c:&Palette) {
 }
 
 #[derive(Clone,Copy,Component)]
-pub enum Part { Body, Face, Hair, Waist, Arm(f32), Thigh(f32), Shin(f32), Shoe(f32) }
+pub enum Part { Body, Face, Eyes, Hair, Locks, Waist, Arm(f32), Thigh(f32), Shin(f32), Shoe(f32) }
 
 impl Part {
     fn geometry(self,p:Profile) -> Paint {
@@ -340,7 +340,8 @@ impl Part {
         match self {
             Self::Body => torso(&mut m,p,&c),
             Self::Face => {face::Face::new(p).skin(&mut m,&c);face::shape(&mut m,p);}
-            Self::Hair => {face::hair(&mut m,p,&c);face::shape(&mut m,p);}
+            Self::Eyes => {face::Face::new(p).eyes(&mut m,&c,0.);face::shape(&mut m,p);}
+            Self::Hair|Self::Locks => {face::hair(&mut m,p,&c,matches!(self,Self::Locks));face::shape(&mut m,p);}
             Self::Waist=>waist(&mut m,p,&c),
             Self::Arm(s)=>arm(&mut m,s,p,&c),
             Self::Thigh(s)=>leg(&mut m,s,p,&c,false),
@@ -353,7 +354,7 @@ impl Part {
     fn pose(self,walk:&gait::Walk) -> Transform {
         let leg=|s:f32| if s<0. {&walk.left} else {&walk.right};
         match self {
-            Self::Body|Self::Face|Self::Hair|Self::Waist=>walk.body,
+            Self::Body|Self::Face|Self::Eyes|Self::Hair|Self::Locks|Self::Waist=>walk.body,
             Self::Arm(s)=>walk.arm(s),
             Self::Thigh(s)=>leg(s).upper,
             Self::Shin(s)=>leg(s).lower,
@@ -362,9 +363,89 @@ impl Part {
     }
 }
 
+// Presentation only. No clock, blink or secondary motion enters a save.
+#[derive(Default,Clone,Copy)]
+struct Idle {
+    time:f64,
+    rise:f32,
+    turn:Quat,
+    sway:Quat,
+    closed:u8,
+}
+
+fn closure(t:f32)->f32 {
+    let x=if t<0.085 {t/0.085} else {(0.245-t)/0.135};
+    let x=x.clamp(0.,1.);
+    x*x*(3.-2.*x)
+}
+
+impl Idle {
+    fn sample(time:f64,seed:u64,phase:f32,motion:f32)->Self {
+        let unit=|shift:u32| ((seed>>shift)&255) as f64/255.;
+        let period=3.1+2.2*unit(8);
+        let blink_time=((time+unit(0)*period)%period) as f32;
+        let wave=|period:f64,offset:f64| (TAU*((time/period+offset).fract() as f32)).sin();
+        let breath=wave(3.7+unit(16),unit(24));
+        let glance=wave(7.7+unit(32),unit(40));
+        let stride=phase*TAU;
+        let rise=0.0045*breath*(1.-0.46*motion);
+        let yaw=0.065*glance*(1.-0.78*motion);
+        let pitch=0.016*breath+0.011*wave(5.6,unit(48));
+        let turn=Quat::from_rotation_y(yaw)*Quat::from_rotation_x(pitch);
+        let sway=Quat::from_rotation_z(0.010*wave(4.1,unit(24))+motion*0.038*(stride-0.65).sin())
+            *Quat::from_rotation_x(0.008*glance+motion*0.018*(2.*stride-0.8).sin());
+        Self {time,rise,turn,sway,closed:(closure(blink_time)*12.).round() as u8}
+    }
+
+    fn apply(self,part:Part,mut t:Transform)->Transform {
+        let rotate=|t:&mut Transform,y:f32,r:Quat| {
+            let pivot=Vec3::Y*y;
+            t.translation+=t.rotation*(pivot-r*pivot);
+            t.rotation*=r;
+        };
+        match part {
+            Part::Face|Part::Eyes|Part::Hair|Part::Locks=>{
+                t.translation+=t.rotation*Vec3::Y*self.rise;
+                rotate(&mut t,1.49,self.turn);
+                if matches!(part,Part::Locks) {rotate(&mut t,1.736,self.sway);}
+            }
+            Part::Body=>{
+                let stretch=self.rise/0.45;
+                t.translation-=t.rotation*Vec3::Y*(1.04*stretch);
+                t.scale.y*=1.+stretch;
+                t.scale.z*=1.+self.rise*1.5;
+            }
+            Part::Arm(_)=>t.translation.y+=self.rise*0.84,
+            _=>{}
+        }
+        t
+    }
+}
+
+#[derive(Component)]
+pub(super) struct Lids(pub(super) u8);
+
+pub(super) fn blink(roots:Query<&Pose>,mut eyes:Query<(&ChildOf,&Mesh3d,&mut Lids)>,
+    mut meshes:ResMut<Assets<Mesh>>) {
+    for (parent,mesh,mut lids) in &mut eyes {
+        let Ok(pose)=roots.get(parent.parent()) else {continue};
+        let level=pose.idle.closed;
+        if level==lids.0 {continue;}
+        if let Some(target)=meshes.get_mut(&mesh.0) {
+            let p=pose.profile;
+            let mut m=Paint::default();
+            face::Face::new(p).eyes(&mut m,&Palette::new(p),f32::from(level)/12.);
+            face::shape(&mut m,p);
+            *target=m.finish();
+            lids.0=level;
+        }
+    }
+}
+
 #[derive(Component)]
 pub struct Pose {
     pub facing: f32,
+    idle:Idle,
     phase:f32,
     motion:f32,
     previous:Vec3,
@@ -404,20 +485,21 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         let previous=Vec3::new(scene_units(pos.x),0.,scene_units(pos.z));
         let root=commands.spawn((ResidentVisual(id),Visibility::default(),
             Transform::from_translation(previous).with_scale(Vec3::splat(p.scale())),
-            Pose {facing:0.,phase:0.,motion:0.,previous,display:previous,walk:gait::Walk::sample(0.,0.,p.broad),profile:p})).id();
-        for part in [Part::Body,Part::Face,Part::Hair,Part::Waist,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
+            Pose {idle:Idle::default(),facing:0.,phase:0.,motion:0.,previous,display:previous,walk:gait::Walk::sample(0.,0.,p.broad),profile:p})).id();
+        for part in [Part::Body,Part::Face,Part::Eyes,Part::Hair,Part::Locks,Part::Waist,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
             Part::Shin(-1.),Part::Shin(1.),Part::Shoe(-1.),Part::Shoe(1.)] {
             let geometry=part.geometry(p);
             let cloth=(!p.broad && matches!(part,Part::Waist))
                 .then(|| Hem {rest:geometry.xyz.clone(), amount:0.});
             let mut entity=commands.spawn((ChildOf(root),part,RenderLayers::layer(0).with(1),Mesh3d(meshes.add(geometry.finish())),
                 MeshMaterial3d(cast.material.clone())));
+            if matches!(part,Part::Eyes) {entity.insert(Lids(0));}
             if let Some(hem)=cloth { entity.insert(hem); }
         }
     }
 }
 
-pub(super) fn animate(view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
+pub(super) fn animate(editor:Res<studio::Editor>,view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
     mut roots:Query<(&mut Transform,&mut Pose),Without<Part>>,
     mut pieces:Query<(&ChildOf,&Part,&mut Transform),Without<Pose>>) {
     for (mut t,mut pose) in &mut roots {
@@ -429,7 +511,7 @@ pub(super) fn animate(view:Res<viewpoint::View>,time: Res<Time>,session:Res<Simu
             pose.display=position;
             pose.motion=0.;
             pose.phase=0.;
-        } else if !session.0.is_paused() && dt>0. {
+        } else if !session.0.is_paused() && !editor.open && dt>0. {
             let previous=pose.display;
             let next=previous.lerp(position,1.-(-23.*dt).exp());
             let delta=next-previous;
@@ -447,12 +529,18 @@ pub(super) fn animate(view:Res<viewpoint::View>,time: Res<Time>,session:Res<Simu
         pose.previous=position;
         let (phase,weight)=view.study().map_or((pose.phase,pose.motion),|phase|(phase,1.));
         pose.walk=gait::Walk::sample(phase,weight,pose.profile.broad);
+        let mut clock=pose.idle.time;
+        if !session.0.is_paused() && !editor.open {clock+=f64::from(dt);}
+        pose.idle=if editor.open {
+            Idle {time:clock,..default()}
+        } else {Idle::sample(clock,pose.profile.seed,phase,weight)};
+        if view.blink_preview {pose.idle.closed=12;}
         t.translation=pose.display;
         t.rotation=Quat::from_rotation_y(pose.facing);
     }
     for (parent,part,mut t) in &mut pieces {
         if let Ok((_,pose))=roots.get(parent.parent()) {
-            *t=part.pose(&pose.walk);
+            *t=pose.idle.apply(*part,part.pose(&pose.walk));
         }
     }
 }
@@ -495,7 +583,7 @@ mod tests {
         for p in profile::generate(preview_engine(true).world(),profile::SEED).into_values() {
             let mut max_y=0.0_f32;
             let mut min_y=f32::MAX;
-            for part in [Part::Body,Part::Face,Part::Hair,Part::Waist,Part::Arm(1.),Part::Thigh(1.),Part::Shin(1.),Part::Shoe(1.)] {
+            for part in [Part::Body,Part::Face,Part::Eyes,Part::Hair,Part::Locks,Part::Waist,Part::Arm(1.),Part::Thigh(1.),Part::Shin(1.),Part::Shoe(1.)] {
                 let mesh=part.geometry(p);
                 assert_eq!(mesh.xyz.len(),mesh.colors.len());
                 assert_eq!(mesh.xyz.len(),mesh.uv.len());
@@ -511,6 +599,32 @@ mod tests {
             assert_eq!(min_y,0.);
             assert!((6.4..8.3).contains(&(max_y/(max_y-1.52))));
         }
+    }
+
+    #[test]
+    fn secondary_motion_leaves_ik_fixed_and_the_neck_attached() {
+        for i in 0..240 {
+            let time=i as f64/60.;
+            let pose=Idle::sample(time,17,i as f32/240.,0.8);
+            let rest=Transform::IDENTITY;
+            let head=pose.apply(Part::Face,rest);
+            assert_eq!(head,pose.apply(Part::Eyes,rest));
+            assert_eq!(head,pose.apply(Part::Hair,rest));
+            assert_eq!(rest,pose.apply(Part::Shoe(1.),rest));
+            assert_eq!(rest,pose.apply(Part::Waist,rest));
+            let neck=Vec3::Y*1.49;
+            assert!(head.transform_point(neck).distance(pose.apply(Part::Body,rest).transform_point(neck))<0.00001);
+        }
+    }
+
+    #[test]
+    fn blinking_has_a_short_hold_and_slower_release() {
+        assert_eq!(closure(0.),0.);
+        assert_eq!(closure(0.1),1.);
+        assert!(closure(0.05)>closure(0.195));
+        assert_eq!(closure(0.25),0.);
+        assert_eq!(Idle::sample(0.1,0,0.,0.).closed,12);
+        assert_eq!(Idle::sample(0.1,127,0.,0.).closed,0);
     }
 
     #[test]

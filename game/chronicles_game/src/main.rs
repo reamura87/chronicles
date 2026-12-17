@@ -171,7 +171,7 @@ impl Plugin for PreviewControls {
                 (render_residents,direct::interpolate.run_if(resource_exists::<direct::Control>)).chain(),
                 viewpoint::look.run_if(resource_exists::<direct::Control>),
                 (figure::animate,direct::follow.run_if(resource_exists::<direct::Control>)).chain(),
-                figure::fit_hem.run_if(resource_exists::<Assets<Mesh>>),
+                (figure::fit_hem,figure::blink).chain().run_if(resource_exists::<Assets<Mesh>>),
                 (viewpoint::isolate,viewpoint::sync,viewpoint::lighting).chain().run_if(resource_exists::<direct::Control>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
@@ -1332,13 +1332,13 @@ mod tests {
         let world=app.world_mut();
         assert_eq!(world.resource::<Assets<Image>>().len(),3);
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),36);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),42);
         keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
         let world=app.world_mut();
         let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),36);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),42);
         let visible=|app:&mut App| {
             let world=app.world_mut();
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
@@ -1405,5 +1405,21 @@ mod tests {
         keys(&mut a,&[KeyCode::F9],0);
         assert!(edited==*a.world().resource::<studio::Edits>());
         let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn manual_blink_is_reversible_in_the_paused_studio() {
+        let mut app=direct_app();
+        app.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
+        keys(&mut app,&[KeyCode::Space],0);
+        keys(&mut app,&[KeyCode::F2],0);
+        let before=save::encode(app.world()).unwrap();
+        for (input,expected) in [(vec![KeyCode::KeyB],12),(vec![],0)] {
+            keys(&mut app,&input,100);
+            let world=app.world_mut();
+            let levels=world.query::<&figure::Lids>().iter(world).map(|l|l.0).collect::<Vec<_>>();
+            assert_eq!(levels,vec![expected;3]);
+            assert_eq!(before,save::encode(world).unwrap());
+        }
     }
 }
