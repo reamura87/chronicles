@@ -149,7 +149,20 @@ pub(super) fn follow(
     }
 }
 
-pub(super) fn panel(
+pub(super) fn refresh(
+    slot: Res<save::Slot>,
+    player: Res<market::Player>,
+    session: Res<SimulationSession>,
+    speed: Res<SimulationSpeed>,
+    selection: Res<ResidentSelection>,
+    mut hud: Query<&mut Text, With<SimulationHud>>,
+) {
+    if let Ok(mut text) = hud.single_mut() {
+        text.0 = panel(&session.0, selection.0, speed.0.max(1), &player.feedback, &slot.message);
+    }
+}
+
+fn panel(
     engine: &SimulationEngine, selected: usize, speed: u8, feedback: &str, notice: &str,
 ) -> String {
     let id = actor();

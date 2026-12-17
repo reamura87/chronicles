@@ -162,7 +162,8 @@ impl Plugin for PreviewControls {
                 travel::marker.run_if(legacy_controls),
                 render_residents,
                 needs::update_supply_display,
-                refresh_hud,
+                direct::refresh.run_if(resource_exists::<direct::Control>),
+                refresh_hud.run_if(legacy_controls),
             )
                 .chain(),
         );
@@ -388,7 +389,6 @@ fn render_residents(
 }
 
 fn refresh_hud(
-    control: Option<Res<direct::Control>>,
     slot: Res<save::Slot>,
     player: Res<market::Player>,
     vision: Res<PreviewVision>,
@@ -402,10 +402,6 @@ fn refresh_hud(
     };
 
     let notice = &slot.message;
-    if control.is_some() {
-        text.0 = direct::panel(&session.0, selection.0, speed.0.max(1), &player.feedback, notice);
-        return;
-    }
     let date = session.0.date();
     let residents: Vec<_> = session.0.world().characters.values().collect();
     let selected = residents.get(selection.0.min(residents.len().saturating_sub(1)));
