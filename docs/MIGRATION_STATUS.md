@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 31 — Procedural residents and temporary perspective.
+Stage 31.1 — Surface detail and leg IK.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -615,3 +615,24 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 31.1 — Surface detail and leg IK
+
+The same ten-piece model is used for world, shoulder and inspection views.
+All residents share a generated sRGB albedo atlas and linear G roughness /
+B metallic atlas. Skin, hair, linen, brocade, leather, brass, wool and glass
+have distinct responses. Mesh UVs and vertex gradients preserve the profile
+colours. Rings are rounded, with extra seams, finger shapes and boot lacing.
+
+Hold left Shift + I for full-length inspection. Hold G there to preview the
+walk in place, or tap period to advance by 1/24 cycle. Release inspection
+to restore the actual pose. The inspection layer excludes foreground props. This can be used while the world is paused.
+
+A two-link solver computes hip, knee and ankle transforms in the local
+sagittal plane. Feet have separate transforms. Planted targets compensate
+forward motion at full stride. Feet lift in swing and the pelvis lowers for
+reach. Presentation smoothing never changes committed positions or saves.
+The separate waist mesh uses a corrective shape driven by knee motion.
+Flat floor only. Stage 32 should sample terrain height and slope per foot.
+No general hand IK, cloth physics or facial animation. Expressions remain
+a later portrait task following the Godot NPCPortraitGenerator reference.

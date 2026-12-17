@@ -1,0 +1,132 @@
+//! Analytic two-link IK in the local sagittal plane (+Z forward).
+//! This client has a flat floor. Ankle targets and ground offsets can later
+//! come from terrain without changing the joint solver or the world model.
+use bevy::prelude::*;
+
+pub const HIP: f32 = 0.91;
+const KNEE: f32 = 0.48;
+const ANKLE: f32 = 0.12;
+const FEMUR: f32 = HIP - KNEE;
+const CALF: f32 = KNEE - ANKLE;
+
+pub struct Leg {
+    pub upper: Transform,
+    pub lower: Transform,
+    pub shoe: Transform,
+}
+
+fn joint(pivot:Vec3, origin:Vec3, axis:Vec3) -> Transform {
+    let rotation=Quat::from_rotation_x((-axis.z).atan2(-axis.y));
+    Transform::from_translation(origin-rotation*pivot).with_rotation(rotation)
+}
+
+fn solve(hip:Vec3, target:Vec3) -> Leg {
+    let delta=target-hip;
+    let d=delta.length().clamp((FEMUR-CALF).abs()+0.00001,FEMUR+CALF-0.00001);
+    let axis=delta.try_normalize().unwrap_or(Vec3::NEG_Y);
+    let forward=Vec3::new(0.,axis.z,-axis.y);
+    let reach=(FEMUR*FEMUR-CALF*CALF+d*d)/(2.*d);
+    let bend=(FEMUR*FEMUR-reach*reach).max(0.).sqrt();
+    let knee=hip+axis*reach+forward*bend;
+    let ankle=hip+axis*d;
+    Leg {
+        upper:joint(Vec3::Y*HIP,hip,knee-hip),
+        lower:joint(Vec3::Y*KNEE,knee,ankle-knee),
+        shoe:Transform::from_translation(ankle-Vec3::Y*ANKLE),
+    }
+}
+
+pub fn stride(broad:bool) -> f32 { if broad {1.12} else {0.96} }
+
+// The first half-cycle cancels the root's forward travel. A cubic return
+// joins it with the same velocity at toe-off and heel strike.
+fn step(phase:f32,side:f32,stride:f32) -> Vec3 {
+    let u=(phase+if side<0. {0.5} else {0.}).rem_euclid(1.);
+    if u<=0.5 { return Vec3::Z*((0.25-u)*stride); }
+    let t=(u-0.5)*2.;
+    let smooth=t*t*(3.-2.*t);
+    let lift=16.*t*t*(1.-t)*(1.-t);
+    Vec3::new(0.,0.085*lift,(smooth-0.25-0.5*t)*stride)
+}
+
+pub struct Walk {
+    pub left:Leg,
+    pub right:Leg,
+    pub body:Transform,
+    pub swing:f32,
+}
+
+impl Walk {
+    pub fn sample(phase:f32,motion:f32,broad:bool) -> Self {
+        let stride=stride(broad);
+        let targets=[-1.,1.].map(|s|step(phase,s,stride)*motion);
+        let extent=targets[0].z.abs().max(targets[1].z.abs());
+        let length=FEMUR+CALF;
+        let drop=length-(length*length-extent*extent).max(0.).sqrt()+0.001;
+        let hip=Vec3::Y*(HIP-drop);
+        let [left,right]=targets.map(|p|solve(hip,Vec3::Y*ANKLE+p));
+        let swing=(targets[1].z-targets[0].z)*1.75;
+        let mut body=Transform::from_translation(Vec3::NEG_Y*drop);
+        body.rotation=Quat::from_rotation_y(swing*0.058);
+        Self {left,right,body,swing}
+    }
+
+    pub fn hem_offset(&self) -> f32 {
+        let forward=|leg:&Leg| {
+            let direction=leg.upper.rotation*Vec3::NEG_Y;
+            direction.z/(-direction.y).max(0.5)
+        };
+        (forward(&self.left).max(forward(&self.right))-0.19).clamp(0.,0.55)*0.34
+    }
+
+    pub fn arm(&self,side:f32) -> Transform {
+        let mut arm=self.body;
+        let shoulder=Vec3::Y*(1.36+self.body.translation.y);
+        arm.rotate_around(shoulder,Quat::from_rotation_x(self.swing*side*0.33-0.035));
+        arm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn both_knees_and_ankles_stay_connected_for_the_entire_stride() {
+        for broad in [true,false] {
+            for i in 0..=200 {
+                let w=Walk::sample(i as f32/200.,1.,broad);
+                for leg in [w.left,w.right] {
+                    let knee=leg.upper.transform_point(Vec3::Y*KNEE);
+                    let ankle=leg.lower.transform_point(Vec3::Y*ANKLE);
+                    assert!(knee.distance(leg.lower.transform_point(Vec3::Y*KNEE))<0.00001);
+                    assert!(ankle.distance(leg.shoe.transform_point(Vec3::Y*ANKLE))<0.00001);
+                    assert!(leg.shoe.translation.y > -0.00001);
+                    assert!((knee.distance(ankle)-CALF).abs()<0.00001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planted_foot_stays_fixed_and_opposite_foot_clears_the_floor() {
+        for broad in [true,false] {
+            let stride=stride(broad);
+            for i in 0..=50 {
+                let phase=i as f32*0.01;
+                let walk=Walk::sample(phase,1.,broad);
+                let contact=walk.right.shoe.translation+Vec3::Z*(stride*phase);
+                assert!(contact.distance(Vec3::Z*(stride*0.25))<0.0001);
+            }
+            assert!(Walk::sample(0.25,1.,broad).left.shoe.translation.y>0.08);
+        }
+    }
+
+    #[test]
+    fn unreachable_and_coincident_goals_are_finite() {
+        for goal in [Vec3::ZERO,Vec3::Y*(-20.)] {
+            let leg=solve(Vec3::ZERO,goal);
+            assert!(leg.upper.rotation.is_finite() && leg.lower.rotation.is_finite());
+            assert!(leg.shoe.transform_point(Vec3::Y*ANKLE).length()<=FEMUR+CALF);
+        }
+    }
+}

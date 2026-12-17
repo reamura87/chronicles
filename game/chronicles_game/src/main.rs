@@ -1,3 +1,6 @@
+use bevy::render::view::RenderLayers;
+mod surface;
+mod gait;
 mod profile;
 mod figure;
 mod viewpoint;
@@ -165,8 +168,10 @@ impl Plugin for PreviewControls {
                 travel::marker.run_if(legacy_controls),
                 figure::populate.run_if(resource_exists::<Assets<Mesh>>),
                 render_residents,
+                viewpoint::look.run_if(resource_exists::<direct::Control>),
                 figure::animate,
-                (viewpoint::look,viewpoint::isolate,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
+                figure::fit_hem.run_if(resource_exists::<Assets<Mesh>>),
+                (viewpoint::isolate,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
@@ -184,6 +189,7 @@ fn setup_scene(
 ) {
     commands.spawn((
         Camera3d::default(),
+        RenderLayers::default(),
         Transform::from_xyz(7.0, 7.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
@@ -199,15 +205,29 @@ fn setup_scene(
     ));
 
     commands.spawn((
+        RenderLayers::layer(0).with(1),
         DirectionalLight {
-            illuminance: 12_000.0,
+            illuminance: 13_000.0,
             shadows_enabled: true,
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, -0.5, 0.0)),
     ));
 
+    // Soft cool edge light separates the hair and shoulders from the sky.
     commands.spawn((
+        RenderLayers::layer(0).with(1),
+        DirectionalLight {
+            color: Color::srgb(0.74,0.83,1.0),
+            illuminance: 4300.0,
+            shadows_enabled: false,
+            ..default()
+        },
+        Transform::from_xyz(4.,3.,-5.).looking_at(Vec3::ZERO,Vec3::Y),
+    ));
+
+    commands.spawn((
+        RenderLayers::layer(0).with(1),
         Mesh3d(meshes.add(Plane3d::default().mesh().size(24.0, 24.0))),
         MeshMaterial3d(materials.add(Color::srgb(0.20, 0.34, 0.19))),
     ));
@@ -605,7 +625,7 @@ mod tests {
             .init_resource::<TickAccumulator>()
             .add_plugins(PreviewControls);
         app.world_mut().spawn((Text::default(), SimulationHud));
-        app.world_mut().spawn(Camera3d::default());
+        app.world_mut().spawn((Camera3d::default(),RenderLayers::default()));
         app
     }
 
@@ -1297,24 +1317,47 @@ mod tests {
     #[test]
     fn preview_builds_articulated_figures_once_and_follows_the_inspected_face() {
         let mut app=direct_app();
-        app.init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
+        app.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
         keys(&mut app,&[],0);
         let world=app.world_mut();
+        assert_eq!(world.resource::<Assets<Image>>().len(),2);
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),21);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),30);
         keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
         let world=app.world_mut();
         let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),21);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),30);
         let visible=|app:&mut App| {
             let world=app.world_mut();
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
                 .filter(|v| **v!=Visibility::Hidden).count()
         };
+        let camera_layers=|app:&mut App| {
+            let world=app.world_mut();
+            world.query_filtered::<&RenderLayers,With<Camera3d>>().single(world).unwrap().clone()
+        };
         assert_eq!(visible(&mut app),1);
+        assert_eq!(camera_layers(&mut app),RenderLayers::layer(1));
         keys(&mut app,&[],0);
         assert_eq!(visible(&mut app),3);
+        assert_eq!(camera_layers(&mut app),RenderLayers::layer(0));
+    }
+
+    #[test]
+    fn inspecting_the_stride_is_reversible_and_does_not_advance_a_paused_save() {
+        let mut app=direct_app();
+        keys(&mut app,&[KeyCode::Space],0);
+        let before=save::encode(app.world()).unwrap();
+        for frame in 0..=24 {
+            keys(&mut app,&[KeyCode::KeyI,KeyCode::ShiftLeft,KeyCode::Period],50);
+            assert_eq!(app.world().resource::<viewpoint::View>().study(),Some((frame%24) as f32/24.));
+        }
+        keys(&mut app,&[KeyCode::KeyI,KeyCode::ShiftLeft,KeyCode::KeyG],100);
+        assert!(app.world().resource::<viewpoint::View>().study().unwrap()>0.);
+        keys(&mut app,&[],50);
+        assert_eq!(app.world().resource::<viewpoint::View>().study(),None);
+        assert_eq!(before,save::encode(app.world()).unwrap());
     }
 }

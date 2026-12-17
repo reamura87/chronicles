@@ -478,6 +478,27 @@ return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
 
+### Stage 31.1 — Surface detail and leg IK
+
+The same ten-piece model is used for world, shoulder and inspection views.
+All residents share a generated sRGB albedo atlas and linear G roughness /
+B metallic atlas. Skin, hair, linen, brocade, leather, brass, wool and glass
+have distinct responses. Mesh UVs and vertex gradients preserve the profile
+colours. Rings are rounded, with extra seams, finger shapes and boot lacing.
+
+Hold left Shift + I for full-length inspection. Hold G there to preview the
+walk in place, or tap period to advance by 1/24 cycle. Release inspection
+to restore the actual pose. The inspection layer excludes foreground props. This can be used while the world is paused.
+
+A two-link solver computes hip, knee and ankle transforms in the local
+sagittal plane. Feet have separate transforms. Planted targets compensate
+forward motion at full stride. Feet lift in swing and the pelvis lowers for
+reach. Presentation smoothing never changes committed positions or saves.
+The separate waist mesh uses a corrective shape driven by knee motion.
+Flat floor only. Stage 32 should sample terrain height and slope per foot.
+No general hand IK, cloth physics or facial animation. Expressions remain
+a later portrait task following the Godot NPCPortraitGenerator reference.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -508,7 +529,8 @@ The project has progressed through these foundations:
 | 28 | Player destinations and arrival actions | Merged, PR #29 |
 | 29 | Direct control and static collisions | Merged, PR #30 |
 | 30 | Player identity, eligibility and succession | Merged, PR #31 |
-| 31 | Procedural figures and temporary cameras | See PR and Actions |
+| 31 | Procedural figures and temporary cameras | Merged, PR #33 |
+| 31.1 | Material atlases and leg IK | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
