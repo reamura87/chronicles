@@ -2,6 +2,9 @@ use bevy::render::view::RenderLayers;
 mod gathering;
 mod hydro;
 mod water_view;
+
+#[derive(Resource)]
+struct WaterSurvey;
 mod terrain;
 mod landscape;
 mod studio;
@@ -151,12 +154,18 @@ fn main() {
             control.trail=None;
             control.aim=Some((0,-2));
             control.irrigation_preview();
+            app.insert_resource(WaterSurvey);
             app.insert_resource(save::Slot{directory:"saves/water".into(),..default()});
         }
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
         app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,landscape::cursor,water_view::draw).after(direct::follow));
+    }
+    // Deterministic capture for software rendering, independent of wall-clock FPS.
+    if std::env::args().any(|arg|arg=="--capture-water") {
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1./24.)));
     }
     app.add_plugins(DefaultPlugins)
         .insert_resource(ClearColor(Color::srgb(0.53, 0.71, 0.81)))

@@ -229,12 +229,24 @@ sleep 1
 capture grading
 kill "$pid"
 wait "$pid" || true
-start_preview --water-preview
+start_preview --water-preview --capture-water
 expect_hud channel 'Earthworks'
-for i in $(seq -w 1 54); do
-  capture "flow-$i"
-  sleep 0.10
+# Keep unique rendered frames, not repeats from polling a software display.
+last=""
+count=0
+for attempt in $(seq 1 520); do
+  capture sample
+  hash=$(convert preview-evidence/sample.png -crop 800x580+460+30 +repage -depth 8 rgb:- | sha256sum)
+  if [[ "$hash" != "$last" ]]; then
+    last="$hash"
+    count=$((count+1))
+    mv preview-evidence/sample.png "preview-evidence/flow-$(printf '%03d' "$count").png"
+    if (( count == 108 )); then break; fi
+  fi
+  sleep 0.12
 done
+echo "Distinct water preview frames: $count"
+test "$count" -ge 24
 xdotool key F5
 expect_hud watersaved 'Saved at tick'
 xdotool key F9

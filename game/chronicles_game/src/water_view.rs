@@ -32,7 +32,7 @@ impl Frame<'_> {
         let bed=self.c.earth.vertex(x,z);
         let p=Vec2::new(x as f32,z as f32);
         let flux=self.current(x,z);
-        let speed=(flux.length()/90.).min(1.);
+        let speed=(flux.length()/70.).min(1.);
         let dir=flux.normalize_or_zero();
         let phase=2.8*p.dot(dir)-self.time*4.;
         let a=p.x*1.12+p.y*1.75-self.time*1.7;
@@ -66,9 +66,9 @@ impl Frame<'_> {
                 else {d+(c-d)*(1.-p.x)+(b-d)*(1.-p.y)};
             q+Vec3::Y*0.009
         };
-        let width=0.023*(phase*TAU*0.5).sin();
-        let tip=dir*(0.09+speed*0.12);
-        let color=Vec3::new(0.48,0.86,0.82)*(0.68+0.32*speed);
+        let width=0.034*(phase*TAU*0.5).sin();
+        let tip=dir*(0.115+speed*0.12);
+        let color=Vec3::new(0.64,0.97,0.95)*(0.68+0.32*speed);
         for p in [middle-tip,middle+side*width,middle+tip,middle-tip,middle+tip,middle-side*width] {
             batch.vertex(pt(p),Vec3::Y,color);
         }

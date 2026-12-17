@@ -78,7 +78,7 @@ impl View {
     }
 }
 
-pub fn sync(control:Res<direct::Control>,
+pub fn sync(control:Res<direct::Control>,survey:Option<Res<WaterSurvey>>,
     rig:Res<CameraRig>, view:Res<View>, player:Res<market::Player>, selection:Res<ResidentSelection>,
     roots:Query<(&ResidentVisual,&Transform,&figure::Pose),Without<Camera3d>>,
     mut camera:Query<(&mut Transform,&mut Projection),With<Camera3d>>,
@@ -88,7 +88,10 @@ pub fn sync(control:Res<direct::Control>,
         let active=direct::actor(player.index);
         let center=roots.iter().find(|(r,_,_)|r.0==active)
             .map_or(rig.target,|(_,root,_)|root.translation)+Vec3::Y*0.72;
-        *t=Transform::from_translation(center+Vec3::splat(if view.overview {42.} else {19.})).looking_at(center,Vec3::Y);
+        let (center,offset)=if survey.is_some() && !view.overview {
+            (center+Vec3::new(0.3,-1.0,-2.),Vec3::new(3.,28.,8.))
+        } else {(center,Vec3::splat(if view.overview {42.} else {19.}))};
+        *t=Transform::from_translation(center+offset).looking_at(center,Vec3::Y);
         let height=if view.overview {30.} else {rig.distance*0.56};
         if !matches!(&*projection,Projection::Orthographic(o) if matches!(o.scaling_mode,ScalingMode::FixedVertical{viewport_height} if viewport_height==height)) {
             *projection=Projection::Orthographic(OrthographicProjection {
