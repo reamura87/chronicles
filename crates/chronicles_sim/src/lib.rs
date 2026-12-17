@@ -1,3 +1,4 @@
+pub mod food;
 pub mod command;
 pub mod engine;
 pub mod event;

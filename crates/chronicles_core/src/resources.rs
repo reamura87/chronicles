@@ -69,6 +69,12 @@ impl Inventory {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourceAction {
+    /// One initial endowment. Existing accounts cannot be overwritten.
+    OpenWallet { character: CharacterId, balance: u64 },
+    /// Reserve food from the seller's bag in a local stall.
+    ListFood { seller: CharacterId, quantity: u32, price: u64, radius: u32 },
+    /// The buyer confirms a quote, never sets the price.
+    BuyFood { buyer: CharacterId, seller: CharacterId, quoted_price: u64 },
     Restock {
         position: GroundPoint,
         kind: ResourceKind,
@@ -103,6 +109,24 @@ pub struct ResourceOrder {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ResourceError {
+    #[error("wallet already exists")]
+    DuplicateWallet,
+    #[error("missing wallet")]
+    MissingWallet,
+    #[error("seller already has stock on sale")]
+    ActiveListing,
+    #[error("no food for sale")]
+    SoldOut,
+    #[error("price must be positive")]
+    InvalidPrice,
+    #[error("price changed")]
+    StaleQuote,
+    #[error("insufficient funds")]
+    InsufficientFunds,
+    #[error("cannot buy from yourself")]
+    SelfTrade,
+    #[error("outside the market area")]
+    OutsideMarket,
     #[error("resource quantity must be positive")]
     EmptyQuantity,
     #[error("insufficient servings")]
@@ -136,13 +160,56 @@ pub enum SiteUse {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceLedger {
+    #[serde(default)]
+    wallets: BTreeMap<CharacterId, u64>,
+    #[serde(default)]
+    stalls: BTreeMap<CharacterId, FoodStall>,
+    #[serde(default)]
+    purchases: Vec<FoodPurchase>,
     // Separate integer keys keep JSON saves compatible with negative coordinates.
     sites: BTreeMap<i32, BTreeMap<i32, Inventory>>,
     bags: BTreeMap<CharacterId, Inventory>,
     last: Option<ResourceOrder>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoodStall {
+    pub center: GroundPoint,
+    pub radius: u32,
+    pub price: u64,
+    pub remaining: u32,
+}
+
+impl FoodStall {
+    pub fn contains(&self, at: GroundPoint) -> bool {
+        let dx = self.center.x.abs_diff(at.x);
+        let dz = self.center.z.abs_diff(at.z);
+        dx <= self.radius && dz <= self.radius - dx
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoodPurchase {
+    pub sequence: u64,
+    pub date: GameDate,
+    pub buyer: CharacterId,
+    pub seller: CharacterId,
+    pub price: u64,
+}
+
 impl ResourceLedger {
+    pub fn balance(&self, character: &CharacterId) -> Option<u64> {
+        self.wallets.get(character).copied()
+    }
+
+    pub fn stall(&self, seller: &CharacterId) -> Option<FoodStall> {
+        self.stalls.get(seller).copied()
+    }
+
+    pub fn purchases(&self) -> &[FoodPurchase] {
+        &self.purchases
+    }
+
     pub fn stock(&self, at: GroundPoint) -> Inventory {
         self.sites.get(&at.x).and_then(|row| row.get(&at.z)).copied().unwrap_or_default()
     }
@@ -163,6 +230,9 @@ impl ResourceLedger {
 
     pub(crate) fn remove_owner(&mut self, id: &CharacterId) {
         self.bags.remove(id);
+        self.wallets.remove(id);
+        self.stalls.remove(id);
+        // Completed sales stay in world history.
     }
 
     fn store(&mut self, at: GroundPoint, stock: Inventory) {
@@ -236,6 +306,53 @@ impl WorldState {
         Ok(())
     }
 
+    fn buy_food(
+        &mut self,
+        buyer: &CharacterId,
+        seller: &CharacterId,
+        quote: u64,
+        sequence: u64,
+        date: GameDate,
+    ) -> Result<(), ResourceError> {
+        if buyer == seller {
+            return Err(ResourceError::SelfTrade);
+        }
+        self.require_resource_owner(buyer)?;
+        self.require_resource_owner(seller)?;
+        let mut stall = self.resources.stall(seller).ok_or(ResourceError::SoldOut)?;
+        if stall.remaining == 0 {
+            return Err(ResourceError::SoldOut);
+        }
+        if stall.price == 0 {
+            return Err(ResourceError::InvalidPrice);
+        }
+        if quote != stall.price {
+            return Err(ResourceError::StaleQuote);
+        }
+        for party in [buyer, seller] {
+            let position = self.spatial_state(party).ok_or(ResourceError::WrongPosition)?.position();
+            if !stall.contains(position) {
+                return Err(ResourceError::OutsideMarket);
+            }
+        }
+        let debit = self.resources.balance(buyer).ok_or(ResourceError::MissingWallet)?
+            .checked_sub(quote).ok_or(ResourceError::InsufficientFunds)?;
+        let credit = self.resources.balance(seller).ok_or(ResourceError::MissingWallet)?
+            .checked_add(quote).ok_or(ResourceError::Overflow)?;
+        let mut bag = self.resources.carried(buyer);
+        bag.add(ResourceKind::Food, 1)?;
+        // No fallible operations after the first write.
+        stall.remaining -= 1;
+        self.resources.wallets.insert(buyer.clone(), debit);
+        self.resources.wallets.insert(seller.clone(), credit);
+        self.resources.bags.insert(buyer.clone(), bag);
+        self.resources.stalls.insert(seller.clone(), stall);
+        self.resources.purchases.push(FoodPurchase {
+            sequence, date, buyer: buyer.clone(), seller: seller.clone(), price: quote,
+        });
+        Ok(())
+    }
+
     /// Explicit orders use a monotonic sequence. Immediate identical retries
     /// are silent. Older requests cannot be applied twice after another order.
     pub fn apply_resource_order(
@@ -251,6 +368,36 @@ impl WorldState {
         let date = self.date.ok_or(WorldError::WorldDateNotInitialized)?;
         let mut previous_level = None;
         match &order.action {
+            ResourceAction::OpenWallet { character, balance } => {
+                self.require_resource_owner(character)?;
+                if self.resources.balance(character).is_some() {
+                    return Err(ResourceError::DuplicateWallet);
+                }
+                self.resources.wallets.insert(character.clone(), *balance);
+            }
+            ResourceAction::ListFood { seller, quantity, price, radius } => {
+                self.require_resource_owner(seller)?;
+                self.resources.balance(seller).ok_or(ResourceError::MissingWallet)?;
+                if *quantity == 0 {
+                    return Err(ResourceError::EmptyQuantity);
+                }
+                if *price == 0 {
+                    return Err(ResourceError::InvalidPrice);
+                }
+                if self.resources.stall(seller).is_some_and(|s| s.remaining > 0) {
+                    return Err(ResourceError::ActiveListing);
+                }
+                let center = self.spatial_state(seller).ok_or(ResourceError::WrongPosition)?.position();
+                let mut bag = self.resources.carried(seller);
+                bag.take(ResourceKind::Food, *quantity)?;
+                self.resources.bags.insert(seller.clone(), bag);
+                self.resources.stalls.insert(seller.clone(), FoodStall {
+                    center, radius: *radius, price: *price, remaining: *quantity,
+                });
+            }
+            ResourceAction::BuyFood { buyer, seller, quoted_price } => {
+                self.buy_food(buyer, seller, *quoted_price, order.sequence, date)?;
+            }
             ResourceAction::Restock { position, kind, quantity } => {
                 if *quantity == 0 {
                     return Err(ResourceError::EmptyQuantity);
@@ -510,5 +657,115 @@ mod tests {
         assert_eq!(world.resources.carried(&id("a")).food, 0);
         assert_eq!(world.resources.carried(&id("b")).food, 1);
         assert_eq!(world.resources.stock(HERE).food, 1);
+    }
+
+    fn market(cash: u64, proceeds: u64, portions: u32) -> WorldState {
+        let mut world = setup();
+        for (name, balance) in [("a", proceeds), ("b", cash)] {
+            apply(&mut world, ResourceAction::OpenWallet { character: id(name), balance }).unwrap();
+        }
+        stock(&mut world, HERE, portions);
+        apply(&mut world, collect(portions)).unwrap();
+        apply(&mut world, listing(portions)).unwrap();
+        world
+    }
+
+    fn listing(quantity: u32) -> ResourceAction {
+        ResourceAction::ListFood { seller: id("a"), price: 3, quantity, radius: 0 }
+    }
+
+    fn buy(name: &str, quoted_price: u64) -> ResourceAction {
+        ResourceAction::BuyFood { seller: id("a"), buyer: id(name), quoted_price }
+    }
+
+    fn reject(world: &mut WorldState, action: ResourceAction, reason: ResourceError) {
+        let before = serde_json::to_value(&*world).unwrap();
+        assert_eq!(apply(world, action), Err(reason));
+        assert_eq!(serde_json::to_value(&*world).unwrap(), before);
+    }
+
+    #[test]
+    fn purchase_moves_one_serving_but_eating_is_separate() {
+        let mut world = market(9, 1, 2);
+        assert_eq!(world.resources.carried(&id("a")).food, 0);
+        let receipt = apply(&mut world, buy("b", 3)).unwrap();
+        assert_eq!(world.resources.balance(&id("a")), Some(4));
+        assert_eq!(world.resources.balance(&id("b")), Some(6));
+        assert_eq!(world.resources.stall(&id("a")).unwrap().remaining, 1);
+        assert_eq!(world.resources.carried(&id("b")).food, 1);
+        assert_eq!(world.biological_needs(&id("b")).unwrap().food, 0);
+        assert_eq!(world.resources.purchases()[0].sequence, receipt.order.sequence);
+        let json = serde_json::to_string(&world).unwrap();
+        let mut loaded: WorldState = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.resources, world.resources);
+        assert_eq!(loaded.apply_resource_order(receipt.order.clone()), Ok(None));
+        apply(&mut loaded, ResourceAction::Consume {
+            character: id("b"), kind: Food, target_level: 100,
+        }).unwrap();
+        assert_eq!(loaded.biological_needs(&id("b")).unwrap().food, 100);
+        assert_eq!(loaded.resources.carried(&id("b")).food, 0);
+        assert_eq!(loaded.apply_resource_order(receipt.order), Err(ResourceError::SequenceConflict));
+        assert_eq!(loaded.resources.purchases().len(), 1);
+    }
+
+    #[test]
+    fn rejected_trades_leave_both_parties_and_sequence_unchanged() {
+        let mut world = market(2, 0, 1);
+        reject(&mut world, buy("b", 3), ResourceError::InsufficientFunds);
+        reject(&mut world, buy("b", 1), ResourceError::StaleQuote);
+        reject(&mut world, buy("a", 3), ResourceError::SelfTrade);
+        reject(&mut world, listing(2), ResourceError::ActiveListing);
+        reject(&mut world, ResourceAction::OpenWallet { character: id("b"), balance: 999 }, ResourceError::DuplicateWallet);
+        let mut world = market(3, u64::MAX, 1);
+        reject(&mut world, buy("b", 3), ResourceError::Overflow);
+        let mut world = market(3, 0, 1);
+        world.resources.bags.entry(id("b")).or_default().food = u32::MAX;
+        reject(&mut world, buy("b", 3), ResourceError::Overflow);
+    }
+
+    #[test]
+    fn one_portion_goes_to_first_valid_order_only() {
+        let mut world = market(3, 0, 1);
+        world.add_character(Character {
+            id: id("c"), name: "c".into(), birth_date: GameDate::new(2000, 1, 1).unwrap(),
+            home_village: None,
+        }).unwrap();
+        world.place_character(&id("c"), HERE).unwrap();
+        apply(&mut world, ResourceAction::OpenWallet { character: id("c"), balance: 5 }).unwrap();
+        apply(&mut world, buy("c", 3)).unwrap();
+        reject(&mut world, buy("b", 3), ResourceError::SoldOut);
+        assert_eq!(world.resources.balance(&id("b")), Some(3));
+        assert_eq!(world.resources.balance(&id("c")), Some(2));
+        assert_eq!(world.resources.purchases().len(), 1);
+    }
+
+    #[test]
+    fn market_checks_position_life_and_removal() {
+        let mut world = market(6, 0, 2);
+        world.spatial.remove(&id("b"));
+        world.place_character(&id("b"), THERE).unwrap();
+        reject(&mut world, buy("b", 3), ResourceError::OutsideMarket);
+        world.spatial.remove(&id("b"));
+        world.place_character(&id("b"), HERE).unwrap();
+        apply(&mut world, buy("b", 3)).unwrap();
+        world.kill_character(&id("a")).unwrap();
+        reject(&mut world, buy("b", 3), ResourceError::World(WorldError::CharacterAlreadyDead(id("a"))));
+        world.remove_character(&id("a")).unwrap();
+        assert!(world.resources.stall(&id("a")).is_none());
+        assert!(world.resources.balance(&id("a")).is_none());
+        assert_eq!(world.resources.purchases().len(), 1);
+    }
+
+    #[test]
+    fn pre_market_ledgers_preserve_existing_bags() {
+        let mut world = setup();
+        stock(&mut world, HERE, 2);
+        apply(&mut world, collect(1)).unwrap();
+        let mut value = serde_json::to_value(&world).unwrap();
+        for key in ["wallets", "stalls", "purchases"] {
+            value["resources"].as_object_mut().unwrap().remove(key);
+        }
+        let restored: WorldState = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.resources, world.resources);
     }
 }

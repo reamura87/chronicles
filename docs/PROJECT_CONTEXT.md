@@ -310,6 +310,34 @@ events, and compares the scene while paused. See the bevy-preview artifact
 for captures and logs. A virtual display check does not establish native
 Windows performance or direct player control. Stage 25 gameplay is pending.
 
+### Stage 25 — Local food market and player meal choices
+
+The Bevy client opens on market day. Aru (student) starts hungry with eight
+coins. M buys one serving for three coins. C consumes it separately. Tab
+inspects a resident and P transfers meal control. Other residents retain
+their own decision loop. Existing visits complete even if control changes.
+Space pauses transactions. H is still a demo deficit, not a passive timer.
+Use `cargo run -p chronicles_game -- --patrol` for the Stage 24 fixture.
+
+Sena (farmer) knows the eastern garden and uses its harvest before paying.
+Luma (vendor) lists three portions from her bag and keeps one. The western
+display reflects the listing. R replenishes public facilities and the demo
+garden, never paid inventory. The price, starting cash, roles, initial
+quantities and local delivery radius are preview inputs only.
+
+ResourceOrder handles one-time wallet creation, reserving inventory and
+purchasing. Matching quotes, living participants within the market's
+Manhattan radius, funds, stock and overflow are checked before mutation.
+Accepted orders settle in sequence order. Identical immediate retries are
+silent. Each sale persists one record with sequence, date, parties and price.
+Old saves default to empty wallets, stalls and purchases. Character removal
+clears personal state and listings but preserves sale history.
+
+SimulationEngine accepts an explicit offer and known harvest from the caller.
+No global market search, passive decay, travel to a merchant, automated wages,
+production, household sharing, inheritance or UI save/load is implied.
+Control is limited to food decisions. Movement remains autonomous.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -334,6 +362,7 @@ The project has progressed through these foundations:
 | 22 | Walking routes and dynamic encounters | Merged |
 | 23 | Need-driven visits and patrol resumption | Merged |
 | 24 | Finite resources and inventory | Merged, PR #24 |
+| 25 | Food market and individual meal choices | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -411,7 +440,7 @@ Tests should cover successful transitions, invalid input, no-event-on-failure be
 
 ## 10. Current next work
 
-After Stage 24 is reviewed and validated, the next likely areas are:
+After Stage 25 is reviewed and validated, the next likely areas are:
 
 1. Automatic belief revision only after source precedence and contradiction rules are approved.
 2. Additional sensory channels and condition-dependent attention after calibration.

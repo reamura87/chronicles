@@ -18,7 +18,7 @@ mod observation;
 mod relationship;
 mod resources;
 pub use resources::{
-    Inventory, ProvisionPlan, ResourceAction, ResourceError, ResourceKind, ResourceLedger, ResourceOrder,
+    FoodPurchase, FoodStall, Inventory, ProvisionPlan, ResourceAction, ResourceError, ResourceKind, ResourceLedger, ResourceOrder,
     ResourceReceipt, SiteUse,
 };
 mod revision;

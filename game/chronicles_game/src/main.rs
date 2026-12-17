@@ -1,3 +1,4 @@
+mod market;
 mod needs;
 mod vision;
 
@@ -75,7 +76,7 @@ struct SimulationHud;
 #[derive(Component)]
 struct ResidentVisual(CharacterId);
 
-fn preview_engine() -> SimulationEngine {
+fn preview_engine(market_day: bool) -> SimulationEngine {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
     let mut simulation = SimulationEngine::new(start_date, 0xC17A_A001, 4);
 
@@ -103,12 +104,12 @@ fn preview_engine() -> SimulationEngine {
         }).expect("preview path uses valid axis-aligned legs");
     }
 
-    needs::start(&mut simulation);
+    needs::start(&mut simulation, market_day);
     simulation
 }
 
 fn main() {
-    let simulation = preview_engine();
+    let simulation = preview_engine(!std::env::args().any(|arg| arg == "--patrol"));
     App::new()
         .add_plugins(DefaultPlugins)
         .insert_resource(SimulationSession(simulation))
@@ -130,13 +131,14 @@ struct PreviewControls;
 
 impl Plugin for PreviewControls {
     fn build(&self, app: &mut App) {
-        app.add_systems(
+        app.init_resource::<market::Player>().add_systems(
             Update,
             (
                 toggle_pause,
                 change_speed,
                 select_resident,
                 needs::trigger,
+                market::input,
                 control_camera,
                 vision::update_vision,
                 advance_simulation,
@@ -295,6 +297,7 @@ fn control_camera(
 }
 
 fn advance_simulation(
+    player: Res<market::Player>,
     mut vision: ResMut<PreviewVision>,
     time: Res<Time>,
     mut accumulator: ResMut<TickAccumulator>,
@@ -310,7 +313,7 @@ fn advance_simulation(
         accumulator.0 -= TICK_SECONDS;
         if session.0.advance() {
             needs::pack_spares(&mut session.0);
-            needs::plan(&mut session.0);
+            needs::plan(&mut session.0, player.index);
             vision.sample_tick(&mut session.0);
         }
         // Arrival events have been handled. The HUD reads committed balances.
@@ -341,6 +344,7 @@ fn render_residents(
 }
 
 fn refresh_hud(
+    player: Res<market::Player>,
     vision: Res<PreviewVision>,
     session: Res<SimulationSession>,
     speed: Res<SimulationSpeed>,
@@ -389,10 +393,11 @@ fn refresh_hud(
         },
     );
 
+    let market = market::details(&session.0, selection.0, &player);
     let supplies = needs::supply_details(&session.0, selection.0);
     let sight = selected.map_or_else(String::new, |resident| vision.details(&session.0, &resident.id));
     text.0 = format!(
-        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n{supplies}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nR: refill supplies\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
+        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n{supplies}{market}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nR: refill supplies\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
         date.year,
         date.month,
         date.day,
@@ -415,7 +420,7 @@ mod tests {
 
     fn preview(speed: u8) -> App {
         let mut app = App::new();
-        app.insert_resource(SimulationSession(preview_engine()))
+        app.init_resource::<market::Player>().insert_resource(SimulationSession(preview_engine(false)))
             .insert_resource(SimulationSpeed(speed))
             .insert_resource(Time::<()>::default())
             .init_resource::<ButtonInput<KeyCode>>()
@@ -561,7 +566,7 @@ mod tests {
 
     fn controls() -> App {
         let mut app = App::new();
-        app.insert_resource(SimulationSession(preview_engine()))
+        app.insert_resource(SimulationSession(preview_engine(false)))
             .insert_resource(SimulationSpeed(1))
             .insert_resource(Time::<()>::default())
             .insert_resource(CameraRig { target: Vec3::ZERO, distance: 13.0 })
@@ -637,5 +642,75 @@ mod tests {
         let world = app.world_mut();
         let camera = world.query_filtered::<&Transform, With<Camera3d>>().single(world).unwrap();
         assert!(camera.translation.distance(Vec3::new(0.54, 0.54, 0.77) * 28.0) < 0.001);
+    }
+
+    fn market_app() -> App {
+        let mut app = controls();
+        app.insert_resource(SimulationSession(preview_engine(true)));
+        app
+    }
+
+    #[test]
+    fn market_separates_payment_from_eating_and_preserves_personal_cash() {
+        let mut app = market_app();
+        let aru = CharacterId::from(RESIDENTS[0].id);
+        let luma = CharacterId::from(RESIDENTS[2].id);
+        keys(&mut app, &[KeyCode::KeyM], 500);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.resources.balance(&aru), Some(5));
+        assert_eq!(world.resources.balance(&luma), Some(3));
+        assert_eq!(world.resources.carried(&aru).food, 1);
+        assert_eq!(world.biological_needs(&aru).unwrap().food, 0);
+        assert!(hud(&mut app).contains("Bought one portion"));
+        keys(&mut app, &[KeyCode::KeyC], 500);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.biological_needs(&aru).unwrap().food, 100);
+        assert_eq!(world.resources.carried(&aru).food, 0);
+        keys(&mut app, &[KeyCode::KeyM], 0);
+        keys(&mut app, &[KeyCode::KeyM], 0);
+        assert!(hud(&mut app).contains("insufficient funds"));
+        let ledger = &app.world().resource::<SimulationSession>().0.world().resources;
+        assert_eq!(ledger.balance(&aru), Some(2));
+        assert_eq!(ledger.stall(&luma).unwrap().remaining, 1);
+        assert_eq!(ledger.purchases().len(), 2);
+    }
+
+    #[test]
+    fn inspection_does_not_spend_another_residents_coins_or_stop_the_farmer() {
+        let mut app = market_app();
+        keys(&mut app, &[KeyCode::Tab, KeyCode::KeyM], 0);
+        assert!(hud(&mut app).contains("Press P"));
+        for _ in 0..34 {
+            frame(&mut app, 500);
+        }
+        let world = app.world().resource::<SimulationSession>().0.world();
+        let sena = CharacterId::from(RESIDENTS[1].id);
+        assert_eq!(world.biological_needs(&sena).unwrap().food, 100);
+        assert_eq!(world.resources.balance(&sena), Some(3));
+        assert_eq!(world.resources.carried(&sena).food, 1);
+        assert!(world.resources.purchases().is_empty());
+        keys(&mut app, &[KeyCode::KeyP], 500);
+        let aru = CharacterId::from(RESIDENTS[0].id);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.resources.carried(&aru).food, 1);
+        assert_eq!(world.biological_needs(&aru).unwrap().food, 0);
+        frame(&mut app, 500);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.resources.purchases().len(), 1);
+        assert_eq!(world.biological_needs(&aru).unwrap().food, 100);
+    }
+
+    #[test]
+    fn paused_market_rejects_input_and_only_committed_trades_emit_receipts() {
+        let mut app = market_app();
+        app.world_mut().resource_mut::<SimulationSession>().0.drain_events();
+        keys(&mut app, &[KeyCode::Space, KeyCode::KeyM], 500);
+        assert!(hud(&mut app).contains("Resume before acting"));
+        keys(&mut app, &[KeyCode::Space, KeyCode::KeyM], 0);
+        let mut session = app.world_mut().resource_mut::<SimulationSession>();
+        assert_eq!(session.0.world().resources.purchases().len(), 1);
+        let receipts = session.0.drain_events().into_iter()
+            .filter(|e| matches!(e, chronicles_sim::WorldEvent::ResourceOrderApplied(_))).count();
+        assert_eq!(receipts, 1);
     }
 }
