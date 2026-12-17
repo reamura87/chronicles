@@ -2,123 +2,161 @@
 //! anchor, never from a render entity, load order or the current water level.
 use super::*;
 use landscape::Batch;
-use terrain::{Biome, LAND};
+use terrain::LAND;
 use std::f32::consts::TAU;
 use std::collections::BTreeMap;
 
-fn texture() -> Image {
-    use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
-    Image::from_buffer(
-        include_bytes!("../assets/vegetation/bough.png"),
-        ImageType::Extension("png"), CompressedImageFormats::NONE, true,
-        ImageSampler::linear(), default(),
-    ).expect("embedded RGBA foliage")
-}
-
+use crate::foliage::{self,Species::{self,*}};
 struct Tree {
     base: Vec3,
     prop: terrain::Prop,
-    height: f32,
-    spread: f32,
-    leaves: Vec3,
-    count: usize,
+    kind:Species,
+    height:f32,
+    spread:f32,
+    radius:f32,
+    leaves:Vec3,
+    bark:Vec3,
+    count:usize,
+    bend:Vec3,
 }
 
 impl Tree {
-    fn new(prop:terrain::Prop,earth:&terrain::Earth)->Self {
+    fn new(prop:terrain::Prop,earth:&terrain::Earth,desert:bool)->Self {
         let (x,z)=(scene_units(prop.x),scene_units(prop.z));
-        let base=Vec3::new(x,earth.height(x,z),z);
-        let (h,r,leaves,count)=match LAND.biome(x,z,LAND.height(x,z)) {
-            Biome::Bank=>(3.25,1.55,Vec3::new(0.51,1.04,0.89),10),
-            Biome::Grass=>(3.35,1.62,Vec3::new(0.94,1.04,0.65),9),
-            Biome::Grove=>(4.3,1.54,Vec3::new(0.48,0.88,0.65),12),
-            Biome::Ridge=>(3.8,1.06,Vec3::new(0.55,0.84,0.98),10),
+        let kind=Species::select(LAND.biome(x,z,LAND.height(x,z)),LAND.hash(prop.x,prop.z,80),desert);
+        Self::grow(prop,Vec3::new(x,earth.height(x,z),z),kind)
+    }
+
+    fn grow(prop:terrain::Prop,base:Vec3,kind:Species)->Self {
+        let rand=|k|LAND.hash(prop.x,prop.z,k);
+        // Adult height, crown reach, stem radius, pigment, wood and fork count.
+        let (h,r,width,leaves,bark,n)=match kind {
+            Oak=>(3.85,1.81,0.204,[0.27,0.68,0.075],[0.24,0.119,0.049],15),
+            Pine=>(5.1,1.43,0.139,[0.054,0.36,0.157],[0.27,0.105,0.045],19),
+            Banyan=>(4.18,2.15,0.245,[0.086,0.55,0.151],[0.19,0.108,0.068],17),
+            Birch=>(4.6,1.28,0.107,[0.51,0.81,0.116],[0.76,0.69,0.56],13),
+            Fern=>(3.23,1.92,0.149,[0.14,0.65,0.093],[0.21,0.084,0.022],14),
+            Willow=>(4.12,1.86,0.175,[0.17,0.53,0.192],[0.14,0.096,0.049],16),
         };
-        Self{base,prop,height:h*prop.size,spread:r*prop.size,
-            leaves:leaves*(0.72+0.48*prop.tint),count}
+        let angle=rand(81)*TAU;
+        let scale=prop.size*(0.93+rand(82)*0.16);
+        let lean=if kind==Pine {0.13} else {0.59};
+        Self{base,prop,kind,height:h*scale,spread:r*scale*(0.84+0.28*rand(83)),
+            radius:width*scale*(0.85+0.33*rand(84)),count:n+(rand(85)*4.) as usize,
+            leaves:Vec3::from_array(leaves)*Vec3::new(0.72+0.58*rand(86),0.83+0.29*prop.tint,1.),
+            bark:Vec3::from_array(bark)*(0.72+0.45*rand(87)),
+            bend:Vec3::new(angle.cos(),0.,angle.sin())*lean*scale*(0.45+rand(88))}
     }
 
     fn random(&self,salt:u64)->f32 {LAND.hash(self.prop.x,self.prop.z,salt)}
 
     fn spine(&self,t:f32)->Vec3 {
-        let a=TAU*self.random(100);
-        self.base+Vec3::Y*self.height*t
-            +Vec3::new(a.cos(),0.,a.sin())*(0.21*t+0.09*(t*6.).sin())*self.prop.size
+        self.base+Vec3::Y*self.height*t+self.bend*(t+0.21*(t*6.1).sin())
+            +self.bend.cross(Vec3::Y)*0.18*(t*8.).sin()
     }
 
-    // The same attachment points drive the woody mesh and both leaf LODs.
     fn fork(&self,i:usize)->(Vec3,Vec3,Vec3) {
         let t=i as f32/self.count as f32;
-        let angle=self.prop.tint*TAU+i as f32*2.39996+self.random(200+i as u64)*0.36;
-        let radial=Vec3::new(angle.cos(),0.,angle.sin());
-        let start=self.spine(0.34+0.53*t);
-        let reach=self.spread*(0.52+0.25*self.random(310+i as u64))*(1.-0.49*t*t);
-        let tip=start+radial*reach+Vec3::Y*self.height*(0.074+0.10*self.random(420+i as u64));
-        (start,tip,radial)
+        let angle=self.prop.tint*TAU+i as f32*2.39996+self.random(200+i as u64)*0.47;
+        let dir=Vec3::new(angle.cos(),0.,angle.sin());
+        let jitter=self.random(320+i as u64);
+        let (joint,reach,rise)=match self.kind {
+            Pine=>(0.24+0.71*t,0.87-0.69*t,0.02+0.04*jitter),
+            Fern=>(0.86+0.12*t,0.45-0.19*t,0.13+0.19*t),
+            Willow=>(0.37+0.46*t,0.83-0.32*t,0.25-0.15*t),
+            Birch=>(0.29+0.58*t,0.57-0.24*t,0.21-0.06*t),
+            Banyan=>(0.29+0.52*t,0.85-0.44*t,0.18+0.07*jitter),
+            Oak=>(0.34+0.51*t,0.78-0.48*t*t,0.21+0.11*jitter-0.09*t),
+        };
+        let start=self.spine(joint);
+        let tip=start+dir*self.spread*reach*(0.74+0.35*jitter)+Vec3::Y*self.height*rise;
+        (start,tip,dir)
     }
 
     fn wood(&self,out:&mut Batch) {
-        let size=self.prop.size;
-        let bark=Vec3::new(0.145,0.077,0.036)*(0.78+0.38*self.prop.tint);
-        for (a,b,r,s) in [(-0.08,0.08,0.245,0.15),(0.08,0.34,0.15,0.116),
-            (0.34,0.6,0.116,0.083),(0.6,0.83,0.083,0.045),(0.83,0.97,0.045,0.012)] {
-            limb(out,self.spine(a),self.spine(b),r*size,s*size,bark);
+        let r=self.radius;
+        for i in 0..14 {
+            let t=i as f32/14.;
+            let u=(i+1) as f32/14.;
+            let radius=|v:f32|r*(1.-0.91*v+0.49*(1.-v*8.).max(0.));
+            let a=if i==0 {self.base-Vec3::Y*0.17} else {self.spine(t)};
+            let color=if self.kind==Birch && self.random(400+i)<0.25 {self.bark*0.41}
+                else {self.bark*(0.77+0.23*t)};
+            limb(out,a,self.spine(u),radius(t),radius(u),color);
+        }
+        for i in 0..5 {
+            let a=TAU*i as f32/5.+self.prop.tint;
+            let end=self.base+Vec3::new(a.cos(),-0.24,a.sin())*r*2.4;
+            limb(out,self.spine(0.083),end,r*0.61,r*0.12,self.bark*0.8);
         }
         for i in 0..self.count {
-            let (a,b,radial)=self.fork(i);
-            let middle=a.lerp(b,0.54)-Vec3::Y*0.09*size;
-            limb(out,a,middle,0.059*size,0.037*size,bark);
-            limb(out,middle,b,0.037*size,0.009*size,bark);
-            let split=middle+(b-middle)*0.65+radial.cross(Vec3::Y)*0.25*size;
-            limb(out,middle,split,0.027*size,0.006*size,bark);
+            let (a,b,dir)=self.fork(i);
+            let middle=a.lerp(b,0.48)+dir.cross(Vec3::Y)*(self.random(500+i as u64)-0.5)*0.24
+                -Vec3::Y*0.065;
+            let scale=r*if self.kind==Fern {0.16} else {0.38};
+            limb(out,a,middle,scale,scale*0.56,self.bark);
+            limb(out,middle,b,scale*0.56,0.009,self.bark*1.14);
+            if matches!(self.kind,Oak|Banyan|Birch|Willow) {
+                let split=middle+(b-middle)*0.66+dir.cross(Vec3::Y)*0.32+Vec3::Y*0.15;
+                limb(out,middle,split,scale*0.43,0.007,self.bark);
+            }
+            if self.kind==Banyan && i%4==0 {
+                limb(out,b,b-Vec3::Y*self.height*0.39,0.022,0.005,self.bark*0.66);
+            }
         }
     }
 
     fn shade(&self,out:&mut Cards,near:bool,desert:bool) {
-        let tint=if desert {Vec3::new(1.22,0.86,0.54)} else {self.leaves};
         for i in 0..self.count {
             let (a,b,dir)=self.fork(i);
-            let side=dir.cross(Vec3::Y);
             let t=i as f32/self.count as f32;
-            let size=self.prop.size*(0.92+0.27*self.random(580+i as u64))
-                *if desert {0.76} else {1.0};
-            let light=tint*(0.64+0.55*t);
-            let anchor=a.lerp(b,0.31)-Vec3::Y*0.072*self.prop.size;
-            let length=if near {1.18} else {1.41};
-            out.card(anchor,(dir*0.86+Vec3::Y*(0.53+0.35*t))*size*length,
-                side*size*0.71*length,light);
+            let side=dir.cross(Vec3::Y);
+            let seed=self.random(621+i as u64);
+            let size=self.prop.size*(0.87+0.34*seed)*if desert {0.76} else {1.};
+            let pigment=if desert {self.leaves.lerp(Vec3::new(0.62,0.53,0.17),0.53)} else {self.leaves};
+            let color=pigment*(0.67+0.54*t+0.16*seed);
+            let tile=self.kind as usize*4+(seed*4.) as usize;
+            let (root,axis,width)=match self.kind {
+                Pine=>(a,(b-a)*1.54+Vec3::Y*(t*0.56-0.18),0.99-0.59*t),
+                Fern=>(a,(b-a)*1.65+dir*0.42-Vec3::Y*0.43,0.47),
+                Willow=>(b,dir*0.24-Vec3::Y*size*(1.14+seed),0.57),
+                _=>(a.lerp(b,0.41),(b-a)*0.63+Vec3::Y*0.66*size+dir*0.37*size,
+                    if self.kind==Birch {0.74} else {1.03}),
+            };
+            let w=width*size;
+            out.card(tile,root,axis,side*w*if near {1.} else {1.28},color);
             if near {
-                out.card(anchor,(dir*0.58+side*0.53+Vec3::Y*0.84)*size,
-                    (side-dir*0.66+Vec3::Y*0.24)*0.57*size,light*1.09);
+                let up=if self.kind==Willow {Vec3::Y*size*0.84} else {axis*0.83+side*0.44*size};
+                out.card(tile^1,a.lerp(b,0.52),up,(side-dir*0.62+Vec3::Y*0.27)*w*0.86,color*1.1);
                 if !desert {
-                    out.card(b-dir*0.34*size,(dir*0.66-side*0.52+Vec3::Y*0.39)*size,
-                        (side+Vec3::Y*0.44)*0.64*size,light*0.87);
+                    out.card(tile^2,root,axis*0.87-side*0.44*size,(side+dir*0.41-Vec3::Y*0.43)*w*0.81,color*0.94);
                 }
             }
         }
     }
 }
-
 fn limb(out:&mut Batch,a:Vec3,b:Vec3,r:f32,s:f32,color:Vec3) {
     let axis=(b-a).normalize();
     let u=axis.any_orthonormal_vector();
     let v=axis.cross(u);
+    let sides=if r>0.075 {14} else {6};
     let ring=|i:usize| {
-        let angle=TAU*(i%7) as f32/7.;
+        let angle=TAU*(i%sides) as f32/sides as f32;
         u*angle.cos()+v*angle.sin()
     };
-    for i in 0..7 {
+    for i in 0..sides {
         for (j,upper) in [(i,false),(i+1,false),(i,true),(i,true),(i+1,false),(i+1,true)] {
             let n=ring(j);
-            let p=if upper {b+n*s} else {a+n*r};
-            let stripe=0.77+0.09*((j%7)*3%5) as f32;
+            let ridge=1.+0.047*((j%sides) as f32*3.7).sin();
+            let p=if upper {b+n*s*ridge} else {a+n*r*ridge};
+            let stripe=0.77+0.09*((j%sides)*3%5) as f32;
             out.vertex(p,n,color*stripe*if upper {1.08} else {0.90});
         }
     }
 }
 
-pub fn trunk(out:&mut Batch,prop:terrain::Prop,earth:&terrain::Earth) {
-    Tree::new(prop,earth).wood(out);
+pub fn trunk(out:&mut Batch,prop:terrain::Prop,earth:&terrain::Earth,desert:bool) {
+    Tree::new(prop,earth,desert).wood(out);
 }
 
 #[derive(Default)]
@@ -128,13 +166,13 @@ struct Cards {
 }
 
 impl Cards {
-    fn card(&mut self,root:Vec3,up:Vec3,half:Vec3,color:Vec3) {
+    fn card(&mut self,tile:usize,root:Vec3,up:Vec3,half:Vec3,color:Vec3) {
         let n=up.cross(half).normalize();
         let n=if n.y<0. {-n} else {n};
         for (u,v) in [(0.,0.),(0.,1.),(1.,0.),(1.,0.),(0.,1.),(1.,1.)] {
             let p=root+up*v+half*(2.*u-1.);
-            self.batch.vertex(p,n,color*(0.68+0.44*v));
-            self.uv.push([u,1.-v]);
+            self.batch.vertex(p,(n+Vec3::Y*0.85).normalize(),color*(0.62+0.61*v));
+            self.uv.push(foliage::uv(tile,u,v));
         }
     }
 }
@@ -143,7 +181,7 @@ fn canopy(key:(i32,i32),control:&direct::Control,near:bool)->Cards {
     let mut out=Cards::default();
     for prop in LAND.props(key.0,key.1) {
         if !prop.rock && !control.removed.contains(&prop.id()) {
-            Tree::new(prop,&control.earth).shade(&mut out,near,control.water.desert);
+            Tree::new(prop,&control.earth,control.water.desert).shade(&mut out,near,control.water.desert);
         }
     }
     out
@@ -156,16 +194,57 @@ pub struct Cache {
     live:BTreeMap<Entity,(bool,bool,Option<Entity>)>,
 }
 
+fn leaf_material(images:&mut Assets<Image>)->StandardMaterial {
+    StandardMaterial {
+        base_color_texture:Some(images.add(foliage::texture(crate::profile::SEED))),alpha_mode:AlphaMode::Mask(0.38),
+        cull_mode:None,double_sided:true,perceptual_roughness:0.87,
+        emissive:LinearRgba::rgb(0.018,0.031,0.009),..default()
+    }
+}
+
+// Isolated botanical comparison, using the very same builders as the world.
+// Does not instantiate a simulation or touch any player save.
+pub fn gallery(mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,
+    mut materials:ResMut<Assets<StandardMaterial>>,mut images:ResMut<Assets<Image>>) {
+    use bevy::render::camera::ScalingMode;
+    let wet=std::env::args().any(|a|a=="--wet");
+    let kinds=if wet {[Banyan,Fern,Willow]} else {[Oak,Pine,Birch]};
+    let mut wood=Batch::default();
+    let mut leaves=Cards::default();
+    for (i,kind) in kinds.into_iter().enumerate() {
+        let x=(i as f32-1.)*5.1;
+        let prop=terrain::Prop{x:(x*10.) as i32,z:if wet {32} else {1},size:0.99,rock:false,tint:0.28+i as f32*0.24};
+        let tree=Tree::grow(prop,Vec3::X*x,kind);
+        tree.wood(&mut wood);
+        tree.shade(&mut leaves,true,false);
+    }
+    for z in -55..=8 {
+        for x in -12..=12 {
+            for (i,j) in [(0,0),(0,1),(1,0),(1,0),(0,1),(1,1)] {
+                let (u,v)=((x+i) as f32,(z+j) as f32);
+                let tint=LAND.noise(u,v,2.8,82);
+                let p=Vec3::new(u,0.,v);
+                wood.vertex(p,Vec3::Y,Vec3::new(0.24,0.46,0.086).lerp(Vec3::new(0.67,0.79,0.58),tint*0.32+(-v/65.).max(0.)));
+            }
+        }
+    }
+    commands.spawn((Mesh3d(meshes.add(wood.mesh())),MeshMaterial3d(materials.add(StandardMaterial{
+        cull_mode:None,perceptual_roughness:0.92,..default()})),Transform::default()));
+    let mesh=leaves.batch.mesh().with_inserted_attribute(Mesh::ATTRIBUTE_UV_0,leaves.uv);
+    commands.spawn((Mesh3d(meshes.add(mesh)),MeshMaterial3d(materials.add(leaf_material(&mut images))),Transform::default()));
+    commands.spawn((DirectionalLight{illuminance:15500.,shadows_enabled:true,..default()},
+        Transform::from_xyz(5.,9.,4.).looking_at(Vec3::ZERO,Vec3::Y)));
+    commands.spawn((Camera3d::default(),Projection::Orthographic(OrthographicProjection{
+        scaling_mode:ScalingMode::FixedVertical{viewport_height:9.1},..OrthographicProjection::default_3d()}),
+        Transform::from_xyz(0.,7.4,23.).looking_at(Vec3::Y*2.65,Vec3::Y)));
+}
+
 pub fn stream(chunks:Res<landscape::Chunks>,control:Res<direct::Control>,rig:Res<CameraRig>,
     mut commands:Commands,mut cache:Local<Cache>,mut meshes:ResMut<Assets<Mesh>>,
     (mut materials,mut images):(ResMut<Assets<StandardMaterial>>,ResMut<Assets<Image>>)) {
     let (x,z)=terrain::chunk(rig.target.x,rig.target.z);
     let desert=control.water.desert;
-    let material=cache.material.get_or_insert_with(||materials.add(StandardMaterial {
-        base_color_texture:Some(images.add(texture())),alpha_mode:AlphaMode::Mask(0.42),
-        cull_mode:None,double_sided:true,perceptual_roughness:0.87,
-        emissive:LinearRgba::rgb(0.018,0.031,0.009),..default()
-    })).clone();
+    let material=cache.material.get_or_insert_with(||materials.add(leaf_material(&mut images))).clone();
     cache.live.retain(|id,_|chunks.live.values().any(|v|v==id));
     for (&key,&parent) in &chunks.live {
         let near=(key.0-x).abs().max((key.1-z).abs())<=1;
@@ -238,8 +317,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn png_has_open_gaps_and_opaque_leaves() {
-        let image=texture();
+    fn generated_leaves_have_air_gaps_and_opaque_centres() {
+        let image=foliage::texture(42);
         let pixels=image.data.unwrap();
         let opaque=pixels.chunks_exact(4).filter(|p|p[3]>220).count();
         let holes=pixels.chunks_exact(4).filter(|p|p[3]==0).count();
@@ -272,7 +351,7 @@ mod tests {
             b.batch.mesh().attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3());
         control.water.desert=true;
         let dry=canopy(key,&control,true);
-        assert_eq!(dry.uv.len()*3,a.uv.len()*2);
+        assert_ne!(dry.uv,a.uv);
         assert_eq!(control.sites,sites);
     }
 

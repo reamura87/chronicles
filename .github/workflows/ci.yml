@@ -23,6 +23,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Enforce code-generated visuals
+        run: |
+          if git ls-files | grep -Ei '\.(png|jpe?g|gif|webp|bmp|tiff?|tga|svgz?|avif|dds|ktx2?|exr|hdr|ico|psd|qoi)$'; then
+            echo "Generate all visual assets in code. Store captures as workflow artifacts."
+            exit 1
+          fi
+
       - name: Install Linux dependencies for Bevy
         run: |
           sudo apt-get update

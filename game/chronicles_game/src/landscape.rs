@@ -43,7 +43,7 @@ impl Batch {
         }
     }
 
-    fn feature(&mut self,prop:terrain::Prop,earth:&terrain::Earth) {
+    fn feature(&mut self,prop:terrain::Prop,earth:&terrain::Earth,desert:bool) {
         let x=scene_units(prop.x);
         let z=scene_units(prop.z);
         let p=Vec3::new(x,earth.height(x,z),z);
@@ -55,27 +55,43 @@ impl Batch {
             self.crown(p+Vec3::new(0.32,0.,0.22)*s,0.34*s,0.37*s,stone*1.2,t+1.);
             return;
         }
-        vegetation::trunk(self,prop,earth);
+        vegetation::trunk(self,prop,earth,desert);
     }
 
     fn grass(&mut self,x:i32,z:i32,earth:&terrain::Earth) {
-        let u=x as f32+LAND.hash(x,z,31);
-        let v=z as f32+LAND.hash(x,z,32);
-        let y=earth.height(u,v);
-        if y<WATER || LAND.path(u,v)<0.95 || u.hypot(v)<2. {return;}
-        let base=Vec3::new(u,y-0.025,v);
-        let tint=LAND.hash(x,z,35);
-        let c=Vec3::new(0.11,0.29,0.046).lerp(Vec3::new(0.49,0.45,0.106),tint);
-        for i in 0..5 {
-            let a=tint*TAU+i as f32*2.4;
-            let d=Vec3::new(a.sin(),0.,a.cos());
-            let root=base+d*0.057;
-            let point=root+d*0.095+Vec3::Y*(0.105+0.032*i as f32);
-            let edge=d.cross(Vec3::Y)*0.026;
-            self.tri(root-edge,point,root+edge,c);
-        }
-        if tint>0.87 {
-            self.crown(base+Vec3::Y*0.149,0.061,0.038,Vec3::new(0.95,0.64,0.13),tint);
+        let patch=LAND.noise(x as f32,z as f32,4.2,101);
+        let meadow=LAND.noise(x as f32,z as f32,3.5,111);
+        for clump in 0..(3+(patch*7.) as u64) {
+            let u=x as f32+LAND.hash(x,z,131+clump*3);
+            let v=z as f32+LAND.hash(x,z,132+clump*3);
+            let y=earth.height(u,v);
+            if y<WATER || LAND.path(u,v)<0.93 || u.hypot(v)<2. || earth.steps(x,z)!=0 {continue;}
+            let base=Vec3::new(u,y-0.017,v);
+            let tint=LAND.hash(x,z,133+clump*3);
+            let c=Vec3::new(0.065,0.29,0.094).lerp(Vec3::new(0.51,0.72,0.105),0.54*tint+0.46*patch);
+            for i in 0..6 {
+                let a=tint*TAU+i as f32*2.4;
+                let d=Vec3::new(a.sin(),0.,a.cos());
+                let root=base+d*0.064;
+                let point=root+d*(0.065+0.083*tint)+Vec3::Y*(0.068+0.019*i as f32+0.07*patch);
+                let edge=d.cross(Vec3::Y)*0.019;
+                for (p,factor) in [(root-edge,0.48),(point,1.22),(root+edge,0.48)] {
+                    self.vertex(p,(Vec3::Y+d*0.33).normalize(),c*factor);
+                }
+            }
+            if meadow>0.59 && tint>0.58 {
+                let center=base+Vec3::Y*(0.18+0.15*tint);
+                self.tri(base-Vec3::X*0.009,center,base+Vec3::X*0.009,c);
+                let petal=if meadow>0.75 {Vec3::new(1.,0.95,0.81)} else {Vec3::new(1.,0.51,0.025)};
+                for j in 0..6 {
+                    let a=j as f32*TAU/6.+patch;
+                    let d=Vec3::new(a.cos(),0.,a.sin());
+                    let edge=d.cross(Vec3::Y)*0.032;
+                    let tip=center+d*0.087+Vec3::Y*0.038;
+                    for p in [center,tip-edge,tip+edge] {self.vertex(p,Vec3::Y,petal);}
+                }
+                self.crown(center,0.03,0.026,Vec3::new(0.9,0.26,0.012),tint);
+            }
         }
     }
 }
@@ -88,8 +104,8 @@ fn ground(x:i32,z:i32,earth:&terrain::Earth)->(Vec3,Vec3,Vec3) {
     let v=z as f32;
     let grass=match LAND.biome(u,v,h) {
         Biome::Bank=>Vec3::new(0.45,0.36,0.19),
-        Biome::Grass=>Vec3::new(0.205,0.321,0.084),
-        Biome::Grove=>Vec3::new(0.066,0.202,0.075),
+        Biome::Grass=>Vec3::new(0.233,0.49,0.092),
+        Biome::Grove=>Vec3::new(0.055,0.27,0.101),
         Biome::Ridge=>Vec3::new(0.225,0.266,0.195),
     };
     let trail=LAND.path(u,v).min((u.hypot(v)-1.5).max(0.));
@@ -101,7 +117,7 @@ fn ground(x:i32,z:i32,earth:&terrain::Earth)->(Vec3,Vec3,Vec3) {
     (Vec3::new(u,h,v),n,color*light)
 }
 
-fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&terrain::Earth)->Batch {
+fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&terrain::Earth,desert:bool)->Batch {
     let mut m=Batch::default();
     let mut grid=Vec::new();
     for j in 0..=SIDE {
@@ -120,17 +136,18 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
                 let tint=Vec3::new(0.34,0.32,0.27)*(0.8+0.39*LAND.hash(x,z,71));
                 m.vertex(p,n,if paved {tint} else {c});
             }
-            if !paved && LAND.hash(x,z,30)>0.48 {m.grass(x,z,earth);}
+            if !paved && !desert && LAND.hash(x,z,30)>0.11 {m.grass(x,z,earth);}
         }
     }
     for prop in LAND.props(cx,cz) {
-        if !removed.contains(&prop.id()) {m.feature(prop,earth);}
+        if !removed.contains(&prop.id()) {m.feature(prop,earth,desert);}
     }
     m
 }
 
 #[derive(Resource,Default)]
 pub struct Chunks {
+    desert:bool,
     earth:terrain::Earth,
     paving:terrain::Paving,
     removed:gathering::Sites,
@@ -141,6 +158,11 @@ pub struct Chunks {
 pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,
     mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<StandardMaterial>>) {
     let (x,z)=terrain::chunk(rig.target.x,rig.target.z);
+    if chunks.desert!=control.water.desert {
+        for entity in chunks.live.values() {commands.entity(*entity).despawn();}
+        chunks.live.clear();
+        chunks.desert=control.water.desert;
+    }
     if chunks.earth!=control.earth || chunks.paving!=control.paving || chunks.removed!=control.removed {
         let dirty:std::collections::BTreeSet<_>=chunks.paving.0.symmetric_difference(&control.paving.0)
             .map(|&(a,b)|(a.div_euclid(SIDE),b.div_euclid(SIDE)))
@@ -165,7 +187,7 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
     for i in x-2..=x+2 {
         for j in z-2..=z+2 {
             chunks.live.entry((i,j)).or_insert_with(||commands.spawn((
-                Mesh3d(meshes.add(build(i,j,&control.paving,&control.removed,&control.earth).mesh())),MeshMaterial3d(material.clone()),
+                Mesh3d(meshes.add(build(i,j,&control.paving,&control.removed,&control.earth,control.water.desert).mesh())),MeshMaterial3d(material.clone()),
                 Transform::default(),Name::new(format!("Region {i} {j}"))
             )).id());
         }
@@ -272,9 +294,9 @@ mod tests {
 
     #[test]
     fn rebuilding_after_eviction_preserves_geometry_and_colours() {
-        let a=build(-1,0,&default(),&default(),&default());
-        let _neighbor=build(0,0,&default(),&default(),&default());
-        let b=build(-1,0,&default(),&default(),&default());
+        let a=build(-1,0,&default(),&default(),&default(),false);
+        let _neighbor=build(0,0,&default(),&default(),&default(),false);
+        let b=build(-1,0,&default(),&default(),&default(),false);
         assert_eq!(a.positions,b.positions);
         assert_eq!(a.colors,b.colors);
         assert_eq!(a.positions.len(),a.normals.len());
