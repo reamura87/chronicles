@@ -179,6 +179,23 @@ expect_hud fresh 'Chop tree'
 xdotool key F9
 expect_hud supplies 'Loaded at tick'
 grep -Eiq 'Wood +3 +.*Stone +2' preview-evidence/supplies.txt
+xdotool key 7
+expect_hud locked 'Need an axe'
+xdotool key 5
+expect_hud handle 'Made handle'
+xdotool key 6
+expect_hud axe 'Made stone axe'
+xdotool key 7
+expect_hud frame 'Made wall frame'
+xdotool key F5
+expect_hud crafted 'Saved at tick'
+kill "$pid"
+wait "$pid" || true
+start_preview --harvest-preview
+expect_hud newgrove 'Chop tree'
+xdotool key F9
+expect_hud workshop 'Loaded at tick'
+grep -Eiq 'Axe +1 .*Frame +1' preview-evidence/workshop.txt
 kill "$pid"
 wait "$pid" || true
 start_preview --market-preview

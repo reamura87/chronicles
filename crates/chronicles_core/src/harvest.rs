@@ -1,5 +1,6 @@
 //! Finite material sources. The region supplies the catalog, while the world
 //! owns depletion and the balances of the individual gatherers.
+pub mod craft;
 use crate::{GroundPoint, WorldState};
 use chronicles_ids::CharacterId;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,10 @@ impl Source {
 #[derive(Debug,Default,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarvestLedger {
+    #[serde(default)]
+    pub technique: craft::Technique,
+    #[serde(default)]
+    products: BTreeMap<CharacterId, craft::Goods>,
     removed:BTreeSet<NodeId>,
     carried:BTreeMap<CharacterId,Materials>,
 }
@@ -49,7 +54,7 @@ impl HarvestLedger {
     pub fn carried(&self,owner:&CharacterId)->Materials {
         self.carried.get(owner).copied().unwrap_or_default()
     }
-    pub(crate) fn release(&mut self,owner:&CharacterId) {self.carried.remove(owner);}
+    pub(crate) fn release(&mut self,owner:&CharacterId) {self.carried.remove(owner); self.products.remove(owner);}
 
     pub fn nearest(&self,at:GroundPoint,sites:&BTreeSet<NodeId>)->Option<NodeId> {
         sites.iter().filter(|id|!self.removed.contains(id))
@@ -74,6 +79,14 @@ impl WorldState {
             let gain=id.source.yield_amount();
             available.0+=u64::from(gain.wood);
             available.1+=u64::from(gain.stone);
+        }
+        for (id, goods) in &self.harvest.products {
+            let (wood, stone) = goods.inputs();
+            if !self.characters.contains_key(id) || wood > available.0 || stone > available.1 {
+                return false;
+            }
+            available.0 -= wood;
+            available.1 -= stone;
         }
         for (id,bag) in &self.harvest.carried {
             if !self.characters.contains_key(id) || u64::from(bag.wood)>available.0
@@ -146,5 +159,43 @@ mod tests {
         assert_eq!(world.gather(&id,node,&sites),Err(HarvestError::Overflow));
         assert!(world.harvest.removed().is_empty());
         assert!(!world.harvest_valid());
+    }
+
+    use super::craft::{CraftError, Goods, Recipe, Technique};
+
+    #[test]
+    fn one_tree_and_boulder_make_an_axe_and_frame() {
+        let (mut world, id, tree) = fixture();
+        let rock = NodeId { source: Source::Boulder, ..tree };
+        let sites = BTreeSet::from([tree, rock]);
+        world.gather(&id, tree, &sites).unwrap();
+        world.gather(&id, rock, &sites).unwrap();
+        assert_eq!(world.craft(&id, Recipe::WallFrame), Err(CraftError::Axe));
+        world.craft(&id, Recipe::Handle).unwrap();
+        world.craft(&id, Recipe::StoneAxe).unwrap();
+        world.craft(&id, Recipe::WallFrame).unwrap();
+        assert_eq!(world.harvest.goods(&id), Goods { handles: 0, axes: 1, frames: 1 });
+        assert_eq!(world.harvest.carried(&id), Materials::default());
+        assert_eq!(world.craft(&id, Recipe::WallFrame), Err(CraftError::Wood));
+        assert!(world.harvest_valid());
+        world.harvest.products.get_mut(&id).unwrap().frames += 1;
+        assert!(!world.harvest_valid());
+        world.remove_character(&id).unwrap();
+        assert_eq!(world.harvest.goods(&id), Goods::default());
+    }
+
+    #[test]
+    fn failed_assembly_preserves_the_handle_and_wood() {
+        let (mut world, id, tree) = fixture();
+        world.gather(&id, tree, &BTreeSet::from([tree])).unwrap();
+        assert_eq!(world.craft(&id, Recipe::StoneAxe), Err(CraftError::Handle));
+        world.craft(&id, Recipe::Handle).unwrap();
+        world.harvest.technique = Technique::Handwork;
+        assert_eq!(world.craft(&id, Recipe::StoneAxe), Err(CraftError::Technique));
+        world.harvest.technique = Technique::StoneTools;
+        assert_eq!(world.craft(&id, Recipe::StoneAxe), Err(CraftError::Stone));
+        assert_eq!(world.harvest.goods(&id).handles, 1);
+        assert_eq!(world.harvest.carried(&id).wood, 2);
+        assert!(world.harvest_valid());
     }
 }

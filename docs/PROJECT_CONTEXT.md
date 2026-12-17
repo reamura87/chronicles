@@ -517,6 +517,10 @@ Direct play now uses one bounded 80 m valley anchored to the preview seed. Hold 
 
 Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of paving. Save only the edited coordinates and rebuild affected chunks. The material is cosmetic. Earthworks, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
 
+### Stage 32.2 — Stone tools and wall frames
+
+Direct play uses 5 for a handle (one wood), 6 for a stone axe (one handle and one stone), 7 for a wall frame (two wood and one stone, requires a reusable axe). Owning an axe halves tree time to 0.6 s. The world defaults to StoneTools for old saves and the demo. Handwork only allows handles. A full technology tree and placement remain future work. Products belong to the crafter and count against harvested inputs during save validation. The grove smoke test checks rejection, crafting and a process restart.
+
 ### Stage 32.1 — Finite trees and stone
 
 Each tree and boulder is identified by seed, integer coordinates and source type, independently of Bevy entities. Approach within 1.6 m, stop and hold E. The initial balance is 1.2 s for three wood and 0.9 s for two stone. Release to cancel. E at town services still uses a single tap. The nearest source indicator uses WASD directions. No axe is required at this stage. The optional --harvest-preview starts in the west grove and uses saves/grove/player.json. The window test chops a tree, breaks a rock, restarts the process and checks both balances.
@@ -559,6 +563,7 @@ The project has progressed through these foundations:
 | 31.3 | Portrait refinement | Merged #36 |
 | 31.4 | Secondary motion and skin | Merged #37 |
 | 32 | Generated valley, chunk streaming, terrain IK and obstacle routing | Merged #38 |
+| 32.2 | Stone axe and frame recipes | See PR and Actions |
 | 32.1 | Persistent harvesting and individual materials | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.

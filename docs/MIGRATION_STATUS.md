@@ -616,6 +616,10 @@ return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
 
+## Stage 32.2 — Stone tools and wall frames
+
+Direct play uses 5 for a handle (one wood), 6 for a stone axe (one handle and one stone), 7 for a wall frame (two wood and one stone, requires a reusable axe). Owning an axe halves tree time to 0.6 s. The world defaults to StoneTools for old saves and the demo. Handwork only allows handles. A full technology tree and placement remain future work. Products belong to the crafter and count against harvested inputs during save validation. The grove smoke test checks rejection, crafting and a process restart.
+
 ## Stage 32.1 — Finite trees and stone
 
 Each tree and boulder is identified by seed, integer coordinates and source type, independently of Bevy entities. Approach within 1.6 m, stop and hold E. The initial balance is 1.2 s for three wood and 0.9 s for two stone. Release to cancel. E at town services still uses a single tap. The nearest source indicator uses WASD directions. No axe is required at this stage. The optional --harvest-preview starts in the west grove and uses saves/grove/player.json. The window test chops a tree, breaks a rock, restarts the process and checks both balances.

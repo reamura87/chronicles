@@ -135,6 +135,13 @@ pub(super) fn input(
     if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() {return;}
     if keys.pressed(KeyCode::KeyE) && control.pending.is_none()
         && gathering::interact(&mut control,&mut player,&mut session.0,time.delta_secs()) {return;}
+    if control.pending.is_none() && !keys.pressed(KeyCode::KeyE)
+        && let Some(key) = [KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7]
+            .into_iter().find(|key| keys.just_pressed(*key))
+    {
+        player.feedback = gathering::craft(&mut session.0, player.index, key).into();
+        return;
+    }
     let eat = keys.just_pressed(KeyCode::KeyC);
     if keys.just_pressed(KeyCode::KeyR) {
         if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
