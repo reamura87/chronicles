@@ -114,6 +114,11 @@ impl Frame<'_> {
     }
 }
 
+pub fn sample_vertices(c:&direct::Control,alpha:f32)->usize {
+    let frame=Frame{c,alpha,time:alpha*TICK_SECONDS};
+    std::hint::black_box(frame.mesh((0,0))).count_vertices()
+}
+
 pub fn draw(mut commands:Commands,c:Res<direct::Control>,rig:Res<CameraRig>,
     clock:Res<TickAccumulator>,mut meshes:ResMut<Assets<Mesh>>,
     mut materials:ResMut<Assets<StandardMaterial>>,surface:Query<&Mesh3d,With<Surface>>) {

@@ -5,7 +5,24 @@ set -euo pipefail
 export OMP_THREAD_LIMIT=1 MAGICK_THREAD_LIMIT=1
 mkdir -p preview-evidence
 binary="$PWD/target/debug/chronicles_game"
+"$binary" --profile-region | tee preview-evidence/profile.txt
 scratch=$(mktemp -d)
+# The HUD may appear before the terrain pipeline on software GPUs.
+# Check the right side of the scene, away from both the HUD and avatar.
+wait_landscape() {
+  for attempt in $(seq 1 24); do
+    sleep 1
+    capture "$1"
+    local spread
+    spread=$(convert "preview-evidence/$1.png" -crop 360x460+880+150 +repage -colorspace Gray -format '%[fx:standard_deviation]' info:)
+    if awk -v s="$spread" 'BEGIN {exit !(s > 0.025)}'; then
+      sleep 2
+      capture "$1"
+      return
+    fi
+  done
+  return 1
+}
 start_preview() {
 ( cd "$scratch" && exec nice -n 5 "$binary" "$@" ) >>preview-evidence/game.log 2>&1 &
 pid=$!
@@ -152,11 +169,32 @@ grep -Eiq 'Playing Sena' preview-evidence/playerLoaded.txt
 grep -Eiq 'Achievements OFF' preview-evidence/playerLoaded.txt
 kill "$pid"
 wait "$pid" || true
+start_preview --profile-crossing
+expect_hud westbank 'Playing Aru'
+wait_landscape westbank
+echo 'crossing-start' >>preview-evidence/game.log
+xdotool keydown d
+for attempt in $(seq 1 60); do
+  sleep 0.5
+  if grep -q '^frame 1 0 ' preview-evidence/game.log; then break; fi
+done
+xdotool keyup d
+sleep 3
+capture eastbank
+grep '^VmRSS:' "/proc/$pid/status" >>preview-evidence/profile.txt
+awk '/^crossing-start/ {ready=1} ready && /^frame / {print}' preview-evidence/game.log >preview-evidence/frames.txt
+grep -q '^frame 1 0 ' preview-evidence/frames.txt
+kill "$pid"
+wait "$pid" || true
 # Walk the west grove, gather both materials, then restore in a new process.
 start_preview --harvest-preview
 expect_hud grove 'Chop tree'
-sleep 2
-capture grove
+wait_landscape grove
+xdotool keydown t
+expect_hud foliage 'Third person'
+wait_landscape foliage
+xdotool keyup t
+sleep 1
 xdotool keydown e
 expect_hud timber 'Tree felled'
 xdotool keyup e

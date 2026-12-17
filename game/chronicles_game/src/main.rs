@@ -7,6 +7,7 @@ mod water_view;
 struct WaterSurvey;
 mod terrain;
 mod landscape;
+mod vegetation;
 mod studio;
 mod surface;
 mod gait;
@@ -124,6 +125,10 @@ fn preview_engine(market_day: bool) -> SimulationEngine {
 }
 
 fn main() {
+    if std::env::args().any(|arg|arg=="--profile-region") {
+        vegetation::profile();
+        return;
+    }
     let patrol = std::env::args().any(|arg| arg == "--patrol");
     let legacy = std::env::args().any(|arg| arg == "--market-preview");
     let mut simulation = preview_engine(!patrol);
@@ -143,6 +148,15 @@ fn main() {
             simulation.drain_events();
             app.insert_resource(save::Slot{directory:"saves/grove".into(),..default()});
         }
+        if std::env::args().any(|arg|arg=="--profile-crossing") {
+            control.direction=GroundPoint{x:1,z:0};
+            control.walk(player.index,&mut simulation,6.);
+            control.direction=GroundPoint{x:0,z:0};
+            control.trail=None;
+            simulation.drain_events();
+            app.add_systems(Last,vegetation::frame_cost);
+            app.insert_resource(save::Slot{directory:"saves/crossing".into(),..default()});
+        }
         if std::env::args().any(|arg|arg=="--desert") {
             control.water.desert=true;
             app.insert_resource(save::Slot{directory:"saves/desert".into(),..default()});
@@ -160,7 +174,7 @@ fn main() {
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
-        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,landscape::cursor,water_view::draw).after(direct::follow));
+        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,vegetation::stream.after(landscape::stream),landscape::cursor,water_view::draw).after(direct::follow));
     }
     // Deterministic capture for software rendering, independent of wall-clock FPS.
     if std::env::args().any(|arg|arg=="--capture-water") {

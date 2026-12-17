@@ -55,31 +55,7 @@ impl Batch {
             self.crown(p+Vec3::new(0.32,0.,0.22)*s,0.34*s,0.37*s,stone*1.2,t+1.);
             return;
         }
-        let bark=Vec3::new(0.16,0.077,0.034);
-        let rim=|i:usize| {
-            let angle=TAU*(i%6) as f32/6.;
-            Vec3::new(angle.cos(),0.,angle.sin())*s
-        };
-        for i in 0..6 {
-            let bottom=|d|p+rim(d)*0.17-Vec3::Y*0.26;
-            let top=|d|p+rim(d)*0.082+Vec3::Y*2.5*s;
-            self.tri(bottom(i),top(i),bottom(i+1),bark);
-            self.tri(top(i),top(i+1),bottom(i+1),bark);
-        }
-        let leaf=Vec3::new(0.043,0.17,0.085).lerp(Vec3::new(0.27,0.36,0.067),t);
-        if t<0.51 {
-            for layer in 0..4 {
-                let y=layer as f32;
-                self.crown(p+Vec3::Y*(1.32+y*0.65)*s,(1.18-y*0.19)*s,
-                    1.65*s,leaf*(0.61+0.21*y),t+y);
-            }
-        } else {
-            for i in 0..5 {
-                let a=i as f32*2.4+t;
-                let centre=p+Vec3::new(0.68*a.cos(),1.98+0.27*i as f32,0.68*a.sin())*s;
-                self.crown(centre,1.05*s,1.17*s,leaf*(0.63+0.165*i as f32),a);
-            }
-        }
+        vegetation::trunk(self,prop,earth);
     }
 
     fn grass(&mut self,x:i32,z:i32,earth:&terrain::Earth) {
@@ -158,7 +134,7 @@ pub struct Chunks {
     earth:terrain::Earth,
     paving:terrain::Paving,
     removed:gathering::Sites,
-    live:BTreeMap<(i32,i32),Entity>,
+    pub(super) live:BTreeMap<(i32,i32),Entity>,
     material:Option<Handle<StandardMaterial>>,
 }
 
