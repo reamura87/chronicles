@@ -73,6 +73,7 @@ impl TryFrom<EngineCheckpoint> for SimulationEngine {
         if world.spatial.keys().any(|id| !world.characters.contains_key(id)) {
             return Err("orphaned spatial state");
         }
+        if !world.harvest_valid() {return Err("invalid harvested material balances");}
         let mut scheduler = LifeCourseScheduler::default();
         let mut seen = std::collections::BTreeSet::new();
         for check in life_course {
@@ -112,6 +113,15 @@ impl SimulationEngine {
 
     pub fn date(&self) -> GameDate {
         self.world.date.expect("simulation world always has a date")
+    }
+
+    pub fn gather(&mut self,actor:&chronicles_ids::CharacterId,node:chronicles_core::harvest::NodeId,
+        sites:&std::collections::BTreeSet<chronicles_core::harvest::NodeId>)
+        ->Result<chronicles_core::harvest::HarvestReceipt,chronicles_core::harvest::HarvestError> {
+        if self.is_paused() {return Err(chronicles_core::harvest::HarvestError::Paused);}
+        let receipt=self.world.gather(actor,node,sites)?;
+        self.events.push_back(WorldEvent::Gathered(receipt.clone()));
+        Ok(receipt)
     }
 
     pub fn world(&self) -> &WorldState {

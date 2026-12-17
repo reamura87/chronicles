@@ -133,7 +133,7 @@ impl Region {
         out
     }
 
-    pub fn area(self,mut obstacles:Vec<WalkRect>)->WalkArea {
+    pub fn area(self,mut obstacles:Vec<WalkRect>,removed:&gathering::Sites)->WalkArea {
         let limit=LIMIT/10;
         // Merge contiguous unsafe cells into a single run for each row.
         for z in -limit..limit {
@@ -153,6 +153,7 @@ impl Region {
         for cx in -3..=2 {
             for cz in -3..=2 {
                 for prop in self.props(cx,cz) {
+                    if removed.contains(&prop.id()) {continue;}
                     let radius=if prop.rock {(6.*prop.size).ceil() as i32+3} else {5};
                     obstacles.push(direct::rect(prop.x,prop.z,radius,radius));
                 }

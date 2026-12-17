@@ -6,6 +6,7 @@ use crate::life_course::LifeCourseEventKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldEvent {
+    Gathered(chronicles_core::harvest::HarvestReceipt),
     SimulationPaused,
     SimulationResumed,
     ResourceOrderApplied(chronicles_core::ResourceReceipt),

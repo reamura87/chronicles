@@ -124,7 +124,7 @@ fn ground(x:i32,z:i32)->(Vec3,Vec3,Vec3) {
     (Vec3::new(u,h,v),n,color*light)
 }
 
-fn build(cx:i32,cz:i32,paving:&terrain::Paving)->Batch {
+fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites)->Batch {
     let mut m=Batch::default();
     let mut grid=Vec::new();
     for j in 0..=SIDE {
@@ -155,13 +155,16 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving)->Batch {
             if !paved && LAND.hash(x,z,30)>0.48 {m.grass(x,z);}
         }
     }
-    for prop in LAND.props(cx,cz) {m.feature(prop);}
+    for prop in LAND.props(cx,cz) {
+        if !removed.contains(&prop.id()) {m.feature(prop);}
+    }
     m
 }
 
 #[derive(Resource,Default)]
 pub struct Chunks {
     paving:terrain::Paving,
+    removed:gathering::Sites,
     live:BTreeMap<(i32,i32),Entity>,
     material:Option<Handle<StandardMaterial>>,
 }
@@ -169,13 +172,16 @@ pub struct Chunks {
 pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,
     mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<StandardMaterial>>) {
     let (x,z)=terrain::chunk(rig.target.x,rig.target.z);
-    if chunks.paving!=control.paving {
+    if chunks.paving!=control.paving || chunks.removed!=control.removed {
         let dirty:std::collections::BTreeSet<_>=chunks.paving.0.symmetric_difference(&control.paving.0)
-            .map(|&(a,b)|(a.div_euclid(SIDE),b.div_euclid(SIDE))).collect();
+            .map(|&(a,b)|(a.div_euclid(SIDE),b.div_euclid(SIDE)))
+            .chain(chunks.removed.symmetric_difference(&control.removed).copied().map(gathering::chunk))
+            .collect();
         for key in dirty {
             if let Some(entity)=chunks.live.remove(&key) {commands.entity(entity).despawn();}
         }
         chunks.paving=control.paving.clone();
+        chunks.removed=control.removed.clone();
     }
     let material=chunks.material.get_or_insert_with(||materials.add(StandardMaterial{
         perceptual_roughness:0.91,double_sided:true,cull_mode:None,..default()
@@ -188,7 +194,7 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
     for i in x-2..=x+2 {
         for j in z-2..=z+2 {
             chunks.live.entry((i,j)).or_insert_with(||commands.spawn((
-                Mesh3d(meshes.add(build(i,j,&control.paving).mesh())),MeshMaterial3d(material.clone()),
+                Mesh3d(meshes.add(build(i,j,&control.paving,&control.removed).mesh())),MeshMaterial3d(material.clone()),
                 Transform::default(),Name::new(format!("Region {i} {j}"))
             )).id());
         }
@@ -221,10 +227,42 @@ mod tests {
     }
 
     #[test]
+    fn harvest_refreshes_just_one_batch_and_survives_eviction() {
+        let mut app=App::new();
+        app.init_resource::<Chunks>().init_resource::<direct::Control>()
+            .init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>()
+            .insert_resource(CameraRig{target:Vec3::ZERO,distance:19.})
+            .add_systems(Update,stream);
+        app.update();
+        let node=*app.world().resource::<direct::Control>().sites.iter()
+            .find(|n|n.x==56 && n.z==138).unwrap();
+        let key=gathering::chunk(node);
+        let count=|app:&App|{
+            let world=app.world();
+            let id=world.resource::<Chunks>().live[&key];
+            let mesh=world.get::<Mesh3d>(id).unwrap();
+            world.resource::<Assets<Mesh>>().get(&mesh.0).unwrap().count_vertices()
+        };
+        let old=app.world().resource::<Chunks>().live.clone();
+        let initial=count(&app);
+        app.world_mut().resource_mut::<direct::Control>().removed.insert(node);
+        app.update();
+        let cleared=count(&app);
+        assert!(initial>cleared);
+        assert_eq!(old.values().filter(|e|app.world().get_entity(**e).is_ok()).count(),24);
+        app.world_mut().resource_mut::<CameraRig>().target.x=-39.;
+        app.update();
+        assert!(!app.world().resource::<Chunks>().live.contains_key(&key));
+        app.world_mut().resource_mut::<CameraRig>().target.x=0.;
+        app.update();
+        assert_eq!(count(&app),cleared);
+    }
+
+    #[test]
     fn rebuilding_after_eviction_preserves_geometry_and_colours() {
-        let a=build(-1,0,&default());
-        let _neighbor=build(0,0,&default());
-        let b=build(-1,0,&default());
+        let a=build(-1,0,&default(),&default());
+        let _neighbor=build(0,0,&default(),&default());
+        let b=build(-1,0,&default(),&default());
         assert_eq!(a.positions,b.positions);
         assert_eq!(a.colors,b.colors);
         assert_eq!(a.positions.len(),a.normals.len());
