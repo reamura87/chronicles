@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 29 — One directly controlled resident.
+Stage 30 — Player identity and achievement eligibility.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -573,3 +573,26 @@ The motor uses real time and the simulation samples walking costs once per
 active tick. Pending costs and fractional motion survive a checkpoint.
 NPCs retain earlier routes. Dynamic body collisions, NPC pathfinding,
 succession and achievement eligibility are outside this stage.
+
+## Stage 30 — Player identity and achievement eligibility
+
+In the default scenario, Tab inspects only. While running, P previews a
+change to the inspected character. Enter confirms, Esc cancels. Changing
+selection, pausing, moving or acting cancels the request. No pending request
+is restored. A living player's voluntary switch disables achievements for
+that save lineage, even after switching back or inheriting. Loading an older
+checkpoint restores its own history. There is no account-wide lock.
+
+After death the same controls offer continuation. A living descendant
+through any recorded parentage link takes priority, including descendants
+through deceased children. Without a living descendant another living
+resident may be chosen. An obstructed target must reach walkable ground.
+Control changes in the same world. Balances, inventory and needs stay with
+their owners. The prior living character resumes autonomous movement.
+
+Player v2 stores the active and inspected character IDs, last transition
+and eligibility flag in saves/player.json. Player v1 loads as Aru with
+eligibility intact. Legacy preview modes are separate. The three-resident
+fixture has no family links by default. Death and kinship are injected
+in tests. This stage implements eligibility, not achievement awards,
+procedural genealogy, time skips or a full estate system.

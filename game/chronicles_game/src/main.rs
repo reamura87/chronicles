@@ -1,5 +1,6 @@
 mod travel;
 mod direct;
+mod identity;
 mod save;
 mod market;
 mod needs;
@@ -152,7 +153,7 @@ impl Plugin for PreviewControls {
                     select_resident,
                     (needs::trigger, travel::point, market::input, control_camera)
                         .chain().run_if(legacy_controls),
-                    direct::input.run_if(resource_exists::<direct::Control>),
+                    (identity::request, direct::input).chain().run_if(resource_exists::<direct::Control>),
                     vision::update_vision,
                     advance_simulation,
                 ).chain().run_if(save::ordinary_frame),
@@ -349,7 +350,7 @@ fn advance_simulation(
     while remaining > 0.0 {
         let slice = remaining.min(TICK_SECONDS - accumulator.0);
         if let Some(control) = motor.as_deref_mut() {
-            control.walk(&mut session.0, slice / scale);
+            control.walk(player.index, &mut session.0, slice / scale);
         }
         accumulator.0 += slice;
         remaining -= slice;
@@ -1058,7 +1059,7 @@ mod tests {
         assert_eq!(app.world().resource::<SimulationSession>().0.world().resources.purchases().len(), 1);
     }
 
-    fn direct_app() -> App {
+    pub(crate) fn direct_app() -> App {
         let mut app = controls();
         let mut engine = preview_engine(true);
         let player = direct::initialize(&mut engine);
@@ -1121,9 +1122,9 @@ mod tests {
         assert!(hud(&mut app).contains("Bought one portion"));
         keys(&mut app, &[KeyCode::KeyC], 0);
         let world = app.world().resource::<SimulationSession>().0.world();
-        assert_eq!(world.resources.balance(&direct::actor()), Some(5));
+        assert_eq!(world.resources.balance(&direct::actor(0)), Some(5));
         assert_eq!(world.resources.purchases().len(), 1);
-        assert_eq!(world.biological_needs(&direct::actor()).unwrap().food, 100);
+        assert_eq!(world.biological_needs(&direct::actor(0)).unwrap().food, 100);
         keys(&mut app, &[KeyCode::KeyW], 500);
         assert_eq!(where_is(&app, 0).z, -13);
     }
@@ -1135,7 +1136,7 @@ mod tests {
         keys(&mut app, &[KeyCode::KeyW], 600);
         keys(&mut app, &[KeyCode::KeyE], 0);
         let world = app.world().resource::<SimulationSession>().0.world();
-        assert_eq!(world.biological_needs(&direct::actor()).unwrap().water, 100);
+        assert_eq!(world.biological_needs(&direct::actor(0)).unwrap().water, 100);
         assert_eq!(world.resources.stock(needs::EAST[1].position).water, 1);
         keys(&mut app, &[KeyCode::KeyE], 0);
         assert_eq!(app.world().resource::<SimulationSession>().0.world()
@@ -1146,7 +1147,7 @@ mod tests {
         assert_eq!(where_is(&app, 0), needs::EAST[2].position);
         keys(&mut app, &[KeyCode::KeyE], 0);
         assert_eq!(app.world().resource::<SimulationSession>().0.world()
-            .biological_needs(&direct::actor()).unwrap().sleep, 100);
+            .biological_needs(&direct::actor(0)).unwrap().sleep, 100);
     }
 
     #[test]
@@ -1166,9 +1167,130 @@ mod tests {
             assert_eq!(where_is(app, 0).x, 3);
             frame(app, 350);
             assert_eq!(app.world().resource::<SimulationSession>().0.world()
-                .biological_needs(&direct::actor()).unwrap().water, 98);
+                .biological_needs(&direct::actor(0)).unwrap().water, 98);
         }
         assert_eq!(save::encode(a.world()).unwrap(), save::encode(b.world()).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn confirm_player(app: &mut App) {
+        keys(app, &[KeyCode::KeyP], 0);
+        keys(app, &[KeyCode::Enter], 0);
+    }
+
+    fn death(app: &mut App, index: usize) {
+        app.world_mut().resource_mut::<SimulationSession>().0
+            .execute(SimulationCommand::KillCharacter(direct::actor(index))).unwrap();
+    }
+
+    #[test]
+    fn inspection_cancellation_and_reselection_preserve_eligibility() {
+        let mut app = direct_app();
+        confirm_player(&mut app);
+        keys(&mut app, &[KeyCode::Tab], 0);
+        keys(&mut app, &[KeyCode::KeyP], 0);
+        assert!(hud(&mut app).contains("Switch disables achievements"));
+        keys(&mut app, &[KeyCode::Escape], 0);
+        keys(&mut app, &[KeyCode::Enter], 0);
+        keys(&mut app, &[KeyCode::KeyP], 0);
+        keys(&mut app, &[KeyCode::Tab], 0);
+        keys(&mut app, &[KeyCode::Enter], 0);
+        assert!(hud(&mut app).contains("Playing Aru"));
+        assert!(hud(&mut app).contains("Achievements ON"));
+    }
+
+    #[test]
+    fn voluntary_switch_moves_only_the_new_player_and_survives_reload() {
+        let mut app = direct_app();
+        let dir = slot_directory(&mut app, "identity");
+        keys(&mut app, &[KeyCode::Tab], 0);
+        confirm_player(&mut app);
+        assert!(hud(&mut app).contains("Playing Sena"));
+        assert!(hud(&mut app).contains("Coins 3"));
+        keys(&mut app, &[KeyCode::KeyD], 250);
+        assert_eq!(where_is(&app, 1), GroundPoint { x: 25, z: 8 });
+        assert_eq!(where_is(&app, 0), RESIDENTS[0].position);
+        keys(&mut app, &[KeyCode::Tab], 0);
+        keys(&mut app, &[KeyCode::F5], 0);
+        let mut other = direct_app();
+        other.world_mut().resource_mut::<save::Slot>().directory = dir.clone();
+        keys(&mut other, &[KeyCode::F9], 0);
+        assert!(hud(&mut other).contains("Playing Sena"));
+        assert!(hud(&mut other).contains("Inspect Luma"));
+        assert!(hud(&mut other).contains("Achievements OFF"));
+        assert_eq!(where_is(&app, 1), where_is(&other, 1));
+        keys(&mut other, &[KeyCode::Tab], 0);
+        confirm_player(&mut other);
+        assert!(hud(&mut other).contains("Playing Aru"));
+        assert!(hud(&mut other).contains("Achievements OFF"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn death_requires_a_living_descendant_when_available() {
+        let mut app = direct_app();
+        app.world_mut().resource_mut::<SimulationSession>().0.execute(
+            SimulationCommand::RecordParentage { parent: direct::actor(0), child: direct::actor(1),
+                kind: chronicles_core::KinshipKind::Biological }).unwrap();
+        death(&mut app, 0);
+        app.world_mut().resource_mut::<ResidentSelection>().0 = 2;
+        confirm_player(&mut app);
+        assert!(hud(&mut app).contains("Choose a living descendant"));
+        app.world_mut().resource_mut::<ResidentSelection>().0 = 1;
+        confirm_player(&mut app);
+        assert!(hud(&mut app).contains("Playing Sena"));
+        assert!(hud(&mut app).contains("Achievements ON"));
+        assert_eq!(app.world().resource::<direct::Control>().history.last, identity::Transition::Descendant);
+    }
+
+    #[test]
+    fn death_without_heir_preserves_prior_eligibility_and_rejects_dead_targets() {
+        for switched in [false, true] {
+            let mut app = direct_app();
+            if switched {
+                keys(&mut app, &[KeyCode::Tab], 0);
+                confirm_player(&mut app);
+            }
+            death(&mut app, usize::from(switched));
+            keys(&mut app, &[KeyCode::Tab], 0);
+            confirm_player(&mut app);
+            let h = app.world().resource::<direct::Control>().history;
+            assert_eq!(h.last, identity::Transition::NoLivingDescendant);
+            assert_eq!(h.disabled, switched);
+            app.world_mut().resource_mut::<ResidentSelection>().0 = usize::from(switched);
+            confirm_player(&mut app);
+            assert!(hud(&mut app).contains("Choose a living resident"));
+            assert_eq!(app.world().resource::<direct::Control>().history.disabled, switched);
+        }
+    }
+
+    #[test]
+    fn grandson_through_deceased_child_can_continue_and_reload() {
+        let mut app = direct_app();
+        let dir = slot_directory(&mut app, "descendant");
+        // Luma -> Aru -> Sena. Start by switching voluntarily to Luma.
+        app.world_mut().resource_mut::<ResidentSelection>().0 = 2;
+        confirm_player(&mut app);
+        for (parent, child) in [(2, 0), (0, 1)] {
+            app.world_mut().resource_mut::<SimulationSession>().0.execute(
+                SimulationCommand::RecordParentage { parent: direct::actor(parent), child: direct::actor(child),
+                    kind: chronicles_core::KinshipKind::Biological }).unwrap();
+        }
+        death(&mut app, 0);
+        death(&mut app, 2);
+        app.world_mut().resource_mut::<ResidentSelection>().0 = 1;
+        confirm_player(&mut app);
+        keys(&mut app, &[KeyCode::F5], 0);
+        let mut restored = direct_app();
+        restored.world_mut().resource_mut::<save::Slot>().directory = dir.clone();
+        keys(&mut restored, &[KeyCode::F9], 0);
+        assert!(hud(&mut restored).contains("Playing Sena"));
+        let history = restored.world().resource::<direct::Control>().history;
+        assert_eq!(history.last, identity::Transition::Descendant);
+        assert!(history.disabled);
+        let engine = &restored.world().resource::<SimulationSession>().0;
+        assert!(!identity::alive(engine, &direct::actor(2)));
+        assert_eq!(engine.world().children_of(&direct::actor(0)).unwrap()[0].child, direct::actor(1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

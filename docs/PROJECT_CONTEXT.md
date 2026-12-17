@@ -436,6 +436,29 @@ active tick. Pending costs and fractional motion survive a checkpoint.
 NPCs retain earlier routes. Dynamic body collisions, NPC pathfinding,
 succession and achievement eligibility are outside this stage.
 
+### Stage 30 — Player identity and achievement eligibility
+
+In the default scenario, Tab inspects only. While running, P previews a
+change to the inspected character. Enter confirms, Esc cancels. Changing
+selection, pausing, moving or acting cancels the request. No pending request
+is restored. A living player's voluntary switch disables achievements for
+that save lineage, even after switching back or inheriting. Loading an older
+checkpoint restores its own history. There is no account-wide lock.
+
+After death the same controls offer continuation. A living descendant
+through any recorded parentage link takes priority, including descendants
+through deceased children. Without a living descendant another living
+resident may be chosen. An obstructed target must reach walkable ground.
+Control changes in the same world. Balances, inventory and needs stay with
+their owners. The prior living character resumes autonomous movement.
+
+Player v2 stores the active and inspected character IDs, last transition
+and eligibility flag in saves/player.json. Player v1 loads as Aru with
+eligibility intact. Legacy preview modes are separate. The three-resident
+fixture has no family links by default. Death and kinship are injected
+in tests. This stage implements eligibility, not achievement awards,
+procedural genealogy, time skips or a full estate system.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -464,7 +487,8 @@ The project has progressed through these foundations:
 | 26 | Time and activity costs | Merged, PR #27 |
 | 27 | Versioned preview sessions | Merged, PR #28 |
 | 28 | Player destinations and arrival actions | Merged, PR #29 |
-| 29 | Direct control and static collisions | See PR and Actions |
+| 29 | Direct control and static collisions | Merged, PR #30 |
+| 30 | Player identity, eligibility and succession | PR #31, see Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -548,10 +572,8 @@ achievements. Death allows continuation as a descendant, or another
 character when there are no descendants. The same world and consequences
 persist across eras. The Sims reference concerns life activities.
 
-Priority order after direct control:
+Priority order after Stage 30:
 
-- Stage 30: persistent player identity and achievement eligibility. Separate
-  inspection, voluntary transfer and succession in saves and tests.
 - Stage 31: procedural characters first. Propose seeded appearance, family
   resemblance, cultural names and consistent portrait/world representations.
 - Stage 32: procedural terrain and environment. Propose seeded elevation,
