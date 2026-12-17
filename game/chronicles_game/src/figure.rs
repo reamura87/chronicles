@@ -58,7 +58,7 @@ impl Paint {
         let surface=self.surface;
         let point = |(y,w,d,x,z):Row,i:usize| {
             let a = TAU * (i%count) as f32 / count as f32;
-            let pleat=if surface==Surface::Wool && w>0.19 {
+            let pleat=if matches!(surface,Surface::Wool|Surface::Brass) && w>0.19 {
                 1.+0.035*(a*12.).cos()*((0.98-y)*3.).clamp(0.,1.)
             } else {1.};
             Vec3::new(x+w*a.sin()*pleat,y,z+d*a.cos()*pleat)
@@ -208,9 +208,9 @@ fn head(m: &mut Paint,p: Profile,c:&Palette) {
 }
 
 fn torso(m:&mut Paint,p:Profile,c:&Palette) {
-    let (hip,waist,chest,shoulder)=if p.broad {(0.17,0.146,0.199,0.222)} else {(0.181,0.117,0.161,0.175)};
+    let (waist,chest,shoulder)=if p.broad {(0.146,0.199,0.222)} else {(0.117,0.161,0.175)};
     m.on(Surface::Skin).bands(&[(1.38,0.073,0.067,0.,0.),(1.49,0.055,0.057,0.,0.),(1.56,0.054,0.055,0.,0.)],c.skin,12);
-    m.on(Surface::Brocade).bands(&[(1.04,hip-0.013,0.103,0.,0.),
+    m.on(Surface::Brocade).bands(&[(1.04,waist+0.009,0.103,0.,0.),
         (1.094,waist,0.09,0.,0.),(1.205,waist+0.014,0.102,0.,0.),
         (1.317,chest,0.127,0.,0.009),(1.397,shoulder,0.108,0.,0.),
         (1.425,shoulder*0.84,0.091,0.,0.),(1.46,0.075,0.072,0.,0.)],c.coat,16);
@@ -248,16 +248,20 @@ fn torso(m:&mut Paint,p:Profile,c:&Palette) {
         m.on(Surface::Leather).ribbon(&[[s*0.116,1.4,-0.098],[s*0.105,1.319,-0.109],[s*0.067,1.092,-0.09]],0.008,c.leather);
     }
     m.on(Surface::Brass).oval([0.,1.31,-0.119],[0.023,0.048,0.008],c.trim);
+}
+
+fn waist(m:&mut Paint,p:Profile,c:&Palette) {
+    let belt=if p.broad {0.163} else {0.134};
     if p.broad {
         m.on(Surface::Wool).bands(&[(0.885,0.177,0.121,0.,-0.004),(0.97,0.184,0.127,0.,-0.005),
             (1.055,belt,0.109,0.,0.)],tone(0x37394d),16);
     } else {
         let hem=if p.style==0 {0.674} else {0.61};
-        m.on(Surface::Wool).bands(&[(hem,0.261,0.228,0.,0.),(0.86,0.21,0.164,0.,0.),
+        m.on(Surface::Wool).bands(&[(hem,0.267,0.234,0.,0.),(0.86,0.214,0.174,0.,0.),
             (0.976,0.187,0.132,0.,-0.007),(1.043,belt,0.11,0.,0.)],tone(0x434058),20);
         for h in [hem+0.012,hem+0.039] {
             let w=(h-hem)*0.27;
-            m.on(Surface::Brass).bands(&[(h,0.265-w,0.233-w,0.,0.),(h+0.009,0.263-w,0.231-w,0.,0.)],c.trim,20);
+            m.on(Surface::Brass).bands(&[(h,0.272-w,0.240-w,0.,0.),(h+0.009,0.270-w,0.238-w,0.,0.)],c.trim,20);
         }
     }
 }
@@ -323,7 +327,7 @@ fn shoe(m:&mut Paint,side:f32,c:&Palette) {
 }
 
 #[derive(Clone,Copy,Component)]
-pub enum Part { Body, Arm(f32), Thigh(f32), Shin(f32), Shoe(f32) }
+pub enum Part { Body, Waist, Arm(f32), Thigh(f32), Shin(f32), Shoe(f32) }
 
 impl Part {
     fn geometry(self,p:Profile) -> Paint {
@@ -331,6 +335,7 @@ impl Part {
         let mut m=Paint::default();
         match self {
             Self::Body => { torso(&mut m,p,&c); head(&mut m,p,&c); }
+            Self::Waist=>waist(&mut m,p,&c),
             Self::Arm(s)=>arm(&mut m,s,p,&c),
             Self::Thigh(s)=>leg(&mut m,s,p,&c,false),
             Self::Shin(s)=>leg(&mut m,s,p,&c,true),
@@ -342,7 +347,7 @@ impl Part {
     fn pose(self,walk:&gait::Walk) -> Transform {
         let leg=|s:f32| if s<0. {&walk.left} else {&walk.right};
         match self {
-            Self::Body=>walk.body,
+            Self::Body|Self::Waist=>walk.body,
             Self::Arm(s)=>walk.arm(s),
             Self::Thigh(s)=>leg(s).upper,
             Self::Shin(s)=>leg(s).lower,
@@ -391,10 +396,14 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         let root=commands.spawn((ResidentVisual(id),Visibility::default(),
             Transform::from_translation(previous).with_scale(Vec3::splat(p.scale())),
             Pose {facing:0.,phase:0.,motion:0.,previous,display:previous,walk:gait::Walk::sample(0.,0.,p.broad),profile:p})).id();
-        for part in [Part::Body,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
+        for part in [Part::Body,Part::Waist,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
             Part::Shin(-1.),Part::Shin(1.),Part::Shoe(-1.),Part::Shoe(1.)] {
-            commands.spawn((ChildOf(root),part,Mesh3d(meshes.add(part.geometry(p).finish())),
+            let geometry=part.geometry(p);
+            let cloth=(!p.broad && matches!(part,Part::Waist))
+                .then(|| Hem {rest:geometry.xyz.clone(), amount:0.});
+            let mut entity=commands.spawn((ChildOf(root),part,Mesh3d(meshes.add(geometry.finish())),
                 MeshMaterial3d(cast.material.clone())));
+            if let Some(hem)=cloth { entity.insert(hem); }
         }
     }
 }
@@ -439,6 +448,36 @@ pub(super) fn animate(view:Res<viewpoint::View>,time: Res<Time>,session:Res<Simu
     }
 }
 
+// A small, bounded corrective shape driven by the solved thigh angles.
+// Keep the belt and back seam fixed. All vertices use rest coordinates,
+// so cycling the animation never accumulates deformation.
+#[derive(Component)]
+pub(super) struct Hem {
+    rest: Vec<[f32;3]>,
+    amount: f32,
+}
+
+fn drape([x,y,z]:[f32;3],amount:f32) -> [f32;3] {
+    let weight=((0.944-y)/0.334).clamp(0.,1.)*(z/0.125).clamp(0.,1.);
+    [x,y+0.09*weight*amount,z+weight*amount]
+}
+
+pub(super) fn fit_hem(
+    roots:Query<&Pose>, mut cloth:Query<(&ChildOf,&Mesh3d,&mut Hem)>,
+    mut meshes:ResMut<Assets<Mesh>>,
+) {
+    for (parent,mesh,mut hem) in &mut cloth {
+        let Ok(pose)=roots.get(parent.parent()) else {continue};
+        let amount=pose.walk.hem_offset();
+        if (hem.amount-amount).abs()<0.0005 {continue;}
+        if let Some(mesh)=meshes.get_mut(&mesh.0) {
+            let positions:Vec<_>=hem.rest.iter().map(|p|drape(*p,amount)).collect();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION,positions);
+            hem.amount=amount;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,7 +486,7 @@ mod tests {
         for p in profile::generate(preview_engine(true).world(),profile::SEED).into_values() {
             let mut max_y=0.0_f32;
             let mut min_y=f32::MAX;
-            for part in [Part::Body,Part::Arm(1.),Part::Thigh(1.),Part::Shin(1.),Part::Shoe(1.)] {
+            for part in [Part::Body,Part::Waist,Part::Arm(1.),Part::Thigh(1.),Part::Shin(1.),Part::Shoe(1.)] {
                 let mesh=part.geometry(p);
                 assert_eq!(mesh.xyz.len(),mesh.colors.len());
                 assert_eq!(mesh.xyz.len(),mesh.uv.len());
@@ -461,6 +500,25 @@ mod tests {
             }
             assert_eq!(min_y,0.);
             assert!((7.0..7.6).contains(&(max_y/(max_y-1.52))));
+        }
+    }
+
+    #[test]
+    fn front_hem_clears_the_rising_knee_without_moving_the_waist() {
+        for frame in 0..96 {
+            let walk=gait::Walk::sample(frame as f32/96.,1.,false);
+            let offset=walk.hem_offset();
+            assert_eq!(drape([0.,1.04,0.11],offset),[0.,1.04,0.11]);
+            for y in [0.61,0.674,0.73,0.8] {
+                let depth=0.203-0.25*(y-0.61);
+                let fabric=drape([0.092,y,depth],offset);
+                for leg in [&walk.left,&walk.right] {
+                    let axis=leg.upper.rotation*Vec3::NEG_Y;
+                    let angle=axis.z/-axis.y;
+                    let thigh=angle*(gait::HIP-fabric[1])+0.084/(-axis.y);
+                    assert!(fabric[2]>thigh,"pose {frame} height {y}");
+                }
+            }
         }
     }
 }

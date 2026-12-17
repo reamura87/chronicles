@@ -71,6 +71,14 @@ impl Walk {
         Self {left,right,body,swing}
     }
 
+    pub fn hem_offset(&self) -> f32 {
+        let forward=|leg:&Leg| {
+            let direction=leg.upper.rotation*Vec3::NEG_Y;
+            direction.z/(-direction.y).max(0.5)
+        };
+        (forward(&self.left).max(forward(&self.right))-0.19).clamp(0.,0.55)*0.34
+    }
+
     pub fn arm(&self,side:f32) -> Transform {
         let mut arm=self.body;
         let shoulder=Vec3::Y*(1.36+self.body.translation.y);

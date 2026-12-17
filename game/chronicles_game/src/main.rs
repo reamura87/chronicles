@@ -169,6 +169,7 @@ impl Plugin for PreviewControls {
                 render_residents,
                 viewpoint::look.run_if(resource_exists::<direct::Control>),
                 figure::animate,
+                figure::fit_hem.run_if(resource_exists::<Assets<Mesh>>),
                 (viewpoint::isolate,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
@@ -1316,13 +1317,13 @@ mod tests {
         let world=app.world_mut();
         assert_eq!(world.resource::<Assets<Image>>().len(),2);
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),27);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),30);
         keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
         let world=app.world_mut();
         let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),27);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),30);
         let visible=|app:&mut App| {
             let world=app.world_mut();
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)

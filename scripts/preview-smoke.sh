@@ -73,6 +73,12 @@ xdotool key Tab
 expect_hud senaFace 'Inspect Sena'
 xdotool keydown Shift_L
 expect_hud senaBody 'Full body'
+# Pose 4 puts the forward knee close to its maximum bend.
+for pose in 0 1 2 3 4; do
+  xdotool key period
+  sleep 0.8
+done
+capture senaStep
 xdotool keyup Shift_L
 sleep 1
 xdotool key Tab
