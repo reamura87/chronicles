@@ -106,3 +106,10 @@ pub fn interact(control:&mut direct::Control,player:&mut market::Player,
     }
     true
 }
+
+pub fn cancel_on_overlay(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>,
+    mut control:ResMut<direct::Control>) {
+    if editor.open || keys.just_pressed(KeyCode::F5) || keys.just_pressed(KeyCode::F9) {
+        control.action=default();
+    }
+}

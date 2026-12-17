@@ -152,6 +152,35 @@ grep -Eiq 'Playing Sena' preview-evidence/playerLoaded.txt
 grep -Eiq 'Achievements OFF' preview-evidence/playerLoaded.txt
 kill "$pid"
 wait "$pid" || true
+# Walk the west grove, gather both materials, then restore in a new process.
+start_preview --harvest-preview
+expect_hud grove 'Chop tree'
+sleep 2
+capture grove
+xdotool keydown e
+expect_hud timber 'Tree felled'
+xdotool keyup e
+sleep 1
+capture timber
+xdotool keydown s
+expect_hud quarry 'Break rock'
+xdotool keyup s
+sleep 1
+xdotool keydown e
+expect_hud stone 'Rock broken'
+xdotool keyup e
+xdotool key F5
+expect_hud gathered 'Saved at tick'
+test -s "$scratch/saves/grove/player.json"
+kill "$pid"
+wait "$pid" || true
+start_preview --harvest-preview
+expect_hud fresh 'Chop tree'
+xdotool key F9
+expect_hud supplies 'Loaded at tick'
+grep -Eiq 'Wood +3 +.*Stone +2' preview-evidence/supplies.txt
+kill "$pid"
+wait "$pid" || true
 start_preview --market-preview
 expect_hud running RUNNING
 expect_hud clock 'Day clock'

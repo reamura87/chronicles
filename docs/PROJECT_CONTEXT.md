@@ -519,7 +519,7 @@ Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of pav
 
 ### Stage 32.1 — Finite trees and stone
 
-Each tree and boulder is identified by seed, integer coordinates and source type, independently of Bevy entities. Approach within 1.6 m, stop and hold E. The initial balance is 1.2 s for three wood and 0.9 s for two stone. Release to cancel. E at town services still uses a single tap. The nearest source indicator uses WASD directions. No axe is required at this stage.
+Each tree and boulder is identified by seed, integer coordinates and source type, independently of Bevy entities. Approach within 1.6 m, stop and hold E. The initial balance is 1.2 s for three wood and 0.9 s for two stone. Release to cancel. E at town services still uses a single tap. The nearest source indicator uses WASD directions. No axe is required at this stage. The optional --harvest-preview starts in the west grove and uses saves/grove/player.json. The window test chops a tree, breaks a rock, restarts the process and checks both balances.
 
 WorldState owns a per-character material balance and a shared set of depleted sites. The v3 checkpoint defaults to an empty ledger for earlier saves. Loading validates catalog membership and rebuilds collision before accepting a player on a cleared cell. The client invalidates affected chunk batches only. Crafting, tool costs, regrowth and material trading are future work. Keep these activities optional for town residents.
 
