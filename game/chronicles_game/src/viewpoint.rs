@@ -103,6 +103,17 @@ pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
     }
 }
 
+pub fn isolate(view:Res<View>, selection:Res<ResidentSelection>,
+    mut roots:Query<(&ResidentVisual,&mut Visibility),With<figure::Pose>>) {
+    let inspected=direct::actor(selection.0);
+    for (resident,mut visible) in &mut roots {
+        let next=if view.mode==Mode::Portrait && resident.0!=inspected {
+            Visibility::Hidden
+        } else { Visibility::Inherited };
+        if *visible!=next { *visible=next; }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,13 +126,3 @@ mod tests {
     }
 }
 
-pub fn isolate(view:Res<View>, selection:Res<ResidentSelection>,
-    mut roots:Query<(&ResidentVisual,&mut Visibility),With<figure::Pose>>) {
-    let inspected=direct::actor(selection.0);
-    for (resident,mut visible) in &mut roots {
-        let next=if view.mode==Mode::Portrait && resident.0!=inspected {
-            Visibility::Hidden
-        } else { Visibility::Inherited };
-        if *visible!=next { *visible=next; }
-    }
-}
