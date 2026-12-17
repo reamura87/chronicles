@@ -188,10 +188,11 @@ mod face;
 fn torso(m:&mut Paint,p:Profile,c:&Palette) {
     let (waist,chest,shoulder)=if p.broad {(0.146,0.199,0.222)} else {(0.117,0.161,0.175)};
     m.on(Surface::Skin).bands(&[(1.38,0.073,0.067,0.,0.),(1.49,0.050,0.053,0.,0.),(1.545,0.047,0.049,0.,0.)],c.skin,12);
-    m.on(Surface::Brocade).bands(&[(1.04,waist+0.009,0.103,0.,0.),
+    let coat=[(1.04,waist+0.009,0.103,0.,0.),
         (1.094,waist,0.09,0.,0.),(1.205,waist+0.014,0.102,0.,0.),
         (1.317,chest,0.127,0.,0.009),(1.397,shoulder,0.108,0.,0.),
-        (1.425,shoulder*0.84,0.091,0.,0.),(1.46,0.075,0.072,0.,0.)],c.coat,16);
+        (1.425,shoulder*0.84,0.091,0.,0.),(1.46,0.075,0.072,0.,0.)];
+    m.on(Surface::Brocade).bands(&coat,c.coat,16);
     // Raised collar, rolled piping and a lined yoke swept around the neck.
     m.on(Surface::Linen).bands(&[(1.415,0.115,0.101,0.,0.),(1.451,0.089,0.085,0.,0.),
         (1.471,0.066,0.067,0.,0.),(1.483,0.061,0.061,0.,0.)],c.shirt,20);
@@ -204,20 +205,27 @@ fn torso(m:&mut Paint,p:Profile,c:&Palette) {
         (0.06,0.84,Surface::Brocade,c.coat*0.44),
         (0.84,0.91,Surface::Brass,c.trim),
         (0.91,1.,Surface::Leather,c.leather)] {
-        face::patch(m,surface,96,5,|u,v|{
+        face::patch(m,surface,96,if surface==Surface::Brocade {16} else {4},|u,v|{
             let a=TAU*(u-0.5);
             let t:f32=high-(high-low)*v;
             let front=a.cos().max(0.).powi(4);
-            let y=1.46-t*(0.053+0.094*front);
-            let x=(0.09+(shoulder*0.94-0.09)*t)*a.sin();
-            let z=(0.084+0.030*t+front*0.035*t+0.006*(t*PI).sin())*a.cos();
+            let y=1.46-t*(0.047+0.100*front);
+            // Reuse the coat profile at every angle so the curved trim
+            // clears both shoulder widths, even between the control rings.
+            let idx=coat.partition_point(|r|r.0<y).clamp(1,coat.len()-1);
+            let (lo,w,d,_,z0)=coat[idx-1];
+            let (hi,w1,d1,_,z1)=coat[idx];
+            let f=(y-lo)/(hi-lo);
+            let ease=0.006+0.007*(1.-t).powi(3);
+            let x=(w+(w1-w)*f+ease)*a.sin();
+            let z=z0+(z1-z0)*f+(d+(d1-d)*f+ease)*a.cos();
             let shade=0.85+0.14*(t*PI).sin()+0.068*(a*36.).cos();
             (Vec3::new(x,y,z),color*shade)
         });
     }
-    m.on(Surface::Brass).oval([0.,1.383,0.139],[0.023,0.030,0.011],c.trim);
-    m.on(Surface::Leather).oval([0.,1.383,0.148],[0.018,0.024,0.006],c.leather);
-    m.on(Surface::Glass).oval([0.,1.383,0.152],[0.014,0.020,0.007],tone(0x23726b));
+    m.on(Surface::Brass).oval([0.,1.383,0.122],[0.023,0.030,0.011],c.trim);
+    m.on(Surface::Leather).oval([0.,1.383,0.131],[0.018,0.024,0.006],c.leather);
+    m.on(Surface::Glass).oval([0.,1.383,0.135],[0.014,0.020,0.007],tone(0x23726b));
     for (y,z) in [(1.258,0.122),(1.195,0.106),(1.137,0.101)] {
         m.on(Surface::Brass).oval([0.,y,z],[0.009,0.009,0.007],c.trim);
     }

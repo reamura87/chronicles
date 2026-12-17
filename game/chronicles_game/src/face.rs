@@ -56,8 +56,8 @@ impl Face {
         let h=((y-1.505)/0.245).clamp(0.,1.);
         let lower=1.-ramp((h-0.23)/0.27);
         let breadth=0.085+if self.p.broad {0.004} else {0.};
-        let jaw=0.77+self.p.value(11)*0.10+if self.p.broad {0.10} else {0.};
-        breadth*(4.*h*(1.-h)).max(0.002).powf(0.49)*blend(1.,jaw,lower)
+        let jaw=0.80+self.p.value(11)*0.10+if self.p.broad {0.10} else {0.};
+        breadth*(4.*h*(1.-h)).max(0.002).powf(0.46)*blend(1.,jaw,lower)
     }
 
     fn base(&self,y:f32)->(f32,f32) {
@@ -66,7 +66,7 @@ impl Face {
         let forehead=ramp((y-1.628)/0.045);
         let d=0.108*(4.*h*(1.-h)).max(0.001).sqrt();
         let front=0.103-0.013*chin-0.012*forehead+self.p.value(4)*0.009*forehead
-            -0.022*ramp((y-1.701)/0.05)-0.016*(1.-ramp(h/0.075));
+            -0.022*ramp((y-1.701)/0.05)-0.010*(1.-ramp(h/0.075));
         // Center the dome over the neck as the skull closes at its crown.
         (blend(front-d,-0.006,ramp((y-1.677)/0.063)),d)
     }

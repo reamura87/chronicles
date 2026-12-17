@@ -128,7 +128,7 @@ pub fn lighting(view:Res<View>, mut cameras:Query<(&Transform,&mut Camera),With<
     } else {ClearColorConfig::Default};
     if let Ok(id)=fill.single()
         && let Ok((mut light,mut transform))=lights.get_mut(id) {
-        light.illuminance=if portrait {5200.} else {0.};
+        light.illuminance=if portrait {4050.} else {0.};
         transform.rotation=camera.rotation*Quat::from_rotation_y(0.40)*Quat::from_rotation_x(0.10);
     }
 }
