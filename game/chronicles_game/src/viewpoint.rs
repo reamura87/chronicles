@@ -11,6 +11,7 @@ pub struct View {
     full_length: bool,
     frame: Option<u8>,
     clock:f32,
+    pub blink_preview:bool,
 }
 
 #[derive(Clone,Copy,Default,Eq,PartialEq)]
@@ -20,6 +21,7 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
     let mode=if editor.open { Mode::Portrait } else if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
         else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
         else {Mode::Iso};
+    view.blink_preview=mode==Mode::Portrait && keys.pressed(KeyCode::KeyB);
     view.full_length=mode==Mode::Portrait && (keys.pressed(KeyCode::ShiftLeft) || editor.full);
     if !view.full_length {
         view.frame=None;
@@ -138,8 +140,9 @@ pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
         text.0.push_str(match view.mode {
             Mode::Iso=>"\nIsometric   T View   I Portrait\nF2 Character studio",
             Mode::Shoulder=>"\nThird person   Arrows to look",
+            Mode::Portrait if view.blink_preview=>"\nPortrait   Blink preview",
             Mode::Portrait if view.full_length=>"\nFull body   G Walk   . Step",
-            Mode::Portrait=>"\nPortrait   Arrows to orbit   Shift Full",
+            Mode::Portrait=>"\nPortrait   Arrows to orbit   Shift Full\nB Blink",
         });
     }
 }

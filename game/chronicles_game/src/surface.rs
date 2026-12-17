@@ -34,10 +34,10 @@ impl Surface {
         let fold=wave(10.,u+0.009*wave(1.,v));
         let (light,rough,metal,warm)=match self {
             Self::Skin => {
-                let freckles=if grain>0.485 {0.09} else {0.};
+                let pores=if grain>0.464 {0.052} else {0.};
                 let mottling=wave(8.,u+v*0.2)*wave(5.,v);
-                (0.963+grain*0.046+0.016*mottling-freckles-0.021*wave(1.,v),
-                    0.61+grain*0.094+0.035*mottling,0.,0.034)
+                (0.963+grain*0.046+0.023*mottling-pores-0.021*wave(1.,v),
+                    0.59+grain*0.106+0.053*mottling,0.,0.034)
             }
             Self::Hair => {
                 let lock=u+0.006*wave(0.65,v);

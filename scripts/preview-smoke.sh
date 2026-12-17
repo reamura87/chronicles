@@ -55,6 +55,10 @@ xdotool keydown i
 expect_hud portrait 'Arrows to orbit'
 xdotool key space
 expect_hud still PAUSED
+xdotool keydown b
+expect_hud blink 'Blink preview'
+xdotool keyup b
+expect_hud reopened 'Arrows to orbit'
 xdotool keyup i
 xdotool key F2
 sleep 3
