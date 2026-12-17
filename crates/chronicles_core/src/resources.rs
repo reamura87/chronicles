@@ -111,6 +111,8 @@ pub struct ResourceOrder {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ResourceError {
+    #[error("trading paused")]
+    TradingPaused,
     #[error("wallet already exists")]
     DuplicateWallet,
     #[error("missing wallet")]
@@ -305,6 +307,39 @@ impl WorldState {
         if !self.character_life(id)?.is_alive() {
             return Err(WorldError::CharacterAlreadyDead(id.clone()).into());
         }
+        Ok(())
+    }
+
+    /// The demo stall also trades the seller's gathered stock at one coin per unit.
+    pub fn buy_material(&mut self, buyer: &CharacterId, seller: &CharacterId,
+        source: crate::harvest::Source) -> Result<(), ResourceError> {
+        if buyer == seller {
+            return Err(ResourceError::SelfTrade);
+        }
+        let stall = self.resources.stall(seller).ok_or(ResourceError::SoldOut)?;
+        for party in [buyer, seller] {
+            self.require_resource_owner(party)?;
+            let at = self.spatial_state(party).ok_or(ResourceError::WrongPosition)?.position();
+            if !stall.contains(at) {
+                return Err(ResourceError::OutsideMarket);
+            }
+        }
+        let mut stock = self.harvest.carried(seller);
+        let mut bag = self.harvest.carried(buyer);
+        let (from, to) = match source {
+            crate::harvest::Source::Tree => (&mut stock.wood, &mut bag.wood),
+            crate::harvest::Source::Boulder => (&mut stock.stone, &mut bag.stone),
+        };
+        *from = from.checked_sub(1).ok_or(ResourceError::SoldOut)?;
+        *to = to.checked_add(1).ok_or(ResourceError::Overflow)?;
+        let debit = self.resources.balance(buyer).ok_or(ResourceError::MissingWallet)?
+            .checked_sub(1).ok_or(ResourceError::InsufficientFunds)?;
+        let credit = self.resources.balance(seller).ok_or(ResourceError::MissingWallet)?
+            .checked_add(1).ok_or(ResourceError::Overflow)?;
+        self.resources.wallets.insert(buyer.clone(), debit);
+        self.resources.wallets.insert(seller.clone(), credit);
+        self.harvest.carried.insert(buyer.clone(), bag);
+        self.harvest.carried.insert(seller.clone(), stock);
         Ok(())
     }
 
@@ -692,6 +727,23 @@ mod tests {
         apply(&mut world, collect(portions)).unwrap();
         apply(&mut world, listing(portions)).unwrap();
         world
+    }
+
+    #[test]
+    fn trade_uses_real_stock_and_never_spends_on_rejection() {
+        use crate::harvest::{NodeId, Source};
+        let mut world = market(1, 0, 2);
+        let tree = NodeId { seed: 5, x: HERE.x, z: HERE.z, source: Source::Tree };
+        world.gather(&id("a"), tree, &std::collections::BTreeSet::from([tree])).unwrap();
+        assert_eq!(world.buy_material(&id("b"), &id("a"), Source::Boulder), Err(ResourceError::SoldOut));
+        world.buy_material(&id("b"), &id("a"), Source::Tree).unwrap();
+        assert_eq!(world.buy_material(&id("b"), &id("a"), Source::Tree), Err(ResourceError::InsufficientFunds));
+        assert_eq!(world.resources.balance(&id("a")), Some(1));
+        assert_eq!(world.resources.balance(&id("b")), Some(0));
+        assert_eq!(world.harvest.carried(&id("a")).wood, 2);
+        assert_eq!(world.harvest.carried(&id("b")).wood, 1);
+        world.craft(&id("b"), crate::harvest::craft::Recipe::Handle).unwrap();
+        assert!(world.harvest_valid());
     }
 
     fn listing(quantity: u32) -> ResourceAction {

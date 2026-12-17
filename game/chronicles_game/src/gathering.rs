@@ -37,7 +37,8 @@ pub struct Action {
     released_required:bool,
 }
 
-fn duration(node:NodeId)->f32 {
+fn duration(node:NodeId, axes:u32)->f32 {
+    if node.source == Source::Tree && axes > 0 {return 0.6;}
     match node.source {Source::Tree=>1.2,Source::Boulder=>0.9}
 }
 
@@ -52,7 +53,7 @@ pub fn hint(engine:&SimulationEngine,control:&direct::Control,index:usize,at:Gro
     if let Some(node)=ledger.nearest(at,&control.sites) {
         let hint=if node.in_reach(at) {
             if let Some((_,target))=control.action.target {
-                let percent=(100.*control.action.elapsed/duration(target)) as u32;
+                let percent=(100.*control.action.elapsed/duration(target,ledger.goods(&direct::actor(index)).axes)) as u32;
                 format!("{}   {percent}%",label(target))
             } else {format!("Hold E   {}",label(node))}
         } else {
@@ -66,7 +67,29 @@ pub fn hint(engine:&SimulationEngine,control:&direct::Control,index:usize,at:Gro
         };
         line.push_str(&format!("   | {hint}"));
     }
+    let goods = ledger.goods(&direct::actor(index));
+    line.push_str(&format!("\n5 Handle {}   6 Axe {}   7 Frame {}\n1 wood   | handle + stone | axe + 2 wood + stone",
+        goods.handles, goods.axes, goods.frames));
     line
+}
+
+pub fn craft(engine: &mut SimulationEngine, index: usize, key: KeyCode) -> &'static str {
+    use chronicles_core::harvest::craft::{CraftError, Recipe};
+    let (recipe, success) = match key {
+        KeyCode::Digit5 => (Recipe::Handle, "Made handle"),
+        KeyCode::Digit6 => (Recipe::StoneAxe, "Made stone axe"),
+        KeyCode::Digit7 => (Recipe::WallFrame, "Made wall frame"),
+        _ => return "Unknown recipe",
+    };
+    match engine.craft(&direct::actor(index), recipe) {
+        Ok(_) => success,
+        Err(CraftError::Wood) => "Need more wood",
+        Err(CraftError::Stone) => "Need stone",
+        Err(CraftError::Handle) => "Make a handle first",
+        Err(CraftError::Axe) => "Need an axe",
+        Err(CraftError::Technique) => "Stone tools not known",
+        Err(_) => "Cannot craft now",
+    }
 }
 
 pub fn interact(control:&mut direct::Control,player:&mut market::Player,
@@ -91,7 +114,7 @@ pub fn interact(control:&mut direct::Control,player:&mut market::Player,
         player.feedback.clear();
     }
     action.elapsed+=dt;
-    if action.elapsed+0.00001<duration(node) {return true;}
+    if action.elapsed+0.00001<duration(node,engine.world().harvest.goods(&id).axes) {return true;}
     *action=Action{released_required:true,..default()};
     match engine.gather(&id,node,&control.sites) {
         Ok(receipt)=>{

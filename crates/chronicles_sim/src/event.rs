@@ -6,6 +6,8 @@ use crate::life_course::LifeCourseEventKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldEvent {
+    MaterialBought { buyer: CharacterId, seller: CharacterId, source: chronicles_core::harvest::Source },
+    Crafted(chronicles_core::harvest::craft::Crafted),
     Gathered(chronicles_core::harvest::HarvestReceipt),
     SimulationPaused,
     SimulationResumed,
