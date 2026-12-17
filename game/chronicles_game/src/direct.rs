@@ -10,6 +10,8 @@ pub(super) const STEPS_PER_SECOND: f64 = 20.0;
 
 #[derive(Resource)]
 pub(super) struct Control {
+    pub history: identity::History,
+    pub pending: Option<(usize, identity::Transition)>,
     pub area: WalkArea,
     pub direction: GroundPoint,
     pub fraction: f64,
@@ -37,6 +39,8 @@ impl Default for Control {
             obstacles.push(rect(p.x, p.z - 9, width, depth));
         }
         Self {
+            history: Default::default(),
+            pending: None,
             area: WalkArea { bounds: rect(0, 0, 116, 116), obstacles },
             direction: GroundPoint { x: 0, z: 0 },
             fraction: 0.0,
@@ -44,31 +48,31 @@ impl Default for Control {
     }
 }
 
-pub(super) fn actor() -> CharacterId {
-    CharacterId::from(RESIDENTS[0].id)
+pub(super) fn actor(index: usize) -> CharacterId {
+    CharacterId::from(RESIDENTS[index].id)
 }
 
 pub(super) fn initialize(engine: &mut SimulationEngine) -> market::Player {
-    engine.execute(SimulationCommand::SetWalkingRoute { character: actor(), route: None })
+    engine.execute(SimulationCommand::SetWalkingRoute { character: actor(0), route: None })
         .expect("the starting player is alive and placed");
     market::Player { index: 0, trip: travel::Trip::Hold, feedback: String::new() }
 }
 
-fn nearby(engine: &SimulationEngine) -> Option<NeedSite> {
-    let at = engine.world().spatial_state(&actor())?.position();
+fn nearby(index: usize, engine: &SimulationEngine) -> Option<NeedSite> {
+    let at = engine.world().spatial_state(&actor(index))?.position();
     needs::WEST.into_iter().chain(needs::EAST)
         .filter(|site| site.kind != BiologicalNeedKind::Food || *site == needs::WEST[0])
         .filter(|site| at.distance_squared(site.position) <= 36)
         .min_by_key(|site| at.distance_squared(site.position))
 }
 
-fn act(engine: &mut SimulationEngine, eat: bool) -> Result<&'static str, String> {
-    let id = actor();
+fn act(index: usize, engine: &mut SimulationEngine, eat: bool) -> Result<&'static str, String> {
+    let id = actor(index);
     if eat {
         engine.submit_meal(&id, MealAction::Eat { target_level: 100 }).map_err(|e| e.to_string())?;
         return Ok("Ate one portion");
     }
-    let site = nearby(engine).ok_or("Move closer to interact")?;
+    let site = nearby(index, engine).ok_or("Move closer to interact")?;
     match site.kind {
         BiologicalNeedKind::Food => {
             let seller = CharacterId::from(RESIDENTS[2].id);
@@ -106,19 +110,17 @@ pub(super) fn input(
     }
     let zoom = held(KeyCode::KeyZ) - held(KeyCode::KeyQ);
     rig.distance = (rig.distance + zoom as f32 * time.delta_secs() * 8.0).clamp(5.0, 28.0);
-    if session.0.is_paused() { return; }
+    if !identity::alive(&session.0, &actor(player.index)) || session.0.is_paused() { return; }
     let eat = keys.just_pressed(KeyCode::KeyC);
     if eat || keys.just_pressed(KeyCode::KeyE) {
-        player.feedback = act(&mut session.0, eat).map(String::from).unwrap_or_else(|e| e);
-    } else if keys.just_pressed(KeyCode::KeyP) {
-        player.feedback = "Inspection only".into();
+        player.feedback = act(player.index, &mut session.0, eat).map(String::from).unwrap_or_else(|e| e);
     } else if direction.x != 0 || direction.z != 0 {
         player.feedback.clear();
     }
 }
 
 impl Control {
-    pub fn walk(&mut self, engine: &mut SimulationEngine, seconds: f32) {
+    pub fn walk(&mut self, index: usize, engine: &mut SimulationEngine, seconds: f32) {
         let d = self.direction;
         if d.x == 0 && d.z == 0 { return; }
         let diagonal = d.x != 0 && d.z != 0;
@@ -126,7 +128,8 @@ impl Control {
         self.fraction += f64::from(seconds) * STEPS_PER_SECOND * factor;
         let count = (self.fraction + 0.000001).floor() as u32;
         self.fraction = (self.fraction - f64::from(count)).max(0.0);
-        let id = actor();
+        let id = actor(index);
+        if !identity::alive(engine, &id) { return; }
         for _ in 0..count {
             if !matches!(engine.step_controlled(&id, d, &self.area), Ok(true)) {
                 break;
@@ -136,11 +139,12 @@ impl Control {
 }
 
 pub(super) fn follow(
+    player: Res<market::Player>,
     session: Res<SimulationSession>,
     mut rig: ResMut<CameraRig>,
     mut marker: Query<(&mut Transform, &mut Visibility), With<travel::Destination>>,
 ) {
-    let Some(state) = session.0.world().spatial_state(&actor()) else { return };
+    let Some(state) = session.0.world().spatial_state(&actor(player.index)) else { return };
     let p = state.position();
     rig.target = Vec3::new(scene_units(p.x), 0.0, scene_units(p.z));
     for (mut transform, mut visibility) in &mut marker {
@@ -150,6 +154,7 @@ pub(super) fn follow(
 }
 
 pub(super) fn refresh(
+    control: Res<Control>,
     slot: Res<save::Slot>,
     player: Res<market::Player>,
     session: Res<SimulationSession>,
@@ -158,34 +163,38 @@ pub(super) fn refresh(
     mut hud: Query<&mut Text, With<SimulationHud>>,
 ) {
     if let Ok(mut text) = hud.single_mut() {
-        text.0 = panel(&session.0, selection.0, speed.0.max(1), &player.feedback, &slot.message);
+        text.0 = panel(&session.0, selection.0, speed.0.max(1), &player, &slot.message, control.history.disabled);
     }
 }
 
 fn panel(
-    engine: &SimulationEngine, selected: usize, speed: u8, feedback: &str, notice: &str,
+    engine: &SimulationEngine, selected: usize, speed: u8, player: &market::Player, notice: &str, disabled: bool,
 ) -> String {
-    let id = actor();
+    let id = actor(player.index);
+    let name = RESIDENTS[player.index].name;
+    let feedback = &player.feedback;
+    let achievements = if disabled { "OFF" } else { "ON" };
     let world = engine.world();
     let Some(state) = world.spatial_state(&id) else { return "Player unavailable".into() };
     let at = state.position();
     let Ok(levels) = world.biological_needs(&id) else { return "Player unavailable".into() };
     let bag = world.resources.carried(&id);
     let money = world.resources.balance(&id).unwrap_or_default();
-    let prompt = match nearby(engine).map(|site| site.kind) {
+    let prompt = match nearby(player.index, engine).map(|site| site.kind) {
         Some(BiologicalNeedKind::Food) => "E  Buy food at stall",
         Some(BiologicalNeedKind::Water) => "E  Drink water",
         Some(BiologicalNeedKind::Sleep) => "E  Rest",
         None if at.z == -20 && at.x.unsigned_abs() <= 9 => "Landmark boundary",
         None => "E  Interact nearby",
     };
+    let prompt = if identity::alive(engine, &id) { prompt } else { "Deceased. Tab / P to continue" };
     let status = if engine.is_paused() { "PAUSED" } else { "RUNNING" };
     let date = engine.date();
     let inspected = &RESIDENTS[selected];
     let activity = world.spatial_state(&CharacterId::from(inspected.id)).map_or("Unknown", needs::activity);
     format!(
-        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying Aru   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\n{prompt}\n{feedback}\n\nTab  Inspect {}  |  {activity}\nWASD  Move    C  Eat    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
-        date.year, date.month, date.day, engine.tick(), needs::status(engine, 0),
+        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying {name}   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\nAchievements {achievements}    P Switch\n{prompt}\n{feedback}\n\nTab  Inspect {}  |  {activity}\nWASD  Move    C  Eat    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
+        date.year, date.month, date.day, engine.tick(), needs::status(engine, player.index),
         at.x, at.z, levels.food, levels.water, levels.sleep, bag.food, inspected.name,
     )
 }

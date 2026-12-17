@@ -8,7 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DIRECT: &str = "chronicles-player-v1";
+const DIRECT: &str = "chronicles-player-v2";
+const DIRECT_V1: &str = "chronicles-player-v1";
 const FORMAT: &str = "chronicles-preview-v2";
 const LEGACY: &str = "chronicles-preview-v1";
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -45,6 +46,8 @@ struct Session<E, V> {
     selected: CharacterId,
     player: CharacterId,
     trip: Option<travel::Trip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<identity::History>,
     motor: Option<(GroundPoint, f64)>,
     speed: u8,
     remainder: f32,
@@ -77,6 +80,7 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         vision: world.resource::<PreviewVision>(),
         selected: actor(world.resource::<ResidentSelection>().0)?,
         player: actor(world.resource::<market::Player>().index)?,
+        history: world.get_resource::<direct::Control>().map(|c| c.history),
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
         trip: Some(world.resource::<market::Player>().trip),
         speed: world.resource::<SimulationSpeed>().0.max(1),
@@ -124,11 +128,12 @@ fn read_slot(world: &World) -> Result<Vec<u8>, &'static str> {
 
 fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "Invalid save")?;
-    if envelope.format != DIRECT && envelope.format != FORMAT && envelope.format != LEGACY { return Err("Unsupported version"); }
+    let direct_mode = matches!(envelope.format.as_str(), DIRECT | DIRECT_V1);
+    if !direct_mode && envelope.format != FORMAT && envelope.format != LEGACY { return Err("Unsupported version"); }
     if envelope.checksum != checksum(envelope.payload.as_bytes()) { return Err("Damaged save"); }
     let data: Session<SimulationEngine, PreviewVision> =
         serde_json::from_str(&envelope.payload).map_err(|_| "Invalid session")?;
-    if (envelope.format == DIRECT) != world.contains_resource::<direct::Control>() {
+    if direct_mode != world.contains_resource::<direct::Control>() {
         return Err("Wrong scenario");
     }
     let day_ticks = if data.market_day { needs::MARKET_DAY_TICKS } else { 4 };
@@ -157,15 +162,21 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let index = |id: &CharacterId| RESIDENTS.iter().position(|r| r.id == id.0).ok_or("Unknown resident");
     let player = index(&data.player)?;
     let selected = index(&data.selected)?;
+    let history = match (envelope.format.as_str(), data.history) {
+        (DIRECT, Some(h)) if h.valid(player) => h,
+        (DIRECT_V1, None) if player == 0 => identity::History::default(),
+        (FORMAT | LEGACY, None) => identity::History::default(),
+        _ => return Err("Invalid player history"),
+    };
     let trip = match (envelope.format.as_str(), data.trip) {
         (LEGACY, None) => travel::Trip::Auto,
-        (FORMAT | DIRECT, Some(trip)) if trip.valid(&data.engine, player) => trip,
+        (FORMAT | DIRECT | DIRECT_V1, Some(trip)) if trip.valid(&data.engine, player) => trip,
         _ => return Err("Invalid destination"),
     };
     if let Some(control) = world.get_resource::<direct::Control>() {
         let (direction, fraction) = data.motor.ok_or("Missing movement")?;
-        let p = state.spatial_state(&direct::actor()).ok_or("Missing player")?.position();
-        if player != 0 || !data.market_day || trip != travel::Trip::Hold || !control.area.open(p)
+        let p = state.spatial_state(&data.player).ok_or("Missing player")?.position();
+        if !data.market_day || trip != travel::Trip::Hold || !control.area.open(p)
             || direction.x.unsigned_abs() > 1 || direction.z.unsigned_abs() > 1
             || !(0.0..1.0).contains(&fraction)
         {
@@ -176,6 +187,8 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     // visual sync, without advancing the loaded clock or duplicating input.
     if let Some((direction, fraction)) = data.motor {
         let mut control = world.resource_mut::<direct::Control>();
+        control.pending = None;
+        control.history = history;
         control.direction = direction;
         control.fraction = fraction;
     }
@@ -233,5 +246,28 @@ mod tests {
         assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()),
             Err("Invalid destination"));
         assert_eq!(current, encode(app.world()).unwrap());
+    }
+
+    #[test]
+    fn player_v1_migrates_but_v2_requires_consistent_history() {
+        let mut app = crate::tests::direct_app();
+        let before = encode(app.world()).unwrap();
+        let mut envelope: Envelope = serde_json::from_slice(&before).unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
+        data.as_object_mut().unwrap().remove("history");
+        envelope.payload = serde_json::to_string(&data).unwrap();
+        envelope.checksum = checksum(envelope.payload.as_bytes());
+        assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()),
+            Err("Invalid player history"));
+        envelope.format = DIRECT_V1.into();
+        restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert_eq!(encode(app.world()).unwrap(), before);
+        envelope.format = DIRECT.into();
+        data["history"] = serde_json::json!({"last":"Voluntary","disabled":false});
+        envelope.payload = serde_json::to_string(&data).unwrap();
+        envelope.checksum = checksum(envelope.payload.as_bytes());
+        assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()),
+            Err("Invalid player history"));
+        assert_eq!(encode(app.world()).unwrap(), before);
     }
 }
