@@ -1,0 +1,76 @@
+//! Temporary presentation only. Looking around never writes vision,
+//! camera zoom, selected identity, or movement into simulation state.
+use super::*;
+use bevy::render::camera::ScalingMode;
+
+#[derive(Default,Resource)]
+pub struct View {
+    yaw: f32,
+    pitch: f32,
+    mode: Mode,
+}
+
+#[derive(Clone,Copy,Default,Eq,PartialEq)]
+enum Mode { #[default] Iso, Shoulder, Portrait }
+
+pub fn look(keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<View>) {
+    let mode=if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
+        else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
+        else {Mode::Iso};
+    if mode!=view.mode {
+        view.mode=mode;
+        view.yaw=0.;
+        view.pitch=if mode==Mode::Shoulder {0.19} else {0.045};
+    }
+    if mode!=Mode::Iso {
+        let axis=|a,b| (i32::from(keys.pressed(a))-i32::from(keys.pressed(b))) as f32;
+        view.yaw+=axis(KeyCode::ArrowRight,KeyCode::ArrowLeft)*time.delta_secs()*1.8;
+        view.pitch=(view.pitch+axis(KeyCode::ArrowDown,KeyCode::ArrowUp)*time.delta_secs()).clamp(-0.22,1.15);
+    }
+}
+
+pub fn sync(
+    rig:Res<CameraRig>, view:Res<View>, player:Res<market::Player>, selection:Res<ResidentSelection>,
+    roots:Query<(&ResidentVisual,&Transform,&figure::Pose),Without<Camera3d>>,
+    mut camera:Query<(&mut Transform,&mut Projection),With<Camera3d>>,
+) {
+    let Ok((mut t,mut projection))=camera.single_mut() else {return};
+    if view.mode==Mode::Iso {
+        let center=rig.target+Vec3::Y*0.72;
+        *t=Transform::from_translation(center+Vec3::splat(19.)).looking_at(center,Vec3::Y);
+        let height=rig.distance*0.56;
+        if !matches!(&*projection,Projection::Orthographic(o) if matches!(o.scaling_mode,ScalingMode::FixedVertical{viewport_height} if viewport_height==height)) {
+            *projection=Projection::Orthographic(OrthographicProjection {
+                scaling_mode:ScalingMode::FixedVertical {viewport_height:height},
+                ..OrthographicProjection::default_3d()
+            });
+        }
+        return;
+    }
+    let portrait=view.mode==Mode::Portrait;
+    let id=direct::actor(if portrait {selection.0} else {player.index});
+    let (center,facing,scale)=roots.iter().find(|(r,_,_)|r.0==id)
+        .map_or((rig.target,0.,1.),|(_,root,p)| (root.translation,p.facing,root.scale.y));
+    let yaw=facing+view.yaw+if portrait {0.} else {std::f32::consts::PI};
+    let rotation=Quat::from_rotation_y(yaw)*Quat::from_rotation_x(-view.pitch);
+    let focus=if portrait {center+Vec3::Y*1.48*scale}
+        else {center+Vec3::Y*1.16*scale+rotation*Vec3::X*0.42};
+    let distance=if portrait {0.91} else {3.42};
+    let eye=focus+rotation*Vec3::Z*distance;
+    *t=Transform::from_translation(eye).looking_at(focus,Vec3::Y);
+    if !matches!(&*projection,Projection::Perspective(_)) {
+        *projection=Projection::Perspective(PerspectiveProjection {
+            fov: 41_f32.to_radians(), near:0.035, ..default()
+        });
+    }
+}
+
+pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
+    if let Ok(mut text)=hud.single_mut() {
+        text.0.push_str(match view.mode {
+            Mode::Iso=>"\nIsometric   T View   I Portrait",
+            Mode::Shoulder=>"\nThird person   Arrows to look",
+            Mode::Portrait=>"\nPortrait   Arrows to orbit",
+        });
+    }
+}

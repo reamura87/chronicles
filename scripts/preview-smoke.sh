@@ -37,6 +37,17 @@ expect_hud() {
 }
 start_preview
 expect_hud direct 'Playing Aru'
+xdotool keydown t
+expect_hud shoulder 'Third person'
+xdotool keydown Right
+sleep 1
+xdotool keyup Right
+capture orbit
+xdotool keyup t
+xdotool keydown i
+expect_hud portrait 'Arrows to orbit'
+xdotool keyup i
+expect_hud iso 'Isometric'
 xdotool keydown w
 expect_hud landmark 'Landmark boundary'
 xdotool keyup w

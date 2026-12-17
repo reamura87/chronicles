@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 30 — Player identity and achievement eligibility.
+Stage 31 — Procedural residents and temporary perspective.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -596,3 +596,21 @@ eligibility intact. Legacy preview modes are separate. The three-resident
 fixture has no family links by default. Death and kinship are injected
 in tests. This stage implements eligibility, not achievement awards,
 procedural genealogy, time skips or a full estate system.
+
+## Stage 31 — Procedural residents and temporary perspective
+
+The preview uses keyed appearance v1, the scenario seed and stable character
+IDs. Body frame, height, colouring, hair, jaw and clothes vary. Biological
+parentage supplies skin, iris, hair pigment and jaw through the existing
+graph. Names, roles and spawn points are still authored. Profiles regenerate
+on load from the same seed, IDs and graph. Changing the algorithm in future
+requires a compatibility plan for old saves. The palette and cuts are
+demonstration clothes, without a cultural wardrobe or inventory editor.
+
+Seven articulated mesh pieces form each adult. The default direct-control
+view is orthographic isometric. Q/Z zoom, WASD remains world-aligned.
+Hold T for a perspective view behind the player. Hold I to see the face
+of the Tab-inspected resident. Arrow keys orbit while held. Release to
+return to isometric. These temporary views do not change NPC perception,
+player identity or checkpoint format. No camera occlusion solver yet.
+Legacy previews keep the original camera for click-to-ground tests.
