@@ -15,6 +15,7 @@ pub(super) struct Control {
     pub area: WalkArea,
     pub direction: GroundPoint,
     pub fraction: f64,
+    pub trail: Option<GroundPoint>,
 }
 
 fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
@@ -44,6 +45,7 @@ impl Default for Control {
             area: WalkArea { bounds: rect(0, 0, 116, 116), obstacles },
             direction: GroundPoint { x: 0, z: 0 },
             fraction: 0.0,
+            trail: None,
         }
     }
 }
@@ -107,6 +109,7 @@ pub(super) fn input(
     if direction != control.direction {
         control.fraction = 0.0;
         control.direction = direction;
+        control.trail=None;
     }
     let zoom = held(KeyCode::KeyZ) - held(KeyCode::KeyQ);
     rig.distance = (rig.distance + zoom as f32 * time.delta_secs() * 8.0).clamp(5.0, 28.0);
@@ -132,8 +135,22 @@ impl Control {
         if !identity::alive(engine, &id) { return; }
         for _ in 0..count {
             if !matches!(engine.step_controlled(&id, d, &self.area), Ok(true)) {
+                self.trail=None;
                 break;
             }
+            self.trail=Some(d);
+        }
+    }
+}
+
+// Draw only the last accepted segment. Never predict through a collider.
+pub fn interpolate(control:Res<Control>,player:Res<market::Player>,
+    mut roots:Query<(&ResidentVisual,&mut Transform),With<figure::Pose>>) {
+    let Some(step)=control.trail.filter(|d|*d==control.direction) else {return};
+    let id=actor(player.index);
+    for (r,mut root) in &mut roots {
+        if r.0==id {
+            root.translation-=Vec3::new(scene_units(step.x),0.,scene_units(step.z))*(1.-control.fraction as f32);
         }
     }
 }
@@ -142,13 +159,15 @@ pub(super) fn follow(
     player: Res<market::Player>,
     session: Res<SimulationSession>,
     mut rig: ResMut<CameraRig>,
+    roots:Query<(&ResidentVisual,&Transform),(With<figure::Pose>,Without<travel::Destination>)>,
     mut marker: Query<(&mut Transform, &mut Visibility), With<travel::Destination>>,
 ) {
     let Some(state) = session.0.world().spatial_state(&actor(player.index)) else { return };
     let p = state.position();
     rig.target = Vec3::new(scene_units(p.x), 0.0, scene_units(p.z));
+    let center=roots.iter().find(|(r,_)|r.0==actor(player.index)).map_or(rig.target,|(_,t)|t.translation);
     for (mut transform, mut visibility) in &mut marker {
-        transform.translation = rig.target + Vec3::Y * 0.035;
+        transform.translation = center + Vec3::Y * 0.035;
         *visibility = Visibility::Visible;
     }
 }

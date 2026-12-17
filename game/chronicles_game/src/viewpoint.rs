@@ -16,11 +16,11 @@ pub struct View {
 #[derive(Clone,Copy,Default,Eq,PartialEq)]
 enum Mode { #[default] Iso, Shoulder, Portrait }
 
-pub fn look(keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<View>) {
-    let mode=if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
+pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<View>) {
+    let mode=if editor.open { Mode::Portrait } else if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
         else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
         else {Mode::Iso};
-    view.full_length=mode==Mode::Portrait && keys.pressed(KeyCode::ShiftLeft);
+    view.full_length=mode==Mode::Portrait && (keys.pressed(KeyCode::ShiftLeft) || editor.full);
     if !view.full_length {
         view.frame=None;
         view.clock=0.;
@@ -37,7 +37,7 @@ pub fn look(keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<Vie
         view.yaw=0.;
         view.pitch=if mode==Mode::Shoulder {0.19} else {0.045};
     }
-    if mode!=Mode::Iso {
+    if mode!=Mode::Iso && !editor.open {
         let axis=|a,b| (i32::from(keys.pressed(a))-i32::from(keys.pressed(b))) as f32;
         view.yaw+=axis(KeyCode::ArrowRight,KeyCode::ArrowLeft)*time.delta_secs()*1.8;
         view.pitch=(view.pitch+axis(KeyCode::ArrowDown,KeyCode::ArrowUp)*time.delta_secs()).clamp(-0.22,1.15);
@@ -80,7 +80,9 @@ pub fn sync(
 ) {
     let Ok((mut t,mut projection))=camera.single_mut() else {return};
     if view.mode==Mode::Iso {
-        let center=rig.target+Vec3::Y*0.72;
+        let active=direct::actor(player.index);
+        let center=roots.iter().find(|(r,_,_)|r.0==active)
+            .map_or(rig.target,|(_,root,_)|root.translation)+Vec3::Y*0.72;
         *t=Transform::from_translation(center+Vec3::splat(19.)).looking_at(center,Vec3::Y);
         let height=rig.distance*0.56;
         if !matches!(&*projection,Projection::Orthographic(o) if matches!(o.scaling_mode,ScalingMode::FixedVertical{viewport_height} if viewport_height==height)) {
@@ -116,7 +118,7 @@ pub fn sync(
 pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
     if let Ok(mut text)=hud.single_mut() {
         text.0.push_str(match view.mode {
-            Mode::Iso=>"\nIsometric   T View   I Portrait",
+            Mode::Iso=>"\nIsometric   T View   I Portrait\nF2 Character studio",
             Mode::Shoulder=>"\nThird person   Arrows to look",
             Mode::Portrait if view.full_length=>"\nFull body   G Walk   . Step",
             Mode::Portrait=>"\nPortrait   Arrows to orbit   Shift Full",

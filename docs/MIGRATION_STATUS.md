@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 31.1 — Surface detail and leg IK.
+Stage 31.2 — Character studio and camera tracking.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -615,6 +615,10 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 31.2 — Character studio and camera tracking
+
+F2 pauses direct play for 16 sliders. Drag or use arrows, Tab to inspect, H for body, Home to clear this override, F5/F9 for the slot. Save v3 carries visual overrides by ID. Identity, control and succession are unchanged. Founder features use keyed lineage and region inputs (demo groups until world generation supplies birth data). Parametric facial layers share a surface and the material atlas derives tangent normals from procedural height. The chase target and actor use the same displayed step. Verify the studio, legacy saves and movement at multiple frame intervals before merging. Terrain and real birthplace assignment remain open.
 
 ## Stage 31.1 — Surface detail and leg IK
 

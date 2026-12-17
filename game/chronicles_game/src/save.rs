@@ -8,7 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DIRECT: &str = "chronicles-player-v2";
+const DIRECT: &str = "chronicles-player-v3";
+const V2: &str = "chronicles-player-v2";
 const DIRECT_V1: &str = "chronicles-player-v1";
 const FORMAT: &str = "chronicles-preview-v2";
 const LEGACY: &str = "chronicles-preview-v1";
@@ -48,6 +49,8 @@ struct Session<E, V> {
     trip: Option<travel::Trip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history: Option<identity::History>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    looks: Option<studio::Edits>,
     motor: Option<(GroundPoint, f64)>,
     speed: u8,
     remainder: f32,
@@ -81,6 +84,8 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         selected: actor(world.resource::<ResidentSelection>().0)?,
         player: actor(world.resource::<market::Player>().index)?,
         history: world.get_resource::<direct::Control>().map(|c| c.history),
+        looks: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<studio::Edits>())
+            .filter(|e|!e.0.is_empty()).cloned(),
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
         trip: Some(world.resource::<market::Player>().trip),
         speed: world.resource::<SimulationSpeed>().0.max(1),
@@ -128,7 +133,7 @@ fn read_slot(world: &World) -> Result<Vec<u8>, &'static str> {
 
 fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "Invalid save")?;
-    let direct_mode = matches!(envelope.format.as_str(), DIRECT | DIRECT_V1);
+    let direct_mode = matches!(envelope.format.as_str(), DIRECT | V2 | DIRECT_V1);
     if !direct_mode && envelope.format != FORMAT && envelope.format != LEGACY { return Err("Unsupported version"); }
     if envelope.checksum != checksum(envelope.payload.as_bytes()) { return Err("Damaged save"); }
     let data: Session<SimulationEngine, PreviewVision> =
@@ -162,15 +167,19 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let index = |id: &CharacterId| RESIDENTS.iter().position(|r| r.id == id.0).ok_or("Unknown resident");
     let player = index(&data.player)?;
     let selected = index(&data.selected)?;
+    if let Some(edits)=&data.looks
+        && (envelope.format!=DIRECT || edits.0.iter().any(|(id,v)|index(id).is_err() || v.iter().any(|&x|x>100))) {
+        return Err("Invalid appearance");
+    }
     let history = match (envelope.format.as_str(), data.history) {
-        (DIRECT, Some(h)) if h.valid(player) => h,
+        (DIRECT | V2, Some(h)) if h.valid(player) => h,
         (DIRECT_V1, None) if player == 0 => identity::History::default(),
         (FORMAT | LEGACY, None) => identity::History::default(),
         _ => return Err("Invalid player history"),
     };
     let trip = match (envelope.format.as_str(), data.trip) {
         (LEGACY, None) => travel::Trip::Auto,
-        (FORMAT | DIRECT | DIRECT_V1, Some(trip)) if trip.valid(&data.engine, player) => trip,
+        (FORMAT | DIRECT | V2 | DIRECT_V1, Some(trip)) if trip.valid(&data.engine, player) => trip,
         _ => return Err("Invalid destination"),
     };
     if let Some(control) = world.get_resource::<direct::Control>() {
@@ -187,11 +196,13 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     // visual sync, without advancing the loaded clock or duplicating input.
     if let Some((direction, fraction)) = data.motor {
         let mut control = world.resource_mut::<direct::Control>();
+        control.trail=None;
         control.pending = None;
         control.history = history;
         control.direction = direction;
         control.fraction = fraction;
     }
+    world.insert_resource(data.looks.unwrap_or_default());
     world.insert_resource(SimulationSession(data.engine));
     world.insert_resource(data.vision);
     world.insert_resource(ResidentSelection(selected));

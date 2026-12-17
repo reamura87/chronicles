@@ -1,4 +1,4 @@
-//! Appearance v1. Separate keyed draws keep a new cosmetic field from
+//! Appearance v2. Separate keyed draws keep a new cosmetic field from
 //! reshuffling everyone. The preview world has one fixed seed.
 use super::*;
 use chronicles_core::{KinshipKind, WorldState};
@@ -8,14 +8,21 @@ pub const SEED: u64 = 0xC17A_A001;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub broad: bool,
-    pub height: u8,
-    pub jaw: u8,
-    pub complexion: u8,
-    pub pigment: u8,
     pub iris: u8,
     pub style: u8,
     pub cloth: u8,
+    pub seed: u64,
+    pub origin: Origin,
+    pub sliders: [u8;COUNT],
 }
+
+pub const COUNT:usize=16;
+pub type Values=[u8;COUNT];
+
+/// Fictional ruleset tags, independent of Bevy entities and world iteration.
+/// A generator can supply the origin at birth. A later move never rerolls DNA.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct Origin { pub lineage:u32, pub region:u32 }
 
 fn draw(seed: u64, id: &CharacterId, key: u64) -> u64 {
     let mut x = id.0.bytes().fold(seed ^ 0xcbf29ce484222325, |a,b|
@@ -28,19 +35,50 @@ fn draw(seed: u64, id: &CharacterId, key: u64) -> u64 {
 
 impl Profile {
     fn founder(seed: u64, id: &CharacterId) -> Self {
+        let origin=Origin {lineage:(draw(seed,id,22)%2) as u32,region:draw(seed,id,23) as u32%3};
+        Self::from_origin(seed,id,origin)
+    }
+
+    pub fn from_origin(seed:u64,id:&CharacterId,origin:Origin) -> Self {
+        let personal=draw(seed ^ (u64::from(origin.lineage)<<32),id,29);
+        let local=draw(personal ^ u64::from(origin.region),id,35);
+        let feature=|k| (24+draw(personal,id,k)%53) as u8;
         let pick = |k, n: u64| (draw(seed,id,k) % n) as u8;
-        Self { broad: pick(0,2)==0, height: pick(1,11), jaw: pick(2,5),
-            complexion: pick(3,5), pigment: pick(4,5), iris: pick(5,4),
-            style: pick(8,3), cloth: pick(7,5) }
+        let style=((draw(local,id,8).wrapping_add(u64::from(origin.region)))%5) as u8;
+        let mut sliders=[50;COUNT];
+        sliders[..6].copy_from_slice(&[feature(40),feature(41),feature(42),feature(43),feature(44),feature(45)]);
+        sliders[15]=0;
+        sliders[6]=style*25;
+        sliders[7]=pick(4,5)*12+5;
+        sliders[8]=[16,54,28,43,78][pick(3,5) as usize];
+        sliders[9]=pick(1,11)*6+20;
+        sliders[10]=feature(46);
+        sliders[11]=pick(2,5)*16+18;
+        Self { seed:personal,origin,sliders,broad: pick(0,2)==0, iris: pick(5,4),
+            style, cloth: (draw(local,id,7)%5) as u8 }
+    }
+
+    pub fn value(self,index:usize)->f32 {
+        (f32::from(self.sliders[index])-50.)/50.
+    }
+
+    pub fn edit(&mut self,values:Values) {
+        self.sliders=values;
+        self.style=((u16::from(values[6])+12)/25) as u8;
     }
 
     pub fn scale(self) -> f32 {
-        (if self.broad { 1.01 } else { 0.94 }) + f32::from(self.height)*0.006
+        (if self.broad {1.03} else {0.975}) + self.value(9)*0.115
     }
 }
 
 // Process ancestors before children, independent of roster or map insertion order.
-pub fn generate(world: &WorldState, seed: u64) -> std::collections::BTreeMap<CharacterId, Profile> {
+#[cfg(test)]
+pub fn generate(world:&WorldState,seed:u64)->std::collections::BTreeMap<CharacterId,Profile>{
+    build(world,seed,&studio::Edits::default())
+}
+
+pub fn build(world: &WorldState, seed: u64, edits:&studio::Edits) -> std::collections::BTreeMap<CharacterId, Profile> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut parents = BTreeMap::<_,Vec<_>>::new();
     for (parent, children) in &world.parentage {
@@ -59,11 +97,10 @@ pub fn generate(world: &WorldState, seed: u64) -> std::collections::BTreeMap<Cha
         let mut p = Profile::founder(seed, id);
         if let Some(family) = parents.get(id) {
             let source = |k| done[family[(draw(seed,id,k) % family.len() as u64) as usize]];
-            p.complexion = source(11).complexion;
             p.iris = source(12).iris;
-            p.pigment = source(13).pigment;
-            p.jaw = source(14).jaw;
+            for field in [0,1,2,3,4,5,7,8,9,10,11] { p.sliders[field]=source(100+field as u64).sliders[field]; }
         }
+        if let Some(&values)=edits.0.get(id) {p.edit(values);}
         done.insert(id.clone(), p);
         if let Some(children) = world.parentage.get(id) {
             for (child, kind) in children {
@@ -97,10 +134,10 @@ mod tests {
         let profiles=generate(engine.world(),SEED);
         assert_eq!(profiles[&c],before[&c]);
         assert_eq!(profiles[&a],before[&a]);
-        assert_eq!(profiles[&b].pigment,profiles[&a].pigment);
-        assert_eq!(profiles[&b].complexion,profiles[&a].complexion);
+        assert_eq!(profiles[&b].sliders[7],profiles[&a].sliders[7]);
+        assert_eq!(profiles[&b].sliders[8],profiles[&a].sliders[8]);
         assert_eq!(profiles[&b].iris,profiles[&a].iris);
-        assert_eq!(profiles[&b].jaw,profiles[&a].jaw);
+        assert_eq!(profiles[&b].sliders[11],profiles[&a].sliders[11]);
         assert_eq!(profiles[&b].cloth,before[&b].cloth);
         let saved=serde_json::to_vec(&engine).unwrap();
         let restored:SimulationEngine=serde_json::from_slice(&saved).unwrap();

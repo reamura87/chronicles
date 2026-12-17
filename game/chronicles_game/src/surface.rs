@@ -1,4 +1,4 @@
-//! Two shared texture atlases. Each strip is a periodic material sample.
+//! Three shared texture atlases. Each strip is a periodic material sample.
 //! RGB is authored in sRGB. The G/B roughness/metallic data is linear.
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -33,11 +33,16 @@ impl Surface {
         let thread=wave(80.,u)*wave(41.,v);
         let fold=wave(10.,u+0.009*wave(1.,v));
         let (light,rough,metal,warm)=match self {
-            Self::Skin => (0.975+grain*0.021-0.035*wave(1.,v),0.54+grain*0.052,0.,0.025),
+            Self::Skin => {
+                let freckles=if grain>0.485 {0.09} else {0.};
+                let mottling=wave(8.,u+v*0.2)*wave(5.,v);
+                (0.963+grain*0.046+0.016*mottling-freckles-0.021*wave(1.,v),
+                    0.61+grain*0.094+0.035*mottling,0.,0.034)
+            }
             Self::Hair => {
                 let lock=u+0.006*wave(0.65,v);
                 let strand=wave(89.,lock)*0.043+wave(53.,lock)*0.058;
-                (0.79+0.10*wave(14.,lock)+strand-0.09*wave(1.,v),0.38+strand,0.,0.015)
+                (0.79+0.10*wave(14.,lock)+strand-0.09*wave(1.,v),0.54+strand,0.,0.015)
             }
             Self::Linen => (0.90+0.042*fold+thread*0.039+grain*0.028,0.84+thread*0.05,0.,0.018),
             Self::Brocade => {
@@ -64,6 +69,42 @@ impl Surface {
     }
 }
 
+// Bake an independent micro-height field for every UV strip, then
+// differentiate it into a linear tangent-space normal map. No parallax
+// step is needed and neighbouring materials never bleed into the gradient.
+fn normals()->Vec<u8> {
+    let mut out=Vec::with_capacity(WIDTH*HEIGHT*4);
+    for strip in STRIPS {
+        let mut heights=Vec::with_capacity(WIDTH*ROWS);
+        for y in 0..ROWS {
+            for x in 0..WIDTH {
+                let (rgb,mr)=strip.sample(x,y);
+                let r=f32::from(rgb[1])/255.;
+                let grain=f32::from(mr[1])/255.;
+                heights.push(match strip {
+                    Surface::Skin=>r*0.23+grain*0.36,
+                    Surface::Linen|Surface::Wool=>r*0.76,
+                    Surface::Brocade=>r-grain*0.2,
+                    Surface::Leather=>r*0.48,
+                    Surface::Brass=>r*0.21,
+                    Surface::Hair=>r*0.36,
+                    Surface::Glass=>0.,
+                });
+            }
+        }
+        for y in 0..ROWS {
+            for x in 0..WIDTH {
+                let dx=heights[y*WIDTH+(x+1)%WIDTH]-heights[y*WIDTH+(x+WIDTH-1)%WIDTH];
+                let dy=heights[(y+1).min(ROWS-1)*WIDTH+x]-heights[y.saturating_sub(1)*WIDTH+x];
+                let n=Vec3::new(-dx,-dy,1.).normalize();
+                out.extend(n.to_array().map(|v|((v+1.)*127.5).round() as u8));
+                out.push(255);
+            }
+        }
+    }
+    out
+}
+
 pub fn material(images:&mut Assets<Image>) -> StandardMaterial {
     let mut albedo=Vec::with_capacity(WIDTH*HEIGHT*4);
     let mut packed=Vec::with_capacity(WIDTH*HEIGHT*4);
@@ -81,6 +122,7 @@ pub fn material(images:&mut Assets<Image>) -> StandardMaterial {
     StandardMaterial {
         base_color_texture:Some(images.add(image(albedo,TextureFormat::Rgba8UnormSrgb))),
         metallic_roughness_texture:Some(images.add(image(packed,TextureFormat::Rgba8Unorm))),
+        normal_map_texture:Some(images.add(image(normals(),TextureFormat::Rgba8Unorm))),
         metallic:1., perceptual_roughness:1., cull_mode:None, double_sided:true,
         ..default()
     }

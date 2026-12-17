@@ -499,6 +499,10 @@ Flat floor only. Stage 32 should sample terrain height and slope per foot.
 No general hand IK, cloth physics or facial animation. Expressions remain
 a later portrait task following the Godot NPCPortraitGenerator reference.
 
+### Stage 31.2 — Character studio and camera tracking
+
+F2 pauses direct play for 16 sliders. Drag or use arrows, Tab to inspect, H for body, Home to clear this override, F5/F9 for the slot. Save v3 carries visual overrides by ID. Identity, control and succession are unchanged. Founder features use keyed lineage and region inputs (demo groups until world generation supplies birth data). Parametric facial layers share a surface and the material atlas derives tangent normals from procedural height. The chase target and actor use the same displayed step. Verify the studio, legacy saves and movement at multiple frame intervals before merging. Terrain and real birthplace assignment remain open.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -530,7 +534,8 @@ The project has progressed through these foundations:
 | 29 | Direct control and static collisions | Merged, PR #30 |
 | 30 | Player identity, eligibility and succession | Merged, PR #31 |
 | 31 | Procedural figures and temporary cameras | Merged, PR #33 |
-| 31.1 | Material atlases and leg IK | See PR and Actions |
+| 31.1 | Material atlases and leg IK | Merged #34 |
+| 31.2 | Procedural face, studio and tracking | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 

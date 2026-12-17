@@ -55,6 +55,19 @@ xdotool keydown i
 expect_hud portrait 'Arrows to orbit'
 xdotool key space
 expect_hud still PAUSED
+xdotool keyup i
+xdotool key F2
+sleep 3
+capture studio
+xdotool mousemove --window "$window" 247 99 click 1
+sleep 2
+capture edited
+xdotool key Home
+sleep 1
+xdotool key F2
+sleep 1
+xdotool keydown i
+sleep 1
 xdotool keydown Shift_L
 expect_hud aruBody 'Full body'
 # Sample a full IK cycle on a stationary root in the inspection camera.

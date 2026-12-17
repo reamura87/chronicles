@@ -1,4 +1,5 @@
 use bevy::render::view::RenderLayers;
+mod studio;
 mod surface;
 mod gait;
 mod profile;
@@ -135,7 +136,7 @@ fn main() {
             distance: 13.0,
         })
         .init_resource::<PreviewVision>()
-        .add_systems(Startup, (setup_scene, vision::spawn_screen, needs::spawn_sites))
+        .add_systems(Startup, (setup_scene, studio::spawn, vision::spawn_screen, needs::spawn_sites))
         .add_plugins(PreviewControls)
         .run();
 }
@@ -147,11 +148,12 @@ fn legacy_controls(mode: Option<Res<direct::Control>>) -> bool { mode.is_none() 
 
 impl Plugin for PreviewControls {
     fn build(&self, app: &mut App) {
-        app.init_resource::<viewpoint::View>().init_resource::<figure::Cast>()
+        app.init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>()
             .init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
             Update,
             (
                 save::handle,
+                studio::input.run_if(resource_exists::<direct::Control>),
                 (
                     toggle_pause,
                     change_speed,
@@ -161,21 +163,20 @@ impl Plugin for PreviewControls {
                     (identity::request, direct::input).chain().run_if(resource_exists::<direct::Control>),
                     vision::update_vision,
                     advance_simulation,
-                ).chain().run_if(save::ordinary_frame),
-                direct::follow.run_if(resource_exists::<direct::Control>),
+                ).chain().run_if(save::ordinary_frame).run_if(studio::closed),
                 sync_camera.run_if(legacy_controls),
                 vision::sync_screen,
                 travel::marker.run_if(legacy_controls),
                 figure::populate.run_if(resource_exists::<Assets<Mesh>>),
-                render_residents,
+                (render_residents,direct::interpolate.run_if(resource_exists::<direct::Control>)).chain(),
                 viewpoint::look.run_if(resource_exists::<direct::Control>),
-                figure::animate,
+                (figure::animate,direct::follow.run_if(resource_exists::<direct::Control>)).chain(),
                 figure::fit_hem.run_if(resource_exists::<Assets<Mesh>>),
                 (viewpoint::isolate,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
-                viewpoint::hint.run_if(resource_exists::<direct::Control>),
+                (viewpoint::hint,studio::draw,studio::hide_hud).chain().run_if(resource_exists::<direct::Control>),
             )
                 .chain(),
         );
@@ -241,6 +242,7 @@ fn setup_scene(
 
     commands
         .spawn((
+            studio::HudBox,
             Node {
                 position_type: PositionType::Absolute,
                 top: Val::Px(16.0),
@@ -1320,15 +1322,15 @@ mod tests {
         app.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
         keys(&mut app,&[],0);
         let world=app.world_mut();
-        assert_eq!(world.resource::<Assets<Image>>().len(),2);
+        assert_eq!(world.resource::<Assets<Image>>().len(),3);
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),30);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),36);
         keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
         let world=app.world_mut();
         let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),30);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),36);
         let visible=|app:&mut App| {
             let world=app.world_mut();
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
@@ -1359,5 +1361,40 @@ mod tests {
         keys(&mut app,&[],50);
         assert_eq!(app.world().resource::<viewpoint::View>().study(),None);
         assert_eq!(before,save::encode(app.world()).unwrap());
+    }
+
+    #[test]
+    fn rendered_center_and_camera_share_one_path() {
+        for dt in [8,16,33] {
+            let mut a=direct_app();
+            a.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
+            keys(&mut a,&[],0);
+            let mut prev=0.;
+            for i in 0..(800/dt) {
+                keys(&mut a,&[KeyCode::KeyD],dt);
+                let world=a.world_mut();
+                let center=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap().translation-Vec3::splat(19.)-Vec3::Y*0.72;
+                let root=world.query::<(&ResidentVisual,&Transform)>().iter(world).find(|(r,_)|r.0==direct::actor(0)).unwrap().1;
+                assert!(center.distance(root.translation)<0.0001);
+                if i*dt>350 {assert!((center.x-prev-0.002*dt as f32).abs()<0.002);}
+                prev=center.x;
+            }
+        }
+    }
+
+    #[test]
+    fn studio_edits_survive_a_slot_round_trip() {
+        let mut a=direct_app();
+        let dir=slot_directory(&mut a,"studio");
+        keys(&mut a,&[KeyCode::F2],0);
+        keys(&mut a,&[KeyCode::ArrowRight],0);
+        let edited=a.world().resource::<studio::Edits>().clone();
+        assert_eq!(edited.0.len(),1);
+        keys(&mut a,&[KeyCode::F5],0);
+        keys(&mut a,&[KeyCode::Home],0);
+        assert!(a.world().resource::<studio::Edits>().0.is_empty());
+        keys(&mut a,&[KeyCode::F9],0);
+        assert!(edited==*a.world().resource::<studio::Edits>());
+        let _=std::fs::remove_dir_all(dir);
     }
 }
