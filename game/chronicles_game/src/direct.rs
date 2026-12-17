@@ -16,6 +16,8 @@ pub(super) struct Control {
     pub sites:gathering::Sites,
     pub removed:gathering::Sites,
     pub action:gathering::Action,
+    pub earth:terrain::Earth,
+    pub aim:Option<(i32,i32)>,
     pub paving:terrain::Paving,
     pub direction: GroundPoint,
     pub fraction: f64,
@@ -29,7 +31,7 @@ pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
     }
 }
 
-pub(super) fn area(removed:&gathering::Sites)->WalkArea {
+pub(super) fn area(removed:&gathering::Sites,earth:&terrain::Earth)->WalkArea {
         // In tenths of a scene unit. Include capsule clearance. Props sit
         // 0.85 scene units behind each interaction point in spawn_sites.
         let mut obstacles = vec![rect(0, -30, 9, 9)];
@@ -42,7 +44,7 @@ pub(super) fn area(removed:&gathering::Sites)->WalkArea {
             let p = site.position;
             obstacles.push(rect(p.x, p.z - 9, width, depth));
         }
-        terrain::LAND.area(obstacles,removed)
+        terrain::LAND.area(obstacles,removed,earth)
 }
 
 impl Default for Control {
@@ -50,8 +52,10 @@ impl Default for Control {
         Self {
             history: Default::default(),
             pending: None,
+            earth:default(),
+            aim:None,
             paving:default(),
-            area: area(&default()),
+            area: area(&default(),&default()),
             sites:gathering::catalog(),
             removed:default(),
             action:default(),
@@ -133,6 +137,25 @@ pub(super) fn input(
     if !keys.pressed(KeyCode::KeyE) || session.0.is_paused() || control.pending.is_some()
         || !identity::alive(&session.0,&actor(player.index)) {control.action=default();}
     if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() {return;}
+    if keys.just_pressed(KeyCode::F4) && control.pending.is_none() {
+        control.aim=if control.aim.is_none() {Some((2,0))} else {None};
+        control.action=default();
+        player.feedback.clear();
+        return;
+    }
+    if control.aim.is_some() {
+        control.action=default();
+        if control.pending.is_some() || keys.pressed(KeyCode::KeyT) || keys.pressed(KeyCode::KeyI) {return;}
+        for (key,offset) in [(KeyCode::ArrowRight,(2,0)),(KeyCode::ArrowLeft,(-2,0)),
+            (KeyCode::ArrowUp,(0,-2)),(KeyCode::ArrowDown,(0,2))] {
+            if keys.just_pressed(key) {control.aim=Some(offset);}
+        }
+        let fill=keys.just_pressed(KeyCode::KeyR);
+        if fill || keys.just_pressed(KeyCode::KeyE) {
+            player.feedback=control.excavate(&session.0,player.index,fill).into();
+        } else if direction.x!=0 || direction.z!=0 {player.feedback.clear();}
+        return;
+    }
     if keys.pressed(KeyCode::KeyE) && control.pending.is_none()
         && gathering::interact(&mut control,&mut player,&mut session.0,time.delta_secs()) {return;}
     if control.pending.is_none() && !keys.pressed(KeyCode::KeyE)
@@ -171,6 +194,27 @@ pub(super) fn input(
 }
 
 impl Control {
+    pub fn target(&self,at:GroundPoint)->Option<(i32,i32)> {
+        self.aim.map(|(dx,dz)|((at.x+5).div_euclid(10)+dx,(at.z+5).div_euclid(10)+dz))
+    }
+
+    fn excavate(&mut self,engine:&SimulationEngine,index:usize,fill:bool)->&'static str {
+        let Some(at)=engine.world().spatial_state(&actor(index)) else {return "No position"};
+        let Some(tile)=self.target(at.position()) else {return "Choose a target"};
+        let mut next=self.earth.clone();
+        if let Err(reason)=next.change(tile,fill) {return reason;}
+        let area=area(&self.removed,&next);
+        for resident in RESIDENTS {
+            if let Some(state)=engine.world().spatial_state(&CharacterId::from(resident.id))
+                && !area.open(state.position()) && self.area.open(state.position()) {
+                return "Would block a resident";
+            }
+        }
+        self.area=area;
+        self.earth=next;
+        if fill {"Raised ground"} else {"Dug ground"}
+    }
+
     pub fn walk(&mut self, index: usize, engine: &mut SimulationEngine, seconds: f32) {
         let d = self.direction;
         if d.x == 0 && d.z == 0 { return; }
@@ -236,11 +280,16 @@ pub(super) fn refresh(
         if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
             let p=state.position();
             let (x,z)=(scene_units(p.x),scene_units(p.z));
-            let y=terrain::LAND.height(x,z);
+            let y=control.earth.height(x,z);
             let (i,j)=terrain::chunk(x,z);
             let name=terrain::LAND.biome(x,z,y).name();
+            if let Some((i,j))=control.target(p) {
+                text.0.push_str(&format!("\nEarthworks   Soil {}   Target {i}/{j}\nLevel {:+.2} m   Change {:+.2} m\nArrows aim   E Dig   R Fill   F4 Exit",
+                    control.earth.soil(),control.earth.vertex(i,j),f32::from(control.earth.steps(i,j))*0.25));
+                return;
+            }
             let inventory=gathering::hint(&session.0,&control,player.index,p);
-            text.0.push_str(&format!("\n{inventory}\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave"));
+            text.0.push_str(&format!("\n{inventory}\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave   F4 Dig"));
         }
     }
 }

@@ -196,6 +196,37 @@ expect_hud newgrove 'Chop tree'
 xdotool key F9
 expect_hud workshop 'Loaded at tick'
 grep -Eiq 'Axe +1 .*Frame +1' preview-evidence/workshop.txt
+xdotool key F4
+expect_hud survey 'Earthworks'
+xdotool key e
+expect_hud dug 'Dug ground'
+xdotool key F5
+expect_hud trench 'Saved at tick'
+xdotool key r
+expect_hud restored 'Raised ground'
+xdotool key F9
+expect_hud reloaded 'Loaded at tick'
+xdotool key F4
+expect_hud reclaimed 'Earthworks'
+xdotool key Up
+sleep 1
+xdotool key r
+expect_hud berm 'Raised ground'
+# Take a closer look at a one-metre cut and bank at the same position.
+xdotool keydown z
+sleep 2
+xdotool keyup z
+xdotool key Right
+sleep 1
+for i in 1 2 3; do xdotool key e; sleep 1; done
+capture excavation
+xdotool key Up
+sleep 1
+for i in 1 2 3; do xdotool key r; sleep 1; done
+capture embankment
+xdotool key F4
+sleep 1
+capture grading
 kill "$pid"
 wait "$pid" || true
 start_preview --market-preview

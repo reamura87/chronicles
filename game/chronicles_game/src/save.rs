@@ -52,6 +52,8 @@ struct Session<E, V> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     looks: Option<studio::Edits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    earth: Option<terrain::Earth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     paving: Option<terrain::Paving>,
     motor: Option<(GroundPoint, f64)>,
     speed: u8,
@@ -88,6 +90,8 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         history: world.get_resource::<direct::Control>().map(|c| c.history),
         looks: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<studio::Edits>())
             .filter(|e|!e.0.is_empty()).cloned(),
+        earth:world.get_resource::<direct::Control>().map(|c|&c.earth)
+            .filter(|v|!v.empty()).cloned(),
         paving:world.get_resource::<direct::Control>().map(|c|&c.paving)
             .filter(|v|!v.0.is_empty()).cloned(),
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
@@ -188,12 +192,15 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         (FORMAT | DIRECT | V2 | DIRECT_V1, Some(trip)) if trip.valid(&data.engine, player) => trip,
         _ => return Err("Invalid destination"),
     };
+    if data.earth.is_some() && envelope.format!=DIRECT {return Err("Wrong earthworks scenario");}
+    let earth=data.earth.unwrap_or_default();
+    if !earth.valid() {return Err("Invalid earthworks");}
     let removed=state.harvest.removed();
     if !direct_mode && !removed.is_empty() {return Err("Wrong harvest scenario");}
     let mut rebuilt=None;
     if let Some(control) = world.get_resource::<direct::Control>() {
         if !removed.is_subset(&control.sites) {return Err("Unknown harvest site");}
-        let area=direct::area(removed);
+        let area=direct::area(removed,&earth);
         let (direction, fraction) = data.motor.ok_or("Missing movement")?;
         let p = state.spatial_state(&data.player).ok_or("Missing player")?.position();
         if !data.market_day || trip != travel::Trip::Hold || !area.open(p)
@@ -211,6 +218,8 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         control.area=rebuilt.expect("validated direct movement");
         control.removed=removed.clone();
         control.action=default();
+        control.earth=earth;
+        control.aim=None;
         control.paving=data.paving.unwrap_or_default();
         control.trail=None;
         control.pending = None;

@@ -43,10 +43,10 @@ impl Batch {
         }
     }
 
-    fn feature(&mut self,prop:terrain::Prop) {
+    fn feature(&mut self,prop:terrain::Prop,earth:&terrain::Earth) {
         let x=scene_units(prop.x);
         let z=scene_units(prop.z);
-        let p=Vec3::new(x,LAND.height(x,z),z);
+        let p=Vec3::new(x,earth.height(x,z),z);
         let s=prop.size;
         let t=prop.tint;
         if prop.rock {
@@ -82,10 +82,10 @@ impl Batch {
         }
     }
 
-    fn grass(&mut self,x:i32,z:i32) {
+    fn grass(&mut self,x:i32,z:i32,earth:&terrain::Earth) {
         let u=x as f32+LAND.hash(x,z,31);
         let v=z as f32+LAND.hash(x,z,32);
-        let y=LAND.height(u,v);
+        let y=earth.height(u,v);
         if y<WATER || LAND.path(u,v)<0.95 || u.hypot(v)<2. {return;}
         let base=Vec3::new(u,y-0.025,v);
         let tint=LAND.hash(x,z,35);
@@ -104,10 +104,10 @@ impl Batch {
     }
 }
 
-fn ground(x:i32,z:i32)->(Vec3,Vec3,Vec3) {
-    let h=LAND.vertex(x,z);
-    let n=Vec3::new(LAND.vertex(x-1,z)-LAND.vertex(x+1,z),2.,
-        LAND.vertex(x,z-1)-LAND.vertex(x,z+1)).normalize();
+fn ground(x:i32,z:i32,earth:&terrain::Earth)->(Vec3,Vec3,Vec3) {
+    let h=earth.vertex(x,z);
+    let n=Vec3::new(earth.vertex(x-1,z)-earth.vertex(x+1,z),2.,
+        earth.vertex(x,z-1)-earth.vertex(x,z+1)).normalize();
     let u=x as f32;
     let v=z as f32;
     let grass=match LAND.biome(u,v,h) {
@@ -120,15 +120,16 @@ fn ground(x:i32,z:i32)->(Vec3,Vec3,Vec3) {
     let path=Vec3::new(0.475,0.323,0.17);
     let color=path.lerp(grass,smooth((trail-0.22)/0.88));
     let color=color.lerp(Vec3::new(0.34,0.35,0.31),smooth((0.89-n.y)*5.));
+    let color=if earth.steps(x,z)!=0 {Vec3::new(0.35,0.176,0.075)} else {color};
     let light=0.71+0.28*LAND.noise(u,v,3.6,23)+0.16*LAND.hash(x,z,24);
     (Vec3::new(u,h,v),n,color*light)
 }
 
-fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites)->Batch {
+fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&terrain::Earth)->Batch {
     let mut m=Batch::default();
     let mut grid=Vec::new();
     for j in 0..=SIDE {
-        for i in 0..=SIDE {grid.push(ground(cx*SIDE+i,cz*SIDE+j));}
+        for i in 0..=SIDE {grid.push(ground(cx*SIDE+i,cz*SIDE+j,earth));}
     }
     let stride=(SIDE+1) as usize;
     for j in 0..SIDE {
@@ -143,7 +144,7 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites)->Batch
                 let tint=Vec3::new(0.34,0.32,0.27)*(0.8+0.39*LAND.hash(x,z,71));
                 m.vertex(p,n,if paved {tint} else {c});
             }
-            if indices.iter().any(|&idx|grid[idx].0.y<=WATER) {
+            if !terrain::dry(x,z) {
                 for idx in indices {
                     let (mut p,_,_)=grid[idx];
                     let depth=smooth((WATER-p.y)*2.4);
@@ -152,17 +153,18 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites)->Batch
                     m.vertex(p,Vec3::Y,water*(0.94+0.12*(p.x*2.8+p.z*0.8).sin()));
                 }
             }
-            if !paved && LAND.hash(x,z,30)>0.48 {m.grass(x,z);}
+            if !paved && LAND.hash(x,z,30)>0.48 {m.grass(x,z,earth);}
         }
     }
     for prop in LAND.props(cx,cz) {
-        if !removed.contains(&prop.id()) {m.feature(prop);}
+        if !removed.contains(&prop.id()) {m.feature(prop,earth);}
     }
     m
 }
 
 #[derive(Resource,Default)]
 pub struct Chunks {
+    earth:terrain::Earth,
     paving:terrain::Paving,
     removed:gathering::Sites,
     live:BTreeMap<(i32,i32),Entity>,
@@ -172,14 +174,16 @@ pub struct Chunks {
 pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,
     mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<StandardMaterial>>) {
     let (x,z)=terrain::chunk(rig.target.x,rig.target.z);
-    if chunks.paving!=control.paving || chunks.removed!=control.removed {
+    if chunks.earth!=control.earth || chunks.paving!=control.paving || chunks.removed!=control.removed {
         let dirty:std::collections::BTreeSet<_>=chunks.paving.0.symmetric_difference(&control.paving.0)
             .map(|&(a,b)|(a.div_euclid(SIDE),b.div_euclid(SIDE)))
+            .chain(chunks.earth.dirty(&control.earth))
             .chain(chunks.removed.symmetric_difference(&control.removed).copied().map(gathering::chunk))
             .collect();
         for key in dirty {
             if let Some(entity)=chunks.live.remove(&key) {commands.entity(entity).despawn();}
         }
+        chunks.earth=control.earth.clone();
         chunks.paving=control.paving.clone();
         chunks.removed=control.removed.clone();
     }
@@ -194,10 +198,43 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
     for i in x-2..=x+2 {
         for j in z-2..=z+2 {
             chunks.live.entry((i,j)).or_insert_with(||commands.spawn((
-                Mesh3d(meshes.add(build(i,j,&control.paving,&control.removed).mesh())),MeshMaterial3d(material.clone()),
+                Mesh3d(meshes.add(build(i,j,&control.paving,&control.removed,&control.earth).mesh())),MeshMaterial3d(material.clone()),
                 Transform::default(),Name::new(format!("Region {i} {j}"))
             )).id());
         }
+    }
+}
+
+#[derive(Component)]
+pub struct Marker;
+
+pub fn cursor(mut commands:Commands,control:Res<direct::Control>,player:Res<market::Player>,
+    session:Res<SimulationSession>,mut marker:Query<(&mut Transform,&mut Visibility),With<Marker>>,
+    mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<StandardMaterial>>) {
+    let target=session.0.world().spatial_state(&direct::actor(player.index))
+        .and_then(|s|control.target(s.position()));
+    let Some((x,z))=target else {
+        if let Ok((_,mut visible))=marker.single_mut() {*visible=Visibility::Hidden;}
+        return;
+    };
+    let transform=Transform::from_xyz(x as f32,control.earth.vertex(x,z)+0.24,z as f32);
+    if let Ok((mut t,mut visible))=marker.single_mut() {
+        *t=transform;
+        *visible=Visibility::Inherited;
+    } else {
+        let mut m=Batch::default();
+        for i in 0..4 {
+            let point=|n:i32| {
+                let a=n as f32*TAU/4.;
+                Vec3::new(0.16*a.cos(),0.,0.16*a.sin())
+            };
+            for tip in [-0.21,0.21] {
+                m.tri(point(i),point(i+1),Vec3::Y*tip,Vec3::new(1.,0.71,0.08));
+            }
+        }
+        commands.spawn((Marker,Mesh3d(meshes.add(m.mesh())),MeshMaterial3d(materials.add(StandardMaterial{
+            unlit:true,cull_mode:None,..default()
+        })),transform));
     }
 }
 
@@ -224,6 +261,14 @@ mod tests {
         let after=&app.world().resource::<Chunks>().live;
         assert_ne!(now[&(1,0)],after[&(1,0)]);
         assert_eq!(now[&(0,0)],after[&(0,0)]);
+        app.world_mut().resource_mut::<CameraRig>().target.x=0.;
+        app.update();
+        let before=app.world().resource::<Chunks>().live.clone();
+        app.world_mut().resource_mut::<direct::Control>().earth.change((-16,16),false).unwrap();
+        app.update();
+        let changed:std::collections::BTreeSet<_>=app.world().resource::<Chunks>().live.iter()
+            .filter_map(|(key,id)|(before[key]!=*id).then_some(*key)).collect();
+        assert_eq!(changed,std::collections::BTreeSet::from([(-2,0),(-2,1),(-1,0),(-1,1)]));
     }
 
     #[test]
@@ -260,9 +305,9 @@ mod tests {
 
     #[test]
     fn rebuilding_after_eviction_preserves_geometry_and_colours() {
-        let a=build(-1,0,&default(),&default());
-        let _neighbor=build(0,0,&default(),&default());
-        let b=build(-1,0,&default(),&default());
+        let a=build(-1,0,&default(),&default(),&default());
+        let _neighbor=build(0,0,&default(),&default(),&default());
+        let b=build(-1,0,&default(),&default(),&default());
         assert_eq!(a.positions,b.positions);
         assert_eq!(a.colors,b.colors);
         assert_eq!(a.positions.len(),a.normals.len());
