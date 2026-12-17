@@ -1,0 +1,180 @@
+//! Versioned local preview sessions. Only domain data and stable IDs cross
+//! the boundary. Rendering entities and already delivered events stay local.
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+const FORMAT: &str = "chronicles-preview-v1";
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Resource)]
+pub(super) struct Slot {
+    pub directory: PathBuf,
+    pub message: String,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self { directory: PathBuf::from("saves"), message: String::new() }
+    }
+}
+
+fn path(world: &World) -> PathBuf {
+    let name = if market::enabled(&world.resource::<SimulationSession>().0) {
+        "market.json"
+    } else {
+        "patrol.json"
+    };
+    world.resource::<Slot>().directory.join(name)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Session<E, V> {
+    market_day: bool,
+    engine: E,
+    vision: V,
+    selected: CharacterId,
+    player: CharacterId,
+    speed: u8,
+    remainder: f32,
+    target: [f32; 3],
+    distance: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    format: String,
+    checksum: u64,
+    payload: String,
+}
+
+// Detect accidental damage, not a signature or protection against editing.
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
+    let engine = &world.resource::<SimulationSession>().0;
+    let rig = world.resource::<CameraRig>();
+    let actor = |i: usize| RESIDENTS.get(i).map(|r| CharacterId::from(r.id)).ok_or("Unknown resident");
+    let data = Session {
+        market_day: market::enabled(engine),
+        engine,
+        vision: world.resource::<PreviewVision>(),
+        selected: actor(world.resource::<ResidentSelection>().0)?,
+        player: actor(world.resource::<market::Player>().index)?,
+        speed: world.resource::<SimulationSpeed>().0.max(1),
+        remainder: world.resource::<TickAccumulator>().0,
+        target: rig.target.to_array(),
+        distance: rig.distance,
+    };
+    let payload = serde_json::to_string(&data).map_err(|_| "Cannot encode world")?;
+    let bytes = serde_json::to_vec(&Envelope {
+        format: FORMAT.into(), checksum: checksum(payload.as_bytes()), payload,
+    }).map_err(|_| "Cannot encode session")?;
+    if bytes.len() > MAX_BYTES { return Err("Save too large"); }
+    Ok(bytes)
+}
+
+fn write_slot(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(directory) = destination.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    // Use the same filesystem for replacement. Never truncate the live slot.
+    let scratch = destination.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&scratch)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&scratch, destination));
+    if result.is_err() { let _ = fs::remove_file(&scratch); }
+    result
+}
+
+fn save(world: &World) -> Result<(), &'static str> {
+    let bytes = encode(world)?;
+    write_slot(&path(world), &bytes).map_err(|_| "Save failed")
+}
+
+fn read_slot(world: &World) -> Result<Vec<u8>, &'static str> {
+    let file = File::open(path(world)).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => "No save yet",
+        _ => "Cannot open save",
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| "Read failed")?;
+    if bytes.len() > MAX_BYTES { return Err("Save too large"); }
+    Ok(bytes)
+}
+
+fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
+    let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "Invalid save")?;
+    if envelope.format != FORMAT { return Err("Unsupported version"); }
+    if envelope.checksum != checksum(envelope.payload.as_bytes()) { return Err("Damaged save"); }
+    let data: Session<SimulationEngine, PreviewVision> =
+        serde_json::from_str(&envelope.payload).map_err(|_| "Invalid session")?;
+    let day_ticks = if data.market_day { needs::MARKET_DAY_TICKS } else { 4 };
+    if data.market_day != market::enabled(&world.resource::<SimulationSession>().0)
+        || data.market_day != market::enabled(&data.engine)
+        || data.engine.ticks_per_day() != day_ticks
+    {
+        return Err("Wrong scenario");
+    }
+    if !matches!(data.speed, 1 | 2 | 4) || !(0.0..TICK_SECONDS).contains(&data.remainder)
+        || !(5.0..=28.0).contains(&data.distance)
+        || !data.target.iter().all(|n| n.is_finite())
+    {
+        return Err("Invalid controls");
+    }
+    let state = data.engine.world();
+    if state.characters.len() != RESIDENTS.len() { return Err("Wrong population"); }
+    for resident in &RESIDENTS {
+        let id = CharacterId::from(resident.id);
+        if !state.characters.contains_key(&id) || state.spatial_state(&id).is_none()
+            || (data.market_day && state.resources.balance(&id).is_none())
+        {
+            return Err("Missing resident data");
+        }
+    }
+    let index = |id: &CharacterId| RESIDENTS.iter().position(|r| r.id == id.0).ok_or("Unknown resident");
+    let player = index(&data.player)?;
+    let selected = index(&data.selected)?;
+    // No fallible work after this point. Restore between frames, before
+    // visual sync, without advancing the loaded clock or duplicating input.
+    world.insert_resource(SimulationSession(data.engine));
+    world.insert_resource(data.vision);
+    world.insert_resource(ResidentSelection(selected));
+    world.insert_resource(market::Player { index: player, feedback: String::new() });
+    world.insert_resource(SimulationSpeed(data.speed));
+    world.insert_resource(TickAccumulator(data.remainder));
+    world.insert_resource(CameraRig { target: Vec3::from_array(data.target), distance: data.distance });
+    Ok(())
+}
+
+pub(super) fn ordinary_frame(keys: Res<ButtonInput<KeyCode>>) -> bool {
+    !keys.just_pressed(KeyCode::F5) && !keys.just_pressed(KeyCode::F9)
+}
+
+pub(super) fn handle(world: &mut World) {
+    let keys = world.resource::<ButtonInput<KeyCode>>();
+    let message = if keys.just_pressed(KeyCode::F9) {
+        read_slot(world).and_then(|bytes| restore(world, &bytes)).map(|()| "Loaded")
+    } else if keys.just_pressed(KeyCode::F5) {
+        save(world).map(|()| "Saved")
+    } else {
+        return;
+    };
+    let tick = world.resource::<SimulationSession>().0.tick();
+    let status = match message {
+        Ok(label) => format!("{label} at tick {tick}"),
+        Err(error) => error.to_owned(),
+    };
+    world.resource_mut::<Slot>().message = status;
+}

@@ -9,3 +9,7 @@ chronicles_time = { version = "0.1.0", path = "../chronicles_time" }
 chronicles_core = { path = "../chronicles_core" }
 chronicles_ids = { path = "../chronicles_ids" }
 thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

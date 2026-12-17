@@ -35,6 +35,20 @@ expect_hud running RUNNING
 expect_hud clock 'Day clock'
 xdotool key m
 expect_hud bought 'Bought one portion'
+xdotool key space
+expect_hud saving PAUSED
+xdotool key F5
+expect_hud saved 'Saved at tick'
+test -s saves/market.json
+xdotool key space
+expect_hud playing RUNNING
+xdotool key c
+expect_hud firstmeal 'Ate one portion'
+xdotool key F9
+expect_hud restored 'Loaded at tick'
+grep -Eiq 'PAUSED' preview-evidence/restored.txt
+xdotool key space
+expect_hud continued RUNNING
 xdotool key c
 expect_hud ate 'Ate one portion'
 xdotool key space

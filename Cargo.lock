@@ -1535,6 +1535,7 @@ dependencies = [
  "chronicles_ids",
  "chronicles_time",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -1544,6 +1545,11 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "chronicles_core",
+ "chronicles_ids",
+ "chronicles_sim",
+ "chronicles_time",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1561,6 +1567,8 @@ dependencies = [
  "chronicles_core",
  "chronicles_ids",
  "chronicles_time",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

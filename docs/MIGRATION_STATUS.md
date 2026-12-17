@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 26 — Time and activity costs.
+Stage 27 — Versioned preview sessions.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -501,3 +501,28 @@ Regression coverage includes pause, completed steps, idle and dead actors,
 floor suppression, date rollover, arrival event order and one full demo day
 at 1x/2x/4x without forced deficit keys. Saving and restoring the running
 session, scenario configuration and clock is a separate milestone.
+
+## Stage 27 — Versioned preview sessions
+
+F5 replaces the current scenario's quicksave. F9 restores it, even after a
+restart. Market day uses `saves/market.json`, patrol uses `saves/patrol.json`
+relative to the working directory. Run from the same directory each time.
+These keys take priority over gameplay and time advancement for that frame.
+The HUD reports the saved or restored tick, or a failure.
+
+The chronicles-preview-v1 envelope includes an accidental-corruption checksum
+and a 64 MiB limit. This is local trusted data, not authentication. A same-
+directory temporary file is synced and renamed over the slot. The current
+session is replaced only after decoding and validating the candidate, including
+scenario, clock, roster and control IDs. Older world-only JSON remains domain
+data, not a full session. No automatic overwrite on exit or autosave.
+
+The checkpoint stores WorldState, the simulation clock, deterministic RNG,
+pending life-course checks and current sight contacts. Camera, vision settings,
+player and inspection IDs, speed and fractional tick are restored separately.
+Bevy entities, ephemeral messages and old event notifications are not replayed.
+Scenario rules and static scene geometry belong to the versioned application.
+Tests compare uninterrupted and restored state through midnight during a
+water trip and exercise paused sessions, failed writes, rejected loads, RNG
+and scheduled checks. The virtual desktop test saves after a purchase, eats,
+loads and eats the restored serving without another purchase.

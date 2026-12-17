@@ -179,10 +179,13 @@ impl VisualScene {
 
 /// Runtime continuity for directed sight contacts. A new session starts
 /// with an empty set. Only the resulting observations are historical data.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Contacts(BTreeSet<(CharacterId, CharacterId)>);
 
 impl Contacts {
+    pub(crate) fn valid_for(&self, world: &WorldState) -> bool {
+        self.0.iter().all(|(a, b)| a != b && world.characters.contains_key(a) && world.characters.contains_key(b))
+    }
     pub fn forget(&mut self, character: &CharacterId) {
         self.0.retain(|(a, b)| a != character && b != character);
     }
