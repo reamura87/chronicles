@@ -5,7 +5,13 @@ mkdir -p preview-evidence
 target/debug/chronicles_game >preview-evidence/game.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; tail -40 preview-evidence/game.log' EXIT
-window=$(timeout 60 xdotool search --sync --onlyvisible --pid "$pid" | head -1)
+for attempt in $(seq 1 60); do
+  kill -0 "$pid"
+  window=$(xdotool search --onlyvisible --pid "$pid" | head -1 || true)
+  if [[ -n "$window" ]]; then break; fi
+  sleep 1
+done
+test -n "$window"
 xdotool windowfocus "$window"
 capture() {
   kill -0 "$pid"
@@ -28,7 +34,9 @@ expect_hud() {
 expect_hud running RUNNING
 xdotool key space
 expect_hud paused PAUSED
-xdotool key Tab 4
+xdotool key 4
+sleep 1
+xdotool key Tab
 expect_hud selected 'SELECTED.*Sena'
 grep -Eiq 'Speed.*4[xX]' preview-evidence/selected.txt
 xdotool keydown d keydown q
