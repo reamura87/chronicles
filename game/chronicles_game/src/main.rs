@@ -8,6 +8,7 @@ struct WaterSurvey;
 mod terrain;
 mod landscape;
 mod vegetation;
+mod foliage;
 mod studio;
 mod surface;
 mod gait;

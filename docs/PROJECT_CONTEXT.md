@@ -1,5 +1,7 @@
 # Project Context — The Chronicles Rust Foundation
 
+**Permanent project rule: all game visuals come from code.** No imported or embedded artwork, image files, traced reference pixels or precomputed image payloads. Generate meshes, sprites, alpha and material maps algorithmically. Reference pictures guide style only. Keep screenshots outside the repository.
+
 > Persistent handoff document for maintainers and AI coding sessions.
 > Keep this file aligned with the code, CI, migration status, and the legacy design.
 > When a decision changes, update this document in the same pull request.
@@ -517,9 +519,9 @@ Direct play now uses one bounded 80 m valley anchored to the preview seed. Hold 
 
 Keep terrain v1 deterministic for existing v3 slots. R toggles a dry tile of paving. Save only the edited coordinates and rebuild affected chunks. The material is cosmetic. Earthworks, a seed selector, permanent birth-region data and a wrapping global atlas remain future work. The Godot references are scenes/world/WorldGen.gd and WorldEnvironment.gd.
 
-### Stage 32.5 — Procedural vegetation
+### Stage 32.6 — Code-only flora
 
-The original tree anchor, ID and collision footprint remain authoritative. Tapered limbs share the ground mesh. A single embedded cutout PNG and one material serve all tree chunks. Each occupied chunk owns at most one foliage child. The 3 × 3 near region uses three sprays per fork (two in desert), the outer ring one. Replacing a parent after harvest or excavation retires its leaves. Stable hash fields drive stem lean, forks, tint and biome proportions. No changes to saved water, soil or harvest records. Check the grove, foliage and timber captures in Bevy preview. Run --profile-region to compare full versus adaptive canopy geometry on identical seed chunks and measure initial water mesh generation. The smoke test archives the median of nine CPU samples in profile.txt. These numbers exclude GPU time. Wind deformation and physical GPU timing remain future work.
+Supersedes the Stage 32.5 image-based canopy. The Godot reference is autoload/pixel_art/pa_flora.gd. Oak, pine, banyan, birch, ancient tree fern and willow use biome-weighted selection and seeded architecture. A Rust rasterizer generates 24 leaf sprays with transparent gaps in memory from the world seed. No source image is decoded. Terrain clumps and wildflowers are vertex geometry. Reuse one generated atlas and retain 3 × 3 near and 5 × 5 total chunk windows. Tree anchors and saves are unchanged. CI rejects tracked image extensions. Capture previews outside the repo.
 
 ### Stage 32.4 — Finite water
 
@@ -579,6 +581,7 @@ The project has progressed through these foundations:
 | 31.3 | Portrait refinement | Merged #36 |
 | 31.4 | Secondary motion and skin | Merged #37 |
 | 32 | Generated valley, chunk streaming, terrain IK and obstacle routing | Merged #38 |
+| 32.6 | Code-only procedural vegetation | See PR and Actions |
 | 32.5 | Procedural wood, cutout foliage and distance detail | See PR and Actions |
 | 32.4 | Finite water and animated flow | See PR and Actions |
 | 32.3 | Persistent cut and fill | See PR and Actions |
