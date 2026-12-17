@@ -1,3 +1,5 @@
+mod surface;
+mod gait;
 mod profile;
 mod figure;
 mod viewpoint;
@@ -200,11 +202,22 @@ fn setup_scene(
 
     commands.spawn((
         DirectionalLight {
-            illuminance: 12_000.0,
+            illuminance: 13_000.0,
             shadows_enabled: true,
             ..default()
         },
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, -0.5, 0.0)),
+    ));
+
+    // Soft cool edge light separates the hair and shoulders from the sky.
+    commands.spawn((
+        DirectionalLight {
+            color: Color::srgb(0.74,0.83,1.0),
+            illuminance: 4300.0,
+            shadows_enabled: false,
+            ..default()
+        },
+        Transform::from_xyz(4.,3.,-5.).looking_at(Vec3::ZERO,Vec3::Y),
     ));
 
     commands.spawn((
@@ -1297,17 +1310,18 @@ mod tests {
     #[test]
     fn preview_builds_articulated_figures_once_and_follows_the_inspected_face() {
         let mut app=direct_app();
-        app.init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
+        app.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
         keys(&mut app,&[],0);
         let world=app.world_mut();
+        assert_eq!(world.resource::<Assets<Image>>().len(),2);
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),21);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),27);
         keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
         let world=app.world_mut();
         let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),21);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),27);
         let visible=|app:&mut App| {
             let world=app.world_mut();
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
