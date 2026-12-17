@@ -69,6 +69,8 @@ impl Inventory {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourceAction {
+    /// Use a nearby drinking or sleeping site from the scenario.
+    UseSite { character: CharacterId, site: NeedSite },
     /// One initial endowment. Existing accounts cannot be overwritten.
     OpenWallet { character: CharacterId, balance: u64 },
     /// Reserve food from the seller's bag in a local stall.
@@ -147,7 +149,7 @@ pub enum ResourceError {
 pub struct ResourceReceipt {
     pub order: ResourceOrder,
     pub date: GameDate,
-    /// Present only when a carried serving was consumed.
+    /// Present when eating, drinking or resting changed satisfaction.
     pub previous_level: Option<u8>,
 }
 
@@ -368,6 +370,28 @@ impl WorldState {
         let date = self.date.ok_or(WorldError::WorldDateNotInitialized)?;
         let mut previous_level = None;
         match &order.action {
+            ResourceAction::UseSite { character, site } => {
+                self.require_resource_owner(character)?;
+                let at = self.spatial_state(character).ok_or(ResourceError::WrongPosition)?.position();
+                if at.distance_squared(site.position) > 36 {
+                    return Err(ResourceError::WrongPosition);
+                }
+                if site.kind == BiologicalNeedKind::Food || site.target_level > 100 {
+                    return Err(WorldError::InvalidBiologicalNeedLevel.into());
+                }
+                if self.biological_needs(character)?.level(site.kind) >= site.target_level {
+                    return Err(ResourceError::NoImprovement);
+                }
+                let mut stock = self.resources.stock(site.position);
+                if site.kind == BiologicalNeedKind::Water {
+                    stock.take(ResourceKind::Water, 1)?;
+                }
+                let (_, before) = self.set_biological_need_level(character, site.kind, site.target_level)?;
+                if site.kind == BiologicalNeedKind::Water {
+                    self.resources.store(site.position, stock);
+                }
+                previous_level = Some(before);
+            }
             ResourceAction::OpenWallet { character, balance } => {
                 self.require_resource_owner(character)?;
                 if self.resources.balance(character).is_some() {

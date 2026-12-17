@@ -154,7 +154,58 @@ pub struct WalkingStep {
     pub finished: bool,
 }
 
+/// Inclusive bounds for an actor's centre. Obstacles are expanded by the
+/// scenario to include body clearance, independently of rendering assets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkRect {
+    pub min: GroundPoint,
+    pub max: GroundPoint,
+}
+
+impl WalkRect {
+    fn contains(self, p: GroundPoint) -> bool {
+        (self.min.x..=self.max.x).contains(&p.x) && (self.min.z..=self.max.z).contains(&p.z)
+    }
+}
+
+#[derive(Debug)]
+pub struct WalkArea {
+    pub bounds: WalkRect,
+    pub obstacles: Vec<WalkRect>,
+}
+
+impl WalkArea {
+    pub fn open(&self, p: GroundPoint) -> bool {
+        self.bounds.contains(p) && !self.obstacles.iter().any(|r| r.contains(p))
+    }
+}
+
 impl WorldState {
+    /// One grid step only. Both adjacent cells must be open to cross a
+    /// diagonal so thin walls and corners cannot be skipped.
+    pub fn step_controlled(
+        &mut self, id: &CharacterId, delta: GroundPoint, area: &WalkArea,
+    ) -> Result<Option<WalkingStep>, WorldError> {
+        self.require_walker(id)?;
+        if delta.x.unsigned_abs() > 1 || delta.z.unsigned_abs() > 1 {
+            return Err(WorldError::InvalidWalkingRoute);
+        }
+        let state = self.spatial.get_mut(id).ok_or_else(|| WorldError::CharacterNotPlaced(id.clone()))?;
+        let from = state.position;
+        let Some(x) = from.x.checked_add(delta.x) else { return Ok(None) };
+        let Some(z) = from.z.checked_add(delta.z) else { return Ok(None) };
+        let to = GroundPoint { x, z };
+        if from == to || !area.open(to)
+            || !area.open(GroundPoint { x, z: from.z })
+            || !area.open(GroundPoint { x: from.x, z })
+        {
+            return Ok(None);
+        }
+        state.stop();
+        state.position = to;
+        Ok(Some(WalkingStep { from, to, finished: true }))
+    }
+
     fn require_walker(&self, character: &CharacterId) -> Result<(), WorldError> {
         if !self.character_life(character)?.is_alive() {
             return Err(WorldError::CharacterAlreadyDead(character.clone()));
@@ -343,5 +394,22 @@ mod tests {
         world.remove_character(&id).unwrap();
         assert!(world.spatial_state(&id).is_none());
         assert_eq!(world.positions().count(), 0);
+    }
+
+    #[test]
+    fn manual_steps_cannot_skip_walls_cut_corners_or_move_after_death() {
+        let (mut world, id) = setup();
+        world.place_character(&id, at(0, 0)).unwrap();
+        let area = WalkArea {
+            bounds: WalkRect { min: at(-3,-3), max: at(3,3) },
+            obstacles: vec![WalkRect { min: at(1,0), max: at(1,0) }],
+        };
+        assert!(world.step_controlled(&id, at(2,0), &area).is_err());
+        assert_eq!(world.step_controlled(&id, at(1,1), &area), Ok(None));
+        assert_eq!(world.step_controlled(&id, at(1,0), &area), Ok(None));
+        assert_eq!(world.spatial_state(&id).unwrap().position(), at(0,0));
+        assert_eq!(world.step_controlled(&id, at(0,1), &area).unwrap().unwrap().to, at(0,1));
+        world.kill_character(&id).unwrap();
+        assert!(world.step_controlled(&id, at(0,1), &area).is_err());
     }
 }
