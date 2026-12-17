@@ -21,7 +21,7 @@ expect_hud() {
   for attempt in $(seq 1 30); do
     sleep 1
     capture "$1"
-    convert "preview-evidence/$1.png" -crop 430x280+0+0 +repage -resize 200% -colorspace Gray -negate png:- |
+    convert "preview-evidence/$1.png" -crop 480x400+0+0 +repage -resize 200% -colorspace Gray -negate png:- |
       tesseract stdin stdout --psm 6 >"preview-evidence/$1.txt"
     if grep -Eiq "$2" "preview-evidence/$1.txt"; then
       cat "preview-evidence/$1.txt"
@@ -32,6 +32,10 @@ expect_hud() {
   return 1
 }
 expect_hud running RUNNING
+xdotool key m
+expect_hud bought 'Bought one portion'
+xdotool key c
+expect_hud ate 'Ate one portion'
 xdotool key space
 expect_hud paused PAUSED
 xdotool key 4

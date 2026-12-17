@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn preview_settings_change_visibility_without_erasing_history() {
-        let mut engine = crate::preview_engine();
+        let mut engine = crate::preview_engine(false);
         let mut vision = PreviewVision::default();
         let aru = CharacterId::from(RESIDENTS[0].id);
         let sena = CharacterId::from(RESIDENTS[1].id);

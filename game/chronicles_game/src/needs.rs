@@ -43,7 +43,7 @@ fn set_deficit(engine: &mut SimulationEngine, character: CharacterId, kind: Biol
     }).expect("live preview resident with a nonzero need");
 }
 
-fn order(engine: &mut SimulationEngine, action: ResourceAction) {
+pub(super) fn order(engine: &mut SimulationEngine, action: ResourceAction) {
     let sequence = engine.world().resources.next_sequence().expect("preview sequence available");
     engine.execute(SimulationCommand::ResourceOrder(ResourceOrder { sequence, action }))
         .expect("validated preview transaction");
@@ -52,6 +52,9 @@ fn order(engine: &mut SimulationEngine, action: ResourceAction) {
 fn refill(engine: &mut SimulationEngine) {
     for site in WEST.into_iter().chain(EAST) {
         let Some(kind) = ResourceKind::for_need(site.kind) else { continue };
+        if super::market::enabled(engine) && site.position == WEST[0].position {
+            continue;
+        }
         let current = engine.world().resources.stock(site.position).count(kind);
         if current < 2 {
             order(engine, ResourceAction::Restock {
@@ -81,23 +84,27 @@ pub fn pack_spares(engine: &mut SimulationEngine) {
     }
 }
 
-pub fn start(engine: &mut SimulationEngine) {
+pub fn start(engine: &mut SimulationEngine, market_day: bool) {
+    if market_day { super::market::start(engine); }
     refill(engine);
-    for (resident, kind) in RESIDENTS.iter().zip([Food, Water, Sleep]) {
+    for (resident, kind) in RESIDENTS.iter().zip(if market_day { [Food, Food, Sleep] } else { [Food, Water, Sleep] }) {
         set_deficit(engine, CharacterId::from(resident.id), kind);
     }
-    plan(engine);
+    plan(engine, 0);
 }
 
-pub fn plan(engine: &mut SimulationEngine) {
-    for resident in &RESIDENTS {
+pub fn plan(engine: &mut SimulationEngine, player: usize) {
+    let market = super::market::enabled(engine);
+    for (index, resident) in RESIDENTS.iter().enumerate() {
         let character = CharacterId::from(resident.id);
         let world = engine.world();
         if !world.character_life(&character).is_ok_and(|life| life.is_alive()) {
             continue;
         }
         let sites = if resident.position.x < 10 { WEST } else { EAST };
-        match world.plan_provision(&character, &sites).expect("valid preview sites") {
+        let include_food = !market || super::market::include_food(engine, index, player, sites[0]);
+        let known = if include_food { &sites[..] } else { &sites[1..] };
+        match engine.world().plan_provision(&character, known).expect("valid preview sites") {
             Some(ProvisionPlan::UseBag { kind, target_level }) => {
                 order(engine, ResourceAction::Consume { character, kind, target_level });
             }
@@ -151,14 +158,14 @@ pub fn supply_details(engine: &SimulationEngine, index: usize) -> String {
     let ledger = &world.resources;
     let bag = ledger.carried(&id);
     let sites = if resident.position.x < 10 { WEST } else { EAST };
-    let food = ledger.stock(sites[0].position).food;
+    let food = visible_stock(engine, sites[0].position, ResourceKind::Food);
     let water = ledger.stock(sites[1].position).water;
     let mut lines = format!(
         "Bag   Food {}   Water {}\nLocal stock   Food {food}   Water {water}",
         bag.food, bag.water,
     );
     if let Ok(levels) = world.biological_needs(&id) {
-        if levels.food < 100 && food == 0 && bag.food == 0 {
+        if !super::market::enabled(engine) && levels.food < 100 && food == 0 && bag.food == 0 {
             lines.push_str("\nFood unavailable");
         }
         if levels.water < 100 && water == 0 && bag.water == 0 {
@@ -174,12 +181,22 @@ pub struct SupplyDisplay {
     kind: ResourceKind,
 }
 
+fn visible_stock(engine: &SimulationEngine, position: GroundPoint, kind: ResourceKind) -> u32 {
+    let ledger = &engine.world().resources;
+    if position == WEST[0].position && kind == ResourceKind::Food
+        && let Some(stall) = ledger.stall(&CharacterId::from(RESIDENTS[2].id))
+    {
+        return stall.remaining;
+    }
+    ledger.stock(position).count(kind)
+}
+
 pub fn update_supply_display(
     session: Res<SimulationSession>,
     mut displays: Query<(&SupplyDisplay, &mut Visibility)>,
 ) {
     for (display, mut visibility) in &mut displays {
-        let amount = session.0.world().resources.stock(display.position).count(display.kind);
+        let amount = visible_stock(&session.0, display.position, display.kind);
         *visibility = if amount == 0 { Visibility::Hidden } else { Visibility::Visible };
     }
 }
