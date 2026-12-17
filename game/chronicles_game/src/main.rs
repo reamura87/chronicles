@@ -1263,4 +1263,34 @@ mod tests {
             assert_eq!(app.world().resource::<direct::Control>().history.disabled, switched);
         }
     }
+
+    #[test]
+    fn grandson_through_deceased_child_can_continue_and_reload() {
+        let mut app = direct_app();
+        let dir = slot_directory(&mut app, "descendant");
+        // Luma -> Aru -> Sena. Start by switching voluntarily to Luma.
+        app.world_mut().resource_mut::<ResidentSelection>().0 = 2;
+        confirm_player(&mut app);
+        for (parent, child) in [(2, 0), (0, 1)] {
+            app.world_mut().resource_mut::<SimulationSession>().0.execute(
+                SimulationCommand::RecordParentage { parent: direct::actor(parent), child: direct::actor(child),
+                    kind: chronicles_core::KinshipKind::Biological }).unwrap();
+        }
+        death(&mut app, 0);
+        death(&mut app, 2);
+        app.world_mut().resource_mut::<ResidentSelection>().0 = 1;
+        confirm_player(&mut app);
+        keys(&mut app, &[KeyCode::F5], 0);
+        let mut restored = direct_app();
+        restored.world_mut().resource_mut::<save::Slot>().directory = dir.clone();
+        keys(&mut restored, &[KeyCode::F9], 0);
+        assert!(hud(&mut restored).contains("Playing Sena"));
+        let history = restored.world().resource::<direct::Control>().history;
+        assert_eq!(history.last, identity::Transition::Descendant);
+        assert!(history.disabled);
+        let engine = &restored.world().resource::<SimulationSession>().0;
+        assert!(!identity::alive(engine, &direct::actor(2)));
+        assert_eq!(engine.world().children_of(&direct::actor(0)).unwrap()[0].child, direct::actor(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

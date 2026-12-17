@@ -112,10 +112,9 @@ pub(super) fn request(
             Err(msg) => player.feedback = msg.into(),
         }
     } else if keys.just_pressed(KeyCode::Enter) {
-        if let Some((index, kind)) = control.pending.take().filter(|(i, _)| *i == target) {
+        let Some((index, kind)) = control.pending.take().filter(|(i, _)| *i == target) else { return };
             player.feedback = confirm(engine, &mut player, &mut control, index, kind)
                 .map(|()| format!("Now playing {}", RESIDENTS[index].name))
                 .unwrap_or_else(|e| e);
-        }
     }
 }

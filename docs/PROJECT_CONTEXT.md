@@ -487,7 +487,8 @@ The project has progressed through these foundations:
 | 26 | Time and activity costs | Merged, PR #27 |
 | 27 | Versioned preview sessions | Merged, PR #28 |
 | 28 | Player destinations and arrival actions | Merged, PR #29 |
-| 29 | Direct control and static collisions | See PR and Actions |
+| 29 | Direct control and static collisions | Merged, PR #30 |
+| 30 | Player identity, eligibility and succession | PR #31, see Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
