@@ -166,7 +166,7 @@ impl Plugin for PreviewControls {
                 figure::populate.run_if(resource_exists::<Assets<Mesh>>),
                 render_residents,
                 figure::animate,
-                (viewpoint::look,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
+                (viewpoint::look,viewpoint::isolate,viewpoint::sync).chain().run_if(resource_exists::<direct::Control>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
@@ -1308,5 +1308,13 @@ mod tests {
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
         assert_eq!(world.query::<&Mesh3d>().iter(world).count(),21);
+        let visible=|app:&mut App| {
+            let world=app.world_mut();
+            world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
+                .filter(|v| **v!=Visibility::Hidden).count()
+        };
+        assert_eq!(visible(&mut app),1);
+        keys(&mut app,&[],0);
+        assert_eq!(visible(&mut app),3);
     }
 }

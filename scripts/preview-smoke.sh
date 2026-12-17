@@ -39,6 +39,11 @@ start_preview
 expect_hud direct 'Playing Aru'
 xdotool keydown t
 expect_hud shoulder 'Third person'
+# Let the first perspective pipeline finish compiling before checking the scene.
+sleep 3
+capture shoulder
+contrast=$(convert preview-evidence/shoulder.png -gravity Center -crop 36%x70%+0+0 +repage -colorspace Gray -format '%[fx:standard_deviation]' info:)
+awk -v c="$contrast" 'BEGIN {exit !(c > 0.025)}'
 xdotool keydown Right
 sleep 1
 xdotool keyup Right

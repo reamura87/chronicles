@@ -164,7 +164,7 @@ fn head(m: &mut Paint,p: Profile,c:&Palette) {
 fn torso(m:&mut Paint,p:Profile,c:&Palette) {
     let (hip,waist,chest,shoulder)=if p.broad {(0.17,0.146,0.199,0.222)} else {(0.181,0.117,0.161,0.175)};
     m.bands(&[(1.38,0.073,0.067,0.,0.),(1.49,0.055,0.057,0.,0.),(1.56,0.054,0.055,0.,0.)],c.skin,12);
-    m.bands(&[(0.896,hip,0.116,0.,-0.009),(0.981,hip,0.123,0.,-0.008),
+    m.bands(&[(1.04,hip-0.013,0.103,0.,0.),
         (1.094,waist,0.09,0.,0.),(1.205,waist+0.014,0.102,0.,0.),
         (1.317,chest,0.127,0.,0.009),(1.397,shoulder,0.108,0.,0.),
         (1.425,shoulder*0.84,0.091,0.,0.),(1.46,0.075,0.072,0.,0.)],c.coat,16);
@@ -192,13 +192,16 @@ fn torso(m:&mut Paint,p:Profile,c:&Palette) {
         m.ribbon(&[[s*0.116,1.4,-0.098],[s*0.105,1.319,-0.109],[s*0.067,1.092,-0.09]],0.008,c.leather);
     }
     m.oval([0.,1.31,-0.119],[0.023,0.048,0.008],c.trim);
-    if !p.broad {
+    if p.broad {
+        m.bands(&[(0.885,0.177,0.121,0.,-0.004),(0.97,0.184,0.127,0.,-0.005),
+            (1.055,belt,0.109,0.,0.)],tone(0x313043),16);
+    } else {
         let hem=if p.style==0 {0.674} else {0.61};
-        m.bands(&[(hem,0.261,0.196,0.,-0.008),(0.86,0.21,0.154,0.,-0.009),
+        m.bands(&[(hem,0.261,0.228,0.,0.),(0.86,0.21,0.164,0.,0.),
             (0.976,0.187,0.132,0.,-0.007),(1.043,belt,0.11,0.,0.)],tone(0x39384c),20);
         for h in [hem+0.012,hem+0.039] {
             let w=(h-hem)*0.27;
-            m.bands(&[(h,0.265-w,0.201-w,0.,-0.008),(h+0.009,0.263-w,0.199-w,0.,-0.008)],c.trim,20);
+            m.bands(&[(h,0.265-w,0.233-w,0.,0.),(h+0.009,0.263-w,0.231-w,0.,0.)],c.trim,20);
         }
     }
 }
@@ -228,7 +231,7 @@ fn leg(m:&mut Paint,side:f32,p:Profile,c:&Palette,lower:bool) {
     if !lower {
         let w=if p.broad {0.094} else {0.08};
         m.bands(&[(0.454,0.056,0.064,x,0.012),(0.533,0.065,0.075,x,0.008),
-            (0.80,w,0.105,x,0.),(0.94,w,0.102,x*0.89,-0.008),(0.98,0.076,0.094,x*0.87,-0.008)],
+            (0.80,w,if p.broad {0.105} else {0.083},x,0.),(0.94,w*0.82,0.083,x*0.89,-0.008),(0.98,0.067,0.071,x*0.87,-0.008)],
             if p.broad {pants} else {c.skin},12);
         return;
     }
@@ -261,7 +264,7 @@ impl Part {
         m
     }
 
-    fn pose(self,phase:f32,motion:f32) -> Transform {
+    fn pose(self,phase:f32,motion:f32,broad:bool) -> Transform {
         let hip=Vec3::Y*0.91;
         let knee=Vec3::new(0.,0.48,0.012);
         let swing=phase.sin()*motion;
@@ -274,7 +277,8 @@ impl Part {
                     let bend=(phase.cos()*s).max(0.)*0.56*motion;
                     t.rotate_around(knee,Quat::from_rotation_x(bend));
                 }
-                t.rotate_around(hip,Quat::from_rotation_x(-s*swing*0.41));
+                let stride=if broad {0.41} else {0.31};
+                t.rotate_around(hip,Quat::from_rotation_x(-s*swing*stride));
             }
         }
         t.translation.y-=swing*swing*0.062;
@@ -349,7 +353,7 @@ pub(super) fn animate(time: Res<Time>,session:Res<SimulationSession>,
     }
     for (parent,part,mut t) in &mut pieces {
         if let Ok((_,pose))=roots.get(parent.parent()) {
-            *t=part.pose(pose.phase,pose.motion);
+            *t=part.pose(pose.phase,pose.motion,pose.profile.broad);
         }
     }
 }
