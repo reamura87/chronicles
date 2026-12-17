@@ -22,7 +22,7 @@ pub fn scene_units(value: i32) -> f32 {
 #[derive(Component)]
 pub struct Screen;
 
-#[derive(Resource, Default)]
+#[derive(Resource, Default, serde::Serialize, serde::Deserialize)]
 pub struct PreviewVision {
     wide: bool,
     focused: bool,
@@ -117,7 +117,6 @@ pub fn update_vision(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut vision: ResMut<PreviewVision>,
     mut session: ResMut<SimulationSession>,
-    mut screen: Query<&mut Visibility, With<Screen>>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyV) {
         vision.wide = !vision.wide;
@@ -130,12 +129,16 @@ pub fn update_vision(
     if keyboard.just_pressed(KeyCode::KeyB) {
         vision.screened = !vision.screened;
         vision.sampled = false;
-        for mut visibility in &mut screen {
-            *visibility = if vision.screened { Visibility::Visible } else { Visibility::Hidden };
-        }
+
     }
     if !vision.sampled && !session.0.is_paused() {
         vision.sample_tick(&mut session.0);
+    }
+}
+
+pub fn sync_screen(vision: Res<PreviewVision>, mut screen: Query<&mut Visibility, With<Screen>>) {
+    for mut visibility in &mut screen {
+        *visibility = if vision.screened { Visibility::Visible } else { Visibility::Hidden };
     }
 }
 

@@ -1,4 +1,4 @@
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SimulationClock {
     tick: u64,
     ticks_per_day: u32,
@@ -16,6 +16,15 @@ impl SimulationClock {
             tick_in_day: 0,
             paused: false,
         }
+    }
+
+    pub fn ticks_per_day(&self) -> u32 {
+        self.ticks_per_day
+    }
+
+    pub fn is_consistent(&self) -> bool {
+        self.ticks_per_day > 0 && self.tick != u64::MAX
+            && self.tick % u64::from(self.ticks_per_day) == u64::from(self.tick_in_day)
     }
 
     pub fn tick(&self) -> u64 {

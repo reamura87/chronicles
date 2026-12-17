@@ -5,7 +5,7 @@ use chronicles_time::GameDate;
 
 /// Slow life-course checks run independently from moment-to-moment NPC behaviour.
 /// These are scheduling categories, not outcomes or calibrated probabilities.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LifeCourseEventKind {
     MortalityCheck,
     FertilityCheck,
@@ -14,7 +14,7 @@ pub enum LifeCourseEventKind {
 }
 
 /// A deterministic, date-based request to evaluate one character's life-course state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledLifeCourseEvent {
     pub date: GameDate,
     pub character: CharacterId,
@@ -26,6 +26,14 @@ pub struct ScheduledLifeCourseEvent {
 #[derive(Debug, Default)]
 pub struct LifeCourseScheduler {
     events: BTreeMap<GameDate, Vec<ScheduledLifeCourseEvent>>,
+}
+
+// A date is a structured key, so persist the ordered events as a sequence
+// instead of relying on a JSON object key conversion.
+impl serde::Serialize for LifeCourseScheduler {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.events.values().flatten())
+    }
 }
 
 impl LifeCourseScheduler {

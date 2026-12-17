@@ -18,17 +18,74 @@ pub enum SimulationError {
     LifeCourseEventMustBeInFuture,
 }
 
-#[derive(Debug)]
+/// Notifications are consumed at the frame boundary. Restoring a checkpoint
+/// never delivers historical commands or events a second time.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "EngineCheckpoint")]
 pub struct SimulationEngine {
     world: WorldState,
     clock: SimulationClock,
     rng: DeterministicRng,
     life_course: LifeCourseScheduler,
+    #[serde(skip)]
     events: VecDeque<WorldEvent>,
     contacts: crate::perception::Contacts,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineCheckpoint {
+    world: WorldState,
+    clock: SimulationClock,
+    rng: DeterministicRng,
+    life_course: Vec<crate::ScheduledLifeCourseEvent>,
+    contacts: crate::perception::Contacts,
+}
+
+impl TryFrom<EngineCheckpoint> for SimulationEngine {
+    type Error = &'static str;
+
+    fn try_from(data: EngineCheckpoint) -> Result<Self, Self::Error> {
+        let EngineCheckpoint { world, clock, rng, life_course, contacts } = data;
+        let today = world.date.ok_or("missing world date")?;
+        let valid_date = |d: GameDate| GameDate::new(d.year, d.month, d.day).is_ok();
+        if !clock.is_consistent() || !valid_date(today) || today.year == i64::MAX {
+            return Err("invalid clock or date");
+        }
+        if !contacts.valid_for(&world) {
+            return Err("invalid sight contact");
+        }
+        for (id, character) in &world.characters {
+            if id != &character.id || !valid_date(character.birth_date)
+                || !world.character_life.contains_key(id)
+                || !world.biological_needs.get(id).is_some_and(|n| n.is_valid())
+            {
+                return Err("incomplete character state");
+            }
+        }
+        if world.spatial.keys().any(|id| !world.characters.contains_key(id)) {
+            return Err("orphaned spatial state");
+        }
+        let mut scheduler = LifeCourseScheduler::default();
+        let mut seen = std::collections::BTreeSet::new();
+        for check in life_course {
+            if !valid_date(check.date) || check.date <= today
+                || !world.character_life(&check.character).is_ok_and(|life| life.is_alive())
+                || !seen.insert((check.character.clone(), check.kind))
+            {
+                return Err("invalid scheduled check");
+            }
+            scheduler.schedule(check.date, check.character, check.kind);
+        }
+        Ok(Self { world, clock, rng, life_course: scheduler, events: VecDeque::new(), contacts })
+    }
+}
+
 impl SimulationEngine {
+    pub fn ticks_per_day(&self) -> u32 {
+        self.clock.ticks_per_day()
+    }
+
     pub fn new(start_date: GameDate, seed: u64, ticks_per_day: u32) -> Self {
         let world = WorldState {
             date: Some(start_date),
@@ -1848,5 +1905,48 @@ mod tests {
         }).collect();
         assert_eq!(transitions, [(30, 27, tomorrow), (27, 100, tomorrow)]);
         assert_eq!(engine.world().biological_needs(&id).unwrap().sleep, 100);
+    }
+
+    #[test]
+    fn checkpoint_preserves_rng_pause_and_due_checks_without_replaying_events() {
+        let mut engine = create_engine();
+        let id = CharacterId::from("saved");
+        engine.execute(SimulationCommand::AddCharacter(sample_character("saved"))).unwrap();
+        engine.execute(SimulationCommand::ScheduleLifeCourseEvent {
+            character: id, date: GameDate::new(2026, 1, 2).unwrap(),
+            kind: LifeCourseEventKind::IllnessCheck,
+        }).unwrap();
+        engine.rng().next_u64();
+        for _ in 0..3 { engine.advance(); }
+        engine.execute(SimulationCommand::Pause).unwrap();
+        let bytes = serde_json::to_vec(&engine).unwrap();
+        let mut restored: SimulationEngine = serde_json::from_slice(&bytes).unwrap();
+        assert!(restored.drain_events().is_empty());
+        assert!(!restored.advance());
+        assert_eq!(engine.rng().next_u64(), restored.rng().next_u64());
+        engine.drain_events();
+        for session in [&mut engine, &mut restored] {
+            session.execute(SimulationCommand::Resume).unwrap();
+            session.advance();
+        }
+        let events = restored.drain_events();
+        assert_eq!(engine.drain_events(), events);
+        assert_eq!(events.iter().filter(|e| matches!(e, WorldEvent::LifeCourseCheckDue { .. })).count(), 1);
+        assert_eq!(serde_json::to_vec(&engine).unwrap(), serde_json::to_vec(&restored).unwrap());
+    }
+
+    #[test]
+    fn checkpoint_rejects_bad_calendar_clock_and_incomplete_character() {
+        let mut engine = create_engine();
+        engine.execute(SimulationCommand::AddCharacter(sample_character("saved"))).unwrap();
+        let value = serde_json::to_value(&engine).unwrap();
+        for pointer in ["/clock/ticks_per_day", "/world/date/month"] {
+            let mut bad = value.clone();
+            *bad.pointer_mut(pointer).unwrap() = serde_json::json!(0);
+            assert!(serde_json::from_value::<SimulationEngine>(bad).is_err());
+        }
+        let mut bad = value;
+        bad["world"]["biological_needs"] = serde_json::json!({});
+        assert!(serde_json::from_value::<SimulationEngine>(bad).is_err());
     }
 }

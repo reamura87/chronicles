@@ -364,6 +364,31 @@ floor suppression, date rollover, arrival event order and one full demo day
 at 1x/2x/4x without forced deficit keys. Saving and restoring the running
 session, scenario configuration and clock is a separate milestone.
 
+### Stage 27 — Versioned preview sessions
+
+F5 replaces the current scenario's quicksave. F9 restores it, even after a
+restart. Market day uses `saves/market.json`, patrol uses `saves/patrol.json`
+relative to the working directory. Run from the same directory each time.
+These keys take priority over gameplay and time advancement for that frame.
+The HUD reports the saved or restored tick, or a failure.
+
+The chronicles-preview-v1 envelope includes an accidental-corruption checksum
+and a 64 MiB limit. This is local trusted data, not authentication. A same-
+directory temporary file is synced and renamed over the slot. The current
+session is replaced only after decoding and validating the candidate, including
+scenario, clock, roster and control IDs. Older world-only JSON remains domain
+data, not a full session. No automatic overwrite on exit or autosave.
+
+The checkpoint stores WorldState, the simulation clock, deterministic RNG,
+pending life-course checks and current sight contacts. Camera, vision settings,
+player and inspection IDs, speed and fractional tick are restored separately.
+Bevy entities, ephemeral messages and old event notifications are not replayed.
+Scenario rules and static scene geometry belong to the versioned application.
+Tests compare uninterrupted and restored state through midnight during a
+water trip and exercise paused sessions, failed writes, rejected loads, RNG
+and scheduled checks. The virtual desktop test saves after a purchase, eats,
+loads and eats the restored serving without another purchase.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -389,7 +414,8 @@ The project has progressed through these foundations:
 | 23 | Need-driven visits and patrol resumption | Merged |
 | 24 | Finite resources and inventory | Merged, PR #24 |
 | 25 | Food market and individual meal choices | Merged, PR #26 |
-| 26 | Time and activity costs | See PR and Actions |
+| 26 | Time and activity costs | Merged, PR #27 |
+| 27 | Versioned preview sessions | See PR and Actions |
 
 The table is intentionally high-level. Consult `docs/MIGRATION_STATUS.md` for the detailed scope of each stage and the current checklist.
 
@@ -467,7 +493,7 @@ Tests should cover successful transitions, invalid input, no-event-on-failure be
 
 ## 10. Current next work
 
-After Stage 26 is reviewed and validated, the next likely areas are:
+After Stage 27 is reviewed and validated, the next likely areas are:
 
 1. Automatic belief revision only after source precedence and contradiction rules are approved.
 2. Additional sensory channels and condition-dependent attention after calibration.

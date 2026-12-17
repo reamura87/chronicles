@@ -1,3 +1,4 @@
+mod save;
 mod market;
 mod needs;
 mod vision;
@@ -131,17 +132,22 @@ struct PreviewControls;
 
 impl Plugin for PreviewControls {
     fn build(&self, app: &mut App) {
-        app.init_resource::<market::Player>().add_systems(
+        app.init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
             Update,
             (
-                toggle_pause,
-                change_speed,
-                select_resident,
-                needs::trigger,
-                market::input,
-                control_camera,
-                vision::update_vision,
-                advance_simulation,
+                save::handle,
+                (
+                    toggle_pause,
+                    change_speed,
+                    select_resident,
+                    needs::trigger,
+                    market::input,
+                    control_camera,
+                    vision::update_vision,
+                    advance_simulation,
+                ).chain().run_if(save::ordinary_frame),
+                sync_camera,
+                vision::sync_screen,
                 render_residents,
                 needs::update_supply_display,
                 refresh_hud,
@@ -265,7 +271,6 @@ fn control_camera(
     time: Res<Time>,
     keyboard: Res<ButtonInput<KeyCode>>,
     mut rig: ResMut<CameraRig>,
-    mut camera: Query<&mut Transform, With<Camera3d>>,
 ) {
     let mut movement = Vec3::ZERO;
     if keyboard.pressed(KeyCode::ArrowLeft) || keyboard.pressed(KeyCode::KeyA) {
@@ -289,6 +294,9 @@ fn control_camera(
         rig.distance = (rig.distance + time.delta_secs() * 8.0).clamp(5.0, 28.0);
     }
 
+}
+
+fn sync_camera(rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camera3d>>) {
     if let Ok(mut transform) = camera.single_mut() {
         let offset = Vec3::new(0.54, 0.54, 0.77) * rig.distance;
         transform.translation = rig.target + offset;
@@ -344,6 +352,7 @@ fn render_residents(
 }
 
 fn refresh_hud(
+    slot: Res<save::Slot>,
     player: Res<market::Player>,
     vision: Res<PreviewVision>,
     session: Res<SimulationSession>,
@@ -355,6 +364,7 @@ fn refresh_hud(
         return;
     };
 
+    let notice = &slot.message;
     let date = session.0.date();
     let residents: Vec<_> = session.0.world().characters.values().collect();
     let selected = residents.get(selection.0.min(residents.len().saturating_sub(1)));
@@ -398,7 +408,7 @@ fn refresh_hud(
     let supplies = needs::supply_details(&session.0, selection.0);
     let sight = selected.map_or_else(String::new, |resident| vision.details(&session.0, &resident.id));
     text.0 = format!(
-        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n{supplies}{market}{status}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nR: refill supplies\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
+        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\nF5: save  F9: load  {notice}\nRESIDENTS  (Tab: next)\n{}\n{}\n{supplies}{market}{status}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nR: refill supplies\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
         date.year,
         date.month,
         date.day,
@@ -781,5 +791,116 @@ mod tests {
             assert_eq!(normal.world().spatial, fast.world().spatial);
             assert_eq!(normal.world().observations, fast.world().observations);
         }
+    }
+
+    fn slot_directory(app: &mut App, name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("chronicles-{}-{name}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        app.world_mut().resource_mut::<save::Slot>().directory = dir.clone();
+        dir
+    }
+
+    #[test]
+    fn disk_resume_during_water_trip_matches_uninterrupted_day_and_payments() {
+        let mut original = market_app();
+        let dir = slot_directory(&mut original, "water-trip");
+        keys(&mut original, &[KeyCode::KeyM], 0);
+        keys(&mut original, &[KeyCode::KeyC], 0);
+        for _ in 0..38 { frame(&mut original, 500); }
+        let aru = CharacterId::from(RESIDENTS[0].id);
+        let world = original.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.spatial_state(&aru).unwrap().need_visit().unwrap().site.kind,
+            chronicles_core::BiologicalNeedKind::Water);
+        keys(&mut original, &[KeyCode::KeyD, KeyCode::KeyQ, KeyCode::KeyB, KeyCode::Tab], 250);
+        keys(&mut original, &[KeyCode::F5], 500);
+        assert!(hud(&mut original).contains("Saved at tick 38"));
+
+        let mut resumed = market_app();
+        resumed.world_mut().resource_mut::<save::Slot>().directory = dir.clone();
+        keys(&mut resumed, &[KeyCode::F9, KeyCode::KeyM], 500);
+        assert!(hud(&mut resumed).contains("Loaded at tick 38"));
+        assert_eq!(resumed.world().resource::<ResidentSelection>().0, 1);
+        assert_eq!(resumed.world().resource::<market::Player>().index, 0);
+        assert_eq!(resumed.world().resource::<TickAccumulator>().0, 0.25);
+        assert_eq!(save::encode(original.world()).unwrap(), save::encode(resumed.world()).unwrap());
+
+        // Finish the fractional tick, then compare all serialized state at
+        // each boundary through midnight, not just the visible HUD.
+        for tick in 39..=121 {
+            let delta = if tick == 39 { 250 } else { 500 };
+            frame(&mut original, delta);
+            frame(&mut resumed, delta);
+            assert_eq!(save::encode(original.world()).unwrap(), save::encode(resumed.world()).unwrap(),
+                "diverged at tick {tick}");
+        }
+        let engine = &resumed.world().resource::<SimulationSession>().0;
+        assert_eq!(engine.date(), GameDate::new(2026, 1, 2).unwrap());
+        assert_eq!(engine.world().resources.purchases().iter().filter(|p| p.buyer == aru).count(), 1);
+        assert_eq!(engine.world().resources.balance(&aru), Some(5));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn paused_save_replaces_slot_and_preserves_controlled_resident() {
+        let mut app = market_app();
+        let dir = slot_directory(&mut app, "paused");
+        keys(&mut app, &[KeyCode::F5], 0);
+        keys(&mut app, &[KeyCode::Digit4, KeyCode::Tab, KeyCode::KeyP], 500);
+        keys(&mut app, &[KeyCode::Space], 0);
+        keys(&mut app, &[KeyCode::F5], 0);
+        assert!(hud(&mut app).contains("Saved at tick 4"));
+        keys(&mut app, &[KeyCode::Space, KeyCode::Tab, KeyCode::Digit1], 500);
+        keys(&mut app, &[KeyCode::F9], 500);
+        frame(&mut app, 500);
+        let text = hud(&mut app);
+        assert!(text.contains("Loaded at tick 4"));
+        assert!(text.contains("PAUSED   Speed: 4x"));
+        assert!(text.contains("Playing Sena"));
+        assert_eq!(app.world().resource::<SimulationSession>().0.tick(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_corrupt_and_cross_scenario_slots_leave_the_live_world_intact() {
+        let mut app = market_app();
+        let dir = slot_directory(&mut app, "invalid");
+        let original = save::encode(app.world()).unwrap();
+        keys(&mut app, &[KeyCode::F9], 500);
+        assert!(hud(&mut app).contains("No save yet"));
+        let slot = dir.join("market.json");
+        let mut version: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        version["format"] = serde_json::json!("future");
+        let mut damaged: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        damaged["payload"] = serde_json::json!("{}");
+        for (bytes, error) in [
+            (original[..original.len()/2].to_vec(), "Invalid save"),
+            (serde_json::to_vec(&version).unwrap(), "Unsupported version"),
+            (serde_json::to_vec(&damaged).unwrap(), "Damaged save"),
+            (save::encode(controls().world()).unwrap(), "Wrong scenario"),
+        ] {
+            std::fs::write(&slot, bytes).unwrap();
+            keys(&mut app, &[KeyCode::F9], 500);
+            assert!(hud(&mut app).contains(error));
+            assert_eq!(save::encode(app.world()).unwrap(), original);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_temporary_write_keeps_previous_patrol_slot() {
+        let mut app = controls();
+        let dir = slot_directory(&mut app, "patrol");
+        keys(&mut app, &[KeyCode::F5], 0);
+        let slot = dir.join("patrol.json");
+        let scratch = slot.with_extension(format!("{}.tmp", std::process::id()));
+        let original = std::fs::read(&slot).unwrap();
+        std::fs::write(&scratch, b"other writer").unwrap();
+        frame(&mut app, 500);
+        keys(&mut app, &[KeyCode::F5], 0);
+        assert!(hud(&mut app).contains("Save failed"));
+        assert_eq!(std::fs::read(&slot).unwrap(), original);
+        keys(&mut app, &[KeyCode::F9], 0);
+        assert!(hud(&mut app).contains("Loaded at tick 0"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

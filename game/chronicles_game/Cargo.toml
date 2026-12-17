@@ -11,3 +11,5 @@ chronicles_core = { path = "../../crates/chronicles_core" }
 chronicles_ids = { path = "../../crates/chronicles_ids" }
 chronicles_sim = { path = "../../crates/chronicles_sim" }
 chronicles_time = { path = "../../crates/chronicles_time" }
+serde.workspace = true
+serde_json.workspace = true
