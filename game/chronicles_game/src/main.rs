@@ -78,7 +78,7 @@ struct ResidentVisual(CharacterId);
 
 fn preview_engine(market_day: bool) -> SimulationEngine {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
-    let mut simulation = SimulationEngine::new(start_date, 0xC17A_A001, 4);
+    let mut simulation = SimulationEngine::new(start_date, 0xC17A_A001, if market_day { needs::MARKET_DAY_TICKS } else { 4 });
 
     for resident in RESIDENTS {
         simulation
@@ -311,7 +311,7 @@ fn advance_simulation(
     accumulator.0 += time.delta_secs() * f32::from(speed.0.max(1));
     while accumulator.0 >= TICK_SECONDS {
         accumulator.0 -= TICK_SECONDS;
-        if session.0.advance() {
+        if needs::advance(&mut session.0) {
             needs::pack_spares(&mut session.0);
             needs::plan(&mut session.0, player.index);
             vision.sample_tick(&mut session.0);
@@ -393,11 +393,12 @@ fn refresh_hud(
         },
     );
 
+    let status = needs::status(&session.0, selection.0);
     let market = market::details(&session.0, selection.0, &player);
     let supplies = needs::supply_details(&session.0, selection.0);
     let sight = selected.map_or_else(String::new, |resident| vision.details(&session.0, &resident.id));
     text.0 = format!(
-        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n{supplies}{market}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nR: refill supplies\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
+        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\n\nRESIDENTS  (Tab: next)\n{}\n{}\n{supplies}{market}{status}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nR: refill supplies\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
         date.year,
         date.month,
         date.day,
@@ -662,7 +663,7 @@ mod tests {
         assert_eq!(world.resources.carried(&aru).food, 1);
         assert_eq!(world.biological_needs(&aru).unwrap().food, 0);
         assert!(hud(&mut app).contains("Bought one portion"));
-        keys(&mut app, &[KeyCode::KeyC], 500);
+        keys(&mut app, &[KeyCode::KeyC], 0);
         let world = app.world().resource::<SimulationSession>().0.world();
         assert_eq!(world.biological_needs(&aru).unwrap().food, 100);
         assert_eq!(world.resources.carried(&aru).food, 0);
@@ -685,7 +686,7 @@ mod tests {
         }
         let world = app.world().resource::<SimulationSession>().0.world();
         let sena = CharacterId::from(RESIDENTS[1].id);
-        assert_eq!(world.biological_needs(&sena).unwrap().food, 100);
+        assert!((60..100).contains(&world.biological_needs(&sena).unwrap().food));
         assert_eq!(world.resources.balance(&sena), Some(3));
         assert_eq!(world.resources.carried(&sena).food, 1);
         assert!(world.resources.purchases().is_empty());
@@ -712,5 +713,73 @@ mod tests {
         let receipts = session.0.drain_events().into_iter()
             .filter(|e| matches!(e, chronicles_sim::WorldEvent::ResourceOrderApplied(_))).count();
         assert_eq!(receipts, 1);
+    }
+
+    #[test]
+    fn market_clock_freezes_when_paused_and_restarts_at_the_same_fraction() {
+        let mut app = market_app();
+        let aru = CharacterId::from(RESIDENTS[0].id);
+        keys(&mut app, &[KeyCode::KeyM], 0);
+        keys(&mut app, &[KeyCode::KeyC], 250);
+        assert!(hud(&mut app).contains("Day clock 00:00 | Needs: comfortable"));
+        keys(&mut app, &[KeyCode::Space], 500);
+        frame(&mut app, 5000);
+        assert_eq!(app.world().resource::<SimulationSession>().0.tick(), 0);
+        keys(&mut app, &[KeyCode::Space], 250);
+        let engine = &app.world().resource::<SimulationSession>().0;
+        assert_eq!(engine.tick(), 1);
+        let levels = engine.world().biological_needs(&aru).unwrap();
+        assert_eq!((levels.food, levels.water, levels.sleep), (99, 98, 99));
+        assert!(hud(&mut app).contains("Day clock 00:12"));
+    }
+
+    #[test]
+    fn movement_triggers_water_trip_at_threshold_and_food_stays_under_player_control() {
+        let mut app = market_app();
+        let aru = CharacterId::from(RESIDENTS[0].id);
+        keys(&mut app, &[KeyCode::KeyM], 0);
+        keys(&mut app, &[KeyCode::KeyC], 0);
+        for _ in 0..37 { frame(&mut app, 500); }
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.biological_needs(&aru).unwrap().water, 26);
+        assert!(world.spatial_state(&aru).unwrap().need_visit().is_none());
+        frame(&mut app, 500);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        let visit = world.spatial_state(&aru).unwrap().need_visit().unwrap();
+        assert_eq!(visit.site.kind, chronicles_core::BiologicalNeedKind::Water);
+        assert!(hud(&mut app).contains("Needs: water"));
+        for _ in 38..60 { frame(&mut app, 500); }
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.biological_needs(&aru).unwrap().food, 40);
+        assert_eq!(world.resources.purchases().len(), 1);
+        assert_eq!(world.resources.balance(&aru), Some(5));
+        assert!(hud(&mut app).contains("Needs: food"));
+    }
+
+    #[test]
+    fn one_market_day_matches_at_all_speeds_without_manual_deficits() {
+        let run = |speed: u8| {
+            let mut app = market_app();
+            app.world_mut().resource_mut::<SimulationSpeed>().0 = speed;
+            keys(&mut app, &[KeyCode::KeyM], 0);
+            keys(&mut app, &[KeyCode::KeyC], 0);
+            for _ in 0..needs::MARKET_DAY_TICKS / u32::from(speed) { frame(&mut app, 500); }
+            assert!(hud(&mut app).contains("Day clock 00:00"));
+            app.world_mut().remove_resource::<SimulationSession>().unwrap().0
+        };
+        let normal = run(1);
+        assert_eq!(normal.date(), GameDate::new(2026, 1, 2).unwrap());
+        assert_eq!(normal.tick(), 120);
+        let aru = CharacterId::from(RESIDENTS[0].id);
+        assert_eq!(normal.world().biological_needs(&aru).unwrap().food, 0);
+        for speed in [2, 4] {
+            let fast = run(speed);
+            assert_eq!(normal.date(), fast.date());
+            assert_eq!(normal.tick(), fast.tick());
+            assert_eq!(normal.world().biological_needs, fast.world().biological_needs);
+            assert_eq!(normal.world().resources, fast.world().resources);
+            assert_eq!(normal.world().spatial, fast.world().spatial);
+            assert_eq!(normal.world().observations, fast.world().observations);
+        }
     }
 }

@@ -2,6 +2,7 @@
 //! recovery rate, walking speed or global knowledge of these sites.
 
 use bevy::prelude::*;
+use chronicles_sim::metabolism::{NeedPolicy, NeedCost};
 use chronicles_core::{
     BiologicalNeedKind, GroundPoint, NeedSite, ResourceAction, ResourceKind, ResourceOrder,
     SiteUse, SpatialState, VisitPhase, ProvisionPlan,
@@ -11,6 +12,44 @@ use chronicles_sim::{SimulationCommand, SimulationEngine, WorldEvent};
 
 use super::{RESIDENTS, ResidentSelection, SimulationSession, scene_units};
 use BiologicalNeedKind::{Food, Sleep, Water};
+
+// Explicit short demo day, not physiological calibration. The patrol
+// fixture keeps its original clock and manual deficits.
+pub(super) const MARKET_DAY_TICKS: u32 = 120;
+const MARKET_COST: NeedPolicy = NeedPolicy {
+    elapsed: NeedCost { food: 1, water: 1, sleep: 1 },
+    walking_extra: NeedCost { food: 0, water: 1, sleep: 0 },
+};
+
+const fn threshold(kind: BiologicalNeedKind) -> u8 {
+    match kind {
+        Food => 40,
+        Water => 25,
+        Sleep => 15,
+    }
+}
+
+pub(super) fn advance(engine: &mut SimulationEngine) -> bool {
+    if super::market::enabled(engine) {
+        engine.advance_with_needs(MARKET_COST)
+    } else {
+        engine.advance()
+    }
+}
+
+pub(super) fn status(engine: &SimulationEngine, index: usize) -> String {
+    if !super::market::enabled(engine) { return String::new(); }
+    let id = CharacterId::from(RESIDENTS[index].id);
+    let Ok(levels) = engine.world().biological_needs(&id) else { return String::new() };
+    let mut due = Vec::new();
+    for (kind, label) in [(Food, "food"), (Water, "water"), (Sleep, "rest")] {
+        if levels.level(kind) <= threshold(kind) { due.push(label); }
+    }
+    let message = if due.is_empty() { "comfortable".to_string() } else { due.join(", ") };
+    let elapsed = engine.tick() % u64::from(MARKET_DAY_TICKS);
+    let minutes = elapsed * 1440 / u64::from(MARKET_DAY_TICKS);
+    format!("\nDay clock {:02}:{:02} | Needs: {message}", minutes / 60, minutes % 60)
+}
 
 const fn site(kind: BiologicalNeedKind, x: i32, z: i32) -> NeedSite {
     NeedSite { kind, position: GroundPoint { x, z }, target_level: 100 }
@@ -102,9 +141,20 @@ pub fn plan(engine: &mut SimulationEngine, player: usize) {
             continue;
         }
         let sites = if resident.position.x < 10 { WEST } else { EAST };
-        let include_food = !market || super::market::include_food(engine, index, player, sites[0]);
-        let known = if include_food { &sites[..] } else { &sites[1..] };
-        match engine.world().plan_provision(&character, known).expect("valid preview sites") {
+        let Ok(levels) = world.biological_needs(&character).cloned() else { continue };
+        // The thresholds govern autonomous choices only. The player may
+        // still eat at any level below full satisfaction.
+        let include_food = !market || (levels.food <= threshold(Food)
+            && super::market::include_food(engine, index, player, sites[0]));
+        let known: Vec<_> = sites.into_iter().filter(|site| {
+            if !market { return true; }
+            match site.kind {
+                Food => include_food,
+                other => levels.level(other) <= threshold(other),
+            }
+        }).collect();
+        if known.is_empty() { continue; }
+        match engine.world().plan_provision(&character, &known).expect("valid preview sites") {
             Some(ProvisionPlan::UseBag { kind, target_level }) => {
                 order(engine, ResourceAction::Consume { character, kind, target_level });
             }
@@ -168,7 +218,7 @@ pub fn supply_details(engine: &SimulationEngine, index: usize) -> String {
         if !super::market::enabled(engine) && levels.food < 100 && food == 0 && bag.food == 0 {
             lines.push_str("\nFood unavailable");
         }
-        if levels.water < 100 && water == 0 && bag.water == 0 {
+        if levels.water <= (if super::market::enabled(engine) { threshold(Water) } else { 99 }) && water == 0 && bag.water == 0 {
             lines.push_str("\nWater unavailable");
         }
     }

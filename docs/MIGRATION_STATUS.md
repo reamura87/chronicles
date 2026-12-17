@@ -16,7 +16,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 25 — Local food market and player meal choices.
+Stage 26 — Time and activity costs.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -475,3 +475,29 @@ SimulationEngine accepts an explicit offer and known harvest from the caller.
 No global market search, passive decay, travel to a merchant, automated wages,
 production, household sharing, inheritance or UI save/load is implied.
 Control is limited to food decisions. Movement remains autonomous.
+
+## Stage 26 — Time and activity costs
+
+SimulationEngine::advance_with_needs accepts an explicit NeedPolicy. Ordinary
+advance() remains cost-free. Elapsed costs apply to all living residents
+with initialized records, including stationary residents. A change of ground
+position adds walking costs once per tick, including the last step of a route.
+Costs saturate at zero. The engine applies changes in character ID order,
+then food, water and sleep order through existing validated commands. A
+paused clock emits no changes. Arrivals resolve after costs. There is no
+damage, mortality, inferred sickness or hidden fractional state.
+
+Market day is an accelerated fixture with 120 ticks per day (60 real seconds
+at 1x). Each tick costs one point of each satisfaction level. Walking costs
+one additional water point. The automatic planning thresholds are food 40,
+water 25 and sleep 15, inclusive. These values are demo inputs, not calibrated
+rules for any era. The HUD shows simulated time and low levels. An actor may
+finish a pending visit before responding. The player controls food decisions,
+while water and sleep planning continue. H/J/K are optional test shortcuts.
+Initial scripted deficits remain. The patrol fixture retains four ticks per
+day and manual needs.
+
+Regression coverage includes pause, completed steps, idle and dead actors,
+floor suppression, date rollover, arrival event order and one full demo day
+at 1x/2x/4x without forced deficit keys. Saving and restoring the running
+session, scenario configuration and clock is a separate milestone.
