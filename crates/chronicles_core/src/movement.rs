@@ -77,6 +77,11 @@ impl SpatialState {
         self.position
     }
 
+    /// Final waypoint of the committed route, independent of the current leg.
+    pub fn route_end(&self) -> Option<GroundPoint> {
+        self.route.as_ref()?.waypoints.last().copied()
+    }
+
     pub fn destination(&self) -> Option<GroundPoint> {
         if let Some(visit) = self.visit {
             return visit.waypoint(self.position);

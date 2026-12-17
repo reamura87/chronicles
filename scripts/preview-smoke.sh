@@ -51,6 +51,14 @@ xdotool key space
 expect_hud continued RUNNING
 xdotool key c
 expect_hud ate 'Ate one portion'
+xdotool mousemove --window "$window" 870 420 click 3
+expect_hud walking 'Walking to [-0-9]+,|Destination reached'
+xdotool key x
+expect_hud stopped 'Stopped here'
+xdotool key g
+expect_hud market 'Market purchase complete'
+xdotool key l
+expect_hud automatic 'Automatic movement'
 xdotool key space
 expect_hud paused PAUSED
 xdotool key 4

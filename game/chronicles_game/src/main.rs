@@ -1,3 +1,4 @@
+mod travel;
 mod save;
 mod market;
 mod needs;
@@ -141,6 +142,7 @@ impl Plugin for PreviewControls {
                     change_speed,
                     select_resident,
                     needs::trigger,
+                    travel::point,
                     market::input,
                     control_camera,
                     vision::update_vision,
@@ -148,6 +150,7 @@ impl Plugin for PreviewControls {
                 ).chain().run_if(save::ordinary_frame),
                 sync_camera,
                 vision::sync_screen,
+                travel::marker,
                 render_residents,
                 needs::update_supply_display,
                 refresh_hud,
@@ -165,6 +168,17 @@ fn setup_scene(
     commands.spawn((
         Camera3d::default(),
         Transform::from_xyz(7.0, 7.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+
+    commands.spawn((
+        travel::Destination,
+        Mesh3d(meshes.add(Torus::new(0.38, 0.47))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.84, 0.16),
+            unlit: true,
+            ..default()
+        })),
+        Visibility::Hidden,
     ));
 
     commands.spawn((
@@ -305,7 +319,7 @@ fn sync_camera(rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camer
 }
 
 fn advance_simulation(
-    player: Res<market::Player>,
+    mut player: ResMut<market::Player>,
     mut vision: ResMut<PreviewVision>,
     time: Res<Time>,
     mut accumulator: ResMut<TickAccumulator>,
@@ -321,7 +335,8 @@ fn advance_simulation(
         accumulator.0 -= TICK_SECONDS;
         if needs::advance(&mut session.0) {
             needs::pack_spares(&mut session.0);
-            needs::plan(&mut session.0, player.index);
+            travel::arrive(&mut session.0, &mut player);
+            needs::plan(&mut session.0, player.index, player.trip != travel::Trip::Auto);
             vision.sample_tick(&mut session.0);
         }
         // Arrival events have been handled. The HUD reads committed balances.
@@ -405,10 +420,13 @@ fn refresh_hud(
 
     let status = needs::status(&session.0, selection.0);
     let market = market::details(&session.0, selection.0, &player);
+    let movement = if market::enabled(&session.0) {
+        "Right click: walk   X: stop   L: auto\nG: market    I: water    O: bed    U: drink\n"
+    } else { "" };
     let supplies = needs::supply_details(&session.0, selection.0);
     let sight = selected.map_or_else(String::new, |resident| vision.details(&session.0, &resident.id));
     text.0 = format!(
-        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\nF5: save  F9: load  {notice}\nRESIDENTS  (Tab: next)\n{}\n{}\n{supplies}{market}{status}\n\n{sight}\n\nCONTROLS\nDemo H: hunger   J: thirst   K: fatigue\nR: refill supplies\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
+        "THE CHRONICLES  |  SIMULATION PREVIEW\nDate: {:04}-{:02}-{:02}   Tick: {}\nStatus: {}   Speed: {}x\nF5: save  F9: load  {notice}\nRESIDENTS  (Tab: next)\n{}\n{}\n{supplies}{market}{status}\n\n{sight}\n\nCONTROLS\n{movement}Demo H: hunger   J: thirst   K: fatigue\nR: refill supplies\nV: range   F: focus   B: barrier\nSpace: pause/resume   1/2/4: speed\nWASD / Arrows: move camera   Q/E: zoom",
         date.year,
         date.month,
         date.day,
@@ -655,7 +673,7 @@ mod tests {
         assert!(camera.translation.distance(Vec3::new(0.54, 0.54, 0.77) * 28.0) < 0.001);
     }
 
-    fn market_app() -> App {
+    pub(super) fn market_app() -> App {
         let mut app = controls();
         app.insert_resource(SimulationSession(preview_engine(true)));
         app
@@ -902,5 +920,119 @@ mod tests {
         keys(&mut app, &[KeyCode::F9], 0);
         assert!(hud(&mut app).contains("Loaded at tick 0"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn where_is(app: &App, index: usize) -> GroundPoint {
+        app.world().resource::<SimulationSession>().0.world()
+            .spatial_state(&CharacterId::from(RESIDENTS[index].id)).unwrap().position()
+    }
+
+    #[test]
+    fn cancelled_market_trip_holds_position_while_neighbors_continue() {
+        let mut app = market_app();
+        keys(&mut app, &[KeyCode::KeyG], 500);
+        assert_eq!(where_is(&app, 0), GroundPoint { x: -3, z: 0 });
+        keys(&mut app, &[KeyCode::KeyM], 500);
+        assert!(hud(&mut app).contains("Purchase pending"));
+        let here = where_is(&app, 0);
+        let other = where_is(&app, 1);
+        keys(&mut app, &[KeyCode::KeyX], 500);
+        for _ in 0..45 { frame(&mut app, 500); }
+        assert_eq!(where_is(&app, 0), here);
+        assert_ne!(where_is(&app, 1), other);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert!(world.resources.purchases().is_empty());
+        assert_eq!(world.resources.balance(&CharacterId::from(RESIDENTS[0].id)), Some(8));
+        keys(&mut app, &[KeyCode::KeyL], 500);
+        assert_ne!(where_is(&app, 0), here);
+    }
+
+    #[test]
+    fn pending_purchase_survives_reload_and_settles_once_at_the_stall() {
+        let mut app = market_app();
+        let dir = slot_directory(&mut app, "market-route");
+        keys(&mut app, &[KeyCode::KeyG], 500);
+        for _ in 1..12 { frame(&mut app, 500); }
+        assert_eq!(where_is(&app, 0), GroundPoint { x: -32, z: -3 });
+        keys(&mut app, &[KeyCode::F5], 0);
+        let mut restored = market_app();
+        restored.world_mut().resource_mut::<save::Slot>().directory = dir.clone();
+        keys(&mut restored, &[KeyCode::F9], 500);
+        assert!(hud(&mut restored).contains("Loaded at tick 12"));
+        for session in [&mut app, &mut restored] {
+            for _ in 0..2 { frame(session, 500); }
+            assert!(session.world().resource::<SimulationSession>().0.world().resources.purchases().is_empty());
+            frame(session, 500);
+            assert_eq!(where_is(session, 0), needs::WEST[0].position);
+            assert!(hud(session).contains("Market purchase complete"));
+            keys(session, &[KeyCode::Digit4], 500);
+            let ledger = &session.world().resource::<SimulationSession>().0.world().resources;
+            assert_eq!(ledger.purchases().len(), 1);
+            assert_eq!(ledger.balance(&CharacterId::from(RESIDENTS[0].id)), Some(5));
+            assert_eq!(ledger.carried(&CharacterId::from(RESIDENTS[0].id)).food, 1);
+        }
+        assert_eq!(save::encode(app.world()).unwrap(), save::encode(restored.world()).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn water_and_rest_require_arrival_and_service_can_be_cancelled() {
+        let mut app = market_app();
+        let aru = CharacterId::from(RESIDENTS[0].id);
+        let source = needs::EAST[1].position;
+        keys(&mut app, &[KeyCode::KeyI], 0);
+        for _ in 0..14 { frame(&mut app, 500); }
+        assert_eq!(where_is(&app, 0), source);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.resources.stock(source).water, 2);
+        keys(&mut app, &[KeyCode::KeyX], 500);
+        assert_eq!(app.world().resource::<SimulationSession>().0.world().resources.stock(source).water, 2);
+        keys(&mut app, &[KeyCode::KeyI], 500);
+        frame(&mut app, 500);
+        let world = app.world().resource::<SimulationSession>().0.world();
+        assert_eq!(world.biological_needs(&aru).unwrap().water, 100);
+        assert_eq!(world.resources.carried(&aru).water, 1);
+        assert_eq!(world.resources.stock(source).water, 0);
+        frame(&mut app, 500);
+        keys(&mut app, &[KeyCode::KeyU], 0);
+        assert_eq!(app.world().resource::<SimulationSession>().0.world().resources.carried(&aru).water, 0);
+        keys(&mut app, &[KeyCode::KeyO], 0);
+        for _ in 0..30 {
+            frame(&mut app, 500);
+            if app.world().resource::<market::Player>().trip == travel::Trip::Hold { break; }
+        }
+        assert_eq!(where_is(&app, 0), needs::EAST[2].position);
+        assert_eq!(app.world().resource::<SimulationSession>().0.world().biological_needs(&aru).unwrap().sleep, 100);
+        assert!(hud(&mut app).contains("Rested"));
+    }
+
+    #[test]
+    fn transfer_releases_manual_route_and_does_not_assign_the_old_purchase_to_sena() {
+        let mut app = market_app();
+        keys(&mut app, &[KeyCode::KeyG], 500);
+        keys(&mut app, &[KeyCode::Tab, KeyCode::KeyP], 0);
+        assert_eq!(app.world().resource::<market::Player>().index, 1);
+        assert_eq!(app.world().resource::<market::Player>().trip, travel::Trip::Auto);
+        for _ in 0..19 { frame(&mut app, 500); }
+        let world = app.world().resource::<SimulationSession>().0.world();
+        // Aru's normal student policy can buy autonomously, but the
+        // former pending trip cannot charge Sena or purchase twice.
+        assert_eq!(world.resources.purchases().len(), 1);
+        assert_eq!(world.resources.purchases()[0].buyer, CharacterId::from(RESIDENTS[0].id));
+        assert_eq!(world.resources.balance(&CharacterId::from(RESIDENTS[1].id)), Some(3));
+    }
+
+    #[test]
+    fn paused_travel_and_inspection_cannot_redirect_the_actor() {
+        let mut app = market_app();
+        keys(&mut app, &[KeyCode::KeyG], 500);
+        let at = where_is(&app, 0);
+        keys(&mut app, &[KeyCode::Space, KeyCode::KeyO], 500);
+        assert_eq!(where_is(&app, 0), at);
+        keys(&mut app, &[KeyCode::Space, KeyCode::Tab, KeyCode::KeyX], 0);
+        assert!(matches!(app.world().resource::<market::Player>().trip, travel::Trip::Market { .. }));
+        keys(&mut app, &[KeyCode::Digit4], 2000);
+        assert_eq!(where_is(&app, 0), needs::WEST[0].position);
+        assert_eq!(app.world().resource::<SimulationSession>().0.world().resources.purchases().len(), 1);
     }
 }
