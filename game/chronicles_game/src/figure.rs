@@ -177,7 +177,7 @@ impl Palette {
             hair: swatch(p.sliders[7],[0x211d20,0x372727,0x52352c,0x905438,0xc59360,0xd9ceba]),
             iris: tone([0x508373,0x91603b,0x638094,0x664131][p.iris as usize]),
             coat: tone([0x406454,0x913e3a,0x68405a,0x385e83,0x8d6131][p.cloth as usize]),
-            leather: tone(0x573e39), trim: tone(0xffcf77), shirt: tone(0xe1d7c4),
+            leather: if p.broad {tone(0x573e39)} else {tone(0x30272a)}, trim: tone(0xffcf77), shirt: tone(0xe1d7c4),
         }
     }
 }
@@ -186,12 +186,42 @@ impl Palette {
 mod face;
 
 fn torso(m:&mut Paint,p:Profile,c:&Palette) {
-    let (waist,chest,shoulder)=if p.broad {(0.146,0.199,0.222)} else {(0.117,0.161,0.175)};
+    let (waist,chest,shoulder)=if p.broad {(0.146,0.199,0.222)} else {(0.111,0.155,0.169)};
     m.on(Surface::Skin).bands(&[(1.38,0.073,0.067,0.,0.),(1.49,0.050,0.053,0.,0.),(1.545,0.047,0.049,0.,0.)],c.skin,12);
     let coat=[(1.04,waist+0.009,0.103,0.,0.),
         (1.094,waist,0.09,0.,0.),(1.205,waist+0.014,0.102,0.,0.),
         (1.317,chest,0.127,0.,0.009),(1.397,shoulder,0.108,0.,0.),
         (1.425,shoulder*0.84,0.091,0.,0.),(1.46,0.075,0.072,0.,0.)];
+    if !p.broad {
+        let wool=tone(0x39363b);
+        m.on(Surface::Linen).bands(&coat,c.shirt,32);
+        m.bands(&[(1.41,0.109,0.103,0.,0.),(1.454,0.076,0.078,0.,0.),
+            (1.49,0.058,0.061,0.,0.)],c.shirt*1.08,28);
+        m.on(Surface::Wool).bands(&[(1.029,0.148,0.118,0.,0.),(1.092,0.122,0.098,0.,0.),
+            (1.16,0.132,0.109,0.,0.),(1.191,0.136,0.112,0.,0.)],wool,32);
+        // Follow both sides of the blouse over the shoulder seam.
+        for side in [-1.,1.] {
+            face::patch(m,Surface::Wool,6,40,|u,v|{
+                let a=v*PI;
+                let y=1.17+0.28*a.sin();
+                let j=coat.partition_point(|r|r.0<y).clamp(1,coat.len()-1);
+                let (lo,w,d,_,z)=coat[j-1];
+                let (hi,w1,d1,_,z1)=coat[j];
+                let f=(y-lo)/(hi-lo);
+                let x=0.076+0.039*a.sin()+(u-0.5)*0.038;
+                let r=(1.-(x/(w+(w1-w)*f)).powi(2)).max(0.).sqrt();
+                let depth=(0.006+r*(d+(d1-d)*f))*(a.cos()*10.).clamp(-1.,1.);
+                (Vec3::new(x*side,y,z+(z1-z)*f+depth),wool*(0.88+0.16*(PI*u).sin()))
+            });
+            m.on(Surface::Brass).oval([side*0.076,1.174,0.098],[0.008,0.008,0.004],c.trim);
+        }
+        face::patch(m,Surface::Linen,24,10,|u,v|{
+            let fold=(u*TAU*5.).cos();
+            (Vec3::new((u-0.5)*(0.109-0.064*v),1.336+0.132*v,
+                0.144-0.067*v+0.005*fold),c.shirt*(0.94+0.13*fold))
+        });
+        return;
+    }
     m.on(Surface::Brocade).bands(&coat,c.coat,16);
     // Raised collar, rolled piping and a lined yoke swept around the neck.
     m.on(Surface::Linen).bands(&[(1.415,0.115,0.101,0.,0.),(1.451,0.089,0.085,0.,0.),
@@ -251,19 +281,23 @@ fn torso(m:&mut Paint,p:Profile,c:&Palette) {
     m.on(Surface::Brass).oval([0.,1.31,-0.119],[0.023,0.048,0.008],c.trim);
 }
 
-fn waist(m:&mut Paint,p:Profile,c:&Palette) {
+fn waist(m:&mut Paint,p:Profile) {
     let belt=if p.broad {0.163} else {0.134};
     if p.broad {
         m.on(Surface::Wool).bands(&[(0.885,0.177,0.121,0.,-0.004),(0.97,0.184,0.127,0.,-0.005),
             (1.055,belt,0.109,0.,0.)],tone(0x37394d),16);
     } else {
-        let hem=if p.style==0 {0.674} else {0.61};
-        m.on(Surface::Wool).bands(&[(hem,0.267,0.234,0.,0.),(0.86,0.214,0.174,0.,0.),
-            (0.976,0.187,0.132,0.,-0.007),(1.043,belt,0.11,0.,0.)],tone(0x434058),20);
-        for h in [hem+0.012,hem+0.039] {
-            let w=(h-hem)*0.27;
-            m.on(Surface::Brass).bands(&[(h,0.272-w,0.240-w,0.,0.),(h+0.009,0.270-w,0.238-w,0.,0.)],c.trim,20);
-        }
+        let hem=0.735;
+        face::patch(m,Surface::Wool,96,18,|u,v|{
+            let a=TAU*u;
+            let pleat=(a*16.+0.21*v).cos();
+            let flare=(1.-v)*(1.+0.066*pleat);
+            let w=0.144+0.101*flare;
+            let d=0.116+0.099*flare;
+            let y=hem+(1.052-hem)*v;
+            let shade=0.91+0.09*pleat+0.09*v-if v<0.06 {0.16} else {0.};
+            (Vec3::new(w*a.sin(),y,d*a.cos()),tone(0x39363b)*shade)
+        });
     }
 }
 
@@ -278,13 +312,19 @@ fn arm(m:&mut Paint,side:f32,p:Profile,c:&Palette) {
         (1.422,w*0.63,w*0.68,x-side*0.027,0.0),
         (1.434,w*0.28,w*0.34,x-side*0.043,0.0),
         (1.436,w*0.06,w*0.08,x-side*0.053,0.0)],c.shirt,20);
+    if p.broad {
     m.on(Surface::Brocade).bands(&[(1.292,w*1.04,w*1.06,x+side*0.02,0.),(1.317,w*1.06,w*1.08,x+side*0.015,0.)],c.coat,10);
     m.on(Surface::Brass).bands(&[(1.304,w*1.06,w*1.09,x+side*0.017,0.),(1.312,w*1.08,w*1.12,x+side*0.016,0.)],c.trim,10);
+    }
     let hand=e+side*0.021;
     m.on(Surface::Linen).bands(&[(0.837,0.036,0.039,hand,0.048),(1.01,w*0.85,w*0.87,e+0.014*side,0.012),
         (1.093,w*0.74,w*0.77,e,0.)],c.shirt,10);
+    if p.broad {
     m.on(Surface::Leather).bands(&[(0.825,0.04,0.041,hand,0.048),(0.967,0.055,0.055,e+side*0.016,0.024)],c.leather,10);
     m.on(Surface::Brass).bands(&[(0.946,0.057,0.057,e+side*0.016,0.025),(0.96,0.058,0.058,e+side*0.016,0.025)],c.trim,10);
+    } else {
+        m.on(Surface::Linen).bands(&[(0.823,0.038,0.042,hand,0.048),(0.884,0.044,0.048,hand,0.04)],c.shirt*0.91,16);
+    }
     m.on(Surface::Skin).oval([hand,0.798,0.059],[0.032,0.054,0.046],c.skin);
     for (i,length) in [0.026,0.034,0.040,0.036].into_iter().enumerate() {
         let z=0.029+i as f32*0.020;
@@ -308,6 +348,10 @@ fn leg(m:&mut Paint,side:f32,p:Profile,c:&Palette,lower:bool) {
         (0.515,0.051,0.057,x,0.)],if p.broad {pants} else {c.skin},12);
     m.on(Surface::Leather).bands(&[(0.099,0.052,0.060,x,0.),(0.149,0.051,0.059,x,-0.004),
         (318.0 / 1000.0,0.075,0.086,x,-0.009),(0.402,0.071,0.08,x,0.)],c.leather,12);
+    if !p.broad {
+        m.on(Surface::Leather).bands(&[(0.391,0.074,0.083,x,0.),(0.426,0.075,0.084,x,0.)],c.leather*1.36,20);
+        return;
+    }
     for (y,w) in [(0.143,0.06),(0.368,0.08)] {
         m.on(Surface::Brocade).bands(&[(y,w,w+0.012,x,-0.004),(y+0.023,w,w+0.012,x,-0.004)],c.coat,12);
         m.on(Surface::Brass).oval([x+side*w,y+0.012,0.],[0.008,0.012,0.02],c.trim);
@@ -342,7 +386,7 @@ impl Part {
             Self::Face => {face::Face::new(p).skin(&mut m,&c);face::shape(&mut m,p);}
             Self::Eyes => {face::Face::new(p).eyes(&mut m,&c,0.);face::shape(&mut m,p);}
             Self::Hair|Self::Locks => {face::hair(&mut m,p,&c,matches!(self,Self::Locks));face::shape(&mut m,p);}
-            Self::Waist=>waist(&mut m,p,&c),
+            Self::Waist=>waist(&mut m,p),
             Self::Arm(s)=>arm(&mut m,s,p,&c),
             Self::Thigh(s)=>leg(&mut m,s,p,&c,false),
             Self::Shin(s)=>leg(&mut m,s,p,&c,true),

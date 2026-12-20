@@ -6,7 +6,12 @@ mod water_view;
 #[derive(Resource)]
 struct WaterSurvey;
 mod terrain;
+mod relief;
+mod breeze;
+mod biome;
 mod landscape;
+mod ground_art;
+mod hamlet;
 mod vegetation;
 mod foliage;
 mod studio;
@@ -182,16 +187,25 @@ fn main() {
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
-        app.init_resource::<landscape::Chunks>().add_systems(Update,(landscape::stream,vegetation::stream.after(landscape::stream),landscape::cursor,water_view::draw).after(direct::follow));
+        app.add_systems(PreUpdate,biome::cycle.after(bevy::input::InputSystem))
+            .init_resource::<landscape::Chunks>()
+            .add_systems(Update,(landscape::stream,vegetation::stream.after(landscape::stream),
+                vegetation::fall::animate.after(vegetation::stream),
+                landscape::cursor,water_view::draw.after(landscape::stream)).after(direct::follow));
     }
+
     // Deterministic capture for software rendering, independent of wall-clock FPS.
     if std::env::args().any(|arg|arg=="--capture-water") {
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f64(1./24.)));
     }
     app.add_plugins(DefaultPlugins)
-        .insert_resource(ClearColor(Color::srgb(0.53, 0.71, 0.81)))
-        .insert_resource(AmbientLight { color: Color::srgb(1.0,0.94,0.89), brightness: 390.0, ..default() })
+        .add_plugins(MaterialPlugin::<breeze::Foliage>::default())
+        .add_plugins(MaterialPlugin::<water_view::light::Water>::default())
+        .add_systems(Startup,water_view::light::setup)
+        .add_systems(Startup,breeze::setup)
+        .insert_resource(ClearColor(Color::srgb(0.54, 0.61, 0.64)))
+        .insert_resource(AmbientLight { color: Color::srgb(0.76,0.865,1.0), brightness: 245.0, ..default() })
         .insert_resource(SimulationSession(simulation))
         .init_resource::<TickAccumulator>()
         .init_resource::<SimulationSpeed>()
@@ -256,6 +270,12 @@ fn setup_scene(
 ) {
     commands.spawn((
         Camera3d::default(),
+        DistanceFog {
+            color:Color::srgba(0.36,0.476,0.56,0.53),
+            directional_light_color:Color::srgba(1.,0.845,0.60,0.11),
+            directional_light_exponent:12.,
+            falloff:FogFalloff::Linear {start:23.,end:96.},
+        },
         RenderLayers::default(),
         Transform::from_xyz(7.0, 7.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
@@ -274,7 +294,8 @@ fn setup_scene(
     commands.spawn((
         RenderLayers::layer(0).with(1),
         DirectionalLight {
-            illuminance: 13_000.0,
+            color: Color::srgb(1.,0.889,0.723),
+            illuminance: 8_100.0,
             shadows_enabled: true,
             ..default()
         },
@@ -294,7 +315,7 @@ fn setup_scene(
         RenderLayers::layer(0).with(1),
         DirectionalLight {
             color: Color::srgb(0.74,0.83,1.0),
-            illuminance: 4300.0,
+            illuminance: 1340.0,
             shadows_enabled: false,
             ..default()
         },
@@ -311,9 +332,9 @@ fn setup_scene(
     }
     // A simple settlement landmark gives the preview a readable spatial anchor.
     commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(1.2, 1.8, 1.2))),
-        MeshMaterial3d(materials.add(Color::srgb(0.48, 0.34, 0.24))),
-        Transform::from_xyz(0.0, 0.9, -3.0),
+        Mesh3d(meshes.add(hamlet::landmark())),
+        MeshMaterial3d(materials.add(StandardMaterial{perceptual_roughness:0.84,..default()})),
+        Transform::from_xyz(0.0, 0.0, -3.0),
     ));
 
     commands
@@ -1174,7 +1195,7 @@ mod tests {
         keys(&mut app, &[KeyCode::KeyW, KeyCode::KeyD], 500);
         assert_eq!(where_is(&app, 0), GroundPoint { x: 0, z: -20 });
         keys(&mut app, &[KeyCode::KeyD], 600);
-        keys(&mut app, &[KeyCode::KeyW], 20000);
+        keys(&mut app, &[KeyCode::KeyW], 70000);
         assert_eq!(where_is(&app, 0), GroundPoint { x: 12, z: -terrain::LIMIT });
     }
 

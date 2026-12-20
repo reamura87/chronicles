@@ -40,12 +40,24 @@ impl WalkArea {
                 return Some(Point{x:step(start.x,goal.x),z:step(start.z,goal.z)});
             }
         }
-        let lo=self.bounds.min;
-        let hi=self.bounds.max;
+        // Try a small corridor first. Most patrol detours are a few metres
+        // long even when the world spans thousands of decimetres.
+        for pad in [48,256,4096] {
+            let lo=Point{x:start.x.min(end.x).saturating_sub(pad).max(self.bounds.min.x),
+                z:start.z.min(end.z).saturating_sub(pad).max(self.bounds.min.z)};
+            let hi=Point{x:start.x.max(end.x).saturating_add(pad).min(self.bounds.max.x),
+                z:start.z.max(end.z).saturating_add(pad).min(self.bounds.max.z)};
+            if let Some(next)=self.flood(start,end,speed,lo,hi){return Some(next);}
+            if lo==self.bounds.min && hi==self.bounds.max {break;}
+        }
+        None
+    }
+
+    fn flood(&self,start:Point,end:Point,speed:u32,lo:Point,hi:Point)->Option<Point> {
         let width=usize::try_from(hi.x.abs_diff(lo.x)).ok()?.checked_add(1)?;
         let height=usize::try_from(hi.z.abs_diff(lo.z)).ok()?.checked_add(1)?;
         let size=width.checked_mul(height)?;
-        if size>1_048_576 {return None;}
+        if size>8_388_608 {return None;}
         let index=|x:i32,z:i32| (z-lo.z) as usize*width+(x-lo.x) as usize;
         let mut previous=vec![0_u8;size];
         for r in &self.obstacles {
@@ -63,7 +75,7 @@ impl WalkArea {
                 let Some(x)=p.x.checked_add(*dx) else {continue};
                 let Some(z)=p.z.checked_add(*dz) else {continue};
                 let q=Point{x,z};
-                if !self.bounds.contains(q) || previous[index(x,z)]!=0 {continue;}
+                if x<lo.x || x>hi.x || z<lo.z || z>hi.z || previous[index(x,z)]!=0 {continue;}
                 previous[index(x,z)]=i as u8+1;
                 if q==end {
                     let mut at=end;
@@ -92,6 +104,20 @@ impl WalkArea {
 mod tests {
     use super::*;
     use crate::WalkRect;
+    #[test]
+    fn large_map_expands_the_search_around_a_long_cliff(){
+        let p=|x,z|Point{x,z};
+        let area=WalkArea{bounds:WalkRect{min:p(-1280,-1280),max:p(1280,1280)},
+            obstacles:vec![WalkRect{min:p(0,-70),max:p(2,70)}]};
+        let mut at=p(-2,0);
+        for _ in 0..20 {
+            at=area.next_leg(at,p(5,0),12).unwrap();
+            assert!(area.open(at));
+            if at==p(5,0){return;}
+        }
+        panic!("did not clear the cliff");
+    }
+
     #[test]
     fn detours_stop_at_turns_and_never_cross_a_closed_wall() {
         let p=|x,z|Point{x,z};

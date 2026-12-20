@@ -18,7 +18,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 32.6 — Code-only flora.
+Stage 32.14 — Wind, falling leaves and water reflections.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -617,6 +617,69 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 32.14 — Wind, falling leaves and water reflections
+
+Tapered grass blades have finer sampling along the bend. The vertex shader keeps the roots fixed and lets tips and seed heads follow travelling gusts. Vegetation and shadow passes share the same deformation. Nearby trees release leaves or blossoms from their branches. Their paths follow the same wind field until they settle on land or water and fade.
+
+Water uses the existing procedural material with a Fresnel sky term, directional highlights and moving ripple normals. Streamed stones contribute their position and dimensions to the water renderer. Near the surface, the flow raises a small upstream wave and splits into streaks that curl downstream. Foam follows the displaced triangles around the stones. A gentle visual drift keeps the main channel moving at equilibrium.
+
+These effects are local to rendering. Water storage, terrain collision, harvesting and save data are unchanged. All materials and geometry are generated in code. No architecture was added.
+
+## Stage 32.13 — Weathered stones and curved grasses
+
+Loose stones, river rocks and boulders share a seeded surface generator. Size determines the number of rings and samples. Adjacent faces share vertices, with area-weighted normals and a continuous disk projection into the crag swatch. Stones at the natural waterline have smoother relief and a darker foot. Surface colour combines mineral seams, grain and moss in suitable climates.
+
+Short grass, meadow grasses, sedges, reeds and lavender use curved, tapering blades. Each blade samples the terrain under its root. Separate stems support rounded reed spikes, small seed heads and wildflowers. Low rosettes use curved leaf margins. Fine grass fibres are generated in the periodic meadow surface before normals and mipmaps are computed.
+
+Indexed geometry shares the existing chunk mesh with the original triangles. Resource anchors, navigation, water simulation and saves are unchanged. No architecture or imported artwork was added.
+
+## Stage 32.12 — Leaf detail and river margins
+
+The foliage atlas has eight additional procedural silhouettes on its last two rows. Folded blades carry a midrib, branching veins and small colour variations. Oak lobes, maple points, narrow willow leaves and five-petalled cherry blossoms share the same two-triangle layout. Both canopy detail levels use the same profiles. Pine and spruce keep their existing sprays.
+
+The landscape samples the local bank slope and long-term waterline for patches of silt, sedges, stone shelves and gravel. Water cells that straddle wet and dry samples receive a finer visual mesh following the original terrain diagonal. Shallow colours respond to the local depth. Bank scatter is decorative, and shoreline rendering leaves the simulation grid, save format and collision data unchanged.
+
+## Stage 32.11 — Open tree crowns and woodland lighting
+
+Eight broadleaf species now grow folded leaf clusters from seeded branch tips and side forks. Gaps in the mesh allow light through the crown at both detail levels. Trunk rings share vertices along twisting grooves. Pine and spruce retain their earlier branch arrangement. Cypress and heather retain a dense crown surface.
+
+Lower sun and fill intensities, cooler shade and softer haze keep the forest legible in sunlight. Removing a resource refreshes the ground tint across nearby chunk boundaries. Crags and stones use the generated relief maps, with patchy moss on upward faces in suitable climates. Small stones along the banks are decorative. A periodic wave field supplies the moving water colour and normal maps. Wind and ripples are visual effects and leave water accounting, movement and save formats unchanged.
+
+The terrain atlas also covers bark. Its albedo, surface normals and cavity shading share the same generated fissures. A separate neutral swatch preserves the vertex colours of small plants. Roots sample the editable terrain along each buttress. Low ferns have bowed stems and alternating leaflets, with size and colour influenced by the local patch.
+
+F10 cycles through the waterfall, estuary, uplands, woodland and river bend before returning to play. The environment uses only generated geometry, textures and shaders. No structures were added.
+
+## Stage 32.10 — Terrain weathering and foliage detail
+
+The cached world grid receives five deterministic passes of downhill runoff, sediment transfer and slope relaxation. The original basin, main paths, banks and coast stay protected. Old harvest identities sample the original relief. Traversal and rendering use the weathered grid. Steep surfaces receive fractured rock faces and talus. Scattered boulders use irregular rings.
+
+Age is a seeded visual cohort. It changes height, girth and branch count at generation time. Near crowns have small folded leaf blades attached to shoots on their existing geometry. Shrub patches follow biome, exposure to water and path clearance. The foliage vertex shader animates crowns and shrubs with a continuous gust field. The shadow pass uses resting geometry. Sun and sky fill are rebalanced and distance fog follows the camera mode. This stage adds no growth clock, runtime erosion, dynamic weather system or new structures.
+
+## Stage 32.9 — Expanded watershed and continuous crowns
+
+The map spans 256 × 256 m. A 5 × 5 chunk window follows the active camera. Resource and collision generation cover the larger bounds. NPC routing tries smaller search corridors before a bounded full-map search. F10 visits the waterfall, estuary, uplands and forest then returns to play. Esc or walking exits the scenic camera. This camera leaves the simulation running and never teleports a resident.
+
+The 16 regions now follow an illustrative static climate model. Latitude, elevation and seeded noise drive temperature. The east-west gradient, noise, water proximity and altitude determine moisture. These values appear in the player HUD. F7/F8 still override visuals alone. The north river crosses a 6.4 m ledge and drains to a southern beach. The outer waterways use authored stage curves with animated flow and foam. Only the original ±40 m basin supports conserved water, irrigation and excavation. Regional water does not exchange litres with that basin.
+
+Broadleaf trees, cypress and shrubs use one continuous deformed surface per crown with two tessellation levels. The extra opaque leaf texture occupies the bottom of the shared atlas. Pine and spruce retain their original whorls, and palms and tree ferns keep separate fronds. Tests cover closed edges, deterministic shape, variation by anchor, regional coverage, channel depth and navigation beyond the old bounds.
+
+## Stage 32.8 — Regional vegetation and canopy revision
+
+The 80 m playable square compresses four climate belts into a demonstration world. Seeded domain warping bends the boundaries. In increasing Z and then increasing X within each belt, the regions are
+
+- Polar, tundra, taiga, alpine
+- Plains, western Europe, cherry blossom, temperate forest
+- Grassland, Mediterranean, tropical, rainforest
+- Badlands, desert, savanna, wetland
+
+Tree growth uses regional species weights and local habitat at each stable resource point. Irregular canopy volumes, surface leaf sprays, arching fronds, rosettes, grasses, flower heads and petal scatter are generated in memory. Six botanical texture families serve sixteen growth forms. Treeless polar sites retain wood as dead snags. Desert cacti, shrubs and dead wood still use the existing wood harvesting rules. Water, weather, walkable heights, architecture and saved inventories are unchanged. F7/F8 cycle the visual override, Left Shift+F8 clears it. The existing --desert scenario defaults to desert and retains its dry water cycle.
+
+## Stage 32.7 — Ground materials and market art
+
+Four repeating surfaces cover meadow, earth, crag and paving. Seeded fields generate 1024 × 1024 sRGB albedo, tangent normals and linear occlusion/roughness atlases in memory, each with five mip levels. The market has a timber landmark with tiled roof, awnings, well frames and bed trim. The slender adult rig has a linen blouse, shoulder straps, high waist, pleated wool skirt and dark boots. The camera boom accounts for the taller landmark. F6 toggles the direct-play HUD.
+
+The house remains a single exterior landmark. Settlement generation, interiors, new topography, GPU profiling and larger regional streaming remain open.
 
 ## Stage 32.6 — Code-only flora
 

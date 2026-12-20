@@ -258,9 +258,10 @@ pub fn spawn_sites(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let wood = materials.add(Color::srgb(0.35, 0.21, 0.12));
+    let stone = materials.add(Color::srgb(0.64,0.58,0.48));
     let fruit = materials.add(Color::srgb(0.98, 0.46, 0.08));
-    let water = materials.add(Color::srgb(0.12, 0.66, 0.94));
-    let textile = materials.add(Color::srgb(0.66, 0.41, 0.87));
+    let water = materials.add(Color::srgb(0.12, 0.45, 0.55));
+    let textile = materials.add(Color::srgb(0.57, 0.22, 0.12));
     let linen = materials.add(Color::srgb(0.98, 0.92, 0.75));
     for site in WEST.into_iter().chain(EAST) {
         let x = scene_units(site.position.x);
@@ -281,6 +282,21 @@ pub fn spawn_sites(
         match site.kind {
             Food => {
                 part(Cuboid::new(1.15, 0.54, 0.72).into(), &wood, 0.0, 0.27, 0.0);
+                for dx in [-0.52,0.52] {
+                    for dz in [-0.31,0.31] {
+                        part(Cuboid::new(0.076,1.94,0.076).into(),&wood,dx,0.97,dz);
+                    }
+                }
+                for i in -4..=4 {
+                    let cloth=if i%2==0 {&textile} else {&linen};
+                    let dx=i as f32*0.155;
+                    let h=2.07-0.009*(i*i) as f32;
+                    part(Cuboid::new(0.157,0.07,1.03).into(),cloth,dx,h,0.);
+                    part(Cuboid::new(0.155,0.145,0.04).into(),cloth,dx,h-0.07,0.50);
+                }
+                for y in [0.09,0.46,0.57] {
+                    part(Cuboid::new(1.19,0.043,0.76).into(),&wood,0.,y,0.);
+                }
                 for dx in [-0.34, 0.0, 0.34] {
                     for dz in [-0.16, 0.16] {
                         part(Sphere::new(0.16).into(), &fruit, dx, 0.69, dz);
@@ -289,11 +305,27 @@ pub fn spawn_sites(
             }
             Water => {
                 part(Cylinder::new(0.55, 0.50).into(), &wood, 0.0, 0.25, 0.0);
-                part(Cylinder::new(0.47, 0.03).into(), &water, 0.0, 0.51, 0.0);
+                for y in [0.065,0.31,0.49] {
+                    part(Cylinder::new(0.574,0.086).into(),&stone,0.,y,0.);
+                }
+                for dx in [-0.51,0.51] {
+                    part(Cuboid::new(0.08,1.63,0.08).into(),&wood,dx,0.815,0.);
+                }
+                part(Cuboid::new(1.21,0.10,0.12).into(),&wood,0.,1.61,0.);
+                part(Cuboid::new(0.02,0.91,0.02).into(),&linen,0.,1.11,0.);
+                part(Cylinder::new(0.47, 0.03).into(), &water, 0.0, 0.54, 0.0);
             }
             Sleep => {
                 part(Cuboid::new(1.75, 0.23, 0.85).into(), &wood, 0.0, 0.115, 0.0);
                 part(Cuboid::new(1.68, 0.14, 0.80).into(), &textile, 0.0, 0.30, 0.0);
+                for dx in [-0.83,0.83] {
+                    for dz in [-0.39,0.39] {
+                        part(Cuboid::new(0.09,0.57,0.09).into(),&wood,dx,0.285,dz);
+                    }
+                }
+                for dx in [0.34,0.42] {
+                    part(Cuboid::new(0.037,0.151,0.812).into(),&linen,dx,0.3,0.);
+                }
                 part(Cuboid::new(0.40, 0.12, 0.63).into(), &linen, -0.58, 0.43, 0.0);
             }
         }

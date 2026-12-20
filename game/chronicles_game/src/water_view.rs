@@ -4,6 +4,12 @@ use super::*;
 use hydro::{R,index};
 use landscape::Batch;
 use std::f32::consts::TAU;
+pub mod light;
+mod wakes;
+pub(super) use wakes::{Obstacles,Stone};
+const N:usize=6;
+type Heights=[[f32;N+1];N+1];
+type Shallows=std::collections::BTreeMap<(i32,i32),Heights>;
 
 #[derive(Component)]
 pub struct Surface;
@@ -16,15 +22,31 @@ struct Frame<'a> {
 
 impl Frame<'_> {
     fn depth(&self,x:i32,z:i32)->f32 {
+        if x.abs().max(z.abs())>R {return self.c.water.depth(x,z);}
         let d=self.c.water.at(x,z) as f32;
         let old=self.c.motion.before.get(index(x,z)).map_or(d,|&v|v as f32);
         (old+(d-old)*self.alpha)*0.001
     }
 
     fn current(&self,x:i32,z:i32)->Vec2 {
+        if x.abs().max(z.abs())>R {
+            let land=terrain::LAND;
+            let z=z as f32;
+            if land.coast(x as f32,z)<0. {return Vec2::new(5.,-14.);}
+            let speed=if (z-relief::FALL).abs()<2. {94.} else {38.};
+            return Vec2::new(land.river(z+1.)-land.river(z),1.)*speed;
+        }
         let [u,v]=self.c.motion.flux.get(index(x,z)).copied().unwrap_or_default();
         let [a,b]=self.c.motion.previous_flux.get(index(x,z)).copied().unwrap_or_default();
-        Vec2::new(a as f32,b as f32).lerp(Vec2::new(u as f32,v as f32),self.alpha)
+        let flux=Vec2::new(a as f32,b as f32).lerp(Vec2::new(u as f32,v as f32),self.alpha);
+        // The closed valley can reach hydrostatic equilibrium. Keep a
+        // visual downstream drift in the channel, never on ponds or fields.
+        let z=z as f32;
+        let river=terrain::LAND.river(z);
+        if (x as f32-river).abs()<terrain::LAND.width(z)+0.75 && z.abs()>1.5 {
+            let tangent=Vec2::new(terrain::LAND.river(z+0.5)-terrain::LAND.river(z-0.5),1.).normalize();
+            flux+tangent*23.*(1.-terrain::smooth(flux.length()/22.))
+        } else {flux}
     }
 
     fn sample(&self,x:i32,z:i32)->(Vec3,Vec3,Vec3) {
@@ -39,13 +61,20 @@ impl Frame<'_> {
         let b=p.x*2.23-p.y*0.94+self.time*1.23;
         let wave=(a.sin()+b.sin())*0.009+phase.sin()*0.028*speed;
         let h=if d>0. {bed+d+wave.clamp(-d*0.4,d*0.4)+0.002}
-            else {bed-0.055};
+            else {bed.min(terrain::LAND.stage(p.y))-0.012};
         let n=Vec3::new(-0.11*a.cos()-0.15*speed*dir.x*phase.cos(),1.,
             -0.10*b.cos()-0.15*speed*dir.y*phase.cos()).normalize();
-        let shallow=Vec3::new(0.095,0.49,0.397);
-        let deep=Vec3::new(0.017,0.135,0.205);
-        let c=shallow.lerp(deep,(d*2.1).min(1.))
-            +Vec3::splat(0.045*(1.+a.cos()*b.sin())+0.19*speed*phase.sin().max(0.));
+        let shallow=Vec3::new(0.115,0.358,0.234);
+        let deep=Vec3::new(0.018,0.134,0.166);
+        let mut c=shallow.lerp(deep,(d*2.1).min(1.))
+            +Vec3::splat(0.016*(1.+a.cos()*b.sin())+0.066*speed*phase.sin().max(0.));
+        if z < -R && (p.y-relief::FALL).abs()<=2. {
+            let foam=(0.5+0.5*(a*3.+phase).sin())*0.22+0.14;
+            c=c.lerp(Vec3::new(0.74,0.98,1.),foam);
+        }
+        if z>R && d<0.31 {
+            c=c.lerp(Vec3::new(0.53,0.69,0.59),0.56*(1.-d/0.31));
+        }
         (Vec3::new(p.x,h,p.y),n,c)
     }
 
@@ -53,6 +82,7 @@ impl Frame<'_> {
     // with tapered ends and a new travel distance each rendered frame.
     fn streak(&self,batch:&mut Batch,x:i32,z:i32,corners:&[(Vec3,Vec3,Vec3);4]) {
         let v=self.current(x,z);
+        if x.abs().max(z.abs())>R && terrain::LAND.hash(x,z,843)<0.67 {return;}
         if v.length_squared()<1. || self.depth(x,z)<0.01 {return;}
         let dir=v.normalize();
         let side=Vec2::new(-dir.y,dir.x);
@@ -66,32 +96,154 @@ impl Frame<'_> {
                 else {d+(c-d)*(1.-p.x)+(b-d)*(1.-p.y)};
             q+Vec3::Y*0.009
         };
-        let width=0.034*(phase*TAU*0.5).sin();
-        let tip=dir*(0.115+speed*0.12);
-        let color=Vec3::new(0.64,0.97,0.95)*(0.68+0.32*speed);
+        let width=0.016*(phase*TAU*0.5).sin();
+        let tip=dir*(0.052+speed*0.08);
+        let color=Vec3::new(0.26,0.51,0.46)*(0.61+0.39*speed);
         for p in [middle-tip,middle+side*width,middle+tip,middle-tip,middle+tip,middle-side*width] {
             batch.vertex(pt(p),Vec3::Y,color);
         }
     }
 
-    fn mesh(&self,center:(i32,i32))->Mesh {
+    // Ribbons follow a parabolic arc from the lip to the receiving pool.
+    fn cascade(&self,out:&mut Batch){
+        let z=relief::FALL;
+        let land=terrain::LAND;
+        let upper=land.stage(z-1.);
+        let lower=land.stage(z);
+        let point=|i:i32,t:f32|{
+            let f=i as f32/56.;
+            let dx=(f-0.5)*land.width(z-1.)*1.75;
+            let streak=land.noise(i as f32,t*6.-self.time*6.,2.8,777);
+            let front=1.93+0.16*(f*25.).sin()+0.23*streak;
+            let p=Vec3::new(land.river(z-1.+t)+dx*(1.+0.16*t),
+                upper+(lower-upper)*t*t+0.046,z-1.+t*front);
+            let n=Vec3::new(0.17*(f*42.).sin(),front,2.*(upper-lower)*t).normalize();
+            let foam=(0.12+0.48*streak+0.42*t.powi(5)+0.16*(f*36.+t).sin()).clamp(0.,1.);
+            let color=Vec3::new(0.034,0.35,0.43).lerp(Vec3::new(0.85,0.99,1.),foam);
+            (p,n,color)
+        };
+        let mut lip:Vec<_>=(0..=56).map(|i|point(i,0.)).collect();
+        for k in 1..=18 {
+            let mut left=point(0,k as f32/18.);
+            for i in 0..56 {
+                let right=point(i as i32+1,k as f32/18.);
+                for (p,n,c) in [lip[i],left,lip[i+1],left,right,lip[i+1]] {out.vertex(p,n,c);}
+                lip[i]=left;
+                left=right;
+            }
+            lip[56]=left;
+        }
+        for i in 0..190 {
+            let seed=land.hash(i,0,892);
+            let phase=(self.time*(0.77+seed*0.61)+land.hash(i,0,893)).fract();
+            let p=lip[(i%57) as usize].0+Vec3::new((seed-0.5)*phase,
+                phase*(1.-phase)*(0.9+seed*1.89),phase*1.3);
+            let r=(0.049+0.126*seed)*(1.-phase)+0.018;
+            for d in [Vec3::X,Vec3::Z]{
+                for pos in [p-d*r,p+Vec3::Y*r,p+d*r]{out.vertex(pos,Vec3::Y,Vec3::new(0.79,0.95,1.));}
+            }
+        }
+    }
+    // Refine only the wet/dry strip. Interpolate both surfaces on the
+    // terrain diagonal. The displacement fades on fully wet or dry edges,
+    // so neighbouring metre cells meet even at a change of resolution.
+    fn shallows(&self,out:&mut Batch,corners:[(Vec3,Vec3,Vec3);4],bed:[f32;4],rocks:&[(&Stone,Vec2)])->Heights {
+        let point=|i:usize,j:usize| {
+            let u=i as f32/N as f32;
+            let v=j as f32/N as f32;
+            let weights=if i+j<=N {[1.-u-v,u,v,0.]} else {[0.,1.-v,1.-u,u+v-1.]};
+            let (mut p,mut n,mut c)=(Vec3::ZERO,Vec3::ZERO,Vec3::ZERO);
+            let (mut floor,mut wet)=(0.,0.);
+            for k in 0..4 {
+                let w=weights[k];
+                p+=corners[k].0*w;
+                n+=corners[k].1*w;
+                c+=corners[k].2*w;
+                floor+=bed[k]*w;
+                if corners[k].0.y>bed[k] {wet+=w;}
+            }
+            let blend=4.*wet*(1.-wet);
+            if blend>0.0001 {
+                let coarse=terrain::LAND.noise(p.x,p.z,0.49,529);
+                let grain=terrain::LAND.noise(p.x,p.z,0.17,530);
+                let ripple=0.006*(p.x*7.+p.z*11.-self.time*1.9).sin();
+                p.y+=blend*((coarse-0.5)*0.071+(grain-0.5)*0.039+ripple);
+                let depth=(p.y-floor).max(0.);
+                let bottom=Vec3::new(0.081,0.118,0.069).lerp(Vec3::new(0.318,0.309,0.163),grain);
+                let pool=Vec3::new(0.056,0.259,0.185)*(0.76+0.39*coarse);
+                let shallow=bottom.lerp(pool,terrain::smooth(depth*8.));
+                // A few broken highlights near the bank, fading away in
+                // deeper water. Use continuous world phases across seams.
+                let crest=(p.x*8.6+p.z*3.7+3.3*grain-self.time*1.6).sin();
+                let gleam=terrain::smooth((crest+grain-1.30)*2.9)
+                    *terrain::smooth(depth*36.)*(1.-terrain::smooth(depth*6.));
+                c=c.lerp(shallow,blend*0.82)+Vec3::new(0.31,0.36,0.29)*blend*gleam;
+            }
+            for &(stone,flow) in rocks {
+                stone.deflect(&mut p,&mut n,&mut c,flow,self.time,floor);
+            }
+            (p,n.normalize_or_zero(),c)
+        };
+        let mut row:[_;N+1]=std::array::from_fn(|i|point(i,0));
+        let mut heights=[[0.;N+1];N+1];
+        heights[0]=row.map(|v|v.0.y);
+        for (j,level) in heights.iter_mut().enumerate().skip(1) {
+            let next:[_;N+1]=std::array::from_fn(|i|point(i,j));
+            *level=next.map(|v|v.0.y);
+            for i in 0..N {
+                for (p,n,c) in [row[i],next[i],row[i+1],row[i+1],next[i],next[i+1]] {
+                    out.vertex(p,n,c);
+                }
+            }
+            row=next;
+        }
+        heights
+    }
+
+    fn mesh<'a>(&self,center:(i32,i32),stones:impl Iterator<Item=&'a Stone>)->Mesh {
         let mut batch=Batch::default();
+        let mut levels=Shallows::new();
+        let mut affected=std::collections::BTreeMap::<(i32,i32),Vec<(&Stone,Vec2)>>::new();
+        let mut moving=Vec::new();
+        for stone in stones {
+            let p=stone.base.xz();
+            // One incoming direction per obstacle, including across tile seams.
+            let flow=self.current(p.x.round() as i32,p.y.round() as i32);
+            if flow.length_squared()<9. {continue;}
+            moving.push((stone,flow));
+            let r=stone.axes.x.max(stone.axes.z)*2.7;
+            for z in (p.y-r).floor() as i32..=(p.y+r).floor() as i32 {
+                for x in (p.x-r).floor() as i32..=(p.x+r).floor() as i32 {
+                    affected.entry((x,z)).or_default().push((stone,flow));
+                }
+            }
+        }
         let side=terrain::SIDE;
         for j in center.1-2..=center.1+2 {
             for i in center.0-2..=center.0+2 {
-                for z in (j*side).max(-R)..((j+1)*side).min(R) {
-                    for x in (i*side).max(-R)..((i+1)*side).min(R) {
+                for z in j*side..(j+1)*side {
+                    for x in i*side..(i+1)*side {
                         let points=[(x,z),(x+1,z),(x,z+1),(x+1,z+1)];
                         if points.iter().all(|&(a,b)|self.depth(a,b)<0.0005) {continue;}
                         let corners=points.map(|(a,b)|self.sample(a,b));
-                        for k in [0,2,1,1,2,3] {
-                            let (p,n,c)=corners[k];
-                            batch.vertex(p,n,c);
+                        let rocks=affected.get(&(x,z)).map_or(&[][..],Vec::as_slice);
+                        if !rocks.is_empty() || points.iter().any(|&(a,b)|self.depth(a,b)==0.) {
+                            let heights=self.shallows(&mut batch,corners,points.map(|(a,b)|self.c.earth.vertex(a,b)),rocks);
+                            if !moving.is_empty() {levels.insert((x,z),heights);}
+                        } else {
+                            for k in [0,2,1,1,2,3] {
+                                let (p,n,c)=corners[k];
+                                batch.vertex(p,n,c);
+                            }
+                            self.streak(&mut batch,x,z,&corners);
                         }
-                        self.streak(&mut batch,x,z,&corners);
                     }
                 }
             }
+        }
+        let falls=terrain::chunk(terrain::LAND.river(relief::FALL),relief::FALL);
+        if (falls.0-center.0).abs().max((falls.1-center.1).abs())<=2 {
+            self.cascade(&mut batch);
         }
         // A marked plot retains moisture after the surface drains.
         for z in -R+1..R {
@@ -110,26 +262,117 @@ impl Frame<'_> {
                 }
             }
         }
+        for (stone,flow) in moving { self.wake(&mut batch,stone,flow,&levels); }
+        // World coordinates keep ripples continuous as chunks stream.
+        // Include height so the map flows down the waterfall face too.
+        batch.project_uv(|p|[(p.x+0.03*self.time)/5.,(p.z-0.68*p.y-0.16*self.time)/5.]);
         batch.mesh()
     }
 }
 
 pub fn sample_vertices(c:&direct::Control,alpha:f32)->usize {
     let frame=Frame{c,alpha,time:alpha*TICK_SECONDS};
-    std::hint::black_box(frame.mesh((0,0))).count_vertices()
+    std::hint::black_box(frame.mesh((0,0),std::iter::empty())).count_vertices()
 }
 
-pub fn draw(mut commands:Commands,c:Res<direct::Control>,rig:Res<CameraRig>,
+// Tileable, broken wave crests. One phase field drives colour and normals.
+fn waves(p:Vec2)->f32 {
+    let x=p.x*TAU;
+    let z=p.y*TAU;
+    let bend=(3.*x+2.*z).sin()+0.63*(4.*z-x).cos()+0.37*(7.*x-5.*z).sin();
+    let swell=(5.*x+11.*z+2.6*bend).sin();
+    let ripple=(23.*z-9.*x+3.2*bend+1.4*swell).sin();
+    0.47*swell+0.34*ripple+0.19*(41.*z+16.*x+2.*ripple).cos()
+}
+
+fn water_material(images:&mut Assets<Image>)->StandardMaterial {
+    use bevy::image::{ImageAddressMode,ImageSampler,ImageSamplerDescriptor};
+    use bevy::render::render_resource::TextureFormat;
+    const N:usize=256;
+    let mut albedo=Vec::with_capacity(N*N*4);
+    let mut normals=Vec::with_capacity(N*N*4);
+    let field:Vec<_>=(0..N*N).map(|i|waves(Vec2::new((i%N) as f32,(i/N) as f32)/N as f32)).collect();
+    for j in 0..N {
+        for i in 0..N {
+            let at=|x:usize,z:usize|field[(z%N)*N+x%N];
+            let h=at(i,j);
+            let c=(216.+23.*h+28.*terrain::smooth((h-0.51)*3.)) as u8;
+            albedo.extend([c,c.saturating_add(6),c.saturating_add(11),255]);
+            let dx=at(i+N-1,j)-at(i+1,j);
+            let dz=at(i,j+1)-at(i,j+N-1);
+            let n=Vec3::new(dx,dz,2.7).normalize();
+            normals.extend(n.to_array().map(|v|(127.5+127.5*v) as u8));
+            normals.push(255);
+        }
+    }
+    let mut texture=|data,format| {
+        let mut image=ground_art::texture(data,format,N,N);
+        image.sampler=ImageSampler::Descriptor(ImageSamplerDescriptor{
+            address_mode_u:ImageAddressMode::Repeat,address_mode_v:ImageAddressMode::Repeat,
+            ..ImageSamplerDescriptor::linear()
+        });
+        images.add(image)
+    };
+    StandardMaterial{
+        base_color_texture:Some(texture(albedo,TextureFormat::Rgba8UnormSrgb)),
+        normal_map_texture:Some(texture(normals,TextureFormat::Rgba8Unorm)),
+        perceptual_roughness:0.34,reflectance:0.38,cull_mode:None,..default()
+    }
+}
+
+pub fn draw(mut commands:Commands,c:Res<direct::Control>,rig:Res<CameraRig>,view:Option<Res<viewpoint::View>>,
+    obstacles:Query<&Obstacles>,
     clock:Res<TickAccumulator>,mut meshes:ResMut<Assets<Mesh>>,
-    mut materials:ResMut<Assets<StandardMaterial>>,surface:Query<&Mesh3d,With<Surface>>) {
+    mut materials:ResMut<Assets<light::Water>>,mut images:ResMut<Assets<Image>>,surface:Query<&Mesh3d,With<Surface>>) {
     let alpha=(clock.0/TICK_SECONDS).clamp(0.,1.);
     let frame=Frame{c:&c,alpha,time:((c.water.clock%65536) as f32+alpha)*TICK_SECONDS};
-    let mesh=frame.mesh(terrain::chunk(rig.target.x,rig.target.z));
+    let focus=view.as_deref().and_then(viewpoint::View::landmark).unwrap_or(rig.target).xz();
+    let stones=obstacles.iter().flat_map(|o| &o.0).filter(|s|s.base.xz().distance_squared(focus)<32.*32.);
+    let mesh=frame.mesh(terrain::focus(&rig,view.as_deref()),stones);
     if let Ok(handle)=surface.single() {
         if let Some(existing)=meshes.get_mut(&handle.0) {*existing=mesh;}
     } else {
-        commands.spawn((Surface,Mesh3d(meshes.add(mesh)),MeshMaterial3d(materials.add(StandardMaterial{
-            perceptual_roughness:0.24,reflectance:0.48,cull_mode:None,..default()
-        })),Transform::default(),bevy::render::view::NoFrustumCulling,Name::new("Water")));
+        let material=light::Water{base:water_material(&mut images),extension:default()};
+        commands.spawn((Surface,Mesh3d(meshes.add(mesh)),MeshMaterial3d(materials.add(material)),
+            Transform::default(),bevy::render::view::NoFrustumCulling,Name::new("Water")));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shallow_cells_share_the_waterline_without_changing_storage() {
+    let c=direct::Control::default();
+    let stored=c.water.total();
+    let frame=Frame{c:&c,alpha:1.,time:1.8};
+    let seam=|x:i32| {
+        let mut out=Batch::default();
+        let corners=[(x,0),(x+1,0),(x,1),(x+1,1)].map(|(u,v)|(
+            Vec3::new(u as f32,0.,v as f32),Vec3::Y,Vec3::ONE));
+        frame.shallows(&mut out,corners,[-0.11,-0.11,0.16,0.16],&[]);
+        let mesh=out.mesh();
+        let points=mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+        let mut edge:Vec<_>=points.iter().filter(|p|p[0].abs()<1e-6).copied().collect();
+        edge.sort_by(|a,b|a[2].total_cmp(&b[2]));
+        edge.dedup_by(|a,b|(a[2]-b[2]).abs()<1e-6);
+        edge
+    };
+    let a=seam(-1);
+    let b=seam(0);
+    assert!(a.len()>2 && a.iter().any(|p|p[1].abs()>1e-5));
+    assert_eq!(a.len(),b.len());
+    for (p,q) in a.into_iter().zip(b) {
+        assert!(Vec3::from(p).distance(Vec3::from(q))<1e-5);
+    }
+    assert_eq!(stored,c.water.total());
+}
+
+#[cfg(test)]
+#[test]
+fn ripple_height_repeats_in_both_directions() {
+    for i in 0..41 {
+        let p=Vec2::new(i as f32/41.,0.17);
+        for step in [Vec2::X,Vec2::Y] {
+            assert!((waves(p)-waves(p+step)).abs()<0.0002);
+        }
     }
 }

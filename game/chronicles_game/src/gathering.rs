@@ -15,8 +15,8 @@ impl terrain::Prop {
 
 pub fn catalog()->Sites {
     let mut sites=Sites::new();
-    for i in -3..=2 {
-        for j in -3..=2 {
+    for i in -terrain::CHUNKS..terrain::CHUNKS {
+        for j in -terrain::CHUNKS..terrain::CHUNKS {
             for prop in terrain::LAND.props(i,j) {
                 if prop.x.abs().max(prop.z.abs())<=terrain::LIMIT {sites.insert(prop.id());}
             }
@@ -25,6 +25,7 @@ pub fn catalog()->Sites {
     sites
 }
 
+#[cfg(test)]
 pub fn chunk(node:NodeId)->(i32,i32) {
     let span=10*terrain::SIDE;
     (node.x.div_euclid(span),node.z.div_euclid(span))

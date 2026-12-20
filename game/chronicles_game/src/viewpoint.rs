@@ -13,6 +13,7 @@ pub struct View {
     clock:f32,
     pub blink_preview:bool,
     overview:bool,
+    survey:u8,
 }
 
 #[derive(Clone,Copy,Default,Eq,PartialEq)]
@@ -22,6 +23,11 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
     let mode=if editor.open { Mode::Portrait } else if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
         else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
         else {Mode::Iso};
+    if mode!=Mode::Iso || keys.any_pressed([KeyCode::KeyW,KeyCode::KeyA,KeyCode::KeyS,KeyCode::KeyD,KeyCode::Escape]) {
+        view.survey=0;
+    } else if keys.just_pressed(KeyCode::F10) {
+        view.survey=(view.survey+1)%6;
+    }
     view.overview=mode==Mode::Iso && keys.pressed(KeyCode::F3);
     view.blink_preview=mode==Mode::Portrait && keys.pressed(KeyCode::KeyB);
     view.full_length=mode==Mode::Portrait && (keys.pressed(KeyCode::ShiftLeft) || editor.full);
@@ -55,7 +61,7 @@ fn boom(focus: Vec3, ray: Vec3, requested: f32) -> f32 {
     let mut near=0_f32;
     let mut far=requested;
     for (start,dir,half) in [
-        (focus.x,ray.x,0.70),(focus.y-0.90,ray.y,1.0),(focus.z+3.0,ray.z,0.70)
+        (focus.x,ray.x,0.90),(focus.y-1.8,ray.y,1.9),(focus.z+3.0,ray.z,1.08)
     ] {
         if dir.abs() < 1e-6 {
             if start.abs()>half {return requested;}
@@ -71,6 +77,17 @@ fn boom(focus: Vec3, ray: Vec3, requested: f32) -> f32 {
 }
 
 impl View {
+    pub fn landmark(&self)->Option<Vec3> {
+        let (x,z)=match self.survey {
+            1=>(terrain::LAND.river(relief::FALL),relief::FALL),
+            2=>(terrain::LAND.river(110.),110.),
+            3=>(-55.,-21.),
+            4=>(-18.,9.),
+            5=>(terrain::LAND.river(13.)-1.5,13.),
+            _=>return None,
+        };
+        Some(Vec3::new(x,terrain::LAND.height(x,z)+if self.survey==1 {3.7} else {1.8},z))
+    }
     pub fn portrait(&self)->bool {self.mode==Mode::Portrait}
     pub fn study(&self) -> Option<f32> {
         if !self.full_length {return None;}
@@ -88,11 +105,13 @@ pub fn sync((control,survey):(Res<direct::Control>,Option<Res<WaterSurvey>>),
         let active=direct::actor(player.index);
         let center=roots.iter().find(|(r,_,_)|r.0==active)
             .map_or(rig.target,|(_,root,_)|root.translation)+Vec3::Y*0.72;
-        let (center,offset)=if survey.is_some() && !view.overview {
+        let (center,offset)=if let Some(point)=view.landmark() {
+            (point,if view.survey==1 {Vec3::new(6.,15.,27.)} else {Vec3::new(10.,23.,24.)})
+        } else if survey.is_some() && !view.overview {
             (center+Vec3::new(0.3,-1.0,-2.),Vec3::new(3.,28.,8.))
         } else {(center,Vec3::splat(if view.overview {42.} else {19.}))};
         *t=Transform::from_translation(center+offset).looking_at(center,Vec3::Y);
-        let height=if view.overview {30.} else {rig.distance*0.56};
+        let height=if view.overview {30.} else if view.survey!=0 {rig.distance*0.89} else {rig.distance*0.56};
         if !matches!(&*projection,Projection::Orthographic(o) if matches!(o.scaling_mode,ScalingMode::FixedVertical{viewport_height} if viewport_height==height)) {
             *projection=Projection::Orthographic(OrthographicProjection {
                 scaling_mode:ScalingMode::FixedVertical {viewport_height:height},
@@ -138,11 +157,15 @@ pub fn sync((control,survey):(Res<direct::Control>,Option<Res<WaterSurvey>>),
 #[derive(Component)]
 pub struct PortraitFill;
 
-pub fn lighting(view:Res<View>, mut cameras:Query<(&Transform,&mut Camera),With<Camera3d>>,
+pub fn lighting(view:Res<View>,mut fog:Query<&mut DistanceFog>, mut cameras:Query<(&Transform,&mut Camera),With<Camera3d>>,
     mut lights:Query<(&mut DirectionalLight,&mut Transform),Without<Camera3d>>,
     fill:Query<Entity,With<PortraitFill>>) {
     let Ok((camera,mut lens))=cameras.single_mut() else {return};
     let portrait=view.mode==Mode::Portrait;
+    if let Ok(mut fog)=fog.single_mut(){
+        let focus=if view.overview && view.survey==0 {72.} else if view.mode==Mode::Iso {33.} else {6.};
+        fog.falloff=FogFalloff::Linear {start:focus-4.,end:focus+68.};
+    }
     lens.clear_color=if portrait {
         ClearColorConfig::Custom(Color::srgb(0.15,0.18,0.19))
     } else {ClearColorConfig::Default};
@@ -156,8 +179,9 @@ pub fn lighting(view:Res<View>, mut cameras:Query<(&Transform,&mut Camera),With<
 pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
     if let Ok(mut text)=hud.single_mut() {
         text.0.push_str(match view.mode {
+            Mode::Iso if view.survey!=0=>"\nScenery   F10 Next   Esc Return",
             Mode::Iso if view.overview=>"\nTerrain overview   Release F3",
-            Mode::Iso=>"\nIsometric   T View   I Portrait\nF2 Studio    F3 Terrain",
+            Mode::Iso=>"\nIsometric   T View   I Portrait\nF2 Studio    F3 Terrain   F10 Scenery",
             Mode::Shoulder=>"\nThird person   Arrows to look",
             Mode::Portrait if view.blink_preview=>"\nPortrait   Blink preview",
             Mode::Portrait if view.full_length=>"\nFull body   G Walk   . Step",
@@ -189,9 +213,8 @@ mod tests {
     #[test]
     fn boom_shortens_before_landmark_and_recovers_in_open_space() {
         let origin=Vec3::Y*1.2;
-        assert!((boom(origin,-Vec3::Z,3.42)-2.3).abs()<0.001);
+        assert!((boom(origin,-Vec3::Z,3.42)-1.92).abs()<0.001);
         assert_eq!(boom(origin,Vec3::Z,3.42),3.42);
         assert_eq!(boom(origin+Vec3::X,-Vec3::Z,3.42),3.42);
     }
 }
-

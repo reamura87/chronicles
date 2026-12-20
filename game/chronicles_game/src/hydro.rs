@@ -66,8 +66,13 @@ impl Water {
         }
     }
 
+    pub fn depth(&self,x:i32,z:i32)->f32 {
+        if x.abs().max(z.abs())>R {
+            LAND.outer_depth(x,z,super::terrain::base(x,z))
+        } else { self.at(x,z) as f32*0.001 }
+    }
     pub fn blocked(&self,x:i32,z:i32)->bool {
-        [(x,z),(x+1,z),(x,z+1),(x+1,z+1)].into_iter().any(|(i,j)|self.at(i,j)>=180)
+        [(x,z),(x+1,z),(x,z+1),(x+1,z+1)].into_iter().any(|(i,j)|self.depth(i,j)>=0.18)
     }
     pub fn total(&self)->u32 { self.litres.iter().sum() }
 

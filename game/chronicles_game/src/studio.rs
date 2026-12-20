@@ -123,6 +123,7 @@ pub fn draw(editor:Res<Editor>,selection:Res<ResidentSelection>,cast:Res<figure:
 
 #[derive(Component)]
 pub struct HudBox;
-pub fn hide_hud(editor:Res<Editor>,mut hud:Query<&mut Visibility,With<HudBox>>) {
-    for mut v in &mut hud { *v=if editor.open {Visibility::Hidden} else {Visibility::Inherited}; }
+pub fn hide_hud(editor:Res<Editor>,keys:Res<ButtonInput<KeyCode>>,mut hidden:Local<bool>,mut hud:Query<&mut Visibility,With<HudBox>>) {
+    if keys.just_pressed(KeyCode::F6) { *hidden=!*hidden; }
+    for mut v in &mut hud { *v=if editor.open || *hidden {Visibility::Hidden} else {Visibility::Inherited}; }
 }

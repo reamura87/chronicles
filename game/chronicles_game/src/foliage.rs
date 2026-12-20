@@ -5,32 +5,51 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use std::f32::consts::TAU;
 const TILE:usize=160;
 const WIDTH:usize=4*TILE;
+const HEIGHT:usize=10*TILE;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(usize)]
-pub enum Species {Oak,Pine,Banyan,Birch,Fern,Willow}
+pub enum Species {Oak,Pine,Banyan,Birch,Fern,Willow,Sakura,Acacia,Palm,Cypress,Olive,Spruce,Cactus,Snag,Heather,Maple}
 use Species::*;
 
 impl Species {
-    pub fn select(b:terrain::Biome,t:f32,desert:bool)->Self {
-        use terrain::Biome::*;
-        match b {
-            Bank if !desert=>if t<0.78 {Willow} else {Fern},
-            Ridge=>if t<0.82 {Pine} else {Birch},
-            _ if desert=>if t<0.68 {Oak} else {Pine},
-            Grass=>if t<0.62 {Oak} else {Birch},
-            Grove if t<0.37=>Banyan,
-            Grove if t<0.58=>Fern,
-            Grove=>Oak,
-            Bank=>Willow,
-        }
+    pub fn habitat(zone:biome::Zone,b:terrain::Biome,t:f32)->Self {
+        use biome::Zone::*;
+        let (main,second,third)=match zone {
+            Polar=>return Snag,
+            Tundra=>(Heather,Heather,Snag),
+            Alpine=>(Spruce,Pine,Heather),
+            Taiga=>(Spruce,Pine,Birch),
+            WestEurope if b==terrain::Biome::Bank=>return Willow,
+            WestEurope=>(Oak,Birch,Maple),
+            Cherry=>(Sakura,Sakura,Maple),
+            Temperate if b==terrain::Biome::Bank=>return Willow,
+            Temperate=>(Maple,Birch,Oak),
+            Mediterranean=>(Olive,Cypress,Pine),
+            Rainforest=>(Banyan,Fern,Palm),
+            Tropical=>(Palm,Banyan,Fern),
+            Savanna=>(Acacia,Acacia,Snag),
+            Desert|Badlands=>(Cactus,Snag,Cactus),
+            Grassland=>(Heather,Acacia,Birch),
+            Plains=>(Heather,Oak,Birch),
+            Wetland=>(Willow,Fern,Banyan),
+        };
+        if t<0.53 {main} else if t<0.84 {second} else {third}
+    }
+
+    // Reuse the six rasterized leaf shapes across different growth habits.
+    pub fn spray(self)->usize {
+        (match self {
+            Spruce|Cypress=>Pine, Palm=>Fern, Sakura|Olive|Heather=>Birch,
+            Acacia|Maple=>Oak, Cactus|Snag=>Banyan, other=>other,
+        }) as usize
     }
 }
 
 pub fn uv(tile:usize,u:f32,v:f32)->[f32;2] {
     let scale=TILE as f32;
     [((tile%4) as f32*scale+1.+u*(scale-2.))/WIDTH as f32,
-    ((tile/4) as f32*scale+1.+(1.-v)*(scale-2.))/(6.*scale)]
+    ((tile/4) as f32*scale+1.+(1.-v)*(scale-2.))/HEIGHT as f32]
 }
 
 struct Brush<'a> {
@@ -124,15 +143,80 @@ impl Brush<'_> {
     }
 }
 
+// The final two rows contain individual leaves. Their UVs fit the two
+// triangles meeting along the midrib. Each profile leaves room for a petiole.
+pub fn leaf_tile(kind:Species)->usize {
+    32+match kind {Oak=>0,Maple=>1,Birch=>2,Willow=>3,Olive=>4,Acacia=>5,Sakura=>6,_=>7}
+}
+
+fn blade_map(pixels:&mut [u8],kind:Species,seed:u64) {
+    use terrain::smooth;
+    let tile=leaf_tile(kind);
+    let field=terrain::Region(seed);
+    for j in 0..TILE {
+        let v=1.-(j as f32-0.5)/(TILE-2) as f32;
+        let t=((v-0.09)/0.86).clamp(0.,1.);
+        let curve=0.042*(t*TAU).sin();
+        for i in 0..TILE {
+            let u=2.*(i as f32-0.5)/(TILE-2) as f32-1.;
+            let x=u-curve;
+            let dist=x.abs();
+            let speck=field.hash(i as i32,j as i32,5000+tile as u64);
+            let teeth=(TAU*(19.*t+0.11*x)).sin();
+            let shape=4.*t*(1.-t);
+            let edge=match kind {
+                Oak=>shape.powf(0.68)*(0.49+0.092*(5.*TAU*t+1.6*x).cos())*(0.89+0.22*t),
+                Birch=>shape*(0.57-0.38*(t-0.35)+0.027*teeth),
+                Willow=>shape*(0.286+0.017*teeth),
+                Olive=>shape.powf(0.74)*0.36,
+                Acacia=>shape.sqrt()*0.42,
+                Maple|Sakura=>{
+                    let q=Vec2::new(x,(v-0.5)*2.);
+                    let a=q.x.atan2(q.y);
+                    let lobes=(5.*a).cos();
+                    let r=if kind==Maple {0.487+0.156*lobes+0.036*teeth}
+                        else {0.495+0.129*lobes-0.068*smooth((lobes-0.88)*9.)};
+                    dist+r-q.length()
+                }
+                _=>shape.powf(0.86)*(0.51+0.013*teeth),
+            };
+            let stem=if v<0.46 {0.021-dist} else {-1.};
+            let alpha=smooth(((edge-dist).max(stem)+0.008)*68.);
+            if alpha==0. {continue;}
+            let rib=1.-smooth(dist/(0.04-0.025*t));
+            let ribs=(t*8.4-dist*2.45-dist*dist*1.3+0.19*x).fract().abs();
+            let veins=(1.-smooth(ribs.min(1.-ribs)*10.))*(1.-dist);
+            let rim=1.-smooth((edge-dist)*22.);
+            let value=0.78+0.1*t+0.09*x+0.075*speck+0.085*rim;
+            let rgb=if kind==Sakura {
+                let radius=Vec2::new(x,(v-0.5)*2.).length();
+                let heart=Vec3::new(0.97,0.49,0.38).lerp(Vec3::new(1.,0.91,0.53),speck);
+                heart.lerp(Vec3::new(1.,0.97,1.)*(value+0.11),smooth((radius-0.07)*4.8))
+            } else {
+                Vec3::new(0.97,1.,0.94)*value+Vec3::new(0.24,0.2,0.1)*(rib+0.64*veins)
+            };
+            let idx=((tile/4*TILE+j)*WIDTH+tile%4*TILE+i)*4;
+            pixels[idx..idx+3].copy_from_slice(&rgb.to_array().map(|c|(255.*c) as u8));
+            pixels[idx+3]=(255.*alpha) as u8;
+        }
+    }
+}
+
 pub fn texture(seed:u64)->Image {
-    let mut pixels=vec![0;WIDTH*TILE*6*4];
+    let mut pixels=vec![0;WIDTH*HEIGHT*4];
     for kind in [Oak,Pine,Banyan,Birch,Fern,Willow] {
         for variant in 0..4 {
             let tile=4*kind as usize+variant;
             Brush{pixels:&mut pixels,tile,seed:seed^(tile as u64+71)}.spray(kind);
         }
     }
-    Image::new(Extent3d{width:WIDTH as u32,height:(6*TILE) as u32,depth_or_array_layers:1},
+    crown_texture(&mut pixels[WIDTH*TILE*6*4..WIDTH*TILE*8*4],seed);
+    for kind in [Oak,Maple,Birch,Willow,Olive,Acacia,Sakura,Banyan] {
+        blade_map(&mut pixels,kind,seed);
+    }
+    // Neutral sample for the vertex-coloured twigs.
+    pixels[0..4].copy_from_slice(&[255;4]);
+    Image::new(Extent3d{width:WIDTH as u32,height:HEIGHT as u32,depth_or_array_layers:1},
         TextureDimension::D2,pixels,TextureFormat::Rgba8UnormSrgb,default())
 }
 
@@ -145,7 +229,7 @@ mod tests {
         assert!(img==texture(91).data.unwrap());
         assert!(img!=texture(92).data.unwrap());
         let mut signatures=std::collections::BTreeSet::new();
-        for row in img.chunks_exact(WIDTH*TILE*4) {
+        for row in img.chunks_exact(WIDTH*TILE*4).take(6) {
             let covered=row.chunks_exact(4).filter(|p|p[3]>128).count();
             assert!(covered>1000 && covered<WIDTH*TILE);
             signatures.insert(covered);
@@ -154,13 +238,78 @@ mod tests {
     }
 
     #[test]
+    fn single_leaves_have_distinct_outlines_and_shaded_interiors() {
+        let img=texture(123).data.unwrap();
+        let mut outlines=std::collections::BTreeSet::new();
+        for kind in [Oak,Maple,Birch,Willow,Olive,Acacia,Sakura,Banyan] {
+            let tile=leaf_tile(kind);
+            let pixel=|x:usize,y:usize| {
+                let idx=((tile/4*TILE+y)*WIDTH+tile%4*TILE+x)*4;
+                &img[idx..idx+4]
+            };
+            let mut mask=Vec::new();
+            let mut tones=std::collections::BTreeSet::new();
+            for y in 0..TILE {
+                for x in 0..TILE {
+                    let rgba=pixel(x,y);
+                    mask.push(rgba[3]>96);
+                    if rgba[3]>220 {tones.insert(rgba[1]);}
+                }
+            }
+            assert_eq!(pixel(0,0)[3],0);
+            assert!(pixel(TILE/2,TILE/2)[3]>220);
+            assert!(tones.len()>24);
+            assert!(outlines.insert(mask));
+        }
+    }
+
+    #[test]
     fn habitat_changes_species_for_same_random_sample() {
-        use terrain::Biome::*;
-        assert_eq!(Species::select(Bank,0.2,false),Willow);
-        assert_eq!(Species::select(Grass,0.2,false),Oak);
-        assert_eq!(Species::select(Grove,0.2,false),Banyan);
-        assert_eq!(Species::select(Ridge,0.2,false),Pine);
-        assert_eq!(Species::select(Ridge,0.99,false),Birch);
-        assert_eq!(Species::select(Grove,0.41,false),Fern);
+        use biome::Zone::*;
+        let kind=|zone|Species::habitat(zone,terrain::Biome::Grass,0.2);
+        assert_eq!(kind(Polar),Snag);
+        assert_eq!(kind(Cherry),Sakura);
+        assert_eq!(kind(Tropical),Palm);
+        assert_eq!(kind(Rainforest),Banyan);
+        assert_eq!(kind(Savanna),Acacia);
     }
 }
+
+// A continuous opaque skin for cypress and heather. Leaves cross the longitude
+// seam by wrapping writes in X. The conifer and frond rows above stay intact.
+fn crown_texture(pixels:&mut [u8],seed:u64) {
+    let region=terrain::Region(seed);
+    for px in pixels.chunks_exact_mut(4) {px.copy_from_slice(&[112,125,103,255]);}
+    for i in 0..11500 {
+        let rand=|k|region.hash(i,0,k);
+        let x=rand(901)*WIDTH as f32;
+        let y=rand(902)*(2*TILE) as f32;
+        let a=rand(903)*TAU;
+        let axis=Vec2::new(a.cos(),a.sin());
+        let radius=2.8+rand(904)*4.;
+        let light=0.57+0.4*rand(905);
+        for j in -7..=7 {
+            let row=y as i32+j;
+            if !(0..(2*TILE) as i32).contains(&row){continue;}
+            for k in -7..=7 {
+                let q=Vec2::new(k as f32,j as f32)/radius;
+                let u=q.dot(axis);
+                let v=q.perp_dot(axis);
+                if u*u+v.abs()*1.94>1. {continue;}
+                let l=light*(1.+0.13*u+0.24*v+if v.abs()<0.06 {0.11}else{0.});
+                let col=(x as i32+k).rem_euclid(WIDTH as i32) as usize;
+                let idx=(row as usize*WIDTH+col)*4;
+                pixels[idx..idx+3].copy_from_slice(&[(246.*l) as u8,(252.*l) as u8,(234.*l) as u8]);
+            }
+        }
+    }
+}
+
+// Equal-area discs meet at the equator. No longitude pinch at the poles.
+pub fn crown_uv(d:Vec3,phase:f32)->[f32;2] {
+    let r=(TILE-2) as f32/(1.+d.y.abs()).sqrt();
+    [(WIDTH as f32*0.5+(phase-0.5)*TILE as f32+d.x*r)/WIDTH as f32,
+        (7.*TILE as f32+d.z*r)/HEIGHT as f32]
+}
+
+pub fn twig_uv()->[f32;2] { [0.5/WIDTH as f32,0.5/HEIGHT as f32] }

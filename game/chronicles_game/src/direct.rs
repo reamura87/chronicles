@@ -16,6 +16,7 @@ pub(super) struct Control {
     pub sites:gathering::Sites,
     pub removed:gathering::Sites,
     pub action:gathering::Action,
+    pub preview_zone:Option<biome::Zone>,
     pub water:hydro::Water,
     pub motion:hydro::Motion,
     pub earth:terrain::Earth,
@@ -54,7 +55,7 @@ impl Default for Control {
         Self {
             history: Default::default(),
             pending: None,
-            water:default(),motion:default(),
+            preview_zone:None,water:default(),motion:default(),
             earth:default(),
             aim:None,
             paving:default(),
@@ -203,6 +204,9 @@ pub(super) fn input(
 }
 
 impl Control {
+    pub fn zone(&self)->Option<biome::Zone> {
+        self.preview_zone.or(self.water.desert.then_some(biome::Zone::Desert))
+    }
     pub fn irrigation_preview(&mut self) {
         // Cut a descending trench from the west river bank towards a field.
         for x in (11..=22).rev() {
@@ -303,7 +307,9 @@ pub(super) fn refresh(
             let (x,z)=(scene_units(p.x),scene_units(p.z));
             let y=control.earth.height(x,z);
             let (i,j)=terrain::chunk(x,z);
-            let name=terrain::LAND.biome(x,z,y).name();
+            let zone=biome::at(control.zone(),x,z);
+            let climate=biome::climate(x,z);
+            let name=format!("{} / {}   {:.1} C   Moisture {:.0}%",zone.name(),terrain::LAND.biome(x,z,y).name(),climate.temp,climate.moisture*100.);
             if let Some((i,j))=control.target(p) {
                 text.0.push_str(&format!("\nEarthworks   Soil {}   Target {i}/{j}\nLevel {:+.2} m   Change {:+.2} m\nArrows aim   E Dig   R Fill   F4 Exit",
                     control.earth.soil(),control.earth.vertex(i,j),f32::from(control.earth.steps(i,j))*0.25));
@@ -316,7 +322,7 @@ pub(super) fn refresh(
                 return;
             }
             let inventory=gathering::hint(&session.0,&control,player.index,p);
-            text.0.push_str(&format!("\n{inventory}\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave   F4 Dig"));
+            text.0.push_str(&format!("\n{inventory}\nF7/F8 Biome {}\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave   F4 Dig",if control.preview_zone.is_some() {"preview"} else {"auto"}));
         }
     }
 }

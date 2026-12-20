@@ -545,6 +545,42 @@ Each tree and boulder is identified by seed, integer coordinates and source type
 
 WorldState owns a per-character material balance and a shared set of depleted sites. The v3 checkpoint defaults to an empty ledger for earlier saves. Loading validates catalog membership and rebuilds collision before accepting a player on a cleared cell. The client invalidates affected chunk batches only. Crafting, tool costs, regrowth and material trading are future work. Keep these activities optional for town residents.
 
+### Stage 32.7 — Ground materials and market art
+
+The direct-play landscape uses three runtime terrain atlases shared across chunks. F6 toggles the HUD, F3 shows the wider valley and Shift+I shows the inspected resident. Visual changes leave terrain heights, world IDs and save data intact.
+
+### Stage 32.8 — Regional vegetation
+
+The local valley samples 16 climate regions, with existing bank, ridge, grass and grove habitats retained for local variation. F7/F8 cycle a temporary vegetation and soil preview. Left Shift+F8 restores automatic regions. This selection never enters a save. The botanical changes preserve the resource grid, water simulation, structures and routes.
+
+### Stage 32.9 — Expanded watershed and continuous crowns
+
+The playable bounds are now ±128 metres. The saved 81 × 81 water grid covers only the original valley. Procedural regional water is rendered and blocks travel outside the valley without joining its closed water budget. Climate sampling uses the immutable relief. F10 cycles scenic camera locations, Esc or movement returns to the player. Keep the established taiga pine and spruce silhouette. Broadleaf crowns use a single closed, seed-deformed surface per tree.
+
+### Stage 32.10 — Weathering and vegetation detail
+
+Regional relief is weathered once during generation. Keep the original valley hydrology and pre-erosion resource IDs stable. One continuous crown supports individual folded leaves at close range. Keep pine and spruce whorls. The animated foliage material uses an in-memory WGSL vertex shader in breeze.rs. No external scene or shader asset is required.
+
+### Stage 32.11 — Open tree crowns and woodland lighting
+
+Broadleaf crowns now use open branching shoots at both detail levels, superseding the closed surface from stages 32.9–32.10. Keep their wood and foliage aligned through the same seeded fork coordinates. Preserve pine and spruce whorls. Root shading can cross chunk boundaries and must refresh on harvest. The rock and water maps are generated in memory. F10 includes a fifth scenic view at the river bend.
+
+The shared terrain atlas is 1024 × 1536 with five generated finishes and one neutral swatch. Bark uses cylindrical UVs around the trunk. Roots follow the editable ground. Ferns and small bank stones are decorative.
+
+### Stage 32.12 — Leaf detail and river margins
+
+The foliage atlas is generated at 640 × 1600. Use the shared UV helpers for sprigs, crowns and folded leaves. The riverbank uses a stable reference level for sediment and plants. The visible waterline follows interpolated simulation depth and uses additional triangles only at wet/dry boundaries.
+
+### Stage 32.13 — Weathered stones and curved grasses
+
+The landscape detail module generates indexed stones and herbs inside each terrain batch. Use the patch helpers when mixing indexed shapes with ordinary triangles. Grass roots sample the editable surface, and stone resolution scales with physical size. The ground atlas adds seamless grass fibres and mineral grain. These are visual changes only.
+
+### Stage 32.14 — Wind, falling leaves and water reflections
+
+Keep the Rust and WGSL wind functions in `breeze.rs` in sync. Landscape and foliage vertex alpha encode stiffness, with 1 for fixed geometry. The shader restores opaque vertex alpha after bending. Detached foliage belongs to each nearby tree and uses the procedural foliage atlas.
+
+The water shader in `water_view/light.rs` reflects a procedural sky and directional lighting. The landscape supplies rock bounds to `water_view/wakes.rs`. Use one flow vector per stone across cell boundaries and sample displaced shallows for foam height. Waves and flow around stones are render effects and must leave the water budget intact.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -581,6 +617,14 @@ The project has progressed through these foundations:
 | 31.3 | Portrait refinement | Merged #36 |
 | 31.4 | Secondary motion and skin | Merged #37 |
 | 32 | Generated valley, chunk streaming, terrain IK and obstacle routing | Merged #38 |
+| 32.13 | Rounded stones, curved grass, seed heads and ground texture | Local implementation |
+| 32.14 | Travelling gusts, falling leaves, water reflections and rock wakes | Local implementation |
+| 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
+| 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |
+| 32.10 | Erosion, rock faces, tree ages, shoots, shrub cover, wind and haze | Local implementation |
+| 32.9 | Expanded watershed, climate and crown geometry | Local implementation |
+| 32.8 | Regional vegetation and crown geometry | Local implementation |
+| 32.7 | Ground materials, market architecture and tailoring | Local implementation |
 | 32.6 | Code-only procedural vegetation | See PR and Actions |
 | 32.5 | Procedural wood, cutout foliage and distance detail | See PR and Actions |
 | 32.4 | Finite water and animated flow | See PR and Actions |

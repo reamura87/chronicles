@@ -4,7 +4,8 @@ use super::*;
 use chronicles_core::{WalkArea,WalkRect};
 
 pub const SIDE:i32=16;
-pub const LIMIT:i32=400;
+pub const LIMIT:i32=1280;
+pub const CHUNKS:i32=LIMIT/10/SIDE;
 pub const WATER:f32=-0.18;
 pub const LAND:Region=Region(profile::SEED);
 
@@ -34,6 +35,11 @@ pub fn smooth(v:f32)->f32 {
     t*t*(3.-2.*t)
 }
 
+pub fn focus(rig:&CameraRig,view:Option<&viewpoint::View>)->(i32,i32){
+    let p=view.and_then(viewpoint::View::landmark).unwrap_or(rig.target);
+    chunk(p.x,p.z)
+}
+
 pub fn chunk(x:f32,z:f32)->(i32,i32) {
     ((x.floor() as i32).div_euclid(SIDE),(z.floor() as i32).div_euclid(SIDE))
 }
@@ -58,6 +64,7 @@ impl Region {
 
     pub fn river(self,z:f32)->f32 {
         17.5+2.0*(z*0.17).sin()+1.8*self.noise(4.,z,9.,6)
+            +smooth((z.abs()-40.)/24.)*(8.+7.*(z*0.091).sin()+7.*self.noise(6.,z,22.,932))
     }
 
     fn shore(self,x:f32,z:f32)->f32 {
@@ -72,6 +79,10 @@ impl Region {
     }
 
     pub fn vertex(self,x:i32,z:i32)->f32 {
+        if self.0==LAND.0 {base(x,z)} else {self.unweathered(x,z)}
+    }
+
+    fn unweathered(self,x:i32,z:i32)->f32 {
         let (x,z)=(x as f32,z as f32);
         let radius=x.hypot(z);
         // Level the market apron including all service points and patrols.
@@ -89,7 +100,8 @@ impl Region {
         let land=if x>11. {land.max(0.16-0.85*smooth((z.abs()-1.)/1.5))} else {land};
         let trail=smooth((self.path(x,z)-1.)/4.);
         let graded=land.min(1.+0.027*radius);
-        (graded+(land-graded)*trail)*apron
+        let old=(graded+(land-graded)*trail)*apron;
+        if x.abs().max(z.abs())<=40. {old} else {self.outer(x,z,old)}
     }
 
     // Same diagonal as landscape::ground. Bilinear interpolation would
@@ -99,7 +111,7 @@ impl Region {
     }
 
     pub fn biome(self,x:f32,z:f32,y:f32)->Biome {
-        if self.shore(x,z)<1.4 {Biome::Bank}
+        if self.shore(x,z)<1.4 || (z>70. && self.coast(x,z)<5.) {Biome::Bank}
         else if y>3.1 {Biome::Ridge}
         else if self.noise(x,z,11.,5)>0.48 && x.hypot(z)>7. {Biome::Grove}
         else {Biome::Grass}
@@ -115,8 +127,9 @@ impl Region {
                 let z=40*j+5+(29.*self.hash(i,j,11)) as i32;
                 let (u,v)=(scene_units(x),scene_units(z));
                 if x.abs().max(z.abs())<126 || self.path(u,v)<1.6 {continue;}
-                let h=self.height(u,v);
-                if h<WATER+0.23 {continue;}
+                // Resource identities predate erosion. Keep saved harvest IDs stable.
+                let h=interpolate(u,v,|i,j|self.unweathered(i,j));
+                if h<WATER+0.23 || (u.abs().max(v.abs())>40. && ((u-self.river(v)).abs()<self.width(v)+0.95 || self.coast(u,v)<3.)) {continue;}
                 let density=match self.biome(u,v,h) {
                     Biome::Grove=>0.94,Biome::Grass=>0.36,Biome::Ridge=>0.49,Biome::Bank=>0.22,
                 };
@@ -145,8 +158,8 @@ impl Region {
                 }
             }
         }
-        for cx in -3..=2 {
-            for cz in -3..=2 {
+        for cx in -CHUNKS..CHUNKS {
+            for cz in -CHUNKS..CHUNKS {
                 for prop in self.props(cx,cz) {
                     if removed.contains(&prop.id()) {continue;}
                     let radius=if prop.rock {(6.*prop.size).ceil() as i32+3} else {5};
@@ -260,20 +273,22 @@ impl Paving {
 
 // Cache only immutable seed heights. Editing a vertex never invalidates
 // these samples, and rebuilding collision doesn't rerun the noise fields.
-fn base(x:i32,z:i32)->f32 {
-    const EXTENT:i32=LIMIT/10+2;
+pub(super) fn base(x:i32,z:i32)->f32 {
+    const EXTENT:i32=LIMIT/10+SIDE*3+2;
     const WIDTH:i32=2*EXTENT+1;
     static GRID:std::sync::LazyLock<Vec<f32>>=std::sync::LazyLock::new(|| {
-        (-EXTENT..=EXTENT).flat_map(|j|(-EXTENT..=EXTENT).map(move |i|LAND.vertex(i,j))).collect()
+        let mut grid:Vec<_>=(-EXTENT..=EXTENT).flat_map(|j|(-EXTENT..=EXTENT).map(move |i|LAND.unweathered(i,j))).collect();
+        relief::weather(&mut grid,EXTENT);
+        grid
     });
     if (-EXTENT..=EXTENT).contains(&x) && (-EXTENT..=EXTENT).contains(&z) {
         GRID[((z+EXTENT)*WIDTH+x+EXTENT) as usize]
-    } else {LAND.vertex(x,z)}
+    } else {LAND.unweathered(x,z)}
 }
 
 pub fn dry(x:i32,z:i32)->bool {
     [base(x,z),base(x+1,z),base(x,z+1),base(x+1,z+1)]
-        .into_iter().all(|h|h>WATER)
+        .into_iter().enumerate().all(|(k,h)|h>WATER && LAND.outer_depth(x+(k%2) as i32,z+(k/2) as i32,h)==0.)
 }
 
 fn interpolate(x:f32,z:f32,vertex:impl Fn(i32,i32)->f32)->f32 {
@@ -310,7 +325,7 @@ impl Earth {
 
     pub fn camera_floor(&self,x:f32,z:f32,water:&hydro::Water)->f32 {
         let y=self.height(x,z);
-        y+interpolate(x,z,|i,j|water.at(i,j) as f32*0.001)
+        y+interpolate(x,z,|i,j|water.depth(i,j))
     }
 
     fn corners(&self,x:i32,z:i32)->[f32;4] {
