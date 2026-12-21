@@ -77,18 +77,22 @@ impl Face {
         });
         let cheeks = sides.map(|side| {
             Bone::translate(Vec3::new(
-                side * 1.3 * smile,
-                2.4 * smile + 1.8 * e.squint + side * e.skew,
-                1.6 * smile + 1.2 * e.squint,
+                side * (1.3 * smile + 0.5 * e.stretch),
+                2.4 * smile + 1.8 * e.squint + side * e.skew + 1.4 * e.sneer - 0.6 * e.stretch,
+                1.6 * smile + 1.2 * e.squint + 0.5 * e.sneer,
             ))
         });
         let brows =
             sides.map(|side| Bone::translate(Vec3::Y * (5.8 * e.brow + side * 3.1 * e.skew)));
+        // Fear draws the corners sideways, pressed lips pull them in, a pout
+        // and a sneer tug them down and up.
         let corners = sides.map(|side| {
             Bone::translate(Vec3::new(
-                side * (3.4 * smile - 6.4 * e.round - 1.4 * open),
-                5.2 * smile + side * 3.7 * e.skew - 2.8 * open,
-                -2.3 * smile + 1.8 * e.round,
+                side * (3.4 * smile - 6.4 * e.round - 1.4 * open + 4.2 * e.stretch - 1.2 * e.press),
+                5.2 * smile + side * 3.7 * e.skew - 2.8 * open - 1.6 * e.stretch - 1.5 * e.pout
+                    + 0.9 * e.sneer
+                    - 0.3 * e.press,
+                -2.3 * smile + 1.8 * e.round - 1.1 * e.stretch - 0.7 * e.press + 0.5 * e.pout,
             ))
         });
         let advance = e.round * 3.4;
@@ -100,8 +104,16 @@ impl Face {
             cheeks,
             brows,
             corners,
-            upper: Bone::translate(Vec3::new(0., 1.8 * open + 0.8 * smile, advance)),
-            lower: Bone::translate(Vec3::new(0., -1.2 * open + 0.4 * smile, advance)),
+            upper: Bone::translate(Vec3::new(
+                0.,
+                1.8 * open + 0.8 * smile + 1.2 * e.sneer,
+                advance - 0.4 * e.press,
+            )),
+            lower: Bone::translate(Vec3::new(
+                0.,
+                -1.2 * open + 0.4 * smile + 0.6 * e.pout - 0.5 * e.stretch,
+                advance - 0.4 * e.press + e.pout,
+            )),
             aperture: (1. + 0.16 * p.value(13) + 0.25 * e.lids - 0.36 * e.squint).clamp(0.28, 1.42),
             size,
             spacing,
@@ -180,6 +192,13 @@ impl Face {
         q.z += -3.4 * nose * orbital + p.value(1) * 5.2 * gauss(x / 11., (y + 21.) / 30.) * front;
         let cheek = gauss((x - 39.) / 22., (y + 25.) / 19.) * front * orbital;
         q += cheek * self.cheeks[j].offset;
+        // A sneer lifts the nostril wings and the skin over the upper lip,
+        // and bunches the bridge of the nose.
+        let sneer = self.e.sneer * front;
+        q.y += sneer
+            * (2.2 * gauss((x - 11.) / 8., (y + 45.) / 7.)
+                + 1.5 * gauss((x - 13.) / 13., (y + 55.) / 8.));
+        q.z -= 0.6 * sneer * gauss(x / 8., (y + 10.) / 9.);
 
         // Opposing lips are adjacent in space. Signed rings distinguish
         // their weights even when sealed, including at the mouth corners.
@@ -205,6 +224,25 @@ impl Face {
             .lerp(self.lower.offset, lo)
             .lerp(self.corners[j].offset, corner);
         q += lip * influence;
+        if row != 0 {
+            // Lip rings run from the skin border (1) to the seam (7): pressed
+            // lips roll in and thin from the border, a pouting lower lip
+            // pushes up and out over the upper one, a sneer bares the teeth.
+            let e = self.e;
+            let border = ramp((5.5 - row.unsigned_abs() as f32) / 4.);
+            if row > 0 {
+                q.y += e.sneer * (1.3 + 1.4 * border) - 2. * e.press * border;
+                q.z += 0.4 * e.sneer + 0.5 * e.pout - 1.3 * e.press * border;
+            } else {
+                q.y += (2.2 * e.press + 1.3 * e.pout) * border - e.stretch * (0.5 + 0.5 * border);
+                q.z += e.pout * (1. + 1.6 * border) - 1.3 * e.press * border;
+            }
+        } else {
+            // The chin boss rises under a pout.
+            let chin = self.e.pout * gauss(x / 17., (y + 93.) / 12.) * front;
+            q.y += 2.4 * chin;
+            q.z += chin;
+        }
         q.x *= 1. - 0.041 * near_mouth;
         q.y += near_mouth
             * (1.3 * corner - 0.14 * (y + 67.) + 0.74 * gauss((x - 6.) / 4., (y + 64.) / 5.));

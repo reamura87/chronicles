@@ -20,7 +20,7 @@ The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust 
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 34.1 — Quicker replies, and each person's own pace.
+Stage 35 — Faces that change with the words.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -668,6 +668,38 @@ Tests:
 - `chronicles_voice`: the schema asks for the gesture and reply first; a reply is read while still being written; a streamed reply is heard before the reading and can be stopped; the integration tests now expect streaming.
 - `chronicles_mind`: most people are ordinary, the slow take longer but not too long; each kind of mind is described to the voice; a person takes a little more or less time over each line.
 - `chronicles_game`: the listener thinks for their own pause, then speaks at their own pace; a reply spoken as it arrives is finished in place; a thinking face looks up, and a slow one frowns harder; the shot systems ask for disjoint data.
+
+## Stage 34.2 — Residents who come to ask for help
+
+Owner request: residents start conversations too, asking the player for help when they have a difficulty the player could ease and know the player well enough to ask. Examples: a shy lover asks a friend of both to put in a word; a spouse asks for food from the market or an eye on the children. It must fit each resident's situation and must not be frequent enough to interrupt play. See PROJECT_CONTEXT.md, Stage 34.2.
+
+- `crates/chronicles_mind/src/favour.rs`: what a person would ask (`Plea`: matchmaking, an errand, childcare, mending after a storm, peacemaking, solace), how much they want to, the favour and the answer kept in the society, promises kept or broken, and the asker's first line in both languages.
+- `crates/chronicles_mind/src/dialogue/mod.rs`: a conversation the listener opens, with the plea in the voice's brief; the player's yes or no is read from the line's acts.
+- `game/chronicles_game/src/talk/hail.rs`: when a resident may walk over (not in the first 90 s, at least 4 min between visits, 45 s after a conversation, once a game day per person, never in dangerous weather or while the player is busy), the wait beside the player, and promises kept outside a conversation (food bought at the stall, a while spent at the asker's home).
+- `talk/preview.rs`: `--plea-preview` and `--capture-plea`.
+
+Tests: a shy lover asks a friend of both to put in a word; a spouse asks for food or minding the children only when it is needed; strangers do not ask and nobody asks twice in a day; a broken promise hurts and a refusal is not asked again soon; the asker speaks first, hears yes, and the word is carried to the beloved; every plea has an opening and a description in both languages.
+
+## Stage 35 — Faces that change with the words
+
+Owner request: many variations of every expression, with each character's smile, laugh, sadness, anger, fear, love and jealousy drawn from their own seed; the coded face rig driving an expression for every line; and residents who speak with one face, change it and go on, or speak, stop a moment to think with a face, and go on, each according to their own state. See PROJECT_CONTEXT.md, Stage 35.
+
+- `crates/chronicles_mind/src/dialogue/perform.rs` (new): `Cue` (27 faces plus a nod and a head shake), `plan` turns a reply into words and marks (face, strength, pause), `expressiveness`, `thinking`, `bearing`, `first_face`.
+- `dialogue/brief.rs`: the voice is asked to write face tags in its reply, and each turn names the face the person likely begins with. `dialogue/mod.rs`: `Outcome.performance` and `Conversation::perform`.
+- `game/chronicles_game/src/face.rs`, `face/rig.rs`, `face/skin.rs`: new rig controls `sneer`, `press`, `pout`, `stretch`, `blush` and a head turn, nod and tilt.
+- `talk/style.rs` (new): each person's own version of every face, from their profile seed, and the face's motion (laughter, sobs, trembling, glances, a wandering gaze, nods).
+- `talk.rs`: a reply is spoken mark by mark; it waits at pauses, changes face where the plan says, and crossfades at the person's own speed. `talk/look.rs`: face names in both languages for `/e`; `talk/mood.rs`: the stance presets moved to `perform` and `style`.
+- `studio.rs`: **E** in the F2 studio cycles all 27 faces as the resident's own.
+- `talk/preview.rs`, `main.rs`: `--expression-preview` and `--capture-expressions`.
+- `chronicles_voice/src/bin/talk.rs`: `--debug` prints each reply's performance script.
+- Fixed `collapsible_match` (`dialogue/mod.rs`), `large_enum_variant` (`talk.rs`) and `too_many_arguments` (`overlay::readout`).
+
+Tests:
+
+- `chronicles_mind`: 47 unit tests (11 for `perform`) and 14 dialogue tests pass. New: tags and stage directions name faces in both languages; a reply keeps its words and opens with a face; faces change with the words when the voice gives none; a face that does not fit the person is changed into one that does; a voice that only opens with a face still changes face with the words; a reply can change face and stop to think in the middle; the slow stop to think longer than the sharp; the voice paints faces into its reply and the mind keeps only the words.
+- `chronicles_game`: 191 pass. New: every face has a few kinds and only the head moves for a nod; every face of every person stays within the rig; each person smiles their own smile and laughs their own laugh; laughter and sobs move the jaw only between words; the shy look away and back and a thinker's eyes wander; a nod moves the head and then stops; a reply waits at its pauses and changes face where it is written; the listener changes face mid-reply and stops to think with closed lips; the new rig controls move what they name and nothing at rest.
+- `cargo test --workspace` passes. `cargo clippy --workspace --all-targets -- -D warnings` reports only `manual_range_contains` in `hydro/lod.rs:37`, which predates this stage.
+- In the game (`--capture-talk`, RTX 3050 laptop, Qwen3-4B), Sena began both replies in 0.8–1.0 s after a 1.07 s pause. The first reply went calm, grateful, curious, a 0.6 s thought, then on.
 
 ## Water simulation LOD
 

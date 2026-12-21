@@ -18,6 +18,7 @@ pub mod analyze;
 pub mod brief;
 pub mod judge;
 pub mod lexicon;
+pub mod perform;
 pub mod reply;
 pub mod situation;
 
@@ -221,6 +222,8 @@ pub struct Outcome {
     pub voiced: bool,
     /// Favours this line answered or fulfilled.
     pub favours: Vec<(u64, crate::favour::Answer)>,
+    /// How the reply is said: its faces and its pauses.
+    pub performance: perform::Performance,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,7 +376,19 @@ impl Conversation {
         let changes = self.apply(society, &analysis, &judgement);
         let favours = self.settle(society, &analysis, &judgement);
         let day = society.day;
-        let voiced = spoken.as_ref().is_some_and(|s| !s.reply.trim().is_empty());
+        let stance = judgement.stance;
+        // The voice's words and the faces it wrote in them, unless it said nothing.
+        let said = spoken
+            .as_ref()
+            .map(|s| {
+                let raw = clip(&s.reply, MAX_LINE);
+                (
+                    self.perform(society, stance, &raw, false),
+                    clip(&s.gesture, 160),
+                )
+            })
+            .filter(|(p, _)| !p.text().trim().is_empty());
+        let voiced = said.is_some();
         let answered = favours
             .iter()
             .find(|(id, _)| Some(*id) == self.favour)
@@ -383,33 +398,39 @@ impl Conversation {
             let player = society.get(&self.player)?;
             crate::favour::answer_line(society, npc, player, a, analysis.lang)
         });
-        let (reply, gesture) = match spoken {
-            Some(s) if voiced => (clip(&s.reply, MAX_LINE), clip(&s.gesture, 160)),
-            _ if thanks.is_some() => thanks.expect("checked"),
-            _ => {
-                let npc = society.get(&self.npc).expect("conversation partner exists");
-                let player = society.get(&self.player).expect("player exists");
-                let seed = society.seed
-                    ^ hash_str(&self.npc.0)
-                    ^ (self.turn as u64).wrapping_mul(0x9E37_79B9);
-                let last = self
-                    .lines
-                    .iter()
-                    .rev()
-                    .find(|l| l.speaker == Speaker::Npc)
-                    .map(|l| l.text.as_str());
-                reply::fallback(
-                    society,
-                    npc,
-                    player,
-                    &analysis,
-                    &judgement,
-                    analysis.lang,
-                    seed,
-                    last,
-                )
+        let (performance, mut gesture) = match said {
+            Some(said) => said,
+            None => {
+                let (text, gesture) = match thanks {
+                    Some(thanks) => thanks,
+                    None => {
+                        let npc = society.get(&self.npc).expect("conversation partner exists");
+                        let player = society.get(&self.player).expect("player exists");
+                        let last = self
+                            .lines
+                            .iter()
+                            .rev()
+                            .find(|l| l.speaker == Speaker::Npc)
+                            .map(|l| l.text.as_str());
+                        reply::fallback(
+                            society,
+                            npc,
+                            player,
+                            &analysis,
+                            &judgement,
+                            analysis.lang,
+                            self.line_seed(society),
+                            last,
+                        )
+                    }
+                };
+                (self.perform(society, stance, &text, false), gesture)
             }
         };
+        let reply = performance.text();
+        if gesture.is_empty() && !performance.asides.is_empty() {
+            gesture = clip(&performance.asides.join("; "), 160);
+        }
         self.lang = analysis.lang;
         self.lines.push(Line {
             speaker: Speaker::Player,
@@ -444,7 +465,39 @@ impl Conversation {
             changes,
             voiced,
             favours,
+            performance,
         }
+    }
+
+    /// The seed for the choices made about this line: the same while it is
+    /// being said and when it is committed.
+    fn line_seed(&self, society: &Society) -> u64 {
+        society.seed ^ hash_str(&self.npc.0) ^ (self.turn as u64).wrapping_mul(0x9E37_79B9)
+    }
+
+    /// How the listener says `raw`, a reply that may still be arriving from
+    /// the voice (`open`): its words, the faces in them and where they stop.
+    /// What has arrived is planned the same way when the rest comes.
+    pub fn perform(
+        &self,
+        society: &Society,
+        stance: Stance,
+        raw: &str,
+        open: bool,
+    ) -> perform::Performance {
+        let Some(npc) = society.get(&self.npc) else {
+            return perform::Performance {
+                pieces: vec![perform::Piece::Words(raw.to_owned())],
+                asides: Vec::new(),
+            };
+        };
+        let who = perform::Performer {
+            person: npc,
+            bond: npc.bonds.get(&self.player),
+            today: society.date,
+            stance,
+        };
+        perform::plan(&who, raw, self.line_seed(society) ^ 0x5CE4_E5EE, open)
     }
 
     /// The player's line may answer what the listener asked, and may keep a
@@ -458,20 +511,17 @@ impl Conversation {
         use crate::favour::{self, Answer, Plea};
         let mut out = Vec::new();
         if let Some(id) = self.favour {
-            match favour::answer(society, id, &j.acts) {
-                Some(answer) => out.push((id, answer)),
+            if let Some(answer) = favour::answer(society, id, &j.acts) {
+                out.push((id, answer));
+            } else if self.turn >= 1
                 // Staying a while to listen is the comfort asked for.
-                None if self.turn >= 1
-                    && favour::get(society, id)
-                        .is_some_and(|f| f.plea == Plea::Solace && f.answer == Answer::Pending)
-                    && j.stance != Stance::Angry
-                    && j.resentment <= 0.0 =>
-                {
-                    if favour::keep(society, id, 1.0) {
-                        out.push((id, Answer::Kept));
-                    }
-                }
-                None => {}
+                && favour::get(society, id)
+                    .is_some_and(|f| f.plea == Plea::Solace && f.answer == Answer::Pending)
+                && j.stance != Stance::Angry
+                && j.resentment <= 0.0
+                && favour::keep(society, id, 1.0)
+            {
+                out.push((id, Answer::Kept));
             }
         }
         for id in favour::spoken_for(society, &self.player, &self.npc, &a.mentions) {
@@ -507,15 +557,36 @@ impl Conversation {
             .get(&self.player)
             .is_some_and(|b| b.kin.is_some() || b.romance == Romance::Married);
         let stance = plea.as_ref().map_or(Stance::Polite, |p| p.stance(kin));
-        let voiced = spoken.as_ref().is_some_and(|s| !s.reply.trim().is_empty());
-        let (reply, gesture) = match (spoken, &plea) {
-            (Some(s), _) if voiced => (clip(&s.reply, MAX_LINE), clip(&s.gesture, 160)),
-            (_, Some(plea)) => crate::favour::opening_line(society, npc, player, plea, self.lang),
-            (_, None) => (
-                reply::address(society, npc, player, self.lang),
-                String::new(),
-            ),
+        let said = spoken
+            .as_ref()
+            .map(|s| {
+                let raw = clip(&s.reply, MAX_LINE);
+                (
+                    self.perform(society, stance, &raw, false),
+                    clip(&s.gesture, 160),
+                )
+            })
+            .filter(|(p, _)| !p.text().trim().is_empty());
+        let voiced = said.is_some();
+        let (performance, mut gesture) = match said {
+            Some(said) => said,
+            None => {
+                let (text, gesture) = match &plea {
+                    Some(plea) => {
+                        crate::favour::opening_line(society, npc, player, plea, self.lang)
+                    }
+                    None => (
+                        reply::address(society, npc, player, self.lang),
+                        String::new(),
+                    ),
+                };
+                (self.perform(society, stance, &text, false), gesture)
+            }
         };
+        let reply = performance.text();
+        if gesture.is_empty() && !performance.asides.is_empty() {
+            gesture = clip(&performance.asides.join("; "), 160);
+        }
         self.lines.push(Line {
             speaker: Speaker::Npc,
             text: reply.clone(),
@@ -552,6 +623,7 @@ impl Conversation {
             ended: false,
             voiced,
             favours: Vec::new(),
+            performance,
         }
     }
 

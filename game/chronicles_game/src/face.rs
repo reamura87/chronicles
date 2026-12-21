@@ -63,14 +63,32 @@ pub(crate) struct Expression {
     pub skew:f32,
     /// Where the irises look, -1 to 1 on each axis; +x to the face's left.
     pub gaze:Vec2,
+    /// Upper lip raised and nose wrinkled, 0 to 1 (disgust, a snarl, a
+    /// toothy grin).
+    pub sneer:f32,
+    /// Lips pressed thin, 0 to 1 (anger held in, resolve, holding back).
+    pub press:f32,
+    /// Chin raised and lower lip pushed out, 0 to 1 (sulking, tears held).
+    pub pout:f32,
+    /// Mouth corners drawn sideways, 0 to 1 (fear, a grimace).
+    pub stretch:f32,
+    /// Flushed cheeks, 0 to 1 (shyness, love, shame, a temper).
+    pub blush:f32,
+    /// Head pose, -1 to 1 on each axis: x lowers the chin, y turns the face
+    /// to its own left, z tilts it toward its right shoulder.
+    pub head:Vec3,
 }
 
 impl Expression {
     fn clamped(self)->Self {
         let c=|v:f32,lo:f32,hi:f32| if v.is_finite() {v.clamp(lo,hi)} else {0.};
-        Self { smile:c(self.smile,-1.,1.),open:c(self.open,0.,1.),round:c(self.round,-1.,1.),brow:c(self.brow,-1.,1.),
-            inner:c(self.inner,-1.,1.),lids:c(self.lids,-1.,1.),squint:c(self.squint,0.,1.),
-            skew:c(self.skew,-1.,1.),gaze:Vec2::new(c(self.gaze.x,-1.,1.),c(self.gaze.y,-1.,1.)) }
+        let s=|v:f32| c(v,-1.,1.);
+        let u=|v:f32| c(v,0.,1.);
+        Self { smile:s(self.smile),open:u(self.open),round:s(self.round),brow:s(self.brow),
+            inner:s(self.inner),lids:s(self.lids),squint:u(self.squint),
+            skew:s(self.skew),gaze:Vec2::new(s(self.gaze.x),s(self.gaze.y)),
+            sneer:u(self.sneer),press:u(self.press),pout:u(self.pout),stretch:u(self.stretch),blush:u(self.blush),
+            head:Vec3::new(s(self.head.x),s(self.head.y),s(self.head.z)) }
     }
 
     /// Skin and inserts must use the same pose within each cache interval,
@@ -80,14 +98,24 @@ impl Expression {
         let e=self.clamped();
         Self {smile:q(e.smile),open:q(e.open),round:q(e.round),brow:q(e.brow),
             inner:q(e.inner),lids:q(e.lids),squint:q(e.squint),skew:q(e.skew),
-            gaze:Vec2::new(q(e.gaze.x),q(e.gaze.y))}
+            gaze:Vec2::new(q(e.gaze.x),q(e.gaze.y)),
+            sneer:q(e.sneer),press:q(e.press),pout:q(e.pout),stretch:q(e.stretch),blush:q(e.blush),
+            head:Vec3::new(q(e.head.x),q(e.head.y),q(e.head.z))}
     }
 
     pub(crate) fn lerp(self,to:Self,t:f32)->Self {
         let l=|a:f32,b:f32| a+(b-a)*t;
         Self { smile:l(self.smile,to.smile),open:l(self.open,to.open),round:l(self.round,to.round),brow:l(self.brow,to.brow),
             inner:l(self.inner,to.inner),lids:l(self.lids,to.lids),squint:l(self.squint,to.squint),
-            skew:l(self.skew,to.skew),gaze:self.gaze.lerp(to.gaze,t) }
+            skew:l(self.skew,to.skew),gaze:self.gaze.lerp(to.gaze,t),
+            sneer:l(self.sneer,to.sneer),press:l(self.press,to.press),pout:l(self.pout,to.pout),
+            stretch:l(self.stretch,to.stretch),blush:l(self.blush,to.blush),head:self.head.lerp(to.head,t) }
+    }
+
+    /// The turn of the head this expression asks for, about the neck.
+    pub(crate) fn tilt(self)->Quat {
+        let h=self.clamped().head;
+        Quat::from_rotation_y(h.y*0.42)*Quat::from_rotation_x(h.x*0.3)*Quat::from_rotation_z(h.z*0.24)
     }
 }
 

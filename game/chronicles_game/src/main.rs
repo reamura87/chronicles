@@ -193,8 +193,9 @@ fn main() {
             app.insert_resource(save::Slot{directory:"saves/crossing".into(),..default()});
         }
         let plea=std::env::args().any(|arg|arg=="--plea-preview"||arg=="--capture-plea");
-        if plea||std::env::args().any(|arg|arg=="--talk-preview"||arg=="--capture-talk") {
-            app.add_plugins(talk::Preview{capture:std::env::args().any(|arg|arg=="--capture-talk"||arg=="--capture-plea"),plea});
+        let faces=std::env::args().any(|arg|arg=="--expression-preview"||arg=="--capture-expressions");
+        if plea||faces||std::env::args().any(|arg|arg=="--talk-preview"||arg=="--capture-talk") {
+            app.add_plugins(talk::Preview{capture:std::env::args().any(|arg|arg=="--capture-talk"||arg=="--capture-plea"||arg=="--capture-expressions"),plea,faces});
             app.insert_resource(save::Slot{directory:"saves/talk-preview".into(),..default()});
         }
         if std::env::args().any(|arg|arg=="--capture-hair") {
@@ -1598,11 +1599,11 @@ mod tests {
         };
         keys(&mut app,&[KeyCode::KeyV,KeyCode::KeyE],100);
         assert_eq!(hair(&mut app),6);
-        assert_ne!(app.world().resource::<studio::Editor>().preview(),figure::face::Expression::default());
+        assert_ne!(app.world().resource::<studio::Editor>().preview(1,0.5),figure::face::Expression::default());
         assert_eq!(before,save::encode(app.world()).unwrap());
         keys(&mut app,&[KeyCode::F2],100);
         assert_eq!(hair(&mut app),0);
-        assert_eq!(app.world().resource::<studio::Editor>().preview(),figure::face::Expression::default());
+        assert_eq!(app.world().resource::<studio::Editor>().preview(1,0.5),figure::face::Expression::default());
     }
 
     #[test]

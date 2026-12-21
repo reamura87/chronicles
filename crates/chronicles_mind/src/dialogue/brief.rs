@@ -57,6 +57,14 @@ Content limits: romance stays tasteful and never involves anyone under adult age
 violence is spoken of plainly but not gratuitously. When the player pushes past these limits, the person \
 reacts as a real person of their culture would: with discomfort, refusal or by walking away.
 
+Show the person's face in the reply with tags in square brackets, each right before the words it \
+colours, from these only: {CUES}. Begin with the face they start with, and where the feeling turns, \
+put the new one right there: faces change while people talk, so a reply of two sentences or more \
+usually carries two or three. Where they stop a moment to think before going on, put [think]; [nod] \
+and [shake] move the head; [calm] only when nothing shows. For example: \"[smile] Ah, you came. \
+[think] The harvest... [worried] the rain has not stopped.\" Write the tags in English whatever the \
+reply's language, never inside a word, and only faces that fit how this person feels now.
+
 Also return your own reading of the player's line, judged as this listener would hear it:
 - acts: the speech acts present, from these keys only: {ACTS};
 - register: from -1 (crude or insulting) through 0 (plain) to 1 (courtly, reverent);
@@ -65,15 +73,24 @@ Also return your own reading of the player's line, judged as this listener would
 - argument: 0 to 1, the strength of any reasons given when the player tries to persuade;
 - sarcasm: true if praise or agreement is meant mockingly;
 - denies: true if the player denies an accusation or a wrong.
-The reply is what the person says aloud. The gesture is a brief third-person stage direction in the reply's \
-language (for example 'lowers her eyes'), or empty.";
+The reply is what the person says aloud, with its face tags written in it as above. The gesture is a brief \
+third-person stage direction in the reply's language (for example 'lowers her eyes'), or empty.";
 
 /// The fixed instructions for every voice request.
 pub fn system() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
     TEXT.get_or_init(|| {
         let keys: Vec<&str> = Act::ALL.iter().map(|a| a.key()).collect();
-        SYSTEM.replace("{ACTS}", &keys.join(", "))
+        // Calm goes last: a small model leans on whatever comes first.
+        let mut faces: Vec<String> = super::perform::Cue::ALL
+            .iter()
+            .filter(|c| !c.passing() && **c != super::perform::Cue::Calm)
+            .map(|c| format!("[{}]", c.key()))
+            .collect();
+        faces.push("[calm]".into());
+        SYSTEM
+            .replace("{ACTS}", &keys.join(", "))
+            .replace("{CUES}", &faces.join(" "))
     })
 }
 
@@ -583,7 +600,13 @@ fn capitalise(s: &str) -> String {
 }
 
 /// Where and how the listener is, and how they feel toward the player.
-fn situation(society: &Society, conv: &Conversation, npc: &Person, player: &Person, patience: f32) -> String {
+fn situation(
+    society: &Society,
+    conv: &Conversation,
+    npc: &Person,
+    player: &Person,
+    patience: f32,
+) -> String {
     let mut s = String::with_capacity(2048);
     let era = society.era;
     let _ = writeln!(
@@ -715,7 +738,11 @@ fn situation(society: &Society, conv: &Conversation, npc: &Person, player: &Pers
             s,
             "{} has asked the player for help{}: {}.",
             npc.name,
-            if f.day == society.day { "" } else { " some days ago" },
+            if f.day == society.day {
+                ""
+            } else {
+                " some days ago"
+            },
             f.plea.describe(society, Lang::En)
         );
         let _ = writeln!(
@@ -723,8 +750,10 @@ fn situation(society: &Society, conv: &Conversation, npc: &Person, player: &Pers
             "{}",
             match f.answer {
                 crate::favour::Answer::Pending => "The player has not yet said yes or no.",
-                crate::favour::Answer::Promised => "The player has promised to help; they are grateful and relieved.",
-                crate::favour::Answer::Refused => "The player has refused; they are disappointed but keep their dignity.",
+                crate::favour::Answer::Promised =>
+                    "The player has promised to help; they are grateful and relieved.",
+                crate::favour::Answer::Refused =>
+                    "The player has refused; they are disappointed but keep their dignity.",
                 crate::favour::Answer::Kept => "The player has helped; they are thankful.",
                 _ => "The request was let go.",
             }
@@ -814,6 +843,17 @@ pub fn moment(
         );
     }
     let _ = writeln!(s, "\nLikely reaction: {}.", j.stance.describe());
+    let who = super::perform::Performer {
+        person: npc,
+        bond: npc.bonds.get(&player.id),
+        today: society.date,
+        stance: j.stance,
+    };
+    let _ = writeln!(
+        s,
+        "Face tags: they likely begin with [{}]; put a new tag where the feeling turns, and [think] where they stop to think.",
+        super::perform::first_face(&who).key()
+    );
     if j.ends {
         let _ = writeln!(
             s,
@@ -859,10 +899,16 @@ pub fn opening(society: &Society, conv: &Conversation, npc: &Person, player: &Pe
     );
     match plea {
         Some(crate::favour::Plea::Matchmaking { .. }) => {
-            let _ = writeln!(s, "They are shy about it, hesitate, and may blush or look away.");
+            let _ = writeln!(
+                s,
+                "They are shy about it, hesitate, and may blush or look away."
+            );
         }
         Some(crate::favour::Plea::Solace) => {
-            let _ = writeln!(s, "They do not ask for a task, only for a little company and a listening ear.");
+            let _ = writeln!(
+                s,
+                "They do not ask for a task, only for a little company and a listening ear."
+            );
         }
         _ => {}
     }

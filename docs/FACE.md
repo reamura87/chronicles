@@ -1,10 +1,10 @@
 # Procedural NPC faces
 
-Use **F2** to inspect the selected resident, **Tab** to change residents and **B** to hold a blink. The existing eyelid, brow, smile, jaw and mouth controls still use the saved appearance sliders. Hold **I** outside the editor for the portrait camera and use the arrow keys to orbit. In a conversation, `/e` advances the expression preview and `/e off` returns to the NPC's mood.
+Use **F2** to inspect the selected resident, **Tab** to change residents and **B** to hold a blink. The existing eyelid, brow, smile, jaw and mouth controls still use the saved appearance sliders. Hold **I** outside the editor for the portrait camera and use the arrow keys to orbit. In a conversation with debug on (F1), `/e <name> [n]` holds a face by name and `n` picks another showing, `/e` advances to the next face and `/e off` returns to the NPC's own.
 
 ## Geometry and motion
 
-Inside F2, press **V** to hide or restore hair for inspection. Press **E** to cycle through the twelve dialogue emotions and neutral. Hold **A** or **D** to orbit the camera and hold **W** to test a crosswind. Releasing **W** restores the local breeze. These controls are excluded from saved appearance data.
+Inside F2, press **V** to hide or restore hair for inspection. Press **E** to cycle through the 27 dialogue faces and neutral, each as the selected resident's own (`talk/style.rs`). Hold **A** or **D** to orbit the camera and hold **W** to test a crosswind. Releasing **W** restores the local breeze. These controls are excluded from saved appearance data.
 
 ## Hair and daylight
 
@@ -18,7 +18,7 @@ For a visual check, run `cargo run --locked -p chronicles_game -- --capture-hair
 
 The renderer builds the head from a compact, indexed control cage in Rust. The cage has 3,060 points and 2,992 quads. It contains three registered rest shapes, signed eyelid influences, lip loops and the rim mask. A profile's seed, broad build and sliders choose the blend and local proportions. The existing hair, neck and clothing remain separate.
 
-- `game/chronicles_game/src/face/rig.rs` poses the jaw, eye pivots, cheeks, brows, mouth corners and upper and lower lips in millimetres. The jaw rotates about a hinge behind the cheeks. The signed lip loops keep opposing edges independent when closed.
+- `game/chronicles_game/src/face/rig.rs` poses the jaw, eye pivots, cheeks, brows, mouth corners and upper and lower lips in millimetres. The jaw rotates about a hinge behind the cheeks. The signed lip loops keep opposing edges independent when closed. Since Stage 35, `sneer` lifts the nose wings and upper lip, `press` thins and rolls in the lips, `pout` pushes the lower lip and chin, and `stretch` pulls the corners out. `blush` deepens the cheek colour in `face/skin.rs`, and `head` nods, turns and tilts the head in `figure.rs`.
 - `face/skin.rs` applies one Catmull-Clark pass after skinning. The subdivision topology is shared across residents. Positions, normals and colours use indexed vertices. Cheek colour, eyelid shading and lip pigment follow the same moving surface.
 - `face/features.rs` builds the eye surfaces, lashes, brows, oral vault, two dental arches and tongue. The visible corneal caps interpolate the same subdivided margins as the lids. Inverse eye rotations steer the iris coordinates. The lower teeth and tongue follow the jaw.
 - `surface.rs` constructs skin, freckles, radial iris detail, pupils, highlights, normals and material properties at runtime. The highlight in the iris atlas is stylized. The PBR material also responds to scene lights.

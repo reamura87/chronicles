@@ -108,6 +108,12 @@ fn indexed_skin_and_oral_geometry_survive_simultaneous_controls() {
             squint: 0.6,
             skew: -1.,
             gaze: Vec2::ONE,
+            sneer: 1.,
+            press: 1.,
+            pout: 1.,
+            stretch: 1.,
+            blush: 1.,
+            head: Vec3::ONE,
         });
         let mut skin = Paint::default();
         rig.skin_at(&mut skin, &c, 0.6);
@@ -151,4 +157,75 @@ fn gaze_steers_the_irises_without_rebuilding_the_jaw_or_skin() {
         assert!(Built::sample(part, left, 0) == Built::sample(part, right, 0));
     }
     assert!(Built::sample(Part::Eyes, left, 0) != Built::sample(Part::Eyes, right, 0));
+}
+
+#[test]
+fn the_new_controls_move_what_they_name_and_nothing_at_rest() {
+    let p = profile();
+    let rest = Face::new(p);
+    let with = |e| Face::new(p).with(e);
+    let point = |rig: &Face, i| rig.deform(rig.rest(i), i, 0.);
+    let center = |row| {
+        anatomy::POINTS
+            .iter()
+            .position(|v| v[0] == 0 && v[10] == row)
+            .unwrap()
+    };
+    let (top, bottom) = (center(2), center(-2));
+    // A sneer lifts the upper lip off the teeth.
+    let sneer = with(Expression {
+        sneer: 1.,
+        ..default()
+    });
+    assert!(point(&sneer, top).y > point(&rest, top).y + 2.);
+    // Pressed lips thin toward the seam, and roll in.
+    let press = with(Expression {
+        press: 1.,
+        ..default()
+    });
+    let height = |rig: &Face| point(rig, top).y - point(rig, bottom).y;
+    assert!(height(&press) < height(&rest) - 2.5);
+    assert!(point(&press, top).z < point(&rest, top).z);
+    // A pout pushes the lower lip out over the upper one.
+    let pout = with(Expression {
+        pout: 1.,
+        ..default()
+    });
+    assert!(point(&pout, bottom).z > point(&rest, bottom).z + 1.5);
+    assert!(point(&pout, bottom).y > point(&rest, bottom).y);
+    // Fear draws the corners of the mouth sideways.
+    let corner = (0..anatomy::POINTS.len())
+        .filter(|&i| anatomy::POINTS[i][10] == 7)
+        .max_by_key(|&i| anatomy::POINTS[i][0])
+        .unwrap();
+    let stretch = with(Expression {
+        stretch: 1.,
+        ..default()
+    });
+    assert!(point(&stretch, corner).x > point(&rest, corner).x + 3.);
+    // A flush reddens the cheeks: less green in the skin.
+    let c = Palette::new(p);
+    let green = |rig: &Face| {
+        let mut m = Paint::default();
+        rig.skin(&mut m, &c);
+        m.colors.iter().map(|v| v[1]).sum::<f32>()
+    };
+    let blush = with(Expression {
+        blush: 1.,
+        ..default()
+    });
+    assert!(green(&blush) < green(&rest) * 0.99);
+    // The head turns as a whole and never rebuilds the face.
+    let nod = Expression {
+        head: Vec3::X,
+        ..default()
+    };
+    assert!(nod.tilt().angle_between(Quat::IDENTITY) > 0.25);
+    for part in [Part::Face, Part::Eyes, Part::Mouth] {
+        assert!(Built::sample(part, nod, 0) == Built::sample(part, default(), 0));
+    }
+    // At rest every new control leaves the generated face exactly as it was.
+    for i in 0..anatomy::POINTS.len() {
+        assert_eq!(point(&rest, i), point(&with(Expression::default()), i));
+    }
 }

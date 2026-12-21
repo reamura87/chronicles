@@ -462,6 +462,9 @@ fn main() {
                     format!(" · {}", j.notes.join("; "))
                 }
             );
+            // How the reply is said: its faces and pauses, the voice's own
+            // marked with a star.
+            println!("    [{}]", out.performance.script());
         }
         if out.ended {
             done_today.push((partner.clone(), s.day));

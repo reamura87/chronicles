@@ -907,6 +907,104 @@ Owner request: make the replies come faster and give the model the memory and gr
 
 **Not saved.** Conversations change the minds' bonds and memories, which are saved with the village. The open conversation itself, the camera shot and the overlay are not saved.
 
+### Stage 34.2 — Residents who come to ask for help
+
+Owner request: residents should not only answer; they may start a conversation and ask the player for help, when they have a difficulty the player could ease and know the player well. For example, someone with a crush asks a friend of both to talk to the one they love, and a spouse asks the player to buy food or mind the children. It must fit each resident's situation and must not be so frequent that it interrupts play.
+
+**What they ask** (`chronicles_mind::favour`). A resident who knows the player well enough may ask:
+
+- a shy lover: a good word with the one they love, if the player knows them too;
+- a spouse: food from the market when the household's food runs low, or an eye on a child when they are busy or worn out;
+- a neighbour after a storm, flood or cyclone: hands to mend the home;
+- someone at odds with a friend of the player: a word of peace;
+- a mourner or a lonely person: company.
+
+Close kin and a spouse ask readily; friends ask in proportion to their affection, trust and familiarity, and the outgoing and the emotional more readily. Acquaintances and strangers do not ask, nor does anyone who resents or fears the player. The favour, what the player answered, and whether a promise was kept are kept in the society. A promise kept is thanked; a promise broken after two days is remembered and hurts the bond. A refusal is not asked again for four days, and nobody asks anything twice in a day.
+
+**When they come** (`game/chronicles_game/src/talk/hail.rs`):
+
+- not in the first minute and a half of play;
+- at least four minutes between visits, and not right after a conversation;
+- at most once a game day for each person, and nothing new while a promise to them is open;
+- never in dangerous weather or while the player is busy.
+
+The resident walks over and waits beside the player for 15 s; **Enter** hears them out, walking on lets them go. They open the conversation with their request, voiced by the local model or the mind's own line. The player's yes or no is read from the line. Food bought at the stall, and a while spent at the asker's home, count as keeping the promise without a conversation.
+
+**Preview.** `--plea-preview` wears Luma out at work with the children at home, and lets her come over to ask the player for help; the player says yes. `--capture-plea` also writes screenshots to `target/plea-preview` and closes the game.
+
+### Stage 35 — Faces that change with the words
+
+Owner request: every expression should have very many variations, with each character's smile, laugh, sadness, anger, fear, love and jealousy drawn from their own seed. The coded face rig should give every line its expression. Residents should speak with a face, change it and go on, or speak, stop a moment to think with a face, and go on, each according to their own state.
+
+**How a line is performed** (`chronicles_mind::dialogue::perform`). There are 27 faces (`Cue`) and two head gestures:
+
+- faces: calm, smile, laugh, smirk, sad, cry, angry, annoyed, afraid, worried, surprised, love, shy, jealous, disgust, ashamed, proud, grateful, relieved, think, doubt, confused, curious, pleading, tired, cold and determined;
+- gestures: nod and shake.
+
+The voice writes them as tags in its reply, right before the words they colour, such as `[smile] Ah, kamu datang. [think] Soal itu... [worried] hujannya belum reda.` Stage directions between asterisks count too. Each turn's brief names the face the person likely begins with. The mind treats the tags only as proposals; `plan` removes them from the words and builds the performance:
+
+- **Faces fit the person.** There is no laugh in grief or fear, and a smirk replaces a smile when they are hostile. A stranger gets no lover's face and no jealous one. Little anger shows as annoyance, a little fear as worry, and a little sadness as a sad face rather than tears.
+- **Strength follows the person.** How strongly a face shows follows how openly the person shows feelings (`expressiveness`: liveliness, social boldness and sentimentality, less prudence) and how strongly they feel now.
+- **Every reply opens with a face.** It is the feeling its first words name, or the stance's face. When the stance is a neutral one, a strong feeling shows through it.
+- **Where the voice put no face, the words choose one.** Indonesian and English word lists are used, and Indonesian endings (`-kan`, `-nya`, `ke-…-an`) are recognised. A sentence that begins with "tapi" or "but" returns to the stance's face, when the stance has a feeling of its own. When the voice gave no more than an opening face, a question looks curious, and a strong feeling may show through once. A voiced `[calm]` gives way to a feeling the sentence's own words name.
+- **Thinking.** They stop to think where the voice wrote `[think]`, after a trailing "...", and after a filler such as "hmm" or "anu". Now and then they also stop at a comma: more often if slow, frightened or ashamed, and hardly ever in anger. A thought lasts 0.25–1.3 s, or up to 2.2 s for the slow (`thinking`).
+- **Head gestures.** They nod for a yes or when agreeable, and shake their head for a no or a refusal.
+- **Pauses.** There is a laugh before the words go on, a sigh at a sad sentence, a catch in tears and a gasp of surprise. A short beat falls wherever the face changes between sentences. One reply holds at most five faces and at most 2.2 s of pauses, or 3.6 s for the slow.
+
+**Each person's own faces** (`game/chronicles_game/src/talk/style.rs`). Each face has two to four kinds. For example, a smile may be closed and warm, a toothy beam, a polite one or a lopsided half smile. Anger may glare over pressed lips, snarl, or go cold. From the profile seed (`figure::Cast`), each person gets:
+
+- their own mix of kinds for every face, with one kind leading;
+- their own slant on each of the 18 rig controls;
+- a side for one-sided expressions, and a lean of the head;
+- how readily they blush, and how much fear makes them tremble;
+- how fast their face changes, from 0.1 to 0.45 s.
+
+Every showing varies again: the mix shifts, the controls jitter a little, one in ten is mirrored, and the whole face is 0.8–1.2 times as strong. So a person's smile is always theirs and unlike anyone else's, but never quite the same twice.
+
+The faces also move:
+
+- laughter shakes the jaw and head at 2.8–6.5 Hz between words, then settles into a smile;
+- sobs catch at 1.2–2.2 Hz;
+- fear trembles and darts the eyes;
+- the shy and the ashamed look away and back;
+- a thinking person's eyes wander to their own side;
+- a nod or a shake lasts 1.4 s.
+
+**In the conversation** (`talk.rs`):
+
+- The listener first reacts to the player's line with their stance's face. Then they think, eyes aside, with the stance still in the face; the slow think longer.
+- The reply is revealed mark by mark. It holds at every pause and changes face where the plan says, crossfading at the person's own speed. The lips close while they think.
+- After the reply, the last face lingers (longer for the expressive), then eases to the person's resting face for the stance.
+- Residents outside the conversation show their dominant feeling faintly, in their own style.
+
+**Rig controls** (`face.rs`, `face/rig.rs`, `face/skin.rs`). `Expression` gains these controls:
+
+- `sneer`: nose wings and upper lip rise, and the bridge bunches;
+- `press`: the lips thin and roll in;
+- `pout`: the lower lip pushes out and up, and the chin bunches;
+- `stretch`: the mouth corners pull out, and the lower lip drops;
+- `blush`: the cheeks deepen and warm;
+- `head`: a nod, a turn and a tilt on the neck.
+
+**Debug.**
+
+- `/e <name> [n]` holds a face by name, in Indonesian or English, by stance or emotion; `n` picks another showing.
+- `/e` alone goes to the next face, and `/e off` releases it.
+- The panel shows the face, its tint, the showing number and the person's openness.
+- The panel also shows the last line's performance, as in `[calm 0.77*] … [think 0.6s*] …`. A star marks a face the voice wrote; `+0.2s` is a pause.
+- In the F2 studio, **E** cycles all 27 faces as the selected resident's own.
+- `cargo run -p chronicles_voice --bin talk -- --debug` prints the same performance after each reply.
+
+**Preview.** `--expression-preview` puts Sena and then Luma before the camera, with twelve faces each, three showings of Sena's smile, and a laugh and anger. `--capture-expressions` writes them to `target/expression-preview` and closes the game.
+
+**Measured.** In the game (`--capture-talk`, RTX 3050 laptop, Qwen3-4B Q4_K_M), Sena paused 1.07 s, and her first words came 0.8–1.0 s after that.
+
+- Her first reply went calm, then grateful, then curious, then a 0.6 s thought, then on.
+- Her second reply was worried throughout, with a thought before its last sentence.
+- In the terminal harness the voice wrote face tags in five replies out of five once each turn named the opening face, against one in five without it.
+
+**Not saved.** The performance and the faces are presentation only; nothing about them is saved.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -956,6 +1054,8 @@ The project has progressed through these foundations:
 | 33.8 | Earth-scale circumference, long-range travel, wind and river dispersal, occlusion overlay | Local implementation |
 | 34 | Conversations with residents: time stop, cinematic shot, expressive faces and debug panel | Local implementation |
 | 34.1 | Streamed replies, a per-person thinking pause and speaking pace, the far world hidden in the conversation shot | Local implementation |
+| 34.2 | Residents who come to the player to ask for help, and promises kept or broken | Local implementation |
+| 35 | Faces planned with every line, each person's own expressions from their seed, face changes and thinking pauses mid-reply | Local implementation |
 | 33.9 | Global drainage, regional climate, persistent erosion and forest recruitment | Local implementation |
 | 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
 | 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |

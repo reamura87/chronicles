@@ -128,10 +128,13 @@ impl Face {
             + 0.65 * gauss(x / 14., (y + 39.) / 11.))
             * mask;
         let nostril = gauss((x - 9.) / 4., (y + 44.) / 3.) * mask;
+        // A flush deepens the cheeks and warms the whole face a little.
+        let flush = self.e.blush;
         let mut color = c.skin
             * (Vec3::ONE
                 - Vec3::new(0.34, 0.58, 0.57) * socket
-                - Vec3::new(0.01, 0.22, 0.16) * blush)
+                - Vec3::new(0.01, 0.22, 0.16) * blush * (1. + 1.3 * flush)
+                - Vec3::new(0., 0.05, 0.045) * flush * mask)
             * (1. - 0.65 * nostril);
         let lid = POINTS[index][9] as f32 * 0.0001;
         let liner = if lid > 0. {

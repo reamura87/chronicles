@@ -491,7 +491,8 @@ impl Built {
     fn sample(part:Part, expression:face::Expression, closed:u8)->Self {
         let e=expression.sampled();
         match part {
-            Part::Face=> Self {face:face::Expression {gaze:Vec2::Y*e.gaze.y,..e},closed},
+            // The head turns as a whole; only the face's own shape rebuilds.
+            Part::Face=> Self {face:face::Expression {gaze:Vec2::Y*e.gaze.y,head:Vec3::ZERO,..e},closed},
             Part::Eyes=> Self {face:face::Expression {
                 lids:e.lids,squint:e.squint,gaze:e.gaze,..default()
             },closed},
@@ -614,7 +615,8 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
     mut roots:Query<(&mut Transform,&mut Pose),Without<Part>>,
     mut pieces:Query<(&ChildOf,&Part,&mut Transform,&mut Visibility),Without<Pose>>) {
     // Faces answer on real time, so they still move while the world stands still.
-    let wall=real.map_or(time.delta_secs(),|r|r.delta_secs()).min(0.1);
+    let wall=real.as_ref().map_or(time.delta_secs(),|r|r.delta_secs()).min(0.1);
+    let now=real.as_ref().map_or(time.elapsed_secs(),|r|r.elapsed_secs());
     for (mut t,mut pose) in &mut roots {
         // Interpolate grid steps only on the rendered root. Travel phase
         // follows actual displayed distance, independently of frame rate.
@@ -688,16 +690,19 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         }
         // Speech parts the lips over whatever the mood holds.
         goal.open=goal.open.max(direction.speech);
-        if editor.open {goal=editor.preview();}
+        if editor.open {goal=editor.preview(pose.profile.seed,now);}
         // Eyes and speech react faster than cheeks and brows.
         let mut eased=pose.face.lerp(goal,1.-(-9.*wall).exp());
         let fast=pose.face.lerp(goal,1.-(-28.*wall).exp());
         eased.gaze=fast.gaze;
+        // A nod or a laugh moves the head quicker than a face settles.
+        eased.head=pose.face.head.lerp(goal.head,1.-(-16.*wall).exp());
         if direction.awake || direction.speech>0. {
             eased.open=fast.open;
             eased.round=fast.round;
         }
         pose.face=eased;
+        pose.idle.turn*=eased.tilt();
         t.translation=pose.display;
         if let Some(control)=motor.as_ref() {
             t.translation.y=control.ground_y(t.translation.x,t.translation.z)+if afloat {0.09}else{0.};
@@ -822,7 +827,8 @@ mod tests {
     #[test]
     fn extreme_expressions_keep_the_eyes_and_lips_finite_at_slider_limits() {
         let profiles=profile::generate(preview_engine(true).world(),profile::SEED);
-        let wild=|v:f32| face::Expression{smile:v,open:v.abs(),round:v,brow:v,inner:-v,lids:v,squint:v.abs(),skew:v,gaze:Vec2::splat(v)};
+        let wild=|v:f32| face::Expression{smile:v,open:v.abs(),round:v,brow:v,inner:-v,lids:v,squint:v.abs(),skew:v,gaze:Vec2::splat(v),
+            sneer:v.abs(),press:v.abs(),pout:v.abs(),stretch:v.abs(),blush:v.abs(),head:Vec3::splat(v)};
         for limit in [0,100] {
             let mut p=profiles[&direct::actor(1)];
             p.edit([limit;profile::COUNT]);

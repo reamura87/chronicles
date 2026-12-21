@@ -2,7 +2,7 @@
 use super::*;
 use profile::{COUNT,Values};
 use std::collections::BTreeMap;
-use chronicles_mind::soul::Emotion;
+use chronicles_mind::dialogue::perform::Cue;
 
 #[derive(Resource,Default,Clone,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub struct Edits(pub BTreeMap<CharacterId,Values>);
@@ -18,12 +18,15 @@ pub struct Editor {
     drag:Option<usize>,
 }
 impl Editor {
-    fn emotion(&self)->Option<Emotion> {
-        self.expression.checked_sub(1).and_then(|i|Emotion::ALL.get(i).copied())
+    /// The face shown with E: none, then each of the talk's faces.
+    fn cue(&self)->Option<Cue> {
+        self.expression.checked_sub(1).and_then(|i|talk::FACES.get(i).copied())
     }
 
-    pub(super) fn preview(&self)->figure::face::Expression {
-        self.emotion().map(talk::feeling).unwrap_or_default()
+    /// The chosen face as the character with this face seed wears it, `t`
+    /// real seconds in, so laughter and tremors move.
+    pub(super) fn preview(&self,seed:u64,t:f32)->figure::face::Expression {
+        self.cue().map(|cue|talk::studio_face(seed,cue,t)).unwrap_or_default()
     }
 }
 
@@ -98,7 +101,7 @@ pub fn input(keys:Res<ButtonInput<KeyCode>>, mouse:Option<Res<ButtonInput<MouseB
     if keys.just_pressed(KeyCode::KeyH) {editor.full = !editor.full;}
     if keys.just_pressed(KeyCode::KeyV) {editor.hide_hair = !editor.hide_hair;}
     if keys.just_pressed(KeyCode::KeyE) {
-        editor.expression=(editor.expression+1)%(Emotion::ALL.len()+1);
+        editor.expression=(editor.expression+1)%(talk::FACES.len()+1);
     }
     let id=direct::actor(selection.0);
     if keys.just_pressed(KeyCode::Home) { edits.0.remove(&id); return; }
@@ -132,7 +135,7 @@ pub fn draw(editor:Res<Editor>,selection:Res<ResidentSelection>,cast:Res<figure:
     if !editor.open {return;}
     let Some(p)=cast.profiles.get(&direct::actor(selection.0)) else {return};
     for mut title in &mut titles {
-        let name=editor.emotion().map_or_else(||"Neutral".to_owned(),|e|format!("{e:?}"));
+        let name=editor.cue().map_or_else(||"Neutral".to_owned(),|c|format!("{:?} / {}",c,c.name().get(chronicles_mind::lang::Lang::Id)));
         title.0=format!("{}  /  CHARACTER STUDIO\n{:08X}   L{}  R{}   {name}",RESIDENTS[selection.0].name,p.seed as u32,p.origin.lineage,p.origin.region);
     }
     for (bar,mut node) in &mut bars {

@@ -6,7 +6,6 @@
 //! Nothing here enters the simulation or a save.
 use super::*;
 use crate::daylight::SKY_RADIUS;
-use crate::figure::face::Expression;
 use bevy::asset::RenderAssetUsages;
 use bevy::core_pipeline::dof::{DepthOfField, DepthOfFieldMode};
 use bevy::pbr::{CascadeShadowConfig, CascadeShadowConfigBuilder};
@@ -14,6 +13,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::view::ColorGrading;
 use bevy::window::PrimaryWindow;
 use bevy::winit::{UpdateMode, WinitSettings};
+use chronicles_mind::dialogue::perform::Cue;
 use chronicles_mind::soul::Emotion;
 use chronicles_mind::wits;
 use water_view::mirror::MainCamera;
@@ -429,36 +429,56 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         });
 }
 
-/// Debug faces: the 25 stances, then the 12 feelings.
-pub(super) const FACES: usize = 25 + 12;
-
-pub(super) fn face(k: usize) -> Expression {
-    match k {
-        k if k < 25 => mood::stance(mood::STANCES[k]),
-        k => mood::feeling(Emotion::ALL[(k - 25) % 12]),
+/// Faces the debug panel and the studio can show: every cue but the
+/// head's nod and shake.
+pub(crate) const FACES: [Cue; 27] = {
+    let mut out = [Cue::Calm; 27];
+    let (mut i, mut k) = (0, 0);
+    while i < Cue::ALL.len() {
+        if !matches!(Cue::ALL[i], Cue::Nod | Cue::Shake) {
+            out[k] = Cue::ALL[i];
+            k += 1;
+        }
+        i += 1;
     }
+    out
+};
+
+pub(super) fn face_name(cue: Cue) -> String {
+    format!("{} ({})", cue.name().get(Lang::Id), cue.key())
 }
 
-fn face_name(k: usize) -> String {
-    match k {
-        k if k < 25 => mood::label(mood::STANCES[k]).to_owned(),
-        k => format!(
-            "{} (feeling)",
-            Emotion::ALL[(k - 25) % 12].name().get(Lang::Id)
-        ),
-    }
-}
-
-pub(super) fn face_named(name: &str) -> Option<usize> {
+/// A face by its name in either language, a word for it, or the stance or
+/// feeling it shows.
+pub(super) fn face_named(name: &str) -> Option<Cue> {
     let name = name.trim().to_lowercase();
-    (0..FACES).find(|&k| {
-        let english = if k < 25 {
-            format!("{:?}", mood::STANCES[k])
-        } else {
-            Emotion::ALL[k - 25].name().get(Lang::En).to_owned()
-        };
-        face_name(k).starts_with(&name) || english.to_lowercase().starts_with(&name)
-    })
+    if name.is_empty() {
+        return None;
+    }
+    let named = |c: &Cue| c.key() == name || c.name().get(Lang::Id) == name;
+    let begins = |c: &Cue| c.key().starts_with(&name) || c.name().get(Lang::Id).starts_with(&name);
+    FACES
+        .iter()
+        .copied()
+        .find(named)
+        .or_else(|| Cue::parse(&name).map(|(c, _)| c).filter(|c| !c.gesture()))
+        .or_else(|| FACES.iter().copied().find(begins))
+        .or_else(|| {
+            mood::STANCES
+                .iter()
+                .find(|s| mood::label(**s) == name || format!("{s:?}").to_lowercase() == name)
+                .map(|s| Cue::of_stance(*s).0)
+        })
+        .or_else(|| {
+            Emotion::ALL
+                .iter()
+                .find(|e| {
+                    e.name().get(Lang::Id) == name
+                        || e.name().get(Lang::En) == name
+                        || format!("{e:?}").to_lowercase() == name
+                })
+                .map(|e| Cue::of_emotion(*e))
+        })
 }
 
 /// Choose the shot: over the player's right shoulder onto the listener's
@@ -878,10 +898,10 @@ fn show(
     } else {
         format!("Ketik sesuatu untuk {}, lalu Enter", s.name)
     };
-    let mood_word = match (s.mood(), thinking) {
-        (_, Some(_)) => "berpikir".to_owned(),
-        (Some(stance), None) => mood::label(stance).to_owned(),
-        (None, None) => "mendengarkan".to_owned(),
+    let mood_word = match s.mood() {
+        _ if s.pondering() => "berpikir".to_owned(),
+        Some(stance) => mood::label(stance).to_owned(),
+        None => "mendengarkan".to_owned(),
     };
     let keys = if reply.is_some_and(|e| !e.done()) {
         "Enter lewati    Esc selesai    F1 debug"
@@ -1021,14 +1041,28 @@ fn inspect(
                 arrived(whole)
             ))
     ));
-    let preview = s.preview.map_or_else(|| "mind".to_owned(), face_name);
     out.push(format!(
-        "scene    depth {:.2}   patience {:.1}   face from {preview}{}",
+        "scene    depth {:.2}   patience {:.1}{}",
         talk.depth,
         s.patience(),
         s.thinking()
             .map_or_else(String::new, |t| format!("   thinking {t:.1} s"))
     ));
+    let act = s.act;
+    out.push(match s.preview {
+        Some((cue, showing)) => format!("face     preview {} #{showing}", face_name(cue)),
+        None => format!(
+            "face     {} {:.2}{}   showing #{}   openness {:.2}",
+            face_name(act.cue),
+            act.strength,
+            act.tint.map_or_else(String::new, |(cue, k)| format!(
+                " over {} {k:.2}",
+                cue.key()
+            )),
+            act.variant,
+            s.show
+        ),
+    });
     if !s.info.is_empty() {
         out.push("-- last line --".to_owned());
         out.extend(s.info.iter().cloned());
@@ -1037,7 +1071,7 @@ fn inspect(
         out.push("-- brief for the voice --".to_owned());
         out.push(plain(&s.moment).chars().take(900).collect());
     }
-    out.push("/e [name|off] face   /suara voice on or off   /prompt voice brief".to_owned());
+    out.push("/e [name] [n] or off face   /suara voice on or off   /prompt voice brief".to_owned());
     let line = out.join("\n");
     for (bit, mut text) in &mut texts {
         if *bit == Bit::DebugText && text.0 != line {
@@ -1069,11 +1103,19 @@ mod tests {
 
     #[test]
     fn debug_faces_are_found_by_name_in_either_language() {
-        assert_eq!(face_named("marah"), Some(22));
-        assert_eq!(face_named("angry"), Some(22));
-        assert!(face_named("sedih").is_some_and(|k| k >= 25));
+        assert_eq!(face_named("marah"), Some(Cue::Angry));
+        assert_eq!(face_named("angry"), Some(Cue::Angry));
+        assert_eq!(face_named("sedih"), Some(Cue::Sad));
+        assert_eq!(face_named("tertawa"), Some(Cue::Laugh));
+        assert_eq!(face_named("cemburu"), Some(Cue::Jealous));
+        assert_eq!(face_named("hangat"), Some(Cue::Smile), "a stance");
+        assert_eq!(face_named("grief"), Some(Cue::Cry), "a feeling");
+        assert_eq!(face_named("berduka"), Some(Cue::Cry));
         assert_eq!(face_named("zzz"), None);
-        assert_eq!((0..FACES).map(face).count(), FACES);
+        assert!(FACES.iter().all(|c| !c.gesture()));
+        let mut seen = FACES.to_vec();
+        seen.dedup();
+        assert_eq!(seen.len(), FACES.len());
     }
 
     #[test]

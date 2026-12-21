@@ -106,6 +106,7 @@ fn toggle(
 
 // Refresh four times a second so the readout itself costs no layout per frame.
 // The worst frame of each window exposes hitches that an average hides.
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn readout(
     store: Res<DiagnosticsStore>,
     day: Option<Res<daylight::Day>>,

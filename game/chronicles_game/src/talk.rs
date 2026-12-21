@@ -13,13 +13,20 @@
 //! seconds, the slow longer but never past five. Then they speak the reply
 //! as the voice writes it, at their own pace, while the voice is still
 //! reading the line for the mind.
+//!
+//! Every reply is performed (`chronicles_mind::dialogue::perform`): it is
+//! said with faces that change as it goes, and it stops where the person
+//! thinks, laughs or sighs before going on. Each face is the person's own
+//! (`style`): drawn from the seed of their face, unlike anyone else's.
 use super::*;
 use bevy::input::keyboard::{Key, KeyboardInput};
+use chronicles_mind::dialogue::perform::{self, Cue, Mark, Performance, Performer, Piece};
 use chronicles_mind::dialogue::{Conversation, Outcome, Prepared, Spoken, Stance, brief};
 use chronicles_mind::lang::Lang;
 use chronicles_mind::rand::hash_str;
 use chronicles_mind::wits;
 use chronicles_voice::{Partial, Ticket, Voice, VoiceError};
+use figure::face::Expression;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -27,8 +34,8 @@ mod hail;
 mod look;
 mod mood;
 mod preview;
+mod style;
 pub(super) use look::{Cut, Scene};
-pub(super) use mood::feeling;
 pub(super) use preview::Preview;
 
 /// How near, in metres, someone must stand to be spoken to.
@@ -60,9 +67,42 @@ pub(super) struct Entry {
     pub gesture: String,
     /// Letters revealed so far.
     pub shown: f32,
+    /// The faces and pauses of a reply, each at the letter it comes before.
+    marks: Vec<(usize, Mark)>,
+    /// The pause being held: before which letter, and for how long so far.
+    held: Option<(usize, f32)>,
 }
 
 impl Entry {
+    /// A line said plainly and at once, as the player's are.
+    fn said(text: String) -> Self {
+        Self {
+            npc: false,
+            shown: text.chars().count() as f32,
+            text,
+            gesture: String::new(),
+            marks: Vec::new(),
+            held: None,
+        }
+    }
+
+    /// A reply as it is performed, from its first letter.
+    fn performed(performance: &Performance, gesture: String) -> Self {
+        let (text, marks) = plain_marked(performance);
+        Self {
+            npc: true,
+            text,
+            gesture,
+            shown: 0.,
+            marks,
+            held: None,
+        }
+    }
+
+    fn letters(&self) -> f32 {
+        self.text.chars().count() as f32
+    }
+
     pub fn done(&self) -> bool {
         self.shown as usize >= self.text.chars().count()
     }
@@ -70,6 +110,118 @@ impl Entry {
     /// The part already spoken.
     pub fn spoken(&self) -> String {
         self.text.chars().take(self.shown as usize).collect()
+    }
+
+    /// Seconds of silence before the letter at `at`.
+    fn pause_at(&self, at: usize) -> f32 {
+        self.marks
+            .iter()
+            .filter(|(i, _)| *i == at)
+            .map(|(_, m)| m.pause)
+            .sum()
+    }
+
+    /// Seconds still to be held before the letter at `at`.
+    fn due(&self, at: usize) -> f32 {
+        let used = self.held.filter(|h| h.0 == at).map_or(0., |h| h.1);
+        self.pause_at(at) - used
+    }
+
+    /// Say `dt` seconds more of the reply at `pace` letters a second,
+    /// holding still at each pause for as long as it lasts.
+    fn advance(&mut self, pace: f32, mut dt: f32) {
+        let pace = pace.max(1.);
+        let end = self.letters();
+        while dt > 0. && self.shown < end {
+            if self.shown.fract() == 0. {
+                let at = self.shown as usize;
+                let due = self.due(at);
+                if due > 1e-4 {
+                    let step = due.min(dt);
+                    let used = self.pause_at(at) - due;
+                    self.held = Some((at, used + step));
+                    dt -= step;
+                    continue;
+                }
+            }
+            let next = self
+                .marks
+                .iter()
+                .filter(|(i, m)| m.pause > 0. && *i as f32 > self.shown)
+                .map(|(i, _)| *i as f32)
+                .fold(end, f32::min);
+            let room = (next - self.shown) / pace;
+            if room <= dt {
+                self.shown = next;
+                dt -= room;
+            } else {
+                self.shown += pace * dt;
+                dt = 0.;
+            }
+        }
+    }
+
+    /// Hear the rest at once.
+    fn finish(&mut self) {
+        self.shown = self.letters();
+    }
+
+    /// The pause the words wait on now, if any: a thought before any other.
+    fn holding(&self) -> Option<&Mark> {
+        if self.shown.fract() != 0. || self.done() || self.due(self.shown as usize) <= 1e-4 {
+            return None;
+        }
+        let at = self.shown as usize;
+        self.marks
+            .iter()
+            .filter(|(i, m)| *i == at && m.pause > 0.)
+            .map(|(_, m)| m)
+            .max_by_key(|m| m.cue == Cue::Think)
+    }
+
+    /// The face the words are said with now, and the letter it came at:
+    /// the last one reached. Thoughts, nods and shakes pass; faces stay.
+    fn face(&self) -> Option<(usize, Mark)> {
+        self.marks
+            .iter()
+            .rfind(|(i, m)| *i as f32 <= self.shown && !m.cue.passing())
+            .copied()
+    }
+
+    /// The last nod or shake reached, and the letter it came at.
+    fn gesture(&self) -> Option<(usize, Mark)> {
+        self.marks
+            .iter()
+            .rfind(|(i, m)| *i as f32 <= self.shown && m.cue.gesture())
+            .copied()
+    }
+}
+
+/// A face the listener shows: which, how strongly, which showing of it,
+/// and, for a thought, the face it is thought with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Act {
+    pub cue: Cue,
+    pub strength: f32,
+    pub variant: u64,
+    pub tint: Option<(Cue, f32)>,
+}
+
+impl Act {
+    fn plain(cue: Cue, strength: f32, variant: u64) -> Self {
+        Self {
+            cue,
+            strength,
+            variant,
+            tint: None,
+        }
+    }
+
+    /// The same face, however strongly it shows.
+    fn same(&self, other: &Act) -> bool {
+        self.cue == other.cue
+            && self.variant == other.variant
+            && self.tint.map(|t| t.0) == other.tint.map(|t| t.0)
     }
 }
 
@@ -84,7 +236,7 @@ pub(super) struct Chip {
 /// What the listener is about to say.
 enum Turn {
     /// An answer to the player's line.
-    Reply(Prepared),
+    Reply(Box<Prepared>),
     /// Their own first line, asking for what they came over for.
     Opening { moment: String, stance: Stance },
 }
@@ -146,8 +298,9 @@ pub(super) struct Session {
     pub quiet: f32,
     /// Seconds of the player's own lips moving after they speak.
     pub speaking: f32,
-    /// A face chosen from the debug panel, shown in place of the mind's.
-    pub preview: Option<usize>,
+    /// A face chosen from the debug panel, shown in place of the mind's,
+    /// and which showing of it.
+    pub preview: Option<(Cue, u64)>,
     pub show_moment: bool,
     /// How quick the listener's mind is, from 0 to 1.
     pub quick: f32,
@@ -159,6 +312,20 @@ pub(super) struct Session {
     live: bool,
     /// The voice has read this conversation's dossier.
     read: bool,
+    /// How openly the listener shows what they feel, from 0.2 to 1.
+    pub show: f32,
+    /// The face they wear between lines.
+    rest: (Cue, f32),
+    /// The face they show now, and real seconds since it began.
+    pub act: Act,
+    act_age: f32,
+    /// The face before it, fading out, and its own age.
+    before: Option<(Act, f32)>,
+    /// The last nod or shake: how strong, real seconds since it began, and
+    /// which mark it was.
+    nod: Option<(Cue, f32, f32, u64)>,
+    /// The voice's reply as it last arrived, tags and all.
+    raw: String,
 }
 
 impl Session {
@@ -198,9 +365,122 @@ impl Session {
         self.log.last().filter(|e| e.npc && !e.done())
     }
 
-    /// Aperture and rounding of the letter currently being spoken.
+    /// Thinking: before the reply, or stopped in the middle of it.
+    pub fn pondering(&self) -> bool {
+        self.thinking().is_some()
+            || self
+                .speaking_line()
+                .and_then(Entry::holding)
+                .is_some_and(|m| m.cue == Cue::Think)
+    }
+
+    /// Seconds a face lingers once a reply is said, before the listener
+    /// settles back; the open hold theirs longer.
+    fn linger(&self) -> f32 {
+        1. + 1.6 * self.show
+    }
+
+    /// The face the listener should show now.
+    fn want(&self) -> Act {
+        let showing = |at: usize, cue: Cue| {
+            1 + ((self.log.len() as u64) << 20 | (at as u64) << 6 | cue as u64)
+        };
+        if let Some(t) = self.thinking() {
+            // A moment taking the line in, then the thought, worn with that face.
+            let (cue, k) = self
+                .waiting
+                .as_ref()
+                .map_or(self.rest, |w| Cue::of_stance(w.turn.stance()));
+            let k = (k * (0.6 + 0.5 * self.show)).min(1.);
+            let react = (0.2 + 0.35 * self.show).min(0.45 * self.pause);
+            return if t < react {
+                Act::plain(cue, k, showing(0, cue))
+            } else {
+                Act {
+                    cue: Cue::Think,
+                    strength: 0.55 + 0.45 * (1. - self.quick),
+                    variant: showing(0, Cue::Think),
+                    tint: Some((cue, k)),
+                }
+            };
+        }
+        if let Some(e) = self.log.last().filter(|e| e.npc) {
+            let face = e.face();
+            if let Some(thought) = e.holding().filter(|m| m.cue == Cue::Think) {
+                return Act {
+                    cue: Cue::Think,
+                    strength: thought.strength,
+                    variant: showing(e.shown as usize, Cue::Think),
+                    tint: Some(face.map_or(self.rest, |(_, m)| (m.cue, m.strength))),
+                };
+            }
+            if (!e.done() || self.live || self.quiet < self.linger())
+                && let Some((at, m)) = face
+            {
+                return Act::plain(m.cue, m.strength, showing(at, m.cue));
+            }
+        }
+        Act::plain(self.rest.0, self.rest.1, 0)
+    }
+
+    /// Move the face on: change it when the moment calls for another, and
+    /// start a nod or a shake when the words reach one.
+    fn direct(&mut self, dt: f32) {
+        let want = self.want();
+        if !want.same(&self.act) {
+            self.before = Some((self.act, self.act_age));
+            self.act_age = 0.;
+        }
+        self.act = want;
+        self.act_age += dt;
+        if let Some((_, age)) = &mut self.before {
+            *age += dt;
+        }
+        let reached = self.log.last().filter(|e| e.npc).and_then(Entry::gesture);
+        if let Some((at, m)) = reached {
+            let key = (self.log.len() as u64) << 32 | at as u64;
+            if self.nod.is_none_or(|n| n.3 != key) {
+                self.nod = Some((m.cue, m.strength, 0., key));
+            }
+        }
+        if let Some(nod) = &mut self.nod {
+            nod.2 += dt;
+        }
+    }
+
+    /// The listener's face now, as this person shows it.
+    fn expression(&self, who: style::Persona) -> Expression {
+        let silent = self.lips().is_none();
+        if let Some((cue, variant)) = self.preview {
+            return style::face(who, cue, 1., variant, Some(self.age), silent);
+        }
+        let wear = |a: &Act, age: f32| {
+            let e = style::face(who, a.cue, a.strength, a.variant, Some(age), silent);
+            match a.tint {
+                Some((cue, k)) => {
+                    e.lerp(style::face(who, cue, k, a.variant, Some(age), silent), 0.4)
+                }
+                None => e,
+            }
+        };
+        let mut e = wear(&self.act, self.act_age);
+        let onset = who.onset();
+        if let Some((before, age)) = &self.before
+            && self.act_age < onset
+        {
+            let k = self.act_age / onset;
+            e = wear(before, *age).lerp(e, k * k * (3. - 2. * k));
+        }
+        if let Some((cue, k, age, _)) = self.nod {
+            e.head += style::gesture(who, cue, k, age);
+        }
+        e
+    }
+
+    /// Aperture and rounding of the letter currently being spoken; none
+    /// while the words wait on a pause.
     fn lips(&self) -> Option<(f32, f32)> {
-        let entry = self.speaking_line()?;
+        let entry = self.speaking_line().filter(|e| e.holding().is_none())?;
         let at = entry.shown as usize;
         let c = entry.text.chars().nth(at).unwrap_or(' ');
         // Each letter opens then closes, so a run of vowels still moves.
@@ -611,6 +891,9 @@ fn begin(
     let p = society.get(&npc).expect("the partner's mind exists");
     let quick = wits::quickness(p, society.date);
     let pace = wits::pace(p, society.date);
+    let show = perform::expressiveness(p);
+    // Before a word is said they listen, as they are.
+    let rest = resting(society, &npc, &player, Stance::Engaged);
     let mut intro = format!("{name} sedang {}.", p.doing.name().get(Lang::Id));
     if let Some((feeling, amount)) = p.affect.dominant()
         && amount > 0.3
@@ -641,29 +924,109 @@ fn begin(
         pace,
         live: false,
         read: false,
+        show,
+        rest,
+        act: Act::plain(rest.0, rest.1, 0),
+        act_age: 0.,
+        before: None,
+        nod: None,
+        raw: String::new(),
     })
+}
+
+/// The face someone wears between lines in a stance, held lightly.
+fn resting(
+    society: &chronicles_mind::Society,
+    npc: &CharacterId,
+    player: &CharacterId,
+    stance: Stance,
+) -> (Cue, f32) {
+    let Some(p) = society.get(npc) else {
+        return (Cue::Calm, 0.4);
+    };
+    let who = Performer {
+        person: p,
+        bond: p.bonds.get(player),
+        today: society.date,
+        stance,
+    };
+    let (cue, k) = perform::bearing(&who);
+    (
+        cue,
+        (k * (0.35 + 0.35 * perform::expressiveness(p))).clamp(0.15, 0.7),
+    )
+}
+
+/// Text kept to the default font, built a character at a time: ASCII,
+/// typographic marks made readable, single spaces, nothing at either end.
+#[derive(Default)]
+struct Plain {
+    out: String,
+    letters: usize,
+    /// A space is owed before the next letter.
+    space: bool,
+}
+
+impl Plain {
+    fn put(&mut self, c: char) {
+        if c == ' ' {
+            self.space |= self.letters > 0;
+            return;
+        }
+        if std::mem::take(&mut self.space) {
+            self.out.push(' ');
+            self.letters += 1;
+        }
+        self.out.push(c);
+        self.letters += 1;
+    }
+
+    fn push(&mut self, c: char) {
+        match c {
+            '\u{2026}' => "...".chars().for_each(|c| self.put(c)),
+            '\u{2014}' | '\u{2013}' | '\u{2212}' => self.put('-'),
+            '\u{201C}' | '\u{201D}' | '\u{00AB}' | '\u{00BB}' => self.put('"'),
+            '\u{2018}' | '\u{2019}' | '\u{00B4}' | '`' => self.put('\''),
+            '\n' | '\r' | '\t' => self.put(' '),
+            'à' | 'á' | 'â' | 'ä' => self.put('a'),
+            'è' | 'é' | 'ê' | 'ë' => self.put('e'),
+            'ì' | 'í' | 'î' | 'ï' => self.put('i'),
+            'ò' | 'ó' | 'ô' | 'ö' => self.put('o'),
+            'ù' | 'ú' | 'û' | 'ü' => self.put('u'),
+            c if c.is_ascii_graphic() || c == ' ' => self.put(c),
+            _ => {}
+        }
+    }
+
+    /// Where the next letter will stand.
+    fn here(&self) -> usize {
+        self.letters + usize::from(self.space)
+    }
 }
 
 /// The default font draws ASCII only: keep typographic marks readable.
 pub(super) fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\u{2026}' => out.push_str("..."),
-            '\u{2014}' | '\u{2013}' | '\u{2212}' => out.push('-'),
-            '\u{201C}' | '\u{201D}' | '\u{00AB}' | '\u{00BB}' => out.push('"'),
-            '\u{2018}' | '\u{2019}' | '\u{00B4}' | '`' => out.push('\''),
-            '\n' | '\r' | '\t' => out.push(' '),
-            'à' | 'á' | 'â' | 'ä' => out.push('a'),
-            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
-            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
-            'ò' | 'ó' | 'ô' | 'ö' => out.push('o'),
-            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
-            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
-            _ => {}
+    let mut p = Plain::default();
+    text.chars().for_each(|c| p.push(c));
+    p.out
+}
+
+/// A performed reply in the default font, with each face and pause at the
+/// letter it comes before.
+fn plain_marked(performance: &Performance) -> (String, Vec<(usize, Mark)>) {
+    let mut p = Plain::default();
+    let mut marks = Vec::new();
+    for piece in &performance.pieces {
+        match piece {
+            Piece::Words(words) => words.chars().for_each(|c| p.push(c)),
+            Piece::Mark(m) => marks.push((p.here(), *m)),
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let end = p.letters;
+    for (at, _) in &mut marks {
+        *at = (*at).min(end);
+    }
+    (p.out, marks)
 }
 
 fn chips(outcome: &Outcome) -> Vec<Chip> {
@@ -727,6 +1090,7 @@ fn describe(
             session.pace
         ),
     ];
+    lines.push(format!("face     {}", plain(&outcome.performance.script())));
     if !j.notes.is_empty() {
         lines.push(format!("notes: {}", j.notes.join("; ")));
     }
@@ -744,7 +1108,7 @@ fn commit(
         turn, heard, whole, ..
     } = waiting;
     let outcome = match turn {
-        Turn::Reply(prepared) => s.conversation.commit(&mut folk.society, prepared, spoken),
+        Turn::Reply(prepared) => s.conversation.commit(&mut folk.society, *prepared, spoken),
         Turn::Opening { .. } => s.conversation.open(&mut folk.society, spoken),
     };
     info!(
@@ -758,6 +1122,11 @@ fn commit(
         } else {
             "from the mind"
         }
+    );
+    info!(
+        "talk: {} says {}",
+        s.name,
+        plain(&outcome.performance.script())
     );
     s.info = describe(&outcome, s, heard, whole);
     if let Some(f) = s
@@ -773,6 +1142,12 @@ fn commit(
         ));
     }
     s.stance = Some(outcome.stance);
+    s.rest = resting(
+        &folk.society,
+        &s.conversation.npc,
+        &s.conversation.player,
+        outcome.stance,
+    );
     s.chips = chips(&outcome);
     for (id, answer) in &outcome.favours {
         use chronicles_mind::favour::Answer;
@@ -790,29 +1165,25 @@ fn commit(
             age: 0.,
         });
     }
-    let text = plain(&outcome.reply);
-    let gesture = plain(&outcome.gesture);
+    let said = Entry::performed(&outcome.performance, plain(&outcome.gesture));
     let live = std::mem::take(&mut s.live);
+    s.raw.clear();
     match s.log.last_mut().filter(|e| live && e.npc) {
         // The reply was already being spoken as it arrived: finish it in place.
         Some(entry) => {
             let same = entry
                 .text
                 .chars()
-                .zip(text.chars())
+                .zip(said.text.chars())
                 .take_while(|(a, b)| a == b)
                 .count();
             entry.shown = entry.shown.min(same as f32);
-            entry.text = text;
-            entry.gesture = gesture;
+            entry.text = said.text;
+            entry.marks = said.marks;
+            entry.gesture = said.gesture;
         }
         None => {
-            s.log.push(Entry {
-                npc: true,
-                text,
-                gesture,
-                shown: 0.,
-            });
+            s.log.push(said);
             s.quiet = 0.;
         }
     }
@@ -822,25 +1193,42 @@ fn commit(
     }
 }
 
-/// Speak what has arrived of a reply the voice is still writing.
-fn speak_live(s: &mut Session, heard: &Partial) {
-    let text = plain(&heard.reply);
-    let gesture = plain(&heard.gesture);
+/// Speak what has arrived of a reply the voice is still writing, with the
+/// faces and pauses planned for it so far.
+fn speak_live(
+    s: &mut Session,
+    society: &chronicles_mind::Society,
+    stance: Stance,
+    heard: &Partial,
+) {
+    if s.live && heard.reply == s.raw {
+        if let Some(entry) = s.log.last_mut() {
+            entry.gesture = plain(&heard.gesture);
+        }
+        return;
+    }
+    s.raw.clone_from(&heard.reply);
+    let performance = s.conversation.perform(society, stance, &heard.reply, true);
+    let gesture = if heard.gesture.trim().is_empty() {
+        performance.asides.join("; ")
+    } else {
+        heard.gesture.clone()
+    };
+    let said = Entry::performed(&performance, plain(&gesture));
     if s.live
         && let Some(entry) = s.log.last_mut()
     {
         // Replies only grow as they arrive; keep what was said.
-        if text.len() > entry.text.len() && text.starts_with(&entry.spoken()) {
-            entry.text = text;
+        if said.text.len() >= entry.text.len()
+            && said.text.starts_with(&entry.spoken())
+            && (said.text != entry.text || said.marks != entry.marks)
+        {
+            entry.text = said.text;
+            entry.marks = said.marks;
         }
-        entry.gesture = gesture;
-    } else if !text.is_empty() {
-        s.log.push(Entry {
-            npc: true,
-            text,
-            gesture,
-            shown: 0.,
-        });
+        entry.gesture = said.gesture;
+    } else if !said.text.is_empty() {
+        s.log.push(said);
         s.live = true;
         s.quiet = 0.;
     }
@@ -893,22 +1281,38 @@ fn command(s: &mut Session, folk: &mut folk::Folk, speech: &Speech, line: &str) 
                 None => s.info.push(format!("{} has nothing to ask now", s.name)),
             }
         }
+        // A face shown in place of the mind's: by name, in either language,
+        // or the next one; a number picks another showing of it.
         "e" | "ekspresi" | "face" => {
-            let rest: Vec<&str> = words.collect();
+            let mut rest: Vec<&str> = words.collect();
+            let showing = rest.last().and_then(|w| w.parse::<u64>().ok());
+            if showing.is_some() {
+                rest.pop();
+            }
             let wanted = rest.join(" ");
             s.preview = if wanted == "off" || wanted == "mati" {
                 None
             } else if wanted.is_empty() {
-                Some(s.preview.map_or(0, |i| (i + 1) % look::FACES))
+                match (s.preview, showing) {
+                    (Some((cue, _)), Some(v)) => Some((cue, v)),
+                    (current, _) => {
+                        let next = current.map_or(0, |(cue, _)| {
+                            look::FACES.iter().position(|c| *c == cue).map_or(0, |i| i + 1)
+                        });
+                        Some((look::FACES[next % look::FACES.len()], showing.unwrap_or(0)))
+                    }
+                }
             } else {
-                look::face_named(&wanted).or(s.preview)
+                look::face_named(&wanted)
+                    .map(|cue| (cue, showing.unwrap_or(0)))
+                    .or(s.preview)
             };
         }
         "suara" | "voice" => speech.toggle(),
         "prompt" | "brief" => s.show_moment = !s.show_moment,
         _ => {
             s.info = vec![
-                "commands: /e [name|off] preview a face   /suara toggle the local voice   /prompt show the voice brief   /minta what they would ask, asked now"
+                "commands: /e [name] [n] or off preview a face   /suara toggle the local voice   /prompt show the voice brief   /minta what they would ask, asked now"
                     .into(),
             ]
         }
@@ -979,7 +1383,7 @@ fn converse(
             Typed::Send => {
                 if let Some(last) = s.log.last_mut().filter(|e| !e.done()) {
                     // Enter while they speak: hear the rest at once.
-                    last.shown = last.text.chars().count() as f32;
+                    last.finish();
                 } else if s.ended {
                     s.leaving = true;
                 } else if s.waiting.is_none() && !s.input.trim().is_empty() {
@@ -991,12 +1395,7 @@ fn converse(
                     let prepared = s.conversation.prepare(&folk.society, &line);
                     s.moment = prepared.moment.clone();
                     s.speaking = 0.25 + line.len() as f32 / 26.;
-                    s.log.push(Entry {
-                        npc: false,
-                        shown: line.chars().count() as f32,
-                        text: line,
-                        gesture: String::new(),
-                    });
+                    s.log.push(Entry::said(line));
                     s.chips.clear();
                     let ticket = speech.ask(
                         Conversation::system(),
@@ -1011,7 +1410,7 @@ fn converse(
                         .get(&s.conversation.npc)
                         .map_or(1.2, |p| wits::pause(p, folk.society.date, key));
                     s.waiting = Some(Waiting {
-                        turn: Turn::Reply(prepared),
+                        turn: Turn::Reply(Box::new(prepared)),
                         ticket,
                         since: 0.,
                         asked: 0.,
@@ -1076,7 +1475,7 @@ fn converse(
                     commit(&mut folk, s, waiting, spoken, &mut talk.weary);
                 }
                 (None, Some(heard)) => {
-                    speak_live(s, &heard);
+                    speak_live(s, &folk.society, waiting.turn.stance(), &heard);
                     s.waiting = Some(waiting);
                 }
                 (None, None) => s.waiting = Some(waiting),
@@ -1088,10 +1487,11 @@ fn converse(
     if let Some(last) = s.log.last_mut()
         && !last.done()
     {
-        last.shown = (last.shown + s.pace * dt).min(last.text.chars().count() as f32);
+        last.advance(s.pace, dt);
     } else {
         s.quiet += dt;
     }
+    s.direct(dt);
     if s.ended && s.quiet > LINGER {
         s.leaving = true;
     }
@@ -1106,12 +1506,14 @@ fn converse(
 }
 
 /// Faces: the two speakers turn to each other and keep moving on real time;
-/// the listener wears the mind's stance and moves its lips with the letters
-/// it speaks. Everyone else shows, faintly, what they feel.
+/// the listener wears the face of the moment, in their own way, and moves
+/// its lips with the letters it speaks. Everyone else shows, faintly and in
+/// their own way, what they feel.
 fn faces(
     talk: Res<Talk>,
     folk: Res<folk::Folk>,
     player: Res<market::Player>,
+    cast: Option<Res<figure::Cast>>,
     mut roots: Query<(&ResidentVisual, &Transform, &mut figure::Pose)>,
 ) {
     let spots: Vec<(CharacterId, Vec3)> = roots
@@ -1129,13 +1531,20 @@ fn faces(
         let Some(i) = (0..RESIDENTS.len()).find(|&i| resident.0 == direct::actor(i)) else {
             continue;
         };
-        let felt = folk
-            .society
-            .get(folk.mind(i))
-            .and_then(|p| p.affect.dominant());
-        let feeling = felt.map_or_else(default, |(e, amount)| {
-            mood::faint(mood::feeling(e), amount * 0.7)
-        });
+        let person = folk.society.get(folk.mind(i));
+        let who = style::Persona {
+            seed: cast
+                .as_ref()
+                .and_then(|c| c.profiles.get(&resident.0))
+                .map_or_else(|| hash_str(&resident.0.0), |p| p.seed),
+            quick: person.map_or(0.5, |p| wits::quickness(p, folk.society.date)),
+        };
+        // Held still, so the face is built once and not every frame.
+        let feeling = person
+            .and_then(|p| p.affect.dominant())
+            .map_or_else(default, |(e, amount)| {
+                style::face(who, Cue::of_emotion(e), amount * 0.7, 0, None, false)
+            });
         let mut d = figure::Direction {
             mood: feeling,
             ..default()
@@ -1152,16 +1561,13 @@ fn faces(
                 d.awake = true;
                 d.toward = at(other);
                 if i == s.partner {
-                    d.mood = match (s.preview, s.thinking(), s.mood()) {
-                        (Some(k), _, _) => look::face(k),
-                        (None, Some(t), _) => mood::pondering(s.quick, t).lerp(feeling, 0.25),
-                        (None, None, Some(stance)) => mood::stance(stance).lerp(feeling, 0.3),
-                        // Listening: brows lifted a little, attentive.
-                        (None, None, None) => feeling.lerp(mood::stance(Stance::Engaged), 0.5),
-                    };
+                    d.mood = s.expression(who);
                     if let Some((open, round)) = s.lips() {
-                        // A bilabial can close even a surprised mouth.
+                        // A bilabial can close even a surprised mouth, and
+                        // lips pressed or pushed out loosen to speak.
                         d.mood.open = 0.;
+                        d.mood.press *= 0.35;
+                        d.mood.pout *= 0.5;
                         d.speech = open;
                         d.mood.round = round;
                     }
@@ -1175,6 +1581,21 @@ fn faces(
         }
     }
 }
+
+/// A face as the person with this face seed shows it, `t` seconds in, for
+/// the character studio.
+pub(super) fn studio_face(seed: u64, cue: Cue, t: f32) -> Expression {
+    style::face(
+        style::Persona { seed, quick: 0.5 },
+        cue,
+        1.,
+        0,
+        Some(t),
+        true,
+    )
+}
+
+pub(super) use look::FACES;
 
 #[cfg(test)]
 mod tests {
@@ -1237,6 +1658,118 @@ mod tests {
                 &control.area,
             )
             .unwrap();
+    }
+
+    fn mark(cue: Cue, strength: f32, pause: f32) -> Piece {
+        Piece::Mark(Mark {
+            cue,
+            strength,
+            pause,
+            voiced: true,
+        })
+    }
+
+    /// Smiling, a second's thought, then worry, and a nod at the end.
+    fn performance() -> Performance {
+        Performance {
+            pieces: vec![
+                mark(Cue::Smile, 0.8, 0.),
+                Piece::Words("Pagi, Kisanak.".into()),
+                mark(Cue::Think, 0.7, 1.),
+                Piece::Words(" Kabarku\u{2026}".into()),
+                mark(Cue::Worried, 0.7, 0.2),
+                Piece::Words("  ladangku   tergenang. ".into()),
+                mark(Cue::Nod, 0.5, 0.),
+            ],
+            asides: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_reply_waits_at_its_pauses_and_changes_face_where_it_is_written() {
+        let reply = performance();
+        let mut e = Entry::performed(&reply, String::new());
+        assert_eq!(e.text, "Pagi, Kisanak. Kabarku... ladangku tergenang.");
+        assert_eq!(e.text, plain(&reply.text()));
+        let at: Vec<usize> = e.marks.iter().map(|(i, _)| *i).collect();
+        assert_eq!(at, [0, 14, 25, 45]);
+        let mut t = 0_f32;
+        let mut seen = Vec::new();
+        while !e.done() && t < 10. {
+            e.advance(20., 0.05);
+            t += 0.05;
+            seen.push((
+                e.shown,
+                e.face().map(|f| f.1.cue),
+                e.holding().map(|m| m.cue),
+            ));
+        }
+        // 45 letters at 20 a second, and 1.2 s of pauses.
+        assert!((t - (45. / 20. + 1.2)).abs() < 0.06, "{t}");
+        // A second's thought after the first sentence, with nothing said.
+        let thought: Vec<_> = seen.iter().filter(|r| r.2 == Some(Cue::Think)).collect();
+        assert!(
+            (thought.len() as f32 * 0.05 - 1.).abs() < 0.08,
+            "{}",
+            thought.len()
+        );
+        assert!(thought.iter().all(|r| r.0 == 14.));
+        // A smile through the first words; worry from the third sentence on.
+        assert!(
+            seen.iter()
+                .filter(|r| r.0 < 25.)
+                .all(|r| r.1 == Some(Cue::Smile))
+        );
+        assert!(
+            seen.iter()
+                .filter(|r| r.0 >= 25.)
+                .all(|r| r.1 == Some(Cue::Worried))
+        );
+        assert_eq!(e.gesture().map(|g| g.1.cue), Some(Cue::Nod));
+        assert!(e.holding().is_none());
+        // Enter hears the rest at once, pauses and all.
+        let mut skipped = Entry::performed(&reply, String::new());
+        skipped.finish();
+        assert!(skipped.done() && skipped.holding().is_none());
+    }
+
+    #[test]
+    fn plain_text_is_the_same_letter_by_letter() {
+        fn reference(text: &str) -> String {
+            let mut out = String::new();
+            for c in text.chars() {
+                match c {
+                    '\u{2026}' => out.push_str("..."),
+                    '\u{2014}' | '\u{2013}' | '\u{2212}' => out.push('-'),
+                    '\u{201C}' | '\u{201D}' | '\u{00AB}' | '\u{00BB}' => out.push('"'),
+                    '\u{2018}' | '\u{2019}' | '\u{00B4}' | '`' => out.push('\''),
+                    '\n' | '\r' | '\t' => out.push(' '),
+                    'à' | 'á' | 'â' | 'ä' => out.push('a'),
+                    'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+                    'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+                    'ò' | 'ó' | 'ô' | 'ö' => out.push('o'),
+                    'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
+                    c if c.is_ascii_graphic() || c == ' ' => out.push(c),
+                    _ => {}
+                }
+            }
+            out.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        for text in [
+            "",
+            "   ",
+            "  Ya\u{2026}  \u{201C}baik\u{201D} \u{2014}\tcaf\u{e9}\n\n lagi  ",
+            "\u{1F600} \u{1F600}x",
+            "a\u{00A0}b \u{3000} c",
+            "\u{2026}\u{2026} . ",
+        ] {
+            assert_eq!(plain(text), reference(text), "{text:?}");
+            let words = Performance {
+                pieces: vec![Piece::Words(text.into())],
+                asides: Vec::new(),
+            };
+            assert_eq!(plain_marked(&words).0, reference(text));
+        }
     }
 
     #[test]
@@ -1329,8 +1862,9 @@ mod tests {
         crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
         type_line(&mut app, "Halo");
         let mut spoke = false;
-        // Long enough for the slowest pause and the first letters.
-        for _ in 0..360 {
+        // Long enough for the slowest pause, a pause before the first word
+        // and the first letters.
+        for _ in 0..600 {
             frame(&mut app, 16);
             let world = app.world_mut();
             let mut q = world.query::<(&ResidentVisual, &figure::Pose)>();
@@ -1347,6 +1881,68 @@ mod tests {
 
     fn session(app: &App) -> &Session {
         app.world().resource::<Talk>().session.as_ref().unwrap()
+    }
+
+    #[test]
+    fn the_listener_changes_face_mid_reply_and_stops_to_think_with_closed_lips() {
+        let mut app = village();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>();
+        neighbours(&mut app);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        {
+            let mut talk = app.world_mut().resource_mut::<Talk>();
+            let s = talk.session.as_mut().unwrap();
+            s.log.push(Entry::performed(&performance(), String::new()));
+            s.quiet = 0.;
+        }
+        let mut seen: Vec<(Cue, f32, Expression, f32)> = Vec::new();
+        for _ in 0..400 {
+            frame(&mut app, 20);
+            let (cue, shown) = {
+                let s = session(&app);
+                (s.act.cue, s.log.last().unwrap().shown)
+            };
+            let world = app.world_mut();
+            let mut q = world.query::<(&ResidentVisual, &figure::Pose)>();
+            let d = q
+                .iter(world)
+                .find(|(r, _)| r.0 == direct::actor(1))
+                .map(|(_, p)| p.direction)
+                .unwrap();
+            seen.push((cue, shown, d.mood, d.speech));
+        }
+        // A smile, a thought, worry, and then back to how they listen.
+        let mut order: Vec<Cue> = seen.iter().map(|r| r.0).collect();
+        order.dedup();
+        let first = |cue| order.iter().position(|c| *c == cue).unwrap();
+        assert!(first(Cue::Smile) < first(Cue::Think), "{order:?}");
+        assert!(first(Cue::Think) < first(Cue::Worried), "{order:?}");
+        assert_ne!(
+            order.last(),
+            Some(&Cue::Worried),
+            "the face settles: {order:?}"
+        );
+        // The thought holds the words for about a second, lips still...
+        let thinking: Vec<_> = seen.iter().filter(|r| r.0 == Cue::Think).collect();
+        let held = thinking.len() as f32 * 0.02;
+        assert!((0.8..1.3).contains(&held), "{held}");
+        assert!(thinking.iter().all(|r| r.1 == 14. && r.3 == 0.));
+        // ...while the eyes go where this person's thoughts go.
+        assert!(thinking.windows(2).any(|w| w[0].2.gaze != w[1].2.gaze));
+        // They smile as they begin and are worried as they end.
+        let smiling = seen
+            .iter()
+            .find(|r| r.0 == Cue::Smile && r.1 >= 12.)
+            .unwrap();
+        assert!(smiling.2.smile > 0.15, "{:?}", smiling.2);
+        let worried = seen
+            .iter()
+            .find(|r| r.0 == Cue::Worried && r.1 > 30.)
+            .unwrap();
+        assert!(worried.2.inner > 0.15, "{:?}", worried.2);
     }
 
     #[test]
@@ -1372,6 +1968,16 @@ mod tests {
             "answered after {waited} s of {pause}"
         );
         let shown = session(&app).log[1].shown;
+        // Pauses aside (they have their own test), the words come at the
+        // listener's own pace.
+        app.world_mut()
+            .resource_mut::<Talk>()
+            .session
+            .as_mut()
+            .unwrap()
+            .log[1]
+            .marks
+            .retain(|(_, m)| m.pause == 0.);
         frame(&mut app, 100);
         let reply = &session(&app).log[1];
         let expected = (shown + pace * 0.1).min(reply.text.chars().count() as f32);
@@ -1389,28 +1995,38 @@ mod tests {
         frame(&mut app, 16);
         crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
         type_line(&mut app, "Halo");
-        {
-            let mut talk = app.world_mut().resource_mut::<Talk>();
-            let s = talk.session.as_mut().unwrap();
-            let heard = |reply: &str| Partial {
-                gesture: "mengangguk".into(),
-                reply: reply.into(),
-                said: false,
-            };
-            speak_live(s, &heard("Baik, kis"));
-            s.log.last_mut().unwrap().shown = 4.;
-            speak_live(s, &heard("Baik, kisanak."));
-            // What was already said is never taken back.
-            speak_live(s, &heard("Bukan begitu maksud hamba."));
-            assert_eq!(s.log.len(), 2);
-            assert_eq!(s.log[1].text, "Baik, kisanak.");
-            assert_eq!(s.log[1].gesture, "mengangguk");
-            assert!(s.thinking().is_none() && s.working());
-            assert!(
-                s.mood().is_some(),
-                "the mind's expectation shows while it speaks"
-            );
-        }
+        app.world_mut()
+            .resource_scope(|world, mut talk: Mut<Talk>| {
+                let society = &world.resource::<folk::Folk>().society;
+                let s = talk.session.as_mut().unwrap();
+                let heard = |reply: &str| Partial {
+                    gesture: "mengangguk".into(),
+                    reply: reply.into(),
+                    said: false,
+                };
+                speak_live(s, society, Stance::Polite, &heard("[smile] Baik, kis"));
+                s.log.last_mut().unwrap().shown = 4.;
+                speak_live(s, society, Stance::Polite, &heard("[smile] Baik, kisanak."));
+                // What was already said is never taken back.
+                speak_live(
+                    s,
+                    society,
+                    Stance::Polite,
+                    &heard("Bukan begitu maksud hamba."),
+                );
+                assert_eq!(s.log.len(), 2);
+                assert_eq!(s.log[1].text, "Baik, kisanak.");
+                assert_eq!(s.log[1].gesture, "mengangguk");
+                assert_eq!(
+                    s.log[1].face().map(|(at, m)| (at, m.cue)),
+                    Some((0, Cue::Smile))
+                );
+                assert!(s.thinking().is_none() && s.working());
+                assert!(
+                    s.mood().is_some(),
+                    "the mind's expectation shows while it speaks"
+                );
+            });
         // The mind's answer then takes the same place in the log.
         for _ in 0..300 {
             frame(&mut app, 20);
@@ -1436,7 +2052,9 @@ mod tests {
 
     fn favour(app: &App, id: u64) -> chronicles_mind::favour::Favour {
         let folk = app.world().resource::<folk::Folk>();
-        chronicles_mind::favour::get(&folk.society, id).unwrap().clone()
+        chronicles_mind::favour::get(&folk.society, id)
+            .unwrap()
+            .clone()
     }
 
     #[test]
@@ -1447,7 +2065,11 @@ mod tests {
         let aru = direct_mind(&app, 0);
         app.world_mut().resource_mut::<hail::Hail>().hurry();
         frame(&mut app, 16);
-        assert_eq!(app.world().resource::<Talk>().caller, Some(2), "she sets out");
+        assert_eq!(
+            app.world().resource::<Talk>().caller,
+            Some(2),
+            "she sets out"
+        );
         let mut near = false;
         for _ in 0..600 {
             frame(&mut app, 100);
@@ -1472,7 +2094,14 @@ mod tests {
             Plea::Childcare { child } => child,
             other => panic!("{other:?}"),
         };
-        let name = app.world().resource::<folk::Folk>().society.get(&child).unwrap().name.clone();
+        let name = app
+            .world()
+            .resource::<folk::Folk>()
+            .society
+            .get(&child)
+            .unwrap()
+            .name
+            .clone();
         assert!(s.log[0].text.contains(&name), "{}", s.log[0].text);
         // The player says yes.
         for _ in 0..200 {
@@ -1494,7 +2123,14 @@ mod tests {
             "she goes back to her day"
         );
         // A while at home with the children keeps the promise.
-        let before = app.world().resource::<folk::Folk>().society.get(&luma).unwrap().bonds[&aru].affection;
+        let before = app
+            .world()
+            .resource::<folk::Folk>()
+            .society
+            .get(&luma)
+            .unwrap()
+            .bonds[&aru]
+            .affection;
         {
             let mut session = app.world_mut().resource_mut::<SimulationSession>();
             let area = direct::Control::default().area;
@@ -1507,7 +2143,14 @@ mod tests {
             frame(&mut app, 100);
         }
         assert_eq!(favour(&app, id).answer, Answer::Kept);
-        let after = app.world().resource::<folk::Folk>().society.get(&luma).unwrap().bonds[&aru].affection;
+        let after = app
+            .world()
+            .resource::<folk::Folk>()
+            .society
+            .get(&luma)
+            .unwrap()
+            .bonds[&aru]
+            .affection;
         assert!(after > before, "{before} -> {after}");
     }
 
@@ -1517,7 +2160,11 @@ mod tests {
         tired_wife(&mut app);
         for _ in 0..600 {
             frame(&mut app, 100);
-            assert_eq!(app.world().resource::<Talk>().caller, None, "not in the first minute");
+            assert_eq!(
+                app.world().resource::<Talk>().caller,
+                None,
+                "not in the first minute"
+            );
         }
         // A test day is a minute long: she is worn out again today.
         tired_wife(&mut app);

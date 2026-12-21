@@ -5,9 +5,15 @@
 //! `--plea-preview` instead wears Luma out at work, with the children at
 //! home, and lets her come over to ask Aru for help; the player says yes.
 //! `--capture-plea` writes its screenshots to `target/plea-preview`.
+//!
+//! `--expression-preview` shows the faces of talk on Sena, then on Luma:
+//! each face in its plainest showing, then other showings of a few, so one
+//! person's smile can be set against another's. `--capture-expressions`
+//! writes them to `target/expression-preview`.
 use super::*;
 use bevy::input::ButtonState;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use chronicles_mind::dialogue::perform::Cue;
 
 const LINE: &str = "Selamat pagi, Sena. Bagaimana kabarmu hari ini?";
 /// A second line, answered with the voice already loaded.
@@ -16,7 +22,19 @@ const FOLDER: &str = "target/talk-preview";
 
 /// Place Sena about a metre from the player, wherever the player stands.
 fn stage(engine: &mut SimulationEngine, control: &direct::Control, player: usize) {
-    let sena = direct::actor(if player == 1 { 0 } else { 1 });
+    let sena = if player == 1 { 0 } else { 1 };
+    place(engine, control, player, sena, &[(10, 4), (-10, 4), (4, 10), (4, -10), (12, 0), (0, 12)]);
+}
+
+/// Place a resident at the first free spot of `offsets` around the player.
+fn place(
+    engine: &mut SimulationEngine,
+    control: &direct::Control,
+    player: usize,
+    who: usize,
+    offsets: &[(i32, i32)],
+) {
+    let sena = direct::actor(who);
     let Some(here) = engine
         .world()
         .spatial_state(&direct::actor(player))
@@ -28,7 +46,7 @@ fn stage(engine: &mut SimulationEngine, control: &direct::Control, player: usize
         character: sena.clone(),
         route: None,
     });
-    for (dx, dz) in [(10, 4), (-10, 4), (4, 10), (4, -10), (12, 0), (0, 12)] {
+    for &(dx, dz) in offsets {
         let to = GroundPoint {
             x: here.x + dx,
             z: here.z + dz,
@@ -55,6 +73,8 @@ pub(crate) struct Preview {
     pub capture: bool,
     /// Someone comes over to ask, instead of the player starting the talk.
     pub plea: bool,
+    /// The faces of talk, shown one by one on two residents.
+    pub faces: bool,
 }
 
 impl Plugin for Preview {
@@ -63,7 +83,9 @@ impl Plugin for Preview {
             capture: self.capture,
             ..default()
         });
-        if self.plea {
+        if self.faces {
+            app.add_systems(Update, faces.before(super::approach));
+        } else if self.plea {
             app.add_systems(Update, plea.before(super::approach));
         } else {
             app.add_systems(Update, run.before(super::approach));
@@ -368,6 +390,119 @@ fn run(
         }
         16 if t > 1.5 && script.capture => {
             exit.write(AppExit::Success);
+        }
+        _ => {}
+    }
+}
+
+const FACES_FOLDER: &str = "target/expression-preview";
+
+/// The faces shown on each resident, then other showings of the smile, the
+/// laugh and anger on the first.
+fn showings(first: bool) -> Vec<(Cue, u64)> {
+    use Cue::*;
+    let mut out: Vec<(Cue, u64)> = [
+        Smile, Laugh, Sad, Cry, Angry, Afraid, Love, Jealous, Shy, Surprised, Disgust, Think,
+    ]
+    .into_iter()
+    .map(|c| (c, 0))
+    .collect();
+    if first {
+        out.extend([(Smile, 1), (Smile, 2), (Smile, 3), (Laugh, 1), (Angry, 1)]);
+    }
+    out
+}
+
+/// Talk with Sena, then with Luma, and show each face in turn.
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+fn faces(
+    mut commands: Commands,
+    mut script: ResMut<Script>,
+    mut session: ResMut<SimulationSession>,
+    control: Res<direct::Control>,
+    player: Res<market::Player>,
+    real: Res<Time<Real>>,
+    mut talk: ResMut<Talk>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut events: EventWriter<KeyboardInput>,
+    windows: Query<Entity, With<bevy::window::PrimaryWindow>>,
+    mut exit: EventWriter<AppExit>,
+    mut shown: Local<usize>,
+) {
+    script.clock += real.delta_secs();
+    let t = script.clock;
+    // Both residents shown: close the game once the last shot is written.
+    if script.step >= 20 {
+        if t > 0.5 && script.capture {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
+    let window = windows.single().unwrap_or(Entity::PLACEHOLDER);
+    let me = player.index;
+    let (sena, luma) = ([1, 0][usize::from(me == 1)], [2, 0][usize::from(me == 2)]);
+    let first = script.step < 10;
+    let partner = if first { sena } else { luma };
+    let list = showings(first);
+    match script.step % 10 {
+        // Let the world load, then bring the resident over and talk.
+        0 if t > 9. || (!first && t > 1.5) => {
+            if !first {
+                // Sena steps back so that Luma is the one spoken to.
+                place(&mut session.0, &control, me, sena, &[(60, 0), (-60, 0), (0, 60), (0, -60)]);
+            }
+            place(&mut session.0, &control, me, partner, &[(10, 4), (-10, 4), (4, 10), (4, -10), (12, 0), (0, 12)]);
+            script.step += 1;
+        }
+        1 if talk.near == Some(partner) => {
+            keys.press(KeyCode::Enter);
+            script.step += 1;
+        }
+        2 => {
+            keys.release(KeyCode::Enter);
+            script.clock = 0.;
+            *shown = 0;
+            script.step += 1;
+        }
+        // Each face, once the shot has settled on the listener.
+        3 if t > 2.5 => {
+            if let Some(s) = talk.session.as_mut() {
+                s.preview = list.get(*shown).copied();
+            }
+            script.clock = 0.;
+            script.step += 1;
+        }
+        4 if t > 0.9 => {
+            let (cue, showing) = list[*shown];
+            let name = format!(
+                "{}-{:02}-{}{}",
+                RESIDENTS[partner].name.to_lowercase(),
+                *shown,
+                cue.key(),
+                if showing > 0 { format!("-{showing}") } else { String::new() }
+            );
+            info!("expression preview: {name}");
+            if script.capture {
+                shot_in(&mut commands, FACES_FOLDER, &name);
+            }
+            *shown += 1;
+            if *shown < list.len() {
+                // The next face at once: the shot has long settled.
+                script.step -= 1;
+                script.clock = 3.;
+            } else {
+                script.step += 2;
+                script.clock = 0.;
+            }
+        }
+        // Done with this resident: leave, and talk with the next.
+        6 if t > 0.6 => {
+            type_text(&mut events, window, Key::Escape, None);
+            script.step += 1;
+        }
+        7 if talk.session.is_none() => {
+            script.clock = 0.;
+            script.step = if first { 10 } else { 20 };
         }
         _ => {}
     }
