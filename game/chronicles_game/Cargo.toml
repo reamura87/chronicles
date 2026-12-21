@@ -10,6 +10,7 @@ bevy.workspace = true
 chronicles_core = { path = "../../crates/chronicles_core" }
 chronicles_ids = { path = "../../crates/chronicles_ids" }
 chronicles_mind = { path = "../../crates/chronicles_mind" }
+chronicles_voice = { path = "../../crates/chronicles_voice" }
 chronicles_sim = { path = "../../crates/chronicles_sim" }
 chronicles_time = { path = "../../crates/chronicles_time" }
 serde.workspace = true

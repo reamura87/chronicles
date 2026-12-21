@@ -41,15 +41,71 @@ pub(super) fn patch(m:&mut Paint,s:Surface,nx:usize,ny:usize,sample:impl Fn(f32,
     }
 }
 
+/// A passing expression laid over the inherited face. Presentation only:
+/// it never enters a save and never changes the profile. Every field is
+/// zero at rest and the face is then exactly the generated one.
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+pub(crate) struct Expression {
+    /// Mouth corners, -1 frown to 1 smile, on top of the inherited curve.
+    pub smile:f32,
+    /// Parted lips, 0 closed to 1 wide (speech, surprise, fear).
+    pub open:f32,
+    /// Both brows, -1 lowered to 1 raised.
+    pub brow:f32,
+    /// Inner brow ends, -1 drawn down (anger) to 1 lifted (worry, grief).
+    pub inner:f32,
+    /// Eye aperture, -1 narrowed to 1 wide.
+    pub lids:f32,
+    /// Lower lids lifted by the cheeks, 0 to 1 (a true smile, suspicion).
+    pub squint:f32,
+    /// One-sided brow and mouth corner, -1 to 1 (doubt, a smirk).
+    pub skew:f32,
+    /// Where the irises look, -1 to 1 on each axis; +x to the face's left.
+    pub gaze:Vec2,
+}
+
+impl Expression {
+    fn clamped(self)->Self {
+        let c=|v:f32,lo:f32,hi:f32| if v.is_finite() {v.clamp(lo,hi)} else {0.};
+        Self { smile:c(self.smile,-1.,1.),open:c(self.open,0.,1.),brow:c(self.brow,-1.,1.),
+            inner:c(self.inner,-1.,1.),lids:c(self.lids,-1.,1.),squint:c(self.squint,0.,1.),
+            skew:c(self.skew,-1.,1.),gaze:Vec2::new(c(self.gaze.x,-1.,1.),c(self.gaze.y,-1.,1.)) }
+    }
+
+    /// Steps of 1/16 per field, so a mesh is rebuilt only for a visible change.
+    pub(super) fn eyes_key(self)->[i8;7] {
+        let q=|v:f32| (v*16.).round() as i8;
+        [q(self.brow),q(self.inner),q(self.lids),q(self.squint),q(self.skew),q(self.gaze.x),q(self.gaze.y)]
+    }
+
+    pub(super) fn mouth_key(self)->[i8;3] {
+        let q=|v:f32| (v*16.).round() as i8;
+        [q(self.smile),q(self.open),q(self.skew)]
+    }
+
+    pub(crate) fn lerp(self,to:Self,t:f32)->Self {
+        let l=|a:f32,b:f32| a+(b-a)*t;
+        Self { smile:l(self.smile,to.smile),open:l(self.open,to.open),brow:l(self.brow,to.brow),
+            inner:l(self.inner,to.inner),lids:l(self.lids,to.lids),squint:l(self.squint,to.squint),
+            skew:l(self.skew,to.skew),gaze:self.gaze.lerp(to.gaze,t) }
+    }
+}
+
 pub(super) struct Face {
     p:Profile,
     eye:f32, spacing:f32, nose:f32,
+    e:Expression,
 }
 
 impl Face {
     pub(super) fn new(p:Profile)->Self {
         Self { p,eye:1.612+p.value(2)*0.009,spacing:0.035+p.value(3)*0.005,
-            nose:1.574+p.value(0)*0.009 }
+            nose:1.574+p.value(0)*0.009,e:Expression::default() }
+    }
+
+    pub(super) fn with(mut self,e:Expression)->Self {
+        self.e=e.clamped();
+        self
     }
 
     fn width(&self,y:f32)->f32 {
@@ -122,7 +178,6 @@ impl Face {
             m.on(Surface::Brass).oval([side*0.088,1.575,0.007],[0.004,0.006,0.004],c.trim);
 
         }
-        self.lips(m,c);
     }
 
     pub(super) fn eyes(&self,m:&mut Paint,c:&Palette,blink:f32) {
@@ -130,11 +185,15 @@ impl Face {
     }
 
     fn eye(&self,m:&mut Paint,side:f32,c:&Palette,blink:f32) {
+        let e=self.e;
         let size=1.+0.16*self.p.value(10);
-        let rest=0.91*(1.+self.p.value(13));
+        let rest=0.91*(1.+self.p.value(13))*(1.+0.34*e.lids);
         let aperture=rest*(1.-blink);
+        // The cheeks push the lower lid up; the upper lid is left alone.
+        let lower=1.-0.42*e.squint;
         let ink=tone(0x20171a);
         let tilt=self.p.value(12);
+        let (look_x,look_y)=(e.gaze.x*0.0034,e.gaze.y*0.0022);
         let at=|u:f32| {
             let t=2.*u-1.;
             let arch=(1.-t*t).max(0.).powf(0.76);
@@ -146,15 +205,17 @@ impl Face {
         if aperture>0.025 {
             patch(m,Surface::Glass,44,16,|u,v|{
                 let (x,mid,arch)=at(u);
-                let y=mid+(v-0.43)*arch*0.014*aperture*size;
-                let dx=x-self.spacing*side;
-                let dy=y-self.eye-0.0015;
+                let reach=if v<0.43 {lower} else {1.};
+                let y=mid+(v-0.43)*arch*0.014*aperture*size*reach;
+                let dx=x-self.spacing*side-look_x;
+                let dy=y-self.eye-0.0015-look_y;
                 let r=dx.hypot(dy)/(0.0087*size);
                 let iris=c.iris*(0.55+0.66*ramp(-dy/0.007)+0.1*(dx.atan2(dy)*17.).sin());
                 let ring=iris.lerp(ink,ramp((r-0.74)*5.));
                 let pupil=ink.lerp(ring,ramp((r-0.48)*9.));
                 let mut shade=pupil.lerp(tone(0xbcb5ad),ramp((r-0.97)*8.))*(1.-0.62*ramp((v-0.45)/0.55));
-                shade+=Vec3::splat(gauss((dx+0.0028)/0.0016,(dy-0.0026)/0.0013)*2.15);
+                // The highlight is the sky's reflection: it stays put as the iris moves.
+                shade+=Vec3::splat(gauss((dx+look_x+0.0028)/0.0016,(dy+look_y-0.0026)/0.0013)*2.15);
                 (Vec3::new(x,y,self.front(x,y)+0.0006+0.004*arch*(v*PI).sin()*(1.-blink)),shade)
             });
         }
@@ -162,7 +223,7 @@ impl Face {
         for upper in [true,false] {
             patch(m,Surface::Skin,32,6,|u,v|{
                 let (x,mid,arch)=at(u);
-                let dist=if upper {0.008} else {-0.006};
+                let dist=if upper {0.008} else {-0.006*lower};
                 let offset=if upper {0.007+0.0118*rest*size*blink}
                     else {-0.004-0.0022*rest*size*blink};
                 let y=mid+arch*(dist*aperture*size+offset*v);
@@ -173,7 +234,7 @@ impl Face {
             });
             patch(m,Surface::Skin,28,3,|u,v|{
                 let (x,mid,arch)=at(u);
-                let (dy,depth)=if upper {(0.008,0.0029)} else {(-0.006,0.00068)};
+                let (dy,depth)=if upper {(0.008,0.0029)} else {(-0.006*lower,0.00068)};
                 let y=mid+dy*arch*aperture*size+(v-0.3)*depth*(0.22+arch);
                 let col=if upper {ink} else {(c.skin*0.38).lerp(ink,blink)};
                 (Vec3::new(x,y,self.front(x,y)+if upper {0.00165} else {0.00145}),col)
@@ -181,22 +242,28 @@ impl Face {
         }
         patch(m,Surface::Hair,24,3,|u,v|{
             let t=2.*u-1.;
-            let x=self.spacing*side+0.024*t;
+            // 1 at the end nearest the nose, 0 at the temple.
+            let inner=(1.-side*t)*0.5;
+            let knit=(-e.inner).max(0.)*inner;
+            let x=self.spacing*side+0.024*t-side*0.0022*knit;
             let y=self.eye+0.017+0.0045*(1.-t*t)+tilt*side*t*0.007+
+                e.brow*0.0042+e.inner*0.0056*inner*inner+e.skew*side*0.0032+
                 (v-0.5)*(0.0004+0.0048*(1.-t*t)*(1.-0.42*side*t));
             (Vec3::new(x,y,self.front(x,y)+0.0009),c.hair*(0.40+0.22*v+0.12*(u*85.).sin()))
         });
     }
 
-    fn lips(&self,m:&mut Paint,c:&Palette) {
-        let smile=self.p.value(14);
-        let open=f32::from(self.p.sliders[15])*0.00012;
+    pub(super) fn lips(&self,m:&mut Paint,c:&Palette) {
+        let e=self.e;
+        let smile=(self.p.value(14)+1.15*e.smile).clamp(-1.6,1.9);
+        let open=f32::from(self.p.sliders[15])*0.00012+e.open*0.0074;
         let rose=c.skin.lerp(tone(0x8a3540),0.64);
         patch(m,Surface::Skin,44,14,|u,v|{
             let t=u*2.-1.;
             let w=1.-t*t;
-            let x=t*(0.023+0.002*smile);
-            let center=1.548+0.006*smile*t*t;
+            // Wide-open lips gather toward the middle, as in a vowel.
+            let x=t*(0.023+0.002*smile-0.0035*e.open);
+            let center=1.548+0.006*smile*t*t+0.004*e.skew*t*t*t;
             let h=(v*2.-1.)*(0.0064+open);
             let y=center+h*w.powf(0.8)+0.0012*gauss((t.abs()-0.32)/0.2,(v-0.84)/0.3);
             let split=ramp((h.abs()-open-0.00045)/0.00065);

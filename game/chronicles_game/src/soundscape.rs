@@ -177,6 +177,7 @@ fn listen(
     roots: Query<(&ResidentVisual, &Transform, &figure::Pose)>,
     sound: Res<Sound>,
     mut volume: ResMut<Volume>,
+    talk: Option<Res<talk::Talk>>,
 ) {
     if keys.just_pressed(KeyCode::KeyN) {
         volume.muted = !volume.muted;
@@ -200,8 +201,10 @@ fn listen(
     levels[BIRDS] *= 1. - 0.91 * weather.rain().max(weather.snow());
     levels[INSECTS] *= 1. - weather.rain().max(weather.snow());
     let playing = !volume.muted && !view.portrait() && !session.0.is_paused();
+    // A conversation holds time still: the world falls nearly silent.
+    let hush = 1. - 0.72 * talk.map_or(0., |t| t.depth);
     levels[MASTER] = if playing {
-        volume.percent as f32 / 100.
+        volume.percent as f32 / 100. * hush
     } else {
         0.
     };

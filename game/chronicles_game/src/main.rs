@@ -36,6 +36,7 @@ mod save;
 mod market;
 mod needs;
 mod folk;
+mod talk;
 mod vision;
 
 use vision::{PreviewVision, scene_units};
@@ -191,6 +192,10 @@ fn main() {
             app.add_systems(Last,vegetation::frame_cost);
             app.insert_resource(save::Slot{directory:"saves/crossing".into(),..default()});
         }
+        if std::env::args().any(|arg|arg=="--talk-preview"||arg=="--capture-talk") {
+            app.add_plugins(talk::Preview{capture:std::env::args().any(|arg|arg=="--capture-talk")});
+            app.insert_resource(save::Slot{directory:"saves/talk-preview".into(),..default()});
+        }
         if std::env::args().any(|arg|arg=="--desert") {
             control.water.desert=true;
             app.insert_resource(save::Slot{directory:"saves/desert".into(),..default()});
@@ -234,7 +239,7 @@ fn main() {
     }
     app.add_plugins(DefaultPlugins);
     if !legacy && !patrol {
-        app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature,silhouette::PlayerOutline));
+        app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature,silhouette::PlayerOutline,talk::Scene));
     }
     app.add_plugins(MaterialPlugin::<breeze::Foliage>::default())
         .add_plugins(MaterialPlugin::<water_view::light::Water>::default())
@@ -264,6 +269,7 @@ fn legacy_controls(mode: Option<Res<direct::Control>>) -> bool { mode.is_none() 
 
 impl Plugin for PreviewControls {
     fn build(&self, app: &mut App) {
+        app.add_plugins(talk::Conversations);
         app.init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>()
             .init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
             Update,
@@ -477,8 +483,10 @@ fn advance_simulation(
     mut accumulator: ResMut<TickAccumulator>,
     speed: Res<SimulationSpeed>,
     mut session: ResMut<SimulationSession>,
+    talk: Option<Res<talk::Talk>>,
 ) {
-    if session.0.is_paused() {
+    // A conversation holds the world still.
+    if session.0.is_paused() || talk.is_some_and(|t| t.still()) {
         return;
     }
 
@@ -641,7 +649,7 @@ mod tests {
         app
     }
 
-    fn frame(app: &mut App, millis: u64) {
+    pub(crate) fn frame(app: &mut App, millis: u64) {
         app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(millis));
         app.update();
     }
@@ -785,7 +793,7 @@ mod tests {
         app
     }
 
-    fn keys(app: &mut App, input: &[KeyCode], millis: u64) {
+    pub(crate) fn keys(app: &mut App, input: &[KeyCode], millis: u64) {
         for &key in input {
             app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
         }
@@ -1098,7 +1106,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn where_is(app: &App, index: usize) -> GroundPoint {
+    pub(crate) fn where_is(app: &App, index: usize) -> GroundPoint {
         app.world().resource::<SimulationSession>().0.world()
             .spatial_state(&CharacterId::from(RESIDENTS[index].id)).unwrap().position()
     }
@@ -1489,13 +1497,13 @@ mod tests {
         let world=app.world_mut();
         assert_eq!(world.resource::<Assets<Image>>().len(),3);
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),42);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),45); // fifteen parts each
         keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
         let world=app.world_mut();
         let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),42);
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),45); // fifteen parts each
         let visible=|app:&mut App| {
             let world=app.world_mut();
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)

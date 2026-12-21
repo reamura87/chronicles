@@ -72,6 +72,7 @@ fn fragment(v:VertexOutput)->@location(0) vec4<f32> {
 #[derive(Component)]
 struct CopyOf(Entity);
 
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn sync(
     mut commands: Commands,
     player: Res<market::Player>,

@@ -790,6 +790,70 @@ Regional runoff weights twelve recent weather samples and stored wetness. The na
 
 `ecology/wild.rs` reconstructs background tree cohorts from upwind stands and stream transport at seed release. Growing time excludes forced drought. Resident areas also retain the individually tracked growth and harvest ledger. Dry windows skip repeated water mesh uploads and reflection rendering. The 85 × 85 active sample window reuses its overlap as the player moves. Bounded per-worker caches keep the drainage graph independent of the travel distance.
 
+### Stage 34 — Talking with residents
+
+Owner request: talk with NPCs inside the game, with a calm, good-looking and very easy interface, a debug mode, more varied faces from the procedural character generator, and time that stops during a conversation with visual effects that make it felt.
+
+**Controls.** Walk within 2.2 m of a living resident. A small pill above their head reads `Enter  Bicara dengan <name>`.
+
+- **Enter** opens the conversation. The keyboard then belongs to it: typing writes the line, Enter sends it, Backspace deletes (Ctrl+Backspace deletes a word).
+- **Enter while the resident is speaking** shows the rest of the line at once.
+- **Esc** ends the conversation.
+- **F1** shows or hides the debug panel.
+
+No key reaches the game while a conversation is open, so typing never walks, saves or switches resident.
+
+**Mind and voice.** `talk.rs` opens a `chronicles_mind::dialogue::Conversation` between the player's mind and the resident's mind in `folk::Folk`.
+
+- Each line is prepared by the mind, then voiced by the bundled local model (`chronicles_voice`).
+- The model starts on a background thread the first time anyone is within reach, so the first reply is usually ready.
+- The mind's own template reply is used when the voice is off or broken, or after 75 s.
+- A resident who ends a conversation will not talk again that day.
+- While the model thinks, the game draws at 30 frames a second (`WinitSettings`), leaving the graphics card to the model.
+
+**Time stops.** `advance_simulation` returns while a conversation is open, so no tick, need, route or weather step runs. `Time<Virtual>` is paused too, which freezes rain drops in the air, foliage sway and water. The two speakers are animated on real time.
+
+**Visual effects** (`talk/look.rs`):
+
+- the camera swoops from the isometric view to a shot over the player's shoulder onto the resident's face. It starts as a long lens matched to the orthographic view, so there is no cut;
+- the background falls out of focus (Gaussian depth of field focused on the face);
+- the colour drains a little and cools (`ColorGrading`), and the fog moves back for the close shot;
+- a soft key light falls on the faces;
+- black bars close in at the top and bottom, hiding the game readout;
+- a ripple rings out from the resident and the screen flashes faintly as time stops;
+- the edges glow with the resident's mood: amber when warm, crimson when hostile, violet when afraid, steel when cold;
+- the nature sounds fall to 28 percent.
+
+**Panel.** A dark, translucent panel at the bottom holds the resident's name and current stance, the player's last line, and the reply. The reply opens with the gesture in brackets and types out at 42 letters a second. Small chips report changes in the resident's regard (`+ akrab`, `- percaya`, …) and fade after 4.5 s. While the model thinks, the stance reads `berpikir` and dots pulse. The footer shows the keys and whether the reply comes from the local model or the built-in templates. All text is ASCII, because Bevy's default font has no other glyphs; `talk::plain` maps typographic punctuation and accented letters.
+
+**Faces.** `face.rs` gains an `Expression`: smile, mouth opening, brow height, inner brow, lids, squint, skew and gaze. Each is applied on top of the resident's own profile sliders.
+
+- The lips are their own mesh (`Part::Mouth`), so speech rebuilds only them. Eyes and lips are rebuilt only when their quantised expression changes.
+- `talk/mood.rs` gives each of the 25 dialogue stances and 12 emotions its own face.
+- In a conversation the resident shows the stance of its last line, blended with its feeling. Before the first line it shows its feeling, and the player and the resident turn to face each other.
+- Lips follow the letters as the reply types out (open vowels open wide; m, b and p close).
+- Outside conversations every resident shows its dominant emotion faintly.
+
+**Debug mode (F1).** A panel at the top right shows:
+
+- the voice state and endpoint;
+- the listener's age, activity and place;
+- their dominant feeling, valence and stress;
+- their regard for the player;
+- the live face values;
+- the scene depth, patience and how long the model has been thinking;
+- the mind's reading of the last line (stance, acts, register against the expected register, face threat, sincerity, bond changes, whether the model or a template voiced it and in how many seconds).
+
+Commands typed in the line while debug is on:
+
+- `/e <name>` holds any stance or emotion face, in Indonesian or English; `/e off` releases it;
+- `/suara` turns the local voice on or off;
+- `/prompt` shows the brief sent to the model.
+
+**Preview.** `cargo run -p chronicles_game -- --talk-preview` puts Sena beside the player after ten seconds and opens a conversation by itself. `--capture-talk` also writes five screenshots to `target/talk-preview` and closes the game. Both use the `saves/talk-preview` directory.
+
+**Not saved.** Conversations change the minds' bonds and memories, which are saved with the village. The open conversation itself, the camera shot and the overlay are not saved.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -837,6 +901,7 @@ The project has progressed through these foundations:
 | 33.6 | Village minds in the game | Local implementation |
 | 33.7 | Circumnavigation, one-hour player day, ENSO and forest succession | Local implementation |
 | 33.8 | Earth-scale circumference, long-range travel, wind and river dispersal, occlusion overlay | Local implementation |
+| 34 | Conversations with residents: time stop, cinematic shot, expressive faces and debug panel | Local implementation |
 | 33.9 | Global drainage, regional climate, persistent erosion and forest recruitment | Local implementation |
 | 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
 | 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |

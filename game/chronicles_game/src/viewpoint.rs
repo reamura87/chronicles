@@ -96,12 +96,21 @@ impl View {
     }
 }
 
-pub fn sync((control,survey):(Res<direct::Control>,Option<Res<WaterSurvey>>),
+pub fn sync((control,survey,cut):(Res<direct::Control>,Option<Res<WaterSurvey>>,Option<Res<talk::Cut>>),
     rig:Res<CameraRig>, view:Res<View>, player:Res<market::Player>, selection:Res<ResidentSelection>,
     roots:Query<(&ResidentVisual,&Transform,&figure::Pose),Without<Camera3d>>,
     mut camera:Query<(&mut Transform,&mut Projection),water_view::mirror::MainCamera>,
 ) {
     let Ok((mut t,mut projection))=camera.single_mut() else {return};
+    // A conversation takes the camera for its own shot.
+    if let Some((shot,fov))=cut.and_then(|c|c.shot) {
+        *t=shot;
+        match &mut *projection {
+            Projection::Perspective(p) => p.fov=fov,
+            other => *other=Projection::Perspective(PerspectiveProjection {fov,near:0.035,..default()}),
+        }
+        return;
+    }
     if view.mode==Mode::Iso {
         let active=direct::actor(player.index);
         let center=roots.iter().find(|(r,_,_)|r.0==active)

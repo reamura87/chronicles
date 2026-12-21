@@ -180,7 +180,7 @@ fn nodes(base: IVec2) -> [Node; N] {
         }
     });
     for index in 0..N {
-        if index % WIDTH == 0 || index % WIDTH == WIDTH - 1 || index < WIDTH || index >= N - WIDTH {
+        if index % WIDTH == 0 || index % WIDTH == WIDTH - 1 || !(WIDTH..N - WIDTH).contains(&index) {
             continue;
         }
         let n = nodes[index];
@@ -402,7 +402,7 @@ const HALF_SAFE: i32 = terrain::HALF + 24;
 // Bounded per-worker memo. No locks on the parallel terrain path, no
 // dependence of simulation state on which worker generated a tile.
 thread_local! {
-    static BASINS:RefCell<VecDeque<(Epoch,Basin)>>=RefCell::new(VecDeque::new());
+    static BASINS:RefCell<VecDeque<(Epoch,Basin)>>=const { RefCell::new(VecDeque::new()) };
 }
 impl Epoch {
     pub fn growing_season(period: u64) -> Self {

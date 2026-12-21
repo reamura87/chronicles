@@ -18,7 +18,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 33.9 — Worldwide rivers, flooding, erosion and forest recruitment.
+Stage 34 — Talking with residents.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -617,6 +617,37 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 34 — Talking with residents
+
+Owner request: talk with NPCs in the game, with an unobtrusive and easy interface, a debug mode, varied faces from the procedural characters, and time that stops during a conversation with visual effects. See PROJECT_CONTEXT.md, Stage 34.
+
+| Key | Effect |
+|---|---|
+| Enter | Within 2.2 m of a resident: start talking. In a conversation: send the line, or show the rest of a reply |
+| Esc | End the conversation |
+| F1 | In a conversation: show or hide the debug panel |
+
+- `game/chronicles_game/src/talk.rs`: conversations with the residents' minds, keyboard capture, the background start of the local voice, the template fallback, and the time stop.
+- `talk/look.rs`: camera shot, depth of field, colour grading, key light, letterbox, mood vignette, ripple, panel, prompt and debug panel.
+- `talk/mood.rs`: a face for every stance and emotion, the stance labels and the vignette tints, and letter-driven lip shapes.
+- `talk/preview.rs`: `--talk-preview` and `--capture-talk`.
+- `face.rs` / `figure.rs`: `Expression`, a separate lip mesh, residents turning to each other, and expression easing on real time.
+- `soundscape.rs`: nature sounds fall while time is stopped. `viewpoint::sync` takes the conversation shot.
+- `chronicles_game` now depends on `chronicles_voice` (path dependency, nothing downloaded).
+- Fixed three clippy lints in earlier code (`hydro/world.rs` range check and `const` thread-local, `silhouette::sync` argument count) so the workspace passes `clippy -D warnings`.
+
+Tests:
+
+- `chronicles_game`: 159 pass, the whole suite. New:
+  - talking holds the world still, and the mind answers without a voice: the tick does not move, the player does not walk while typing, the bond changes, and the world goes on after Esc;
+  - the partner faces the player and moves its lips while speaking;
+  - typed spaces survive key by key; text is kept to the font;
+  - every stance and feeling has its own face within range; letters shape the lips;
+  - debug faces are found by name in either language; overlay textures fade from a clear centre;
+  - extreme expressions keep eyes and lips finite at slider limits.
+- `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
+- The game ran with `--capture-talk` on an RTX 3050 laptop: the local model answered in 10 s, in Indonesian and aware of the rain.
 
 ## Stage 33.9 — Worldwide rivers, flooding, erosion and forest recruitment
 

@@ -183,7 +183,7 @@ impl Palette {
 }
 
 #[path="face.rs"]
-mod face;
+pub(super) mod face;
 
 fn torso(m:&mut Paint,p:Profile,c:&Palette) {
     let (waist,chest,shoulder)=if p.broad {(0.146,0.199,0.222)} else {(0.111,0.155,0.169)};
@@ -375,7 +375,7 @@ fn shoe(m:&mut Paint,side:f32,c:&Palette) {
 }
 
 #[derive(Clone,Copy,Component)]
-pub enum Part { Body, Face, Eyes, Hair, Locks, Waist, Arm(f32), Thigh(f32), Shin(f32), Shoe(f32) }
+pub enum Part { Body, Face, Mouth, Eyes, Hair, Locks, Waist, Arm(f32), Thigh(f32), Shin(f32), Shoe(f32) }
 
 impl Part {
     fn geometry(self,p:Profile) -> Paint {
@@ -384,6 +384,7 @@ impl Part {
         match self {
             Self::Body => torso(&mut m,p,&c),
             Self::Face => {face::Face::new(p).skin(&mut m,&c);face::shape(&mut m,p);}
+            Self::Mouth => {face::Face::new(p).lips(&mut m,&c);face::shape(&mut m,p);}
             Self::Eyes => {face::Face::new(p).eyes(&mut m,&c,0.);face::shape(&mut m,p);}
             Self::Hair|Self::Locks => {face::hair(&mut m,p,&c,matches!(self,Self::Locks));face::shape(&mut m,p);}
             Self::Waist=>waist(&mut m,p),
@@ -398,7 +399,7 @@ impl Part {
     fn pose(self,walk:&gait::Walk) -> Transform {
         let leg=|s:f32| if s<0. {&walk.left} else {&walk.right};
         match self {
-            Self::Body|Self::Face|Self::Eyes|Self::Hair|Self::Locks|Self::Waist=>walk.body,
+            Self::Body|Self::Face|Self::Mouth|Self::Eyes|Self::Hair|Self::Locks|Self::Waist=>walk.body,
             Self::Arm(s)=>walk.arm(s),
             Self::Thigh(s)=>leg(s).upper,
             Self::Shin(s)=>leg(s).lower,
@@ -448,7 +449,7 @@ impl Idle {
             t.rotation*=r;
         };
         match part {
-            Part::Face|Part::Eyes|Part::Hair|Part::Locks=>{
+            Part::Face|Part::Mouth|Part::Eyes|Part::Hair|Part::Locks=>{
                 t.translation+=t.rotation*Vec3::Y*self.rise;
                 rotate(&mut t,1.49,self.turn);
                 if matches!(part,Part::Locks) {rotate(&mut t,1.736,self.sway);}
@@ -469,27 +470,66 @@ impl Idle {
 #[derive(Component)]
 pub(super) struct Lids(pub(super) u8);
 
-pub(super) fn blink(roots:Query<&Pose>,mut eyes:Query<(&ChildOf,&Mesh3d,&mut Lids)>,
+/// The expression an eye or mouth mesh was last built with.
+#[derive(Component,Default)]
+pub(super) struct Built(Vec<i8>);
+
+pub(super) fn blink(roots:Query<&Pose>,mut eyes:Query<(&ChildOf,&Mesh3d,&mut Lids,&mut Built)>,
+    mut mouths:Query<(&ChildOf,&Part,&Mesh3d,&mut Built),Without<Lids>>,
     mut meshes:ResMut<Assets<Mesh>>) {
-    for (parent,mesh,mut lids) in &mut eyes {
+    for (parent,mesh,mut lids,mut built) in &mut eyes {
         let Ok(pose)=roots.get(parent.parent()) else {continue};
         let level=pose.idle.closed;
-        if level==lids.0 {continue;}
+        let key=pose.face.eyes_key();
+        if level==lids.0 && built.0==key {continue;}
         if let Some(target)=meshes.get_mut(&mesh.0) {
             let p=pose.profile;
             let mut m=Paint::default();
-            face::Face::new(p).eyes(&mut m,&Palette::new(p),f32::from(level)/12.);
+            face::Face::new(p).with(pose.face).eyes(&mut m,&Palette::new(p),f32::from(level)/12.);
             face::shape(&mut m,p);
             *target=m.finish();
             lids.0=level;
+            built.0=key.to_vec();
         }
     }
+    for (parent,part,mesh,mut built) in &mut mouths {
+        if !matches!(part,Part::Mouth) {continue;}
+        let Ok(pose)=roots.get(parent.parent()) else {continue};
+        let key=pose.face.mouth_key();
+        if built.0==key {continue;}
+        if let Some(target)=meshes.get_mut(&mesh.0) {
+            let p=pose.profile;
+            let mut m=Paint::default();
+            face::Face::new(p).with(pose.face).lips(&mut m,&Palette::new(p));
+            face::shape(&mut m,p);
+            *target=m.finish();
+            built.0=key.to_vec();
+        }
+    }
+}
+
+/// How a resident should look for a moment, set each frame by whoever
+/// directs the scene (a conversation, a mood). Presentation only.
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+pub(super) struct Direction {
+    /// The expression to ease toward.
+    pub mood:face::Expression,
+    /// Lips parted by speech, 0 to 1, laid over the mood.
+    pub speech:f32,
+    /// A point to turn and face, as in a conversation.
+    pub toward:Option<Vec3>,
+    /// Keep breathing, blinking and turning on real time while the world is still.
+    pub awake:bool,
 }
 
 #[derive(Component)]
 pub struct Pose {
     pub facing: f32,
     pub landing: Option<Vec3>,
+    /// What the scene asks of this face; see [`Direction`].
+    pub(super) direction:Direction,
+    /// The expression shown now, eased toward the direction.
+    pub(super) face:face::Expression,
     idle:Idle,
     phase:f32,
     motion:f32,
@@ -530,23 +570,29 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         let previous=Vec3::new(scene_units(pos.x),0.,scene_units(pos.z));
         let root=commands.spawn((ResidentVisual(id),Visibility::default(),
             Transform::from_translation(previous).with_scale(Vec3::splat(p.scale())),
-            Pose {idle:Idle::default(),facing:0.,landing:None,phase:0.,motion:0.,previous,display:previous,walk:gait::Walk::sample(0.,0.,p.broad),profile:p})).id();
-        for part in [Part::Body,Part::Face,Part::Eyes,Part::Hair,Part::Locks,Part::Waist,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
+            Pose {idle:Idle::default(),facing:0.,landing:None,direction:Direction::default(),face:face::Expression::default(),
+                phase:0.,motion:0.,previous,display:previous,walk:gait::Walk::sample(0.,0.,p.broad),profile:p})).id();
+        for part in [Part::Body,Part::Face,Part::Mouth,Part::Eyes,Part::Hair,Part::Locks,Part::Waist,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
             Part::Shin(-1.),Part::Shin(1.),Part::Shoe(-1.),Part::Shoe(1.)] {
             let geometry=part.geometry(p);
             let cloth=(!p.broad && matches!(part,Part::Waist))
                 .then(|| Hem {rest:geometry.xyz.clone(), amount:0.});
             let mut entity=commands.spawn((ChildOf(root),part,RenderLayers::layer(0).with(1),Mesh3d(meshes.add(geometry.finish())),
                 MeshMaterial3d(cast.material.clone())));
-            if matches!(part,Part::Eyes) {entity.insert(Lids(0));}
+            if matches!(part,Part::Eyes) {entity.insert((Lids(0),Built::default()));}
+            if matches!(part,Part::Mouth) {entity.insert(Built::default());}
             if let Some(hem)=cloth { entity.insert(hem); }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Editor>,view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
+    real:Option<Res<Time<Real>>>,
     mut roots:Query<(&mut Transform,&mut Pose),Without<Part>>,
     mut pieces:Query<(&ChildOf,&Part,&mut Transform),Without<Pose>>) {
+    // Faces answer on real time, so they still move while the world stands still.
+    let wall=real.map_or(time.delta_secs(),|r|r.delta_secs()).min(0.1);
     for (mut t,mut pose) in &mut roots {
         // Interpolate grid steps only on the rendered root. Travel phase
         // follows actual displayed distance, independently of frame rate.
@@ -593,11 +639,25 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             })
         } else {gait::Walk::sample(phase,weight,pose.profile.broad)};
         let mut clock=pose.idle.time;
-        if !session.0.is_paused() && !editor.open {clock+=f64::from(dt);}
+        if pose.direction.awake && !editor.open {clock+=f64::from(wall);}
+        else if !session.0.is_paused() && !editor.open {clock+=f64::from(dt);}
         pose.idle=if editor.open {
             Idle {time:clock,..default()}
         } else {Idle::sample(clock,pose.profile.seed,phase,weight)};
         if view.blink_preview {pose.idle.closed=12;}
+        let direction=pose.direction;
+        if let Some(target)=direction.toward {
+            let to=target-pose.display;
+            if to.xz().length_squared()>0.0004 {
+                let turn=to.x.atan2(to.z)-pose.facing;
+                pose.facing+=turn.sin().atan2(turn.cos())*(1.-(-7.*wall).exp());
+            }
+        }
+        let mut goal=direction.mood;
+        // Speech parts the lips over whatever the mood holds.
+        goal.open=goal.open.max(direction.speech);
+        let rate=if direction.speech>0. {26.} else {9.};
+        pose.face=pose.face.lerp(goal,1.-(-rate*wall).exp());
         t.translation=pose.display;
         if let Some(control)=motor.as_ref() {
             t.translation.y=control.ground_y(t.translation.x,t.translation.z)+if afloat {0.09}else{0.};
@@ -710,6 +770,27 @@ mod tests {
                     assert!(mesh.xyz.iter().flatten().all(|x|x.is_finite()));
                     assert!(mesh.normals.iter().flatten().all(|x|x.is_finite()));
                     assert!(mesh.colors.iter().flatten().all(|x|x.is_finite()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_expressions_keep_the_eyes_and_lips_finite_at_slider_limits() {
+        let profiles=profile::generate(preview_engine(true).world(),profile::SEED);
+        let wild=|v:f32| face::Expression{smile:v,open:v.abs(),brow:v,inner:-v,lids:v,squint:v.abs(),skew:v,gaze:Vec2::splat(v)};
+        for limit in [0,100] {
+            let mut p=profiles[&direct::actor(1)];
+            p.edit([limit;profile::COUNT]);
+            for v in [-9.,-1.,0.,1.,9.] {
+                let c=Palette::new(p);
+                let (mut eyes,mut lips)=(Paint::default(),Paint::default());
+                face::Face::new(p).with(wild(v)).eyes(&mut eyes,&c,0.5);
+                face::Face::new(p).with(wild(v)).lips(&mut lips,&c);
+                for mesh in [eyes,lips] {
+                    assert!(!mesh.xyz.is_empty());
+                    assert!(mesh.xyz.iter().flatten().all(|x|x.is_finite()&&x.abs()<2.5));
+                    assert!(mesh.normals.iter().flatten().all(|x|x.is_finite()));
                 }
             }
         }

@@ -107,6 +107,11 @@ impl Folk {
         }
     }
 
+    /// The mind behind a resident.
+    pub fn mind(&self, index: usize) -> &CharacterId {
+        &self.minds[index]
+    }
+
     /// Residents waiting out the weather where they took cover.
     pub fn held(&self) -> Vec<usize> {
         (0..RESIDENT_COUNT)

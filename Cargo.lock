@@ -1555,6 +1555,7 @@ dependencies = [
  "chronicles_mind",
  "chronicles_sim",
  "chronicles_time",
+ "chronicles_voice",
  "serde",
  "serde_json",
 ]
