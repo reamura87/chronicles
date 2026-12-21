@@ -35,6 +35,12 @@ pub(super) fn enabled(engine: &SimulationEngine) -> bool {
     engine.world().resources.stall(&id(2)).is_some()
 }
 
+/// The resident who keeps the food stall, while it has food to sell.
+pub(super) fn vendor(engine: &SimulationEngine) -> Option<usize> {
+    const SELLER: usize = 2;
+    quote(engine, &id(SELLER)).map(|_| SELLER)
+}
+
 fn quote<'a>(engine: &SimulationEngine, seller: &'a CharacterId) -> Option<KnownOffer<'a>> {
     let stall = engine.world().resources.stall(seller)?;
     (stall.remaining > 0).then_some(KnownOffer { seller, price: stall.price })

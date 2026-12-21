@@ -21,6 +21,7 @@ fn face(
     Expression {
         smile,
         open,
+        round: 0.,
         brow,
         inner,
         lids,
@@ -63,7 +64,7 @@ pub(super) fn stance(s: Stance) -> Expression {
 }
 
 /// The face of a feeling held at full strength.
-pub(super) fn feeling(e: Emotion) -> Expression {
+pub(crate) fn feeling(e: Emotion) -> Expression {
     use Emotion::*;
     match e {
         Joy => face(0.6, 0.06, 0.15, 0.1, 0., 0.35, 0., (0., 0.)),
@@ -79,6 +80,25 @@ pub(super) fn feeling(e: Emotion) -> Expression {
         Jealousy => face(-0.25, 0., -0.32, -0.3, -0.3, 0.2, 0.2, (0.45, 0.)),
         Gratitude => face(0.5, 0.04, 0.15, 0.35, -0.05, 0.3, 0., (0., 0.)),
     }
+}
+
+/// The face of someone thinking a line over, `t` seconds in. Eyes drift up
+/// and aside, back now and then; a slow mind knits its brows and presses its
+/// lips, a quick one lifts its brows as it gets there.
+pub(super) fn pondering(quick: f32, t: f32) -> Expression {
+    let slow = (1. - quick).clamp(0., 1.);
+    let drift = (t * 0.9).sin();
+    let glance = 0.5 + 0.5 * (t * 0.37 + 1.3).sin();
+    face(
+        -0.06 - 0.1 * slow,
+        0.,
+        0.24 * quick - 0.22 * slow,
+        0.18 - 0.42 * slow,
+        -0.12 * slow,
+        0.25 * slow,
+        0.25 * drift,
+        (0.45 * drift * glance, 0.3 + 0.2 * glance),
+    )
 }
 
 /// Scale an expression toward rest, for a feeling held weakly.
@@ -207,6 +227,20 @@ mod tests {
         assert!(stance(Stance::Afraid).inner > 0.5 && stance(Stance::Afraid).lids > 0.3);
         assert!(stance(Stance::Pleased).smile > 0.5 && stance(Stance::Pleased).squint > 0.3);
         assert_eq!(faint(stance(Stance::Angry), 0.), Expression::default());
+    }
+
+    #[test]
+    fn a_thinking_face_looks_up_and_a_slow_one_frowns_harder() {
+        for k in 0..=40 {
+            let t = k as f32 * 0.37;
+            for quick in [0., 0.5, 1.] {
+                let e = pondering(quick, t);
+                assert!(within(e), "{quick} at {t}: {e:?}");
+                assert!(e.gaze.y > 0.25, "eyes go up while thinking");
+            }
+            assert!(pondering(0.1, t).inner < pondering(0.9, t).inner);
+            assert!(pondering(0.1, t).brow < pondering(0.9, t).brow);
+        }
     }
 
     #[test]

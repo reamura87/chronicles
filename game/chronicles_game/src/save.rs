@@ -322,6 +322,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_water_resumes_on_the_same_fixed_tick() {
+        let mut app=crate::tests::direct_app();
+        let p=hydro::world::preview();
+        app.world_mut().resource_mut::<SimulationSession>().0
+            .relocate_debug(&direct::actor(0),p,&planet::bounds()).unwrap();
+        crate::tests::keys(&mut app,&[KeyCode::F12],500);
+        let saved=encode(app.world()).unwrap();
+        let q=IVec2::new(p.x.div_euclid(10),p.z.div_euclid(10));
+        let ledger=|a:&App|a.world().resource::<direct::Control>().water.lod.clone();
+        let original=ledger(&app);
+        assert!(original.here(q).is_some());
+        crate::tests::frame(&mut app,2000);
+        let expected=ledger(&app);
+        assert_ne!(original,expected);
+        restore(app.world_mut(),&saved).unwrap();
+        assert_eq!(ledger(&app),original);
+        crate::tests::frame(&mut app,2000);
+        assert_eq!(ledger(&app),expected);
+    }
+
+    #[test]
     fn v1_migrates_to_auto_and_mismatched_destinations_are_rejected_before_swap() {
         let mut app = crate::tests::market_app();
         let current = encode(app.world()).unwrap();

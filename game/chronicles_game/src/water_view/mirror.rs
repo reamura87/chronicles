@@ -176,6 +176,7 @@ fn sync(
     control: Res<direct::Control>,
     weather: Res<weather::Weather>,
     mut scenery: ResMut<Assets<Scenery>>,
+    talk: Option<Res<crate::talk::Talk>>,
 ) {
     let conditions=weather.surface_conditions();
     if scenery.iter().any(|(_,s)|s.extension.storm!=weather.storm || s.extension.conditions!=conditions) {
@@ -186,8 +187,11 @@ fn sync(
     }
     let (eye, lens, layers) = *main;
     let (transform, projection, camera) = &mut *mirror;
+    // A settled conversation shot holds still: its last reflection will do,
+    // and the graphics card is left to the voice.
     camera.is_active = layers.intersects(&RenderLayers::layer(0))
-        && !control.dry_window(terrain::focus(&rig,Some(&view)));
+        && !control.dry_window(terrain::focus(&rig,Some(&view)))
+        && !talk.is_some_and(|t| t.depth >= 0.99);
     if !camera.is_active {
         return;
     }

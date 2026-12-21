@@ -48,6 +48,7 @@ impl Society {
         self.births(&mut report);
         self.mortality(&mut report);
         self.intrigue(&mut report);
+        crate::favour::lapse(self);
         if self.day % 30 == 0 {
             self.govern(&mut report);
         }

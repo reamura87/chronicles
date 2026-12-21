@@ -5,14 +5,17 @@
 //! the talk; F1 opens a debug panel with what the mind made of each line.
 //! Nothing here enters the simulation or a save.
 use super::*;
+use crate::daylight::SKY_RADIUS;
 use crate::figure::face::Expression;
 use bevy::asset::RenderAssetUsages;
 use bevy::core_pipeline::dof::{DepthOfField, DepthOfFieldMode};
+use bevy::pbr::{CascadeShadowConfig, CascadeShadowConfigBuilder};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::view::ColorGrading;
 use bevy::window::PrimaryWindow;
 use bevy::winit::{UpdateMode, WinitSettings};
 use chronicles_mind::soul::Emotion;
+use chronicles_mind::wits;
 use water_view::mirror::MainCamera;
 
 const INK: Color = Color::srgba(0.02, 0.026, 0.03, 0.8);
@@ -21,6 +24,12 @@ const PAPER: Color = Color::srgb(0.94, 0.93, 0.88);
 const DIM: Color = Color::srgb(0.6, 0.65, 0.63);
 /// The listener's face is framed with this vertical field of view.
 const FOV: f32 = 0.62;
+/// How far past the listener the settled shot shows the world, in metres.
+const FOG_REACH: f32 = 56.;
+/// Bevy's own far plane.
+const FAR: f32 = 1000.;
+/// From this depth the shot counts as settled.
+const SETTLED: f32 = 0.99;
 
 type Speakers<'w, 's> = Query<
     'w,
@@ -58,7 +67,11 @@ pub(crate) struct Cut {
     /// How far the shot is from the isometric camera, for the fog.
     distance: f32,
     iso: f32,
+    /// The far plane: nothing past the fog's end is drawn.
+    pub far: f32,
     graded: bool,
+    /// The sun's shadow cascades from before the shot settled.
+    shadows: Option<CascadeShadowConfig>,
 }
 
 /// Every piece of the overlay, so one query can drive them all.
@@ -107,7 +120,7 @@ impl Plugin for Scene {
                         .after(direct::follow)
                         .before(viewpoint::isolate)
                         .after(super::converse),
-                    grade.after(viewpoint::lighting),
+                    grade.after(viewpoint::lighting).after(daylight::illuminate),
                     (show, inspect, throttle).after(super::converse),
                 ),
             );
@@ -535,10 +548,16 @@ fn frame(
     cut.focus = eye.distance(face);
     cut.distance = distance;
     cut.iso = depth_of_view;
+    // Only the settled shot cuts the world short; the swoop keeps it all.
+    cut.far = if talk.depth >= SETTLED {
+        distance + FOG_REACH + 4.
+    } else {
+        FAR
+    };
 }
 
 /// Fog, focus, colour and a soft key light for the conversation shot.
-#[allow(clippy::too_many_arguments)] // Bevy system parameters
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 fn grade(
     mut commands: Commands,
     talk: Res<Talk>,
@@ -547,7 +566,49 @@ fn grade(
     mut cameras: Query<Lens, MainCamera>,
     fill: Query<Entity, With<viewpoint::PortraitFill>>,
     mut lights: Query<(&mut DirectionalLight, &mut Transform), Without<Camera3d>>,
+    (mut sun, mut sky, clear): (
+        Query<&mut CascadeShadowConfig, With<daylight::KeyLight>>,
+        Query<
+            &mut Transform,
+            (
+                With<MeshMaterial3d<daylight::Sky>>,
+                Without<DirectionalLight>,
+                Without<Camera3d>,
+            ),
+        >,
+        Res<ClearColor>,
+    ),
 ) {
+    let settled = talk.depth >= SETTLED && cut.shot.is_some();
+    // The sky dome follows the camera; it shrinks to sit just inside the
+    // settled shot's far plane, behind the fog, so the sky still shows.
+    if let Ok(mut dome) = sky.single_mut() {
+        let scale = if settled {
+            (cut.far - 1.) / SKY_RADIUS
+        } else {
+            1.
+        };
+        if dome.scale.x != scale {
+            dome.scale = Vec3::splat(scale);
+        }
+    }
+    // Once the shot settles, the sun's shadows reach only as far as the shot
+    // can see, so the graphics card draws far fewer of them.
+    if let Ok(mut config) = sun.single_mut() {
+        if settled && cut.shadows.is_none() {
+            cut.shadows = Some(config.clone());
+            *config = CascadeShadowConfigBuilder {
+                num_cascades: 2,
+                minimum_distance: 0.1,
+                first_cascade_far_bound: 6.,
+                maximum_distance: 36.,
+                overlap_proportion: 0.2,
+            }
+            .build();
+        } else if !settled && let Some(old) = cut.shadows.take() {
+            *config = old;
+        }
+    }
     let Ok((camera, view, grading, focus)) = cameras.single_mut() else {
         return;
     };
@@ -566,12 +627,22 @@ fn grade(
         return;
     }
     if let Ok(mut fog) = fog.single_mut() {
-        // At the start the fog sits where the isometric view had it.
+        // At the start the fog sits where the isometric view had it. It
+        // closes before the far plane and thickens fully, so the world the
+        // shot leaves undrawn is hidden.
         let start = cut.distance + (29. - cut.iso) * (1. - k) + 5. * k;
-        fog.falloff = FogFalloff::Linear {
-            start,
-            end: start + 72.,
-        };
+        let near = (start + 72.).min(cut.distance + FOG_REACH).max(start + 8.);
+        let end = start + 72. + (near - start - 72.) * k;
+        fog.falloff = FogFalloff::Linear { start, end };
+        // Past its end the fog becomes the sky's own horizon colour.
+        let thin = fog.color.to_linear();
+        let horizon = clear.0.to_linear();
+        fog.color = Color::LinearRgba(LinearRgba {
+            red: thin.red + (horizon.red - thin.red) * k,
+            green: thin.green + (horizon.green - thin.green) * k,
+            blue: thin.blue + (horizon.blue - thin.blue) * k,
+            alpha: thin.alpha + (1. - thin.alpha) * k,
+        });
     }
     let stops = 40. + (2.4 - 40.) * k * k;
     match focus {
@@ -604,16 +675,14 @@ fn grade(
     }
 }
 
-/// While the voice thinks, draw at 30 frames a second so the graphics
-/// card has room for the model. The world is still, so nothing is lost.
+/// While the voice thinks and writes, draw at 24 frames a second so the
+/// graphics card has room for the model. The world is still and the shot
+/// barely moves, so nothing is lost.
 fn throttle(talk: Res<Talk>, settings: Option<ResMut<WinitSettings>>) {
     let Some(mut settings) = settings else { return };
-    let thinking = talk
-        .session
-        .as_ref()
-        .is_some_and(|s| s.thinking().is_some());
-    let mode = if thinking {
-        UpdateMode::reactive_low_power(std::time::Duration::from_millis(33))
+    let working = talk.session.as_ref().is_some_and(|s| s.working());
+    let mode = if working {
+        UpdateMode::reactive_low_power(std::time::Duration::from_millis(42))
     } else {
         UpdateMode::Continuous
     };
@@ -665,12 +734,17 @@ fn show(
         c.world_to_viewport(g, t.translation + Vec3::Y * 2.0 * t.scale.y)
             .ok()
     };
-    let tint = mood::tint(s.and_then(|s| s.stance));
+    let tint = mood::tint(s.and_then(|s| s.mood()));
     let age = s.map_or(9., |s| s.age);
     let ripple_at = s
         .and_then(|s| head(s.partner))
         .unwrap_or(Vec2::new(width * 0.5, height * 0.45));
-    let near_at = talk.near.filter(|_| s.is_none()).and_then(head);
+    // Someone coming over to ask is marked as they come.
+    let near_at = talk
+        .near
+        .or(talk.caller)
+        .filter(|_| s.is_none())
+        .and_then(head);
     for (bit, mut node, visibility, background, border, image) in &mut nodes {
         let show = |v: Option<Mut<Visibility>>, on: bool| {
             if let Some(mut v) = v {
@@ -755,7 +829,7 @@ fn show(
                 node.top = Val::Px(at.y - 34.);
             }
             Bit::PromptKey => {
-                node.display = if near_at.is_some() {
+                node.display = if near_at.is_some() && talk.near.is_some() {
                     Display::Flex
                 } else {
                     Display::None
@@ -767,9 +841,13 @@ fn show(
     let Some(s) = s else {
         for (bit, mut text, _) in &mut texts {
             if *bit == Bit::PromptText {
-                let line = match (&talk.notice, talk.near) {
-                    (Some((note, _)), _) => note.clone(),
-                    (None, Some(i)) => format!("Bicara dengan {}", RESIDENTS[i].name),
+                let line = match (&talk.notice, talk.near, talk.caller) {
+                    (Some((note, _)), _, _) => note.clone(),
+                    (None, Some(i), Some(c)) if i == c => {
+                        format!("{} ingin bicara denganmu", RESIDENTS[i].name)
+                    }
+                    (None, Some(i), _) => format!("Bicara dengan {}", RESIDENTS[i].name),
+                    (None, None, Some(c)) => format!("{} menghampirimu", RESIDENTS[c].name),
                     _ => String::new(),
                 };
                 if text.0 != line {
@@ -800,7 +878,7 @@ fn show(
     } else {
         format!("Ketik sesuatu untuk {}, lalu Enter", s.name)
     };
-    let mood_word = match (s.stance, thinking) {
+    let mood_word = match (s.mood(), thinking) {
         (_, Some(_)) => "berpikir".to_owned(),
         (Some(stance), None) => mood::label(stance).to_owned(),
         (None, None) => "mendengarkan".to_owned(),
@@ -925,6 +1003,24 @@ fn inspect(
             f.smile, f.open, f.brow, f.inner, f.lids, f.squint, f.skew, f.gaze.x, f.gaze.y
         ));
     }
+    let wit = match wits::Wit::of(s.quick) {
+        wits::Wit::Slow => "slow",
+        wits::Wit::Ordinary => "ordinary",
+        wits::Wit::Sharp => "sharp",
+    };
+    let arrived = |t: Option<f32>| t.map_or_else(|| "-".to_owned(), |t| format!("{t:.2} s"));
+    out.push(format!(
+        "mind     quickness {:.2} ({wit})   thinks {:.1} s   speaks {:.0} letters/s{}",
+        s.quick,
+        s.pause,
+        s.pace,
+        s.timing()
+            .map_or_else(String::new, |(heard, whole)| format!(
+                "   first words {}   whole {}",
+                arrived(heard),
+                arrived(whole)
+            ))
+    ));
     let preview = s.preview.map_or_else(|| "mind".to_owned(), face_name);
     out.push(format!(
         "scene    depth {:.2}   patience {:.1}   face from {preview}{}",
@@ -953,6 +1049,23 @@ fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The render systems do not run in the other tests; at least check
+    /// that Bevy accepts their queries side by side.
+    #[test]
+    fn the_shot_systems_ask_for_disjoint_data() {
+        let mut world = World::new();
+        let mut systems: Vec<Box<dyn System<In = (), Out = ()>>> = vec![
+            Box::new(IntoSystem::into_system(frame)),
+            Box::new(IntoSystem::into_system(grade)),
+            Box::new(IntoSystem::into_system(throttle)),
+            Box::new(IntoSystem::into_system(show)),
+            Box::new(IntoSystem::into_system(inspect)),
+        ];
+        for system in &mut systems {
+            system.initialize(&mut world);
+        }
+    }
 
     #[test]
     fn debug_faces_are_found_by_name_in_either_language() {

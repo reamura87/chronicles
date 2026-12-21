@@ -10,6 +10,8 @@ use std::f32::consts::{PI,TAU};
 #[derive(Default)]
 struct Paint {
     surface: Surface,
+    indices: Vec<u32>,
+    guides: Vec<face::hair::Strip>,
     uv: Vec<[f32;2]>,
     xyz: Vec<[f32;3]>,
     normals: Vec<[f32;3]>,
@@ -131,6 +133,13 @@ impl Paint {
     }
 
     fn tangents(&self)->Vec<[f32;4]> {
+        if !self.indices.is_empty() {
+            return self.normals.iter().map(|&v|{
+                let n=Vec3::from(v);
+                let t=(Vec3::X-n*n.x).try_normalize().unwrap_or(Vec3::Z);
+                t.extend(1.).to_array()
+            }).collect();
+        }
         let mut result=Vec::with_capacity(self.xyz.len());
         for i in (0..self.xyz.len()).step_by(3) {
             let a=Vec3::from(self.xyz[i+1])-Vec3::from(self.xyz[i]);
@@ -152,17 +161,21 @@ impl Paint {
 
     fn finish(self) -> Mesh {
         let tangents=self.tangents();
-        Mesh::new(PrimitiveTopology::TriangleList,default())
+        let mut mesh=Mesh::new(PrimitiveTopology::TriangleList,default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT,tangents)
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION,self.xyz)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL,self.normals)
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0,self.uv)
-            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR,self.colors)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR,self.colors);
+        if !self.indices.is_empty() {
+            mesh.insert_indices(bevy::render::mesh::Indices::U32(self.indices));
+        }
+        mesh
     }
 }
 
 struct Palette {
-    skin: Vec3, hair: Vec3, iris: Vec3, coat: Vec3, leather: Vec3, trim: Vec3, shirt: Vec3,
+    skin: Vec3, hair: Vec3, coat: Vec3, leather: Vec3, trim: Vec3, shirt: Vec3,
 }
 fn swatch(t:u8, palette:[u32;6])->Vec3 {
     let value=f32::from(t)*0.05;
@@ -175,7 +188,6 @@ impl Palette {
         Self {
             skin: swatch(p.sliders[8],[0xffe0c9,0xf4c4a3,0xd49875,0xb77956,0x83533f,0x56322a]),
             hair: swatch(p.sliders[7],[0x211d20,0x372727,0x52352c,0x905438,0xc59360,0xd9ceba]),
-            iris: tone([0x508373,0x91603b,0x638094,0x664131][p.iris as usize]),
             coat: tone([0x406454,0x913e3a,0x68405a,0x385e83,0x8d6131][p.cloth as usize]),
             leather: if p.broad {tone(0x573e39)} else {tone(0x30272a)}, trim: tone(0xffcf77), shirt: tone(0xe1d7c4),
         }
@@ -184,6 +196,9 @@ impl Palette {
 
 #[path="face.rs"]
 pub(super) mod face;
+#[path="hair_motion.rs"]
+mod hair_motion;
+pub(super) use hair_motion::simulate as move_hair;
 
 fn torso(m:&mut Paint,p:Profile,c:&Palette) {
     let (waist,chest,shoulder)=if p.broad {(0.146,0.199,0.222)} else {(0.111,0.155,0.169)};
@@ -414,7 +429,6 @@ struct Idle {
     time:f64,
     rise:f32,
     turn:Quat,
-    sway:Quat,
     closed:u8,
 }
 
@@ -425,21 +439,18 @@ fn closure(t:f32)->f32 {
 }
 
 impl Idle {
-    fn sample(time:f64,seed:u64,phase:f32,motion:f32)->Self {
+    fn sample(time:f64,seed:u64,_phase:f32,motion:f32)->Self {
         let unit=|shift:u32| ((seed>>shift)&255) as f64/255.;
         let period=3.1+2.2*unit(8);
         let blink_time=((time+unit(0)*period)%period) as f32;
         let wave=|period:f64,offset:f64| (TAU*((time/period+offset).fract() as f32)).sin();
         let breath=wave(3.7+unit(16),unit(24));
         let glance=wave(7.7+unit(32),unit(40));
-        let stride=phase*TAU;
         let rise=0.0045*breath*(1.-0.46*motion);
         let yaw=0.065*glance*(1.-0.78*motion);
         let pitch=0.016*breath+0.011*wave(5.6,unit(48));
         let turn=Quat::from_rotation_y(yaw)*Quat::from_rotation_x(pitch);
-        let sway=Quat::from_rotation_z(0.010*wave(4.1,unit(24))+motion*0.038*(stride-0.65).sin())
-            *Quat::from_rotation_x(0.008*glance+motion*0.018*(2.*stride-0.8).sin());
-        Self {time,rise,turn,sway,closed:(closure(blink_time)*12.).round() as u8}
+        Self {time,rise,turn,closed:(closure(blink_time)*12.).round() as u8}
     }
 
     fn apply(self,part:Part,mut t:Transform)->Transform {
@@ -452,7 +463,6 @@ impl Idle {
             Part::Face|Part::Mouth|Part::Eyes|Part::Hair|Part::Locks=>{
                 t.translation+=t.rotation*Vec3::Y*self.rise;
                 rotate(&mut t,1.49,self.turn);
-                if matches!(part,Part::Locks) {rotate(&mut t,1.736,self.sway);}
             }
             Part::Body=>{
                 let stretch=self.rise/0.45;
@@ -470,40 +480,50 @@ impl Idle {
 #[derive(Component)]
 pub(super) struct Lids(pub(super) u8);
 
-/// The expression an eye or mouth mesh was last built with.
-#[derive(Component,Default)]
-pub(super) struct Built(Vec<i8>);
+/// Each piece tracks only the quantized channels it actually uses.
+#[derive(Component,Default,PartialEq)]
+pub(super) struct Built {
+    face:face::Expression,
+    closed:u8,
+}
 
-pub(super) fn blink(roots:Query<&Pose>,mut eyes:Query<(&ChildOf,&Mesh3d,&mut Lids,&mut Built)>,
-    mut mouths:Query<(&ChildOf,&Part,&Mesh3d,&mut Built),Without<Lids>>,
-    mut meshes:ResMut<Assets<Mesh>>) {
-    for (parent,mesh,mut lids,mut built) in &mut eyes {
-        let Ok(pose)=roots.get(parent.parent()) else {continue};
-        let level=pose.idle.closed;
-        let key=pose.face.eyes_key();
-        if level==lids.0 && built.0==key {continue;}
-        if let Some(target)=meshes.get_mut(&mesh.0) {
-            let p=pose.profile;
-            let mut m=Paint::default();
-            face::Face::new(p).with(pose.face).eyes(&mut m,&Palette::new(p),f32::from(level)/12.);
-            face::shape(&mut m,p);
-            *target=m.finish();
-            lids.0=level;
-            built.0=key.to_vec();
+impl Built {
+    fn sample(part:Part, expression:face::Expression, closed:u8)->Self {
+        let e=expression.sampled();
+        match part {
+            Part::Face=> Self {face:face::Expression {gaze:Vec2::Y*e.gaze.y,..e},closed},
+            Part::Eyes=> Self {face:face::Expression {
+                lids:e.lids,squint:e.squint,gaze:e.gaze,..default()
+            },closed},
+            Part::Mouth=> Self {face:face::Expression {open:e.open,..default()}, closed:0},
+            _=>default(),
         }
     }
-    for (parent,part,mesh,mut built) in &mut mouths {
-        if !matches!(part,Part::Mouth) {continue;}
+}
+
+pub(super) fn blink(roots:Query<&Pose>,
+    mut pieces:Query<(&ChildOf,&Part,&Mesh3d,Option<&mut Lids>,&mut Built)>,
+    mut meshes:ResMut<Assets<Mesh>>) {
+    for (parent,part,mesh,lids,mut built) in &mut pieces {
         let Ok(pose)=roots.get(parent.parent()) else {continue};
-        let key=pose.face.mouth_key();
-        if built.0==key {continue;}
+        let next=Built::sample(*part,pose.face,pose.idle.closed);
+        if *built==next {continue;}
         if let Some(target)=meshes.get_mut(&mesh.0) {
             let p=pose.profile;
             let mut m=Paint::default();
-            face::Face::new(p).with(pose.face).lips(&mut m,&Palette::new(p));
+            let c=Palette::new(p);
+            let rig=face::Face::new(p).with(next.face);
+            let blink=f32::from(next.closed)/12.;
+            match part {
+                Part::Face=>rig.skin_at(&mut m,&c,blink),
+                Part::Eyes=>rig.eyes(&mut m,&c,blink),
+                Part::Mouth=>rig.lips(&mut m,&c),
+                _=>continue,
+            }
             face::shape(&mut m,p);
             *target=m.finish();
-            built.0=key.to_vec();
+            if let Some(mut lids)=lids {lids.0=next.closed;}
+            *built=next;
         }
     }
 }
@@ -574,14 +594,16 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
                 phase:0.,motion:0.,previous,display:previous,walk:gait::Walk::sample(0.,0.,p.broad),profile:p})).id();
         for part in [Part::Body,Part::Face,Part::Mouth,Part::Eyes,Part::Hair,Part::Locks,Part::Waist,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
             Part::Shin(-1.),Part::Shin(1.),Part::Shoe(-1.),Part::Shoe(1.)] {
-            let geometry=part.geometry(p);
+            let mut geometry=part.geometry(p);
+            let hair=matches!(part,Part::Locks).then(||hair_motion::Hair::bind(&mut geometry,p));
             let cloth=(!p.broad && matches!(part,Part::Waist))
                 .then(|| Hem {rest:geometry.xyz.clone(), amount:0.});
             let mut entity=commands.spawn((ChildOf(root),part,RenderLayers::layer(0).with(1),Mesh3d(meshes.add(geometry.finish())),
                 MeshMaterial3d(cast.material.clone())));
             if matches!(part,Part::Eyes) {entity.insert((Lids(0),Built::default()));}
-            if matches!(part,Part::Mouth) {entity.insert(Built::default());}
+            if matches!(part,Part::Mouth|Part::Face) {entity.insert(Built::default());}
             if let Some(hem)=cloth { entity.insert(hem); }
+            if let Some(hair)=hair { entity.insert(hair); }
         }
     }
 }
@@ -590,7 +612,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
 pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Editor>,view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
     real:Option<Res<Time<Real>>>,
     mut roots:Query<(&mut Transform,&mut Pose),Without<Part>>,
-    mut pieces:Query<(&ChildOf,&Part,&mut Transform),Without<Pose>>) {
+    mut pieces:Query<(&ChildOf,&Part,&mut Transform,&mut Visibility),Without<Pose>>) {
     // Faces answer on real time, so they still move while the world stands still.
     let wall=real.map_or(time.delta_secs(),|r|r.delta_secs()).min(0.1);
     for (mut t,mut pose) in &mut roots {
@@ -654,17 +676,39 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             }
         }
         let mut goal=direction.mood;
+        if !editor.open && (direction.awake || view.portrait()) {
+            // Brief fixations. The eyes lead the head into a turn.
+            let beat=(clock*1.38).floor() as f32+(pose.profile.seed%977) as f32;
+            let lead=direction.toward.map_or(0.,|target|{
+                let delta=target-pose.display;
+                (delta.x.atan2(delta.z)-pose.facing).sin()*1.6
+            });
+            goal.gaze+=Vec2::new(lead+0.105*(beat*4.63).sin(),0.07*(beat*2.73).cos());
+            goal.gaze=goal.gaze.clamp(Vec2::NEG_ONE,Vec2::ONE);
+        }
         // Speech parts the lips over whatever the mood holds.
         goal.open=goal.open.max(direction.speech);
-        let rate=if direction.speech>0. {26.} else {9.};
-        pose.face=pose.face.lerp(goal,1.-(-rate*wall).exp());
+        if editor.open {goal=editor.preview();}
+        // Eyes and speech react faster than cheeks and brows.
+        let mut eased=pose.face.lerp(goal,1.-(-9.*wall).exp());
+        let fast=pose.face.lerp(goal,1.-(-28.*wall).exp());
+        eased.gaze=fast.gaze;
+        if direction.awake || direction.speech>0. {
+            eased.open=fast.open;
+            eased.round=fast.round;
+        }
+        pose.face=eased;
         t.translation=pose.display;
         if let Some(control)=motor.as_ref() {
             t.translation.y=control.ground_y(t.translation.x,t.translation.z)+if afloat {0.09}else{0.};
         }
         t.rotation=Quat::from_rotation_y(pose.facing);
     }
-    for (parent,part,mut t) in &mut pieces {
+    for (parent,part,mut t,mut visibility) in &mut pieces {
+        if matches!(part,Part::Hair|Part::Locks) {
+            let show=if editor.open && editor.hide_hair {Visibility::Hidden} else {Visibility::Inherited};
+            if *visibility!=show {*visibility=show;}
+        }
         if let Ok((_,pose))=roots.get(parent.parent()) {
             *t=pose.idle.apply(*part,part.pose(&pose.walk));
         }
@@ -778,7 +822,7 @@ mod tests {
     #[test]
     fn extreme_expressions_keep_the_eyes_and_lips_finite_at_slider_limits() {
         let profiles=profile::generate(preview_engine(true).world(),profile::SEED);
-        let wild=|v:f32| face::Expression{smile:v,open:v.abs(),brow:v,inner:-v,lids:v,squint:v.abs(),skew:v,gaze:Vec2::splat(v)};
+        let wild=|v:f32| face::Expression{smile:v,open:v.abs(),round:v,brow:v,inner:-v,lids:v,squint:v.abs(),skew:v,gaze:Vec2::splat(v)};
         for limit in [0,100] {
             let mut p=profiles[&direct::actor(1)];
             p.edit([limit;profile::COUNT]);

@@ -30,12 +30,18 @@ impl MaterialExtension for Breeze {
 }
 
 pub fn velocity(p: Vec2, t: f32) -> Vec2 {
+    advect(p, t, super::climate::wind_at(p) * super::biome::wind_gain(p))
+}
+
+/// Use the same fronts and gusts against the prevailing circulation of
+/// a streamed region, whose latitude is independent of the local origin.
+pub fn advect(p: Vec2, t: f32, prevailing: Vec2) -> Vec2 {
     let front = p.dot(Vec2::new(0.61, 0.27)) - 1.55 * t;
     let veer = 0.41 + 0.44 * (0.19 * t).sin() + 0.19 * (front * 0.32).sin();
     let gust = 0.92
         + 0.52 * (front * 0.4 + (0.23 * p.y - 0.58 * t).sin()).sin()
         + 0.25 * (front + 0.42 * (t * 1.7).sin()).sin();
-    Vec2::from_angle(veer-0.41).rotate(super::climate::wind_at(p)) * (gust * super::biome::wind_gain(p))
+    Vec2::from_angle(veer-0.41).rotate(prevailing) * gust
 }
 
 pub fn setup(mut shaders: ResMut<Assets<Shader>>) {

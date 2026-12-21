@@ -289,6 +289,9 @@ impl<'a> Frame<'a> {
     }
 
     fn mesh<'s>(&self, center: (i32, i32), stones: impl Iterator<Item = &'s Stone>) -> Mesh {
+        // World samples already include bed, velocity and depth. Only the
+        // editable watershed needs the extra interpolated frame grid.
+        if self.c.water_tiles(center).is_some() {return self.build(center,stones);}
         // Lattice points of the 5x5 chunk window, inclusive of the far edge.
         let side = terrain::SIDE;
         let (x0, z0, width) = ((center.0 - 2) * side, (center.1 - 2) * side, 5 * side + 1);
@@ -333,8 +336,10 @@ impl<'a> Frame<'a> {
         let side = terrain::SIDE;
         // Chunks are independent: build them on every core, then append in
         // the original order so the vertex stream is identical.
+        let wet=self.c.water_tiles(center).unwrap_or(u32::MAX);
         let tiles: Vec<(i32, i32)> = (center.1 - 2..=center.1 + 2)
             .flat_map(|j| (center.0 - 2..=center.0 + 2).map(move |i| (i, j)))
+            .enumerate().filter_map(|(i,tile)|(wet&(1<<i)!=0).then_some(tile))
             .collect();
         let parts = landscape::parallel(&tiles, |&(i, j)| {
             let mut batch = Batch::default();
@@ -420,6 +425,10 @@ impl<'a> Frame<'a> {
         batch.project_uv(|p|[(p.x+0.03*self.time)/5.,(p.z-0.68*p.y-0.16*self.time)/5.]);
         batch.mesh()
     }
+}
+
+pub fn remote_mesh(c:&direct::Control,center:(i32,i32))->Mesh{
+    Frame::new(c,0.,0.).mesh(center,std::iter::empty())
 }
 
 pub fn sample_vertices(c: &direct::Control, alpha: f32) -> usize {

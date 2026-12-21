@@ -41,7 +41,24 @@ none, it finds this folder and starts `llama-server` itself:
 - on the dedicated graphics card when there is one, not the integrated one,
   picked from `llama-server --list-devices`;
 - with no console window, logging to `logs/llama-server.log`;
+- with flash attention and an 8-bit key/value cache (`--flash-attn on
+  --cache-type-k q8_0 --cache-type-v q8_0`). On an RTX 3050 this saves about
+  0.6 GB of graphics memory at no cost in speed. A build that refuses these
+  options is started again without them;
 - it stops the server again when the voice is dropped (the game or `talk` quits).
+
+Answers are streamed. The schema puts the gesture and the reply first, so the
+game shows the reply while the model is still writing the rest of the
+answer. The game starts the server once the world has loaded, and has it read
+a resident's dossier when the player walks up or opens a conversation. A
+later line reuses that prompt cache, so its first words come in about a second
+on that card.
+
+Measure the pace on your machine (starts the server, then asks four lines):
+
+```powershell
+cargo run -p chronicles_voice --example pace
+```
 
 Try it from a terminal:
 

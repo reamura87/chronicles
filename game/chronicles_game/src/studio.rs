@@ -2,6 +2,7 @@
 use super::*;
 use profile::{COUNT,Values};
 use std::collections::BTreeMap;
+use chronicles_mind::soul::Emotion;
 
 #[derive(Resource,Default,Clone,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub struct Edits(pub BTreeMap<CharacterId,Values>);
@@ -10,9 +11,22 @@ pub struct Edits(pub BTreeMap<CharacterId,Values>);
 pub struct Editor {
     pub open:bool,
     pub full:bool,
+    pub hide_hair:bool,
+    pub gust:bool,
+    expression:usize,
     row:usize,
     drag:Option<usize>,
 }
+impl Editor {
+    fn emotion(&self)->Option<Emotion> {
+        self.expression.checked_sub(1).and_then(|i|Emotion::ALL.get(i).copied())
+    }
+
+    pub(super) fn preview(&self)->figure::face::Expression {
+        self.emotion().map(talk::feeling).unwrap_or_default()
+    }
+}
+
 pub fn closed(editor:Res<Editor>)->bool { !editor.open }
 
 const FIELDS:[&str;COUNT]=[
@@ -52,8 +66,8 @@ pub fn spawn(mut commands:Commands) {
         commands.spawn((ChildOf(root),place(20.,y,WIDTH,4.),BackgroundColor(Color::srgb(0.19,0.24,0.26))));
         commands.spawn((ChildOf(root),Fill(i),place(20.,y,1.,4.),BackgroundColor(gold),ZIndex(1)));
     }
-    commands.spawn((ChildOf(root),Text::new("Tab: resident   H: body   B: blink\nHome: reset   F5: save   F2: exit"),
-        TextFont{font_size:13.,..default()},TextColor(gold),place(20.,605.,269.,42.)));
+    commands.spawn((ChildOf(root),Text::new("Tab  Resident    H  Body    V  Hair\nE  Expression    B  Blink    W  Wind\nA/D  Orbit    Ins  Noon    End  Live\nHome  Reset     F5  Save     F2  Exit"),
+        TextFont{font_size:12.,..default()},TextColor(gold),place(20.,586.,269.,68.)));
 }
 
 fn hit(point:Vec2)->Option<usize> {
@@ -69,15 +83,23 @@ pub fn input(keys:Res<ButtonInput<KeyCode>>, mouse:Option<Res<ButtonInput<MouseB
         editor.open = !editor.open;
         editor.drag=None;
         editor.full=false;
+        editor.hide_hair=false;
+        editor.gust=false;
+        editor.expression=0;
         return;
     }
     if !editor.open {return;}
+    editor.gust=keys.pressed(KeyCode::KeyW);
     if keys.just_pressed(KeyCode::Tab) {
         selection.0=(selection.0+1)%RESIDENTS.len();
         editor.drag=None;
         return;
     }
     if keys.just_pressed(KeyCode::KeyH) {editor.full = !editor.full;}
+    if keys.just_pressed(KeyCode::KeyV) {editor.hide_hair = !editor.hide_hair;}
+    if keys.just_pressed(KeyCode::KeyE) {
+        editor.expression=(editor.expression+1)%(Emotion::ALL.len()+1);
+    }
     let id=direct::actor(selection.0);
     if keys.just_pressed(KeyCode::Home) { edits.0.remove(&id); return; }
     let Some(p)=cast.profiles.get(&id) else {return};
@@ -110,7 +132,8 @@ pub fn draw(editor:Res<Editor>,selection:Res<ResidentSelection>,cast:Res<figure:
     if !editor.open {return;}
     let Some(p)=cast.profiles.get(&direct::actor(selection.0)) else {return};
     for mut title in &mut titles {
-        title.0=format!("{}  /  CHARACTER STUDIO\n{:08X}   L{}  R{}",RESIDENTS[selection.0].name,p.seed as u32,p.origin.lineage,p.origin.region);
+        let name=editor.emotion().map_or_else(||"Neutral".to_owned(),|e|format!("{e:?}"));
+        title.0=format!("{}  /  CHARACTER STUDIO\n{:08X}   L{}  R{}   {name}",RESIDENTS[selection.0].name,p.seed as u32,p.origin.lineage,p.origin.region);
     }
     for (bar,mut node) in &mut bars {
         node.width=Val::Px((WIDTH*f32::from(p.sliders[bar.0])/100.).max(3.));
@@ -123,3 +146,35 @@ pub fn draw(editor:Res<Editor>,selection:Res<ResidentSelection>,cast:Res<figure:
 
 #[derive(Component)]
 pub struct HudBox;
+
+/// Exercise the normal studio controls with a fixed step. Save screenshots
+/// under the build directory, keeping the art pipeline entirely procedural.
+pub(super) fn capture_hair(
+    mut commands:Commands, mut frame:Local<u32>, mut keys:ResMut<ButtonInput<KeyCode>>,
+    mut selection:ResMut<ResidentSelection>, mut exit:EventWriter<AppExit>,
+) {
+    use bevy::render::view::screenshot::{Screenshot,save_to_disk};
+    *frame+=1;
+    match *frame {
+        2 => {
+            selection.0=1;
+            keys.press(KeyCode::F2);
+            keys.press(KeyCode::Insert);
+        }
+        3 => {
+            keys.release(KeyCode::F2);
+            keys.release(KeyCode::Insert);
+        }
+        20|43|70 => {
+            let name=match *frame {20=>"portrait",43=>"wind",_=>"side"};
+            let _=std::fs::create_dir_all("target/hair-preview");
+            commands.spawn(Screenshot::primary_window())
+                .observe(save_to_disk(format!("target/hair-preview/{name}.png")));
+        }
+        22=>keys.press(KeyCode::KeyW),
+        46=>{keys.release(KeyCode::KeyW);keys.press(KeyCode::KeyA);}
+        62=>{keys.release(KeyCode::KeyA);}
+        82=>{exit.write(AppExit::Success);}
+        _=>{}
+    }
+}

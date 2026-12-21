@@ -1,11 +1,17 @@
 //! `--talk-preview` puts Sena beside Aru and opens a conversation by itself,
 //! so the scene can be judged without walking there. With `--capture-talk`
 //! it also writes screenshots to `target/talk-preview` and closes the game.
+//!
+//! `--plea-preview` instead wears Luma out at work, with the children at
+//! home, and lets her come over to ask Aru for help; the player says yes.
+//! `--capture-plea` writes its screenshots to `target/plea-preview`.
 use super::*;
 use bevy::input::ButtonState;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
 const LINE: &str = "Selamat pagi, Sena. Bagaimana kabarmu hari ini?";
+/// A second line, answered with the voice already loaded.
+const AGAIN: &str = "Kalau hujan deras begini, apa yang kamu khawatirkan?";
 const FOLDER: &str = "target/talk-preview";
 
 /// Place Sena about a metre from the player, wherever the player stands.
@@ -41,10 +47,14 @@ struct Script {
     clock: f32,
     step: usize,
     capture: bool,
+    /// Seconds the voice has been up, or known to be missing.
+    settled: f32,
 }
 
 pub(crate) struct Preview {
     pub capture: bool,
+    /// Someone comes over to ask, instead of the player starting the talk.
+    pub plea: bool,
 }
 
 impl Plugin for Preview {
@@ -52,8 +62,12 @@ impl Plugin for Preview {
         app.insert_resource(Script {
             capture: self.capture,
             ..default()
-        })
-        .add_systems(Update, run.before(super::approach));
+        });
+        if self.plea {
+            app.add_systems(Update, plea.before(super::approach));
+        } else {
+            app.add_systems(Update, run.before(super::approach));
+        }
     }
 }
 
@@ -74,10 +88,151 @@ fn type_text(
 }
 
 fn shot(commands: &mut Commands, name: &str) {
-    let _ = std::fs::create_dir_all(FOLDER);
+    shot_in(commands, FOLDER, name);
+}
+
+fn shot_in(commands: &mut Commands, folder: &str, name: &str) {
+    let _ = std::fs::create_dir_all(folder);
     commands
         .spawn(Screenshot::primary_window())
-        .observe(save_to_disk(format!("{FOLDER}/{name}.png")));
+        .observe(save_to_disk(format!("{folder}/{name}.png")));
+}
+
+const PLEA_FOLDER: &str = "target/plea-preview";
+
+/// Luma comes over to ask Aru for help, and Aru says yes.
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+fn plea(
+    mut commands: Commands,
+    mut script: ResMut<Script>,
+    mut folk: ResMut<folk::Folk>,
+    mut hail: ResMut<hail::Hail>,
+    real: Res<Time<Real>>,
+    talk: Res<Talk>,
+    speech: Res<Speech>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut events: EventWriter<KeyboardInput>,
+    windows: Query<Entity, With<bevy::window::PrimaryWindow>>,
+    mut exit: EventWriter<AppExit>,
+) {
+    use chronicles_mind::favour::Plea;
+    script.clock += real.delta_secs();
+    if !matches!(speech.state(), VoiceState::Idle | VoiceState::Starting) {
+        script.settled += real.delta_secs();
+    }
+    let t = script.clock;
+    let window = windows.single().unwrap_or(Entity::PLACEHOLDER);
+    let replied = |count: usize| {
+        talk.session.as_ref().is_some_and(|s| {
+            s.waiting.is_none()
+                && s.log.iter().filter(|e| e.npc).count() >= count
+                && s.log.last().is_some_and(|e| e.npc && e.done())
+        })
+    };
+    let capture = script.capture;
+    let shot = |commands: &mut Commands, name: &str| {
+        if capture {
+            shot_in(commands, PLEA_FOLDER, name);
+        }
+    };
+    match script.step {
+        // Once the voice is up, Luma is worn out at work, with the children
+        // at home, and the quiet minutes are skipped.
+        0 if t > 9. && script.settled > 2. => {
+            use chronicles_mind::person::Activity;
+            use chronicles_mind::soul::Need;
+            let luma = folk.mind(2).clone();
+            if let Some(p) = folk.society.get_mut(&luma) {
+                p.doing = Activity::Work;
+                p.needs.set(Need::Rest, 0.15);
+                p.affect.stress = 0.5;
+            }
+            hail.hurry();
+            script.clock = 0.;
+            script.step += 1;
+        }
+        1 if talk.caller.is_some() => {
+            script.clock = 0.;
+            script.step += 1;
+        }
+        2 if t > 1. => {
+            shot(&mut commands, "1-coming");
+            script.step += 1;
+        }
+        // She is beside the player: they stop to listen.
+        3 if talk.near.is_some() && talk.near == talk.caller => {
+            script.clock = 0.;
+            script.step += 1;
+        }
+        4 if t > 1.2 => {
+            shot(&mut commands, "2-wants-to-talk");
+            keys.press(KeyCode::Enter);
+            script.clock = 0.;
+            script.step += 1;
+        }
+        5 => {
+            keys.release(KeyCode::Enter);
+            script.step += 1;
+        }
+        6 if t > 0.5 => {
+            shot(&mut commands, "3-gathering");
+            script.step += 1;
+        }
+        7 if replied(1) => {
+            script.clock = 0.;
+            script.step += 1;
+        }
+        8 if t > 0.8 => {
+            shot(&mut commands, "4-asks");
+            let child = talk
+                .session
+                .as_ref()
+                .and_then(|s| s.conversation.favour)
+                .and_then(|id| chronicles_mind::favour::get(&folk.society, id))
+                .and_then(|f| match &f.plea {
+                    Plea::Childcare { child } => folk.society.get(child).map(|c| c.name.clone()),
+                    _ => None,
+                });
+            let line = match child {
+                Some(child) => format!("Tentu, biar aku yang menjaga {child}. Kamu istirahatlah dulu."),
+                None => "Baik, akan kubantu.".to_owned(),
+            };
+            for c in line.chars() {
+                let text = c.to_string();
+                let key = if c == ' ' {
+                    Key::Space
+                } else {
+                    Key::Character(text.clone().into())
+                };
+                type_text(&mut events, window, key, Some(&text));
+            }
+            script.clock = 0.;
+            script.step += 1;
+        }
+        9 if t > 1.2 => {
+            type_text(&mut events, window, Key::Enter, None);
+            script.step += 1;
+        }
+        10 if replied(2) => {
+            script.clock = 0.;
+            script.step += 1;
+        }
+        11 if t > 0.5 => {
+            shot(&mut commands, "5-promise");
+            type_text(&mut events, window, Key::F1, None);
+            script.clock = 0.;
+            script.step += 1;
+        }
+        12 if t > 0.6 => {
+            shot(&mut commands, "6-debug");
+            script.clock = 0.;
+            script.step += 1;
+        }
+        13 if t > 1.5 && capture => {
+            exit.write(AppExit::Success);
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
@@ -89,18 +244,36 @@ fn run(
     player: Res<market::Player>,
     real: Res<Time<Real>>,
     talk: Res<Talk>,
+    speech: Res<Speech>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut events: EventWriter<KeyboardInput>,
     windows: Query<Entity, With<bevy::window::PrimaryWindow>>,
     mut exit: EventWriter<AppExit>,
 ) {
     script.clock += real.delta_secs();
+    if !matches!(speech.state(), VoiceState::Idle | VoiceState::Starting) {
+        script.settled += real.delta_secs();
+    }
     let t = script.clock;
     let window = windows.single().unwrap_or(Entity::PLACEHOLDER);
-    let replied = talk
-        .session
-        .as_ref()
-        .is_some_and(|s| s.log.last().is_some_and(|e| e.npc && e.done()));
+    let replied = |count: usize| {
+        talk.session.as_ref().is_some_and(|s| {
+            s.waiting.is_none()
+                && s.log.iter().filter(|e| e.npc).count() >= count
+                && s.log.last().is_some_and(|e| e.npc && e.done())
+        })
+    };
+    let type_line = |events: &mut EventWriter<KeyboardInput>, line: &str| {
+        for c in line.chars() {
+            let text = c.to_string();
+            let key = if c == ' ' {
+                Key::Space
+            } else {
+                Key::Character(text.clone().into())
+            };
+            type_text(events, window, key, Some(&text));
+        }
+    };
     match script.step {
         // Let the world load and settle, then look at the prompt.
         0 if t > 9. => {
@@ -122,35 +295,32 @@ fn run(
             keys.release(KeyCode::Enter);
             script.step += 1;
         }
-        4 if t > 12. => {
-            for c in LINE.chars() {
-                let text = c.to_string();
-                let key = if c == ' ' {
-                    Key::Space
-                } else {
-                    Key::Character(text.clone().into())
-                };
-                type_text(&mut events, window, key, Some(&text));
-            }
+        // Type a few seconds after the voice is up (or known to be missing),
+        // as a player would after walking over; the world has been loading
+        // it all along.
+        4 if t > 12. && script.settled > 3. => {
+            type_line(&mut events, LINE);
+            script.clock = 0.;
             script.step += 1;
         }
-        5 if t > 12.6 => {
+        5 if t > 0.6 => {
             if script.capture {
                 shot(&mut commands, "2-typed");
             }
             script.step += 1;
         }
-        6 if t > 13. => {
+        6 if t > 1. => {
             type_text(&mut events, window, Key::Enter, None);
             script.step += 1;
         }
-        7 if t > 14.5 => {
+        // Still thinking: every pause is at least half a second.
+        7 if t > 1.4 => {
             if script.capture {
                 shot(&mut commands, "3-thinking");
             }
             script.step += 1;
         }
-        8 if replied => {
+        8 if replied(1) => {
             script.clock = 0.;
             script.step += 1;
         }
@@ -169,7 +339,34 @@ fn run(
             script.clock = 0.;
             script.step += 1;
         }
-        11 if t > 1.5 && script.capture => {
+        // A second line, with the voice loaded and the listener known.
+        11 if t > 1. => {
+            type_line(&mut events, AGAIN);
+            script.step += 1;
+        }
+        12 if t > 1.5 => {
+            type_text(&mut events, window, Key::Enter, None);
+            script.clock = 0.;
+            script.step += 1;
+        }
+        13 if t > 1.2 => {
+            if script.capture {
+                shot(&mut commands, "6-speaking");
+            }
+            script.step += 1;
+        }
+        14 if replied(2) => {
+            script.clock = 0.;
+            script.step += 1;
+        }
+        15 if t > 0.5 => {
+            if script.capture {
+                shot(&mut commands, "7-second-reply");
+            }
+            script.clock = 0.;
+            script.step += 1;
+        }
+        16 if t > 1.5 && script.capture => {
             exit.write(AppExit::Success);
         }
         _ => {}

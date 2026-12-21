@@ -13,6 +13,7 @@ pub struct RimLight;
 impl Plugin for Cycle {
     fn build(&self, app: &mut App) {
         app.init_resource::<Day>()
+            .init_resource::<SunPreview>()
             .add_plugins(MaterialPlugin::<Sky> {
                 prepass_enabled: false,
                 shadows_enabled: false,
@@ -22,12 +23,42 @@ impl Plugin for Cycle {
             .add_systems(
                 Update,
                 (
-                    clock.after(advance_simulation),
+                    (clock.after(advance_simulation), set_preview).chain(),
                     illuminate.after(viewpoint::lighting).after(weather::update),
                 )
                     .chain(),
             );
     }
+}
+
+/// Presentation only. The simulation, water balance and calendar keep
+/// reading their own clock even when the sun is held in place.
+#[derive(Resource, Default, Clone, Copy)]
+pub(super) struct SunPreview(Option<u8>);
+
+impl SunPreview {
+    pub fn hour(&self) -> Option<u8> {
+        self.0
+    }
+
+    fn choose(&mut self, keys: &ButtonInput<KeyCode>, hour: f32) {
+        if keys.just_pressed(KeyCode::End) || keys.just_pressed(KeyCode::F9) {
+            self.0 = None;
+        } else if keys.just_pressed(KeyCode::Insert) {
+            self.0 = Some(12);
+        } else {
+            let delta = i32::from(keys.just_pressed(KeyCode::BracketRight))
+                - i32::from(keys.just_pressed(KeyCode::BracketLeft));
+            if delta != 0 {
+                let at = self.0.unwrap_or(hour.floor() as u8);
+                self.0 = Some((i32::from(at) + delta).rem_euclid(24) as u8);
+            }
+        }
+    }
+}
+
+fn set_preview(mut preview: ResMut<SunPreview>, keys: Res<ButtonInput<KeyCode>>, day: Res<Day>) {
+    preview.choose(&keys, day.hour);
 }
 
 #[derive(Resource, Clone, Copy)]
@@ -77,7 +108,7 @@ fn rgb(v: Vec3) -> Color {
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
-struct Sky {
+pub(crate) struct Sky {
     #[uniform(0)]
     sun: Vec4,
     #[uniform(1)]
@@ -87,6 +118,8 @@ struct Sky {
     #[uniform(3)]
     clouds: Vec4,
 }
+/// Radius of the sky dome around the camera, in metres.
+pub(crate) const SKY_RADIUS: f32 = 360.;
 const SKY: Handle<Shader> = bevy::asset::weak_handle!("61452828-3b98-40ec-9a04-5e2dbb290ad7");
 impl Material for Sky {
     fn fragment_shader() -> ShaderRef {
@@ -101,7 +134,7 @@ fn setup(
 ) {
     shaders.insert(SKY.id(), Shader::from_wgsl(SOURCE, "chronicles_sky.wgsl"));
     // Inward winding so the camera sees the inside of the sky dome.
-    let mut dome = Sphere::new(360.).mesh().uv(32, 16);
+    let mut dome = Sphere::new(SKY_RADIUS).mesh().uv(32, 16);
     dome.invert_winding().unwrap();
     commands.spawn((
         Mesh3d(meshes.add(dome)),
@@ -118,8 +151,9 @@ fn setup(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn illuminate(
+pub(crate) fn illuminate(
     day: Res<Day>,
+    preview: Res<SunPreview>,
     weather: Res<weather::Weather>,
     view: Res<viewpoint::View>,
     mut ambient: ResMut<AmbientLight>,
@@ -134,7 +168,9 @@ fn illuminate(
     mut materials: ResMut<Assets<Sky>>,
 ) {
     // Neutral studio lighting keeps wardrobe and skin comparisons reliable.
-    let d = if view.portrait() {
+    let d = if let Some(hour) = preview.hour() {
+        Day::sample(u64::from(hour), 24, 0.)
+    } else if view.portrait() {
         Day::sample(60, 120, 0.)
     } else {
         *day
@@ -268,6 +304,25 @@ fn fragment(in:VertexOutput)->@location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_can_hold_noon_wrap_and_return_to_live_time() {
+        let mut preview = SunPreview::default();
+        for (key, expected) in [
+            (KeyCode::BracketLeft, Some(23)),
+            (KeyCode::BracketRight, Some(0)),
+            (KeyCode::Insert, Some(12)),
+            (KeyCode::BracketRight, Some(13)),
+            (KeyCode::End, None),
+            (KeyCode::Insert, Some(12)),
+            (KeyCode::F9, None),
+        ] {
+            let mut keys = ButtonInput::default();
+            keys.press(key);
+            preview.choose(&keys, 0.75);
+            assert_eq!(preview.hour(), expected);
+        }
+    }
+
     #[test]
     fn night_wraps_and_twilight_tracks_the_fractional_tick() {
         let at = |t, f| Day::sample(t, 120, f);

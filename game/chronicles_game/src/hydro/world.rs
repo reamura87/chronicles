@@ -24,21 +24,36 @@ pub struct History {
     wet: u64,
     dry: u64,
     storage: i16,
+    #[serde(default)]
+    cyclone: u64,
+    #[serde(default)]
+    surge: u8,
 }
 impl History {
     pub(super) fn valid(self, clock: u64) -> bool {
-        self.wet.checked_add(self.dry).is_some_and(|t| t <= clock)
+        self.wet
+            .checked_add(self.dry)
+            .and_then(|t| t.checked_add(self.cyclone))
+            .is_some_and(|t| t <= clock)
+            && self.surge <= 120
             && (-120..=120).contains(&self.storage)
     }
     pub(super) fn step(&mut self, mode: Pattern, desert: bool) {
+        self.surge = self
+            .surge
+            .saturating_sub(if mode == Pattern::Drought { 4 } else { 1 });
         match mode {
             Pattern::Drought => self.drying(),
             Pattern::Auto if desert => self.drying(),
             Pattern::Auto => self.storage -= self.storage.signum(),
-            Pattern::Monsoon | Pattern::Cyclone => {
+            Pattern::Cyclone => {
+                self.cyclone = self.cyclone.saturating_add(1);
+                self.storage -= self.storage.signum();
+                self.surge = (self.surge + 6).min(120);
+            }
+            Pattern::Monsoon => {
                 self.wet = self.wet.saturating_add(1);
-                self.storage =
-                    (self.storage + if mode == Pattern::Cyclone { 5 } else { 3 }).min(120);
+                self.storage = (self.storage + 3).min(120);
             }
         }
     }
@@ -53,18 +68,26 @@ pub struct Epoch {
     tick: u64,
     storage: i16,
     storms: u64,
+    cyclone: u64,
+    surge: u8,
     pub wear: u64,
     pub growth: u64,
 }
 impl super::Water {
     pub fn epoch(&self) -> Epoch {
         let h = self.history;
-        let ordinary = self.clock.saturating_sub(h.dry).saturating_sub(h.wet);
+        let ordinary = self
+            .clock
+            .saturating_sub(h.dry)
+            .saturating_sub(h.wet)
+            .saturating_sub(h.cyclone);
         Epoch {
             tick: self.clock / STEP * STEP,
             storage: h.storage / 6 * 6,
             storms: h.wet / 30,
-            wear: (ordinary / PERIOD).saturating_add(h.wet / 30),
+            cyclone: h.cyclone / 30,
+            surge: h.surge / 6 * 6,
+            wear: ordinary / PERIOD + h.wet / 30 + h.cyclone / 30,
             growth: self.clock.saturating_sub(h.dry) / PERIOD,
         }
     }
@@ -88,6 +111,40 @@ pub fn climate_at(x: i32, z: i32, s: planet::Site, tick: u64) -> biome::Climate 
     c.temp += 3.8 * smooth(lee) - 1.2 * smooth(lift);
     c.moisture = (c.moisture + 0.26 * smooth(lift) - 0.36 * smooth(lee)).clamp(0., 1.);
     c
+}
+
+// Distance to a warm source ocean limits the manual cyclone footprint.
+// Static geography keeps accumulated bank wear independent of the season.
+fn exposure(x: i32, z: i32) -> f32 {
+    let lat = planet::latitude(z).abs();
+    if !(5.0..=30.0).contains(&lat) {
+        return 0.;
+    }
+    let s = planet::site(x, z);
+    if s.climate.temp < 18. || s.climate.moisture < 0.27 {
+        return 0.;
+    }
+    if s.ocean {
+        return 1.;
+    }
+    for radius in [12000, 48000, 120000] {
+        for (dx, dz) in [
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+        ] {
+            let coast = planet::site(x + dx * radius, z + dz * radius);
+            if coast.ocean && coast.climate.temp >= 25. {
+                return 1. - radius as f32 / 200000.;
+            }
+        }
+    }
+    0.
 }
 
 pub fn sky(x: i32, z: i32, s: planet::Site, tick: u64, mode: Pattern) -> Kind {
@@ -116,11 +173,7 @@ fn weather_at(
     if mode == Pattern::Monsoon {
         front = 0.;
     }
-    if mode == Pattern::Cyclone
-        && (5.0..=30.0).contains(&lat.abs())
-        && c.temp > 20.
-        && c.moisture > 0.35
-    {
+    if mode == Pattern::Cyclone && (5.0..=30.0).contains(&lat.abs()) && exposure(x, z) > 0. {
         return Kind::Storm;
     }
     let day = daylight::Day::sample(tick, DAY, 0.);
@@ -180,7 +233,8 @@ fn nodes(base: IVec2) -> [Node; N] {
         }
     });
     for index in 0..N {
-        if index % WIDTH == 0 || index % WIDTH == WIDTH - 1 || !(WIDTH..N - WIDTH).contains(&index) {
+        if index % WIDTH == 0 || index % WIDTH == WIDTH - 1 || !(WIDTH..N - WIDTH).contains(&index)
+        {
             continue;
         }
         let n = nodes[index];
@@ -238,7 +292,12 @@ impl Runoff {
             };
             weight += w;
         }
-        let storage = time.storage as f32 / 120.;
+        let coast = if time.surge > 0 || time.cyclone > 0 {
+            exposure(x, p.y)
+        } else {
+            0.
+        };
+        let storage = (time.storage as f32 + time.surge as f32 * coast) / 120.;
         let soil = (c.moisture * 0.67 + rain / weight * 0.78 + storage
             - 0.12 * smooth(c.temp / 30.))
         .clamp(0., 1.);
@@ -248,7 +307,7 @@ impl Runoff {
         // Irreversible erosion potential, bounded by the rock substrate.
         // Sample past fronts at fixed intervals. After the first 24 samples
         // use their mean to bound the cost of revisiting centuries-old land.
-        let periods = time.wear - time.storms;
+        let periods = time.wear - time.storms - time.cyclone;
         let mut energy = 0.;
         let samples = periods.min(24);
         for k in 0..samples {
@@ -260,7 +319,9 @@ impl Runoff {
                 _ => 0.,
             };
         }
-        let events = time.storms as f32 + energy * periods as f32 / samples.max(1) as f32;
+        let events = time.storms as f32
+            + time.cyclone as f32 * coast
+            + energy * periods as f32 / samples.max(1) as f32;
         let wear = 1. - (-0.014 * events * (0.13 + s.climate.moisture)).exp();
         Self { rain, soil, wear }
     }
@@ -410,11 +471,18 @@ impl Epoch {
             tick: period.saturating_mul(PERIOD),
             storage: 0,
             storms: 0,
+            cyclone: 0,
+            surge: 0,
             wear: period,
             growth: period,
         }
     }
     pub fn at(self, x: i32, z: i32) -> Sample {
+        let mut sample=self.regional(x,z);
+        sample.site.water=super::lod::litres(sample.site.water) as f32*0.001;
+        sample
+    }
+    fn regional(self, x:i32,z:i32)->Sample{
         let p = IVec2::new(planet::wrap(x), z);
         let s = planet::site(p.x, p.y);
         if s.ocean || p.abs().max_element() <= HALF_SAFE {
@@ -441,7 +509,7 @@ const SIDE: i32 = terrain::SIDE * 5 + 5;
 pub struct Window {
     key: Option<(IVec2, Epoch)>,
     cells: Vec<Sample>,
-    dry: bool,
+    wet_tiles: u32,
 }
 impl Window {
     pub fn update(&mut self, p: GroundPoint, time: Epoch) {
@@ -479,7 +547,18 @@ impl Window {
         for part in parts {
             self.cells.extend(part);
         }
-        self.dry = self.cells.iter().all(|s| s.site.water < 0.0005);
+        self.wet_tiles = 0;
+        for j in 0..5 {
+            for i in 0..5 {
+                let start = (2 + 16 * j) * SIDE + 2 + 16 * i;
+                if (0..=16).any(|row| {
+                    let k = (start + row * SIDE) as usize;
+                    self.cells[k..k + 17].iter().any(|s| s.site.water >= 0.0005)
+                }) {
+                    self.wet_tiles |= 1 << (i + 5 * j);
+                }
+            }
+        }
         self.key = Some((base, time));
     }
     fn index(base: IVec2, g: IVec2) -> Option<usize> {
@@ -490,13 +569,16 @@ impl Window {
 }
 
 impl direct::Control {
-    pub fn dry_window(&self, center: (i32, i32)) -> bool {
+    pub fn water_tiles(&self, center: (i32, i32)) -> Option<u32> {
         let g = self.tile_origin(center);
-        self.window.dry
-            && g.abs().max_element() > terrain::HALF + 50
+        (g.abs().max_element() > terrain::HALF + 50
             && self.window.key.is_some_and(|(base, t)| {
                 t == self.water.epoch() && Window::index(base, g) == Some((34 * SIDE + 34) as usize)
-            })
+            }))
+        .then(|| self.water.lod.mask((g.x,g.y)).unwrap_or(self.window.wet_tiles))
+    }
+    pub fn dry_window(&self, center: (i32, i32)) -> bool {
+        self.water_tiles(center) == Some(0)
     }
     pub fn surface(&self, g: IVec2) -> Sample {
         let time = self.water.epoch();
@@ -504,9 +586,9 @@ impl direct::Control {
             && t == time
             && let Some(k) = Window::index(base, g)
         {
-            return self.window.cells[k];
+            return self.water.lod.apply(g,self.window.cells[k]);
         }
-        time.at(g.x, g.y)
+        self.water.lod.apply(g,time.at(g.x, g.y))
     }
 }
 
@@ -565,6 +647,7 @@ pub fn profile() {
         z: 10 * p.y,
     };
     let epoch = c.water.epoch();
+    c.origin = planet::origin(at);
     c.window.update(at, epoch);
     let sum = |cached: bool| {
         let mut result = 0.;
@@ -598,6 +681,43 @@ pub fn profile() {
             c.window.cells.capacity() * std::mem::size_of::<Sample>()
         );
     }
+    let center = terrain::chunk(c.local(at).x, c.local(at).y);
+    let mesh = water_view::remote_mesh(&c, center);
+    let land = landscape::sample_remote(&c, center);
+    println!(
+        "water_vertices={} land_vertices={} active_water_tiles={}",
+        mesh.count_vertices(),
+        land.count_vertices(),
+        c.water_tiles(center).unwrap().count_ones()
+    );
+    for mode in ["steady", "crossing", "rain", "jump"] {
+        let mut times = [0; 21];
+        for (i, t) in times.iter_mut().enumerate() {
+            let mut q = at;
+            if mode == "crossing" {
+                q.x += 160 * (i as i32 % 2);
+            }
+            if mode == "rain" {
+                for _ in 0..2 {
+                    c.water.clock += 1;
+                    c.water.history.step(Pattern::Monsoon, false);
+                }
+            }
+            if mode == "jump" {
+                q.x = planet::destination(at, GroundPoint { x: 1, z: 0 }, i as i64 * 3000000).x;
+            }
+            let start = std::time::Instant::now();
+            c.window.update(q, c.water.epoch());
+            *t = start.elapsed().as_nanos();
+        }
+        times.sort_unstable();
+        println!(
+            "window={mode} median_us={:.2} p95_us={:.2}",
+            times[10] as f64 / 1000.,
+            times[19] as f64 / 1000.
+        );
+    }
+    super::lod::profile(at);
 }
 
 #[cfg(test)]

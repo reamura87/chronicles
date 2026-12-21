@@ -229,6 +229,11 @@ pub struct Server {
 impl Server {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.reap();
+    }
+
+    /// End the child process, if any, without stopping the server for good.
+    fn reap(&self) {
         if let Ok(mut slot) = self.child.lock() {
             if let Some(mut child) = slot.take() {
                 let _ = child.kill();
@@ -255,6 +260,27 @@ impl Server {
                 + &String::from_utf8_lossy(&out.stderr);
             pick_device(&text)
         });
+        // Flash attention is quicker at reading the prompt and lets the
+        // context cache be stored in 8 bits: as fast, and 0.6 GB less video
+        // memory for the game beside it. A card that cannot run it gets the
+        // plain server.
+        match self.start(install, port, settings, device.as_deref(), &LEAN) {
+            Err(VoiceError::Failed(_)) if !self.stopped.load(Ordering::SeqCst) => {
+                self.reap();
+                self.start(install, port, settings, device.as_deref(), &[])
+            }
+            other => other,
+        }
+    }
+
+    fn start(
+        &self,
+        install: &Install,
+        port: u16,
+        settings: &Settings,
+        device: Option<&str>,
+        extra: &[&str],
+    ) -> Result<(), VoiceError> {
         let logs = install.logs();
         std::fs::create_dir_all(&logs)
             .map_err(|e| VoiceError::Failed(format!("cannot create {}: {e}", logs.display())))?;
@@ -275,9 +301,10 @@ impl Server {
             .args(["--alias", &install.alias()])
             // Never reach the network for models or anything else.
             .arg("--offline")
+            .args(extra)
             .stdout(log)
             .stderr(err_log);
-        if let Some(device) = &device {
+        if let Some(device) = device {
             command.args(["--device", device]);
         }
         let child = command.spawn().map_err(|e| {
@@ -319,6 +346,16 @@ impl Server {
         }
     }
 }
+
+/// Server options tried first: flash attention and an 8-bit context cache.
+pub const LEAN: [&str; 6] = [
+    "--flash-attn",
+    "on",
+    "--cache-type-k",
+    "q8_0",
+    "--cache-type-v",
+    "q8_0",
+];
 
 /// Reserve a port for a server about to start.
 pub fn port() -> Result<u16, VoiceError> {

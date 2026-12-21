@@ -17,6 +17,7 @@ pub mod deed;
 pub mod dialogue;
 pub mod era;
 pub mod family;
+pub mod favour;
 pub mod lang;
 mod life;
 pub mod memory;
@@ -28,6 +29,7 @@ pub mod rand;
 pub mod rules;
 pub mod society;
 pub mod soul;
+pub mod wits;
 pub mod work;
 
 pub use society::{DayReport, Event, Society, Witnesses};

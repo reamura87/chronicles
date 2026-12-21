@@ -375,6 +375,10 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
     m
 }
 
+pub fn sample_remote(c:&direct::Control,key:(i32,i32))->Mesh {
+    frontier(c,key).mesh()
+}
+
 fn frontier(c:&direct::Control,key:(i32,i32))->Batch {
     let mut m=Batch::default();
     let (x0,z0)=(key.0*SIDE,key.1*SIDE);

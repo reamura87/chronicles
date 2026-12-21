@@ -48,7 +48,10 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
         view.yaw=0.;
         view.pitch=if mode==Mode::Shoulder {0.19} else {0.045};
     }
-    if mode!=Mode::Iso && !editor.open {
+    if editor.open {
+        let orbit=i32::from(keys.pressed(KeyCode::KeyD))-i32::from(keys.pressed(KeyCode::KeyA));
+        view.yaw+=orbit as f32*time.delta_secs()*1.55;
+    } else if mode!=Mode::Iso {
         let axis=|a,b| (i32::from(keys.pressed(a))-i32::from(keys.pressed(b))) as f32;
         view.yaw+=axis(KeyCode::ArrowRight,KeyCode::ArrowLeft)*time.delta_secs()*1.8;
         view.pitch=(view.pitch+axis(KeyCode::ArrowDown,KeyCode::ArrowUp)*time.delta_secs()).clamp(-0.22,1.15);
@@ -96,20 +99,27 @@ impl View {
     }
 }
 
-pub fn sync((control,survey,cut):(Res<direct::Control>,Option<Res<WaterSurvey>>,Option<Res<talk::Cut>>),
+#[allow(clippy::type_complexity)] // Bevy system parameters
+pub fn sync((control,survey,cut,mut held):(Res<direct::Control>,Option<Res<WaterSurvey>>,Option<Res<talk::Cut>>,Local<bool>),
     rig:Res<CameraRig>, view:Res<View>, player:Res<market::Player>, selection:Res<ResidentSelection>,
     roots:Query<(&ResidentVisual,&Transform,&figure::Pose),Without<Camera3d>>,
     mut camera:Query<(&mut Transform,&mut Projection),water_view::mirror::MainCamera>,
 ) {
     let Ok((mut t,mut projection))=camera.single_mut() else {return};
-    // A conversation takes the camera for its own shot.
-    if let Some((shot,fov))=cut.and_then(|c|c.shot) {
+    // A conversation takes the camera for its own shot. Its far plane stops
+    // where its fog closes, so the world behind is not drawn at all.
+    if let Some(c)=cut.as_deref() && let Some((shot,fov))=c.shot {
         *t=shot;
         match &mut *projection {
-            Projection::Perspective(p) => p.fov=fov,
-            other => *other=Projection::Perspective(PerspectiveProjection {fov,near:0.035,..default()}),
+            Projection::Perspective(p) => {p.fov=fov; p.far=c.far;}
+            other => *other=Projection::Perspective(PerspectiveProjection {fov,near:0.035,far:c.far,..default()}),
         }
+        *held=true;
         return;
+    }
+    // After a conversation every view starts again from its own lens.
+    if std::mem::take(&mut *held) {
+        *projection=Projection::Perspective(PerspectiveProjection {fov: 41_f32.to_radians(), near:0.035, ..default()});
     }
     if view.mode==Mode::Iso {
         let active=direct::actor(player.index);
@@ -137,10 +147,10 @@ pub fn sync((control,survey,cut):(Res<direct::Control>,Option<Res<WaterSurvey>>,
     let yaw=facing+view.yaw+if portrait {0.} else {std::f32::consts::PI};
     let rotation=Quat::from_rotation_y(yaw)*Quat::from_rotation_x(-view.pitch);
     let focus=if view.full_length {center+Vec3::Y*0.89*scale}
-        else if portrait {center+Vec3::Y*1.535*scale}
+        else if portrait {center+Vec3::Y*1.602*scale}
         else {center+Vec3::Y*1.16*scale+rotation*Vec3::X*0.42};
     let distance=if view.full_length {2.78*scale}
-        else if portrait {0.812*scale} else {3.42};
+        else if portrait {0.534*scale} else {3.42};
     let ray=rotation*Vec3::Z;
     let reach=if portrait {distance} else {
         let limit=boom(focus,ray,distance);

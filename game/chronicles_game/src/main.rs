@@ -192,9 +192,16 @@ fn main() {
             app.add_systems(Last,vegetation::frame_cost);
             app.insert_resource(save::Slot{directory:"saves/crossing".into(),..default()});
         }
-        if std::env::args().any(|arg|arg=="--talk-preview"||arg=="--capture-talk") {
-            app.add_plugins(talk::Preview{capture:std::env::args().any(|arg|arg=="--capture-talk")});
+        let plea=std::env::args().any(|arg|arg=="--plea-preview"||arg=="--capture-plea");
+        if plea||std::env::args().any(|arg|arg=="--talk-preview"||arg=="--capture-talk") {
+            app.add_plugins(talk::Preview{capture:std::env::args().any(|arg|arg=="--capture-talk"||arg=="--capture-plea"),plea});
             app.insert_resource(save::Slot{directory:"saves/talk-preview".into(),..default()});
+        }
+        if std::env::args().any(|arg|arg=="--capture-hair") {
+            app.insert_resource(save::Slot{directory:"saves/hair-preview".into(),..default()});
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f64(1./30.)));
+            app.add_systems(PreUpdate,studio::capture_hair.after(bevy::input::InputSystem));
         }
         if std::env::args().any(|arg|arg=="--desert") {
             control.water.desert=true;
@@ -296,6 +303,7 @@ impl Plugin for PreviewControls {
                 (figure::animate,direct::follow.run_if(resource_exists::<direct::Control>)).chain(),
                 (figure::fit_hem,figure::blink).chain().run_if(resource_exists::<Assets<Mesh>>),
                 (viewpoint::isolate,viewpoint::sync,viewpoint::lighting).chain().run_if(resource_exists::<direct::Control>),
+                figure::move_hair.after(weather::update).run_if(resource_exists::<Assets<Mesh>>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
@@ -506,6 +514,9 @@ fn advance_simulation(
         if needs::advance(&mut session.0,motor.as_ref().map(|m|&m.area)) {
             if let Some(c)=motor.as_deref_mut() {
                 let changed=c.water.simulate(&mut c.earth,&mut c.motion,&c.removed);
+                if let Some(s)=session.0.world().spatial_state(&direct::actor(player.index)) {
+                    c.advance_water_lod(s.position());
+                }
                 if ecology::advance(c,&mut session.0) || changed {
                     c.area=direct::area(&c.removed,&c.earth,&c.water);
                 }
@@ -1570,6 +1581,28 @@ mod tests {
         keys(&mut a,&[KeyCode::F9],0);
         assert!(edited==*a.world().resource::<studio::Edits>());
         let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn studio_can_isolate_the_face_and_preview_emotions_without_editing_a_save() {
+        let mut app=direct_app();
+        app.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
+        keys(&mut app,&[KeyCode::Space],0);
+        keys(&mut app,&[KeyCode::F2],0);
+        let before=save::encode(app.world()).unwrap();
+        let hair=|app:&mut App|{
+            let world=app.world_mut();
+            world.query::<(&figure::Part,&Visibility)>().iter(world)
+                .filter(|(part,vis)| matches!(part,figure::Part::Hair|figure::Part::Locks) && **vis==Visibility::Hidden)
+                .count()
+        };
+        keys(&mut app,&[KeyCode::KeyV,KeyCode::KeyE],100);
+        assert_eq!(hair(&mut app),6);
+        assert_ne!(app.world().resource::<studio::Editor>().preview(),figure::face::Expression::default());
+        assert_eq!(before,save::encode(app.world()).unwrap());
+        keys(&mut app,&[KeyCode::F2],100);
+        assert_eq!(hair(&mut app),0);
+        assert_eq!(app.world().resource::<studio::Editor>().preview(),figure::face::Expression::default());
     }
 
     #[test]

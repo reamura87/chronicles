@@ -8,10 +8,10 @@ use std::f32::consts::TAU;
 #[repr(usize)]
 pub enum Surface {
     #[default]
-    Skin, Hair, Linen, Brocade, Leather, Brass, Wool, Glass,
+    Skin, Hair, Linen, Brocade, Leather, Brass, Wool, Glass, Eye, Complexion,
 }
-const STRIPS: [Surface;8]=[Surface::Skin,Surface::Hair,Surface::Linen,Surface::Brocade,
-    Surface::Leather,Surface::Brass,Surface::Wool,Surface::Glass];
+const STRIPS: [Surface;10]=[Surface::Skin,Surface::Hair,Surface::Linen,Surface::Brocade,
+    Surface::Leather,Surface::Brass,Surface::Wool,Surface::Glass,Surface::Eye,Surface::Complexion];
 const WIDTH: usize=512;
 const ROWS: usize=128;
 const HEIGHT: usize=ROWS*STRIPS.len();
@@ -40,9 +40,14 @@ impl Surface {
                     0.59+grain*0.106+0.053*mottling,0.,0.034)
             }
             Self::Hair => {
-                let lock=u+0.006*wave(0.65,v);
-                let strand=wave(89.,lock)*0.043+wave(53.,lock)*0.058;
-                (0.79+0.10*wave(14.,lock)+strand-0.09*wave(1.,v),0.63+strand*0.62,0.,0.015)
+                // A narrow slice across the fibres of each lock. Slightly
+                // different phases keep the filaments from reading as stripes.
+                let lock=u+0.0026*wave(0.86,v+0.075*wave(6.,u))
+                    +0.0018*wave(1.77,v+0.04*wave(11.,u));
+                let fibre=wave(116.,lock)*0.071+wave(79.,lock+v*0.002)*0.062
+                    +wave(181.,lock)*0.047+wave(47.,lock)*0.058;
+                let band=wave(19.,lock)*0.045+wave(8.,lock)*0.04;
+                (0.85+fibre+band+grain*0.033,0.51-fibre*0.56+band,0.,0.019)
             }
             Self::Linen => (0.90+0.042*fold+thread*0.039+grain*0.028,0.84+thread*0.05,0.,0.018),
             Self::Brocade => {
@@ -63,6 +68,40 @@ impl Surface {
             }
             Self::Wool => (0.86+0.075*wave(16.,u)+thread*0.036+grain*0.045+0.06*v,0.81+grain*0.07,0.,0.),
             Self::Glass => (0.97+0.03*wave(1.,v),0.17,0.,0.),
+            Self::Complexion => {
+                // Sparse freckles across the cheeks and the bridge. The
+                // coordinates are bound to the neutral pose to avoid sliding.
+                let p=Vec2::new(x as f32,y as f32);
+                let cell=(p/8.).floor();
+                let mut seed=(cell.x as u32+64*cell.y as u32).wrapping_mul(0x9e3779b9);
+                seed=(seed^(seed>>15)).wrapping_mul(0x85ebca6b);
+                let dot=|shift:u32| ((seed>>shift)&255) as f32/255.;
+                let offset=Vec2::new(dot(0),dot(8))*5.+Vec2::splat(1.5);
+                let d=(p-cell*8.-offset).length()/(0.64+dot(16)*1.28);
+                let band=((v-0.50)*5.8).powi(2)+((u-0.5)*3.9).powi(4);
+                let spot=(-band-d*d*1.48).exp()*dot(24).powi(3);
+                (0.968+grain*0.036+thread*0.014-0.37*spot,0.57+grain*0.09,0.,0.029+0.04*spot)
+            }
+            Self::Eye => {
+                // Four 128 px tiles, each spanning four iris radii.
+                let tile=x/ROWS;
+                let p=Vec2::new((x%ROWS) as f32-63.5,y as f32-63.5)/31.;
+                let r=p.length();
+                let a=p.y.atan2(p.x);
+                let base=[0x508373,0x91603b,0x638094,0x664131][tile];
+                let rgb=Vec3::new(((base>>16)&255) as f32,((base>>8)&255) as f32,(base&255) as f32);
+                let smooth=|x:f32| {let t=x.clamp(0.,1.); t*t*(3.-2.*t)};
+                let ray=a+0.022*(12.*r+7.*a).sin();
+                let fibers=(ray*63.).sin()*0.13+(ray*118.+r*7.).cos()*0.09+grain*0.15;
+                let collar=(-((r-0.54+0.023*(31.*a).cos())/0.085).powi(2)).exp();
+                let iris=rgb*(0.86+fibers-0.38*p.y)+Vec3::new(48.,29.,11.)*collar;
+                let dark=Vec3::new(15.,14.,24.);
+                let mut tint=dark.lerp(iris,smooth((r-0.39)*24.)*smooth((0.975-r)*6.));
+                tint=tint.lerp(Vec3::new(236.,226.,217.),smooth((r-0.974)*17.));
+                let glint=|x:f32,y:f32,w:f32| (-p.distance_squared(Vec2::new(x,y))/(w*w)).exp();
+                tint+=Vec3::splat(480.*glint(-0.29,0.26,0.123)+260.*glint(-0.07,0.35,0.056)+97.*glint(0.43,-0.4,0.086));
+                return ([tint.x as u8,tint.y as u8,tint.z as u8,255],[255,53,0,255]);
+            }
         };
         let byte=|n:f32| (n.clamp(0.,1.)*255.).round() as u8;
         ([byte(light+warm),byte(light),byte(light-warm),255],[255,byte(rough),byte(metal),255])
@@ -82,13 +121,13 @@ fn normals()->Vec<u8> {
                 let r=f32::from(rgb[1])/255.;
                 let grain=f32::from(mr[1])/255.;
                 heights.push(match strip {
-                    Surface::Skin=>r*0.16+grain*0.24,
+                    Surface::Skin|Surface::Complexion=>r*0.16+grain*0.24,
                     Surface::Linen|Surface::Wool=>r*0.76,
                     Surface::Brocade=>r-grain*0.2,
                     Surface::Leather=>r*0.48,
                     Surface::Brass=>r*0.21,
-                    Surface::Hair=>r*0.23,
-                    Surface::Glass=>0.,
+                    Surface::Hair=>r*0.48,
+                    Surface::Glass|Surface::Eye=>0.,
                 });
             }
         }

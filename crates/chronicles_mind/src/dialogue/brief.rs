@@ -246,6 +246,11 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
         "In depth: {}.",
         npc.psyche.sketch(npc, &society.rules.personality, Lang::En)
     );
+    let _ = writeln!(
+        s,
+        "Mind: {}",
+        crate::wits::manner(crate::wits::quickness(npc, today))
+    );
     if !npc.psyche.moments.is_empty() {
         let story: Vec<String> = npc
             .psyche
@@ -577,15 +582,8 @@ fn capitalise(s: &str) -> String {
     }
 }
 
-/// The volatile part: the scene, the relationship now, the talk so far and the new line.
-pub fn moment(
-    society: &Society,
-    conv: &Conversation,
-    npc: &Person,
-    player: &Person,
-    a: &Analysis,
-    j: &Judgement,
-) -> String {
+/// Where and how the listener is, and how they feel toward the player.
+fn situation(society: &Society, conv: &Conversation, npc: &Person, player: &Person, patience: f32) -> String {
     let mut s = String::with_capacity(2048);
     let era = society.era;
     let _ = writeln!(
@@ -702,7 +700,6 @@ pub fn moment(
             crate::bond::Romance::Estranged => "; estranged",
         }
     );
-    let patience = conv.patience - j.patience_cost;
     let _ = writeln!(
         s,
         "Patience for this talk: {}.",
@@ -713,6 +710,40 @@ pub fn moment(
             _ => "gone",
         }
     );
+    if let Some(f) = conv.favour.and_then(|id| crate::favour::get(society, id)) {
+        let _ = writeln!(
+            s,
+            "{} has asked the player for help{}: {}.",
+            npc.name,
+            if f.day == society.day { "" } else { " some days ago" },
+            f.plea.describe(society, Lang::En)
+        );
+        let _ = writeln!(
+            s,
+            "{}",
+            match f.answer {
+                crate::favour::Answer::Pending => "The player has not yet said yes or no.",
+                crate::favour::Answer::Promised => "The player has promised to help; they are grateful and relieved.",
+                crate::favour::Answer::Refused => "The player has refused; they are disappointed but keep their dignity.",
+                crate::favour::Answer::Kept => "The player has helped; they are thankful.",
+                _ => "The request was let go.",
+            }
+        );
+    }
+    s
+}
+
+/// The volatile part: the scene, the relationship now, the talk so far and the new line.
+pub fn moment(
+    society: &Society,
+    conv: &Conversation,
+    npc: &Person,
+    player: &Person,
+    a: &Analysis,
+    j: &Judgement,
+) -> String {
+    let era = society.era;
+    let mut s = situation(society, conv, npc, player, conv.patience - j.patience_cost);
     let start = conv.lines.len().saturating_sub(14);
     if conv.lines.is_empty() {
         let _ = writeln!(s, "\nThe player approaches and speaks first.");
@@ -802,6 +833,60 @@ pub fn moment(
         a.lang.name()
     );
     if era < Era::Industrial && a.lang == Lang::Id {
+        let _ = writeln!(
+            s,
+            "Use Indonesian suited to the {}, not modern slang.",
+            era.name().en
+        );
+    }
+    s
+}
+
+/// The volatile brief for a line the listener speaks first, to ask the
+/// player for the help in `conv.favour`.
+pub fn opening(society: &Society, conv: &Conversation, npc: &Person, player: &Person) -> String {
+    let era = society.era;
+    let mut s = situation(society, conv, npc, player, conv.patience);
+    let lang = conv.lang;
+    let plea = conv
+        .favour
+        .and_then(|id| crate::favour::get(society, id))
+        .map(|f| f.plea.clone());
+    let _ = writeln!(
+        s,
+        "\nThey have come up to the player on their own to ask it. Nobody has spoken yet: {} speaks first.",
+        npc.name
+    );
+    match plea {
+        Some(crate::favour::Plea::Matchmaking { .. }) => {
+            let _ = writeln!(s, "They are shy about it, hesitate, and may blush or look away.");
+        }
+        Some(crate::favour::Plea::Solace) => {
+            let _ = writeln!(s, "They do not ask for a task, only for a little company and a listening ear.");
+        }
+        _ => {}
+    }
+    let _ = writeln!(
+        s,
+        "Open the conversation in one to three sentences: greet the player as they would, say what the trouble is, and ask for this help. Do not answer for the player."
+    );
+    let _ = writeln!(
+        s,
+        "In the reading fields, describe this opening line itself (acts such as greet, confide, request)."
+    );
+    let _ = writeln!(
+        s,
+        "Address the player as \"{}\" and by no other title.",
+        super::reply::address(society, npc, player, lang)
+    );
+    let _ = writeln!(
+        s,
+        "Speak as {} in {}; write the gesture in {} too.",
+        npc.name,
+        lang.name(),
+        lang.name()
+    );
+    if era < Era::Industrial && lang == Lang::Id {
         let _ = writeln!(
             s,
             "Use Indonesian suited to the {}, not modern slang.",

@@ -5,6 +5,7 @@ use super::{gathering, vegetation, weather};
 use serde::{Deserialize, Serialize};
 mod watershed;
 pub mod world;
+pub mod lod;
 
 pub const R: i32 = 40;
 pub const EXTENT: i32 = super::terrain::LIMIT / 10;
@@ -42,6 +43,8 @@ pub struct Water {
     #[serde(default)]
     pub history: world::History,
     #[serde(default)]
+    pub lod:lod::Ledger,
+    #[serde(default)]
     pub mode: weather::Pattern,
     #[serde(default)]
     pub since: u64,
@@ -67,6 +70,7 @@ impl Default for Water {
             desert: false,
             clock: 0,
             history: Default::default(),
+            lod:Default::default(),
             mode: Default::default(),
             since: 0,
             forest: Default::default(),
@@ -80,6 +84,7 @@ impl Default for Water {
 
 #[derive(Default)]
 pub struct Motion {
+    pub lod:lod::Scratch,
     pub interval: u64,
     pub before: Vec<u32>,
     pub previous_flux: Vec<[i32; 2]>,
@@ -87,6 +92,7 @@ pub struct Motion {
     pub rain: u32,
     pub discharge: i32,
     heads: Vec<i32>,
+    outflow:Vec<u32>,
 }
 
 impl Water {
@@ -138,6 +144,7 @@ impl Water {
             && self.vapor <= 10_000_000
             && self.since <= self.clock
             && self.history.valid(self.clock)
+            && self.lod.valid(self.clock)
             && self.forest.valid(self.clock)
             && self.fields.iter().flatten().all(|&n| n <= 120)
             && self
@@ -286,7 +293,9 @@ impl Water {
     }
 
     fn route(&mut self, m: &mut Motion) {
-        let mut next = self.litres.clone();
+        // Alternate donor and recipient buffers between substeps.
+        m.outflow.clone_from(&self.litres);
+        let next=&mut m.outflow;
         for (i, &available) in self.litres.iter().enumerate() {
             if available == 0 {
                 continue;
@@ -326,7 +335,7 @@ impl Water {
                 }
             }
         }
-        self.litres = next;
+        std::mem::swap(&mut self.litres,next);
     }
 }
 

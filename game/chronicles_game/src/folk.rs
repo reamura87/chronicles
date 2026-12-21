@@ -39,6 +39,11 @@ pub(super) enum Errand {
         at: GroundPoint,
         patrol: WalkingRoute,
     },
+    /// Walking up to the player at `to`, to ask for something.
+    Seek {
+        to: GroundPoint,
+        patrol: Option<WalkingRoute>,
+    },
 }
 
 #[derive(Resource, Clone, Debug, Serialize, Deserialize)]
@@ -112,11 +117,82 @@ impl Folk {
         &self.minds[index]
     }
 
-    /// Residents waiting out the weather where they took cover.
+    /// Residents waiting out the weather where they took cover, or on their
+    /// way to the player: the needs planner leaves their walk alone.
     pub fn held(&self) -> Vec<usize> {
         (0..RESIDENT_COUNT)
-            .filter(|&i| matches!(self.errands[i], Errand::Cover { .. }))
+            .filter(|&i| matches!(self.errands[i], Errand::Cover { .. } | Errand::Seek { .. }))
             .collect()
+    }
+
+    /// Whether the weather is dangerous enough to send people under a roof.
+    pub fn danger(&self) -> bool {
+        let rules = &self.society.rules.nature;
+        self.society.nature.severity(rules).acute() >= rules.shelter_danger
+    }
+
+    /// Whether a resident is free of errands, so it may walk over to the player.
+    pub fn free(&self, index: usize) -> bool {
+        self.errands[index] == Errand::Free
+    }
+
+    /// Whether a resident is walking up to the player.
+    pub fn seeking(&self, index: usize) -> bool {
+        matches!(self.errands[index], Errand::Seek { .. })
+    }
+
+    /// Send a free resident to `to`, or send one already on its way somewhere
+    /// new. Returns false when the weather or another errand has it.
+    pub fn seek(&mut self, engine: &mut SimulationEngine, area: &WalkArea, index: usize, to: GroundPoint) -> bool {
+        let Some(state) = engine.world().spatial_state(&direct::actor(index)) else {
+            return false;
+        };
+        let errand = match std::mem::take(&mut self.errands[index]) {
+            Errand::Free => Errand::Seek {
+                to,
+                patrol: state.route().cloned(),
+            },
+            Errand::Seek { patrol, .. } => Errand::Seek { to, patrol },
+            other => {
+                self.errands[index] = other;
+                return false;
+            }
+        };
+        if state.position() != to {
+            go(engine, area, index, to);
+        }
+        self.errands[index] = errand;
+        true
+    }
+
+    /// Stop walking up to the player: go back to the patrol, or stay put.
+    pub fn release(&mut self, engine: &mut SimulationEngine, area: &WalkArea, index: usize) {
+        let Errand::Seek { patrol, .. } = std::mem::take(&mut self.errands[index]) else {
+            return;
+        };
+        let at = engine
+            .world()
+            .spatial_state(&direct::actor(index))
+            .map(|s| s.position());
+        self.errands[index] = match (patrol, at) {
+            (Some(patrol), Some(at)) => {
+                let to = nearest(&patrol, at);
+                go(engine, area, index, to);
+                Errand::Rejoin { at: to, patrol }
+            }
+            _ => {
+                let _ = engine.execute(SimulationCommand::SetWalkingRoute {
+                    character: direct::actor(index),
+                    route: None,
+                });
+                Errand::Free
+            }
+        };
+    }
+
+    /// The home a resident sleeps in.
+    pub fn home(index: usize) -> GroundPoint {
+        home(index)
     }
 
     #[cfg(test)]
@@ -148,6 +224,14 @@ impl Folk {
             .count();
         if cover > 0 {
             line += &format!("  |  {cover} of {} in cover", adults.len());
+        }
+        for f in s.favours.iter().filter(|f| f.open()) {
+            let who = s.get(&f.asker).map_or("?", |p| p.name.as_str());
+            line += &format!(
+                "\nRequest  {who}: {} ({:?})",
+                f.plea.describe(s, Lang::Id),
+                f.answer
+            );
         }
         line
     }
@@ -210,6 +294,17 @@ impl Folk {
                     patrol: Some(patrol),
                 }
             }
+            // The weather comes first: they will ask another time.
+            (Errand::Seek { patrol, .. }, Some(to)) => {
+                go(engine, area, i, to);
+                Errand::Cover { at: to, patrol }
+            }
+            (Errand::Seek { to, patrol }, None) => {
+                if idle && at != to {
+                    go(engine, area, i, to);
+                }
+                Errand::Seek { to, patrol }
+            }
             (Errand::Cover { patrol: None, .. }, None) => Errand::Free,
             (
                 Errand::Cover {
@@ -218,11 +313,7 @@ impl Folk {
                 },
                 None,
             ) => {
-                let to = *patrol
-                    .waypoints
-                    .iter()
-                    .min_by_key(|w| u64::from(w.x.abs_diff(at.x)) + u64::from(w.z.abs_diff(at.z)))
-                    .expect("a valid route has a waypoint");
+                let to = nearest(&patrol, at);
                 go(engine, area, i, to);
                 Errand::Rejoin { at: to, patrol }
             }
@@ -414,6 +505,15 @@ fn go(engine: &mut SimulationEngine, area: &WalkArea, i: usize, to: GroundPoint)
         character: id,
         route,
     });
+}
+
+/// The patrol's waypoint nearest to `at`.
+fn nearest(patrol: &WalkingRoute, at: GroundPoint) -> GroundPoint {
+    *patrol
+        .waypoints
+        .iter()
+        .min_by_key(|w| u64::from(w.x.abs_diff(at.x)) + u64::from(w.z.abs_diff(at.z)))
+        .expect("a valid route has a waypoint")
 }
 
 /// Go on round the patrol from waypoint `at`, as if it had never stopped.

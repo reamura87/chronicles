@@ -1,5 +1,7 @@
 # Project Context — The Chronicles Rust Foundation
 
+The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust at the owner's request. See the source list, regeneration instructions and portrait controls there.
+
 **Permanent project rule: all game visuals come from code.** No imported or embedded artwork, image files, traced reference pixels or precomputed image payloads. Generate meshes, sprites, alpha and material maps algorithmically. Reference pictures guide style only. Keep screenshots outside the repository.
 
 > Persistent handoff document for maintainers and AI coding sessions.
@@ -788,7 +790,15 @@ Page Up and Page Down adjust debug speed. Home resets it and returns the player.
 
 Regional runoff weights twelve recent weather samples and stored wetness. The natural erosion estimate uses up to 24 historical samples and extrapolates their mean for older terrain, with a bedrock limit. The save stores cumulative forced wet and dry time and a decaying water reserve. This regional approximation omits exact per-litre and sediment balance. The detailed editable basin remains a separate solver. Save files without the history field start with neutral forcing.
 
-`ecology/wild.rs` reconstructs background tree cohorts from upwind stands and stream transport at seed release. Growing time excludes forced drought. Resident areas also retain the individually tracked growth and harvest ledger. Dry windows skip repeated water mesh uploads and reflection rendering. The 85 × 85 active sample window reuses its overlap as the player moves. Bounded per-worker caches keep the drainage graph independent of the travel distance.
+`ecology/wild.rs` reconstructs background tree cohorts from upwind stands and stream transport at seed release. Growing time excludes forced drought. Resident areas also retain the individually tracked growth and harvest ledger. Dry windows skip repeated water mesh uploads and reflection rendering. The 85 × 85 active sample window reuses its overlap as the player moves. A 25-bit mask includes each tile's shared edges so newly flooded tiles become active at the next hydrology update. Bounded per-worker caches keep the drainage graph independent of travel distance. In the original basin, flow routing swaps two reusable water buffers after each substep.
+
+### Worldwide water volumes and simulation LOD
+
+`hydro/lod.rs` follows the controlled resident on fixed world ticks. The 9 × 9 moving grid stores up to 20,736 one-square-metre columns of integer surface and root-zone litres. The central 5 × 5 tiles update every tick. The two outer rings update every four and twelve ticks. Each shared face transfers water once at the slower cadence. A scratch buffer applies equal debits and credits together. The existing settlement grid owns its original coordinates exclusively.
+
+The ledger verifies that stored surface and soil litres equal net regional exchange plus rain minus evaporative losses. Regional exchange includes upstream supply, drainage, sea level, biome recovery and activating or retiring tiles. The reservoir outside the moving grid uses the regional climate model. This keeps local volume accounting separate from a closed ocean simulation.
+
+Tiles leaving the grid retain two totals and their original regional reference volumes. On return, integer residuals are apportioned over the new reference profile. Only the totals survive coarsening. Local deviations relax over 1,200 world ticks, or four game hours. The ledger persists in the water save, with a default empty ledger for pre-LOD saves. Terrain guides and transfer buffers are rebuilt on demand. High-speed debug flight uses the regional model while moving at 100× or faster.
 
 ### Stage 34 — Talking with residents
 
@@ -806,10 +816,10 @@ No key reaches the game while a conversation is open, so typing never walks, sav
 **Mind and voice.** `talk.rs` opens a `chronicles_mind::dialogue::Conversation` between the player's mind and the resident's mind in `folk::Folk`.
 
 - Each line is prepared by the mind, then voiced by the bundled local model (`chronicles_voice`).
-- The model starts on a background thread the first time anyone is within reach, so the first reply is usually ready.
-- The mind's own template reply is used when the voice is off or broken, or after 75 s.
+- The model starts on a background thread once the world has loaded (Stage 34.1), so the first reply is usually ready.
+- The mind's own template reply is used when the voice is off or broken, when no words come within 20 s of the voice getting the line, or after 75 s in all.
 - A resident who ends a conversation will not talk again that day.
-- While the model thinks, the game draws at 30 frames a second (`WinitSettings`), leaving the graphics card to the model.
+- While the model thinks or writes, the game draws at 24 frames a second (`WinitSettings`), leaving the graphics card to the model.
 
 **Time stops.** `advance_simulation` returns while a conversation is open, so no tick, need, route or weather step runs. `Time<Virtual>` is paused too, which freezes rain drops in the air, foliage sway and water. The two speakers are animated on real time.
 
@@ -824,7 +834,7 @@ No key reaches the game while a conversation is open, so typing never walks, sav
 - the edges glow with the resident's mood: amber when warm, crimson when hostile, violet when afraid, steel when cold;
 - the nature sounds fall to 28 percent.
 
-**Panel.** A dark, translucent panel at the bottom holds the resident's name and current stance, the player's last line, and the reply. The reply opens with the gesture in brackets and types out at 42 letters a second. Small chips report changes in the resident's regard (`+ akrab`, `- percaya`, …) and fade after 4.5 s. While the model thinks, the stance reads `berpikir` and dots pulse. The footer shows the keys and whether the reply comes from the local model or the built-in templates. All text is ASCII, because Bevy's default font has no other glyphs; `talk::plain` maps typographic punctuation and accented letters.
+**Panel.** A dark, translucent panel at the bottom holds the resident's name and current stance, the player's last line, and the reply. The reply opens with the gesture in brackets and types out at the resident's own pace (Stage 34.1). Small chips report changes in the resident's regard (`+ akrab`, `- percaya`, …) and fade after 4.5 s. While the model thinks, the stance reads `berpikir` and dots pulse. The footer shows the keys and whether the reply comes from the local model or the built-in templates. All text is ASCII, because Bevy's default font has no other glyphs; `talk::plain` maps typographic punctuation and accented letters.
 
 **Faces.** `face.rs` gains an `Expression`: smile, mouth opening, brow height, inner brow, lids, squint, skew and gaze. Each is applied on top of the resident's own profile sliders.
 
@@ -849,6 +859,49 @@ Commands typed in the line while debug is on:
 - `/e <name>` holds any stance or emotion face, in Indonesian or English; `/e off` releases it;
 - `/suara` turns the local voice on or off;
 - `/prompt` shows the brief sent to the model.
+
+### Stage 34.1 — Quicker replies, and each person's own pace
+
+Owner request: make the replies come faster and give the model the memory and graphics card it needs. Hide the far world in the conversation shot. Give each person their own thinking time: a slow person thinks long, but not too long, and a sharp person gives a satisfying answer. As a base, a person starts speaking within 2 s.
+
+**Measured** on an RTX 3050 6 GB laptop with Qwen3-4B Q4_K_M, in the game (`--capture-talk`):
+
+| | Before | After |
+|---|---|---|
+| First words of a reply | about 10 s, the whole answer at once | 1.0–1.1 s, then spoken as it arrives |
+| First line, model already loaded | waited for the model to load | dossier read while the player types |
+| Graphics memory at peak | not measured | 4.1 GB of 6 GB |
+
+**Streaming** (`chronicles_voice`):
+
+- The answer schema lists `gesture` and `reply` first. serde_json sorts object keys, so the schema is written by hand (`schema_text`) and put into the request text (`encode`).
+- `Client::ask_streaming` reads server-sent events (OpenAI-compatible servers) or NDJSON (Ollama). A server that ignores `stream` and sends a whole message is read too.
+- `partial` reads the gesture and reply out of unfinished JSON. It never shows a `Name:` prefix and never takes back text already shown.
+- `Voice::heard` gives what has arrived of a line. `Voice::cancel` stops a line nobody wants any more. `Voice::prime` has the model read a system prompt and dossier into its cache. The worker drops a read-ahead when anything else is waiting. `Voice::up` reports when the model is loaded and warm.
+- `launch.rs` starts llama-server with flash attention and an 8-bit key/value cache. A build that refuses them is started again without them.
+
+**Each person's wits** (`chronicles_mind::wits`):
+
+- `quickness` from 0 to 1 is mostly innate: three rolls keyed by the person, so it is the same in every world. The rest comes from inquisitiveness and creativity, a learned trade, skill, and childhood or old age. About one adult in ten is slow and one in ten is sharp.
+- `pause` is how long they think before a line: ordinary people at most 2 s, the slow up to 4.8 s. Prudence lengthens it, anger shortens it, and fear or shame lengthens it. Each line varies by up to 12 percent.
+- `pace` is how fast they speak, 26 to 50 letters a second, from quickness and liveliness.
+- `manner` adds a `Mind:` line to the dossier. The slow answer in short, plain sentences and miss hints and irony. The sharp grasp a point at once and give a concrete, well-reasoned answer.
+
+**In the game** (`talk.rs`):
+
+- A sent line waits for the listener's pause. If the voice has the first words by then, the reply begins at once and grows as the model writes. The mind's reading arrives a moment later and replaces the reply in place, keeping the letters already spoken.
+- The voice starts once the world has loaded. A resident's dossier is read when the player walks up to them, and again when a conversation opens.
+- The player may type the next line while the reply is being spoken.
+- While thinking, the listener's eyes drift up and aside. A slow mind knits its brows and presses its lips; a quick one lifts its brows. While a reply is still arriving the face shows the mind's expectation of the line.
+- The debug panel shows quickness and wit, the pause, the speaking pace, and when the first words and the whole answer arrived. Each answer is also logged (`talk: Sena thought 1.07 s; first words 1.01 s; ...`).
+
+**The world behind the shot** (`talk/look.rs`, `viewpoint.rs`, `water_view/mirror.rs`):
+
+- Once the shot settles, the far plane stops 60 m past the listener's face. The fog closes before it and turns the sky's horizon colour, so nothing is seen to be cut.
+- The sky dome shrinks to sit just inside the far plane, so the sky still shows.
+- The sun's shadow cascades are cut to two, reaching 36 m. They are restored when the conversation ends.
+- The water reflection camera stops while the shot is settled; its last image stays on the water.
+- The swoop in and out keeps the whole world, and each view starts again from its own lens afterwards.
 
 **Preview.** `cargo run -p chronicles_game -- --talk-preview` puts Sena beside the player after ten seconds and opens a conversation by itself. `--capture-talk` also writes five screenshots to `target/talk-preview` and closes the game. Both use the `saves/talk-preview` directory.
 
@@ -902,6 +955,7 @@ The project has progressed through these foundations:
 | 33.7 | Circumnavigation, one-hour player day, ENSO and forest succession | Local implementation |
 | 33.8 | Earth-scale circumference, long-range travel, wind and river dispersal, occlusion overlay | Local implementation |
 | 34 | Conversations with residents: time stop, cinematic shot, expressive faces and debug panel | Local implementation |
+| 34.1 | Streamed replies, a per-person thinking pause and speaking pace, the far world hidden in the conversation shot | Local implementation |
 | 33.9 | Global drainage, regional climate, persistent erosion and forest recruitment | Local implementation |
 | 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
 | 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |

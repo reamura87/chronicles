@@ -384,6 +384,9 @@ pub(super) fn refresh(
             if p.x.abs().max(p.z.abs())>terrain::LIMIT {
                 let (x,z)=(p.x.div_euclid(10),p.z.div_euclid(10));
                 let sample=control.surface(IVec2::new(x,z));
+                if let Some((litres,soil,dt))=control.water.lod.here(IVec2::new(x,z)){
+                    text.0.push_str(&format!("\n1 m²   Water {litres} L   Soil {soil} L   Step {:.1} s",dt as f32*TICK_SECONDS));
+                }
                 let site=sample.site;
                 let climate=hydro::world::climate_at(x,z,site,control.water.clock);
                 let name=if site.ocean {"Open ocean"} else if sample.flood {"Floodplain"} else if sample.channel {"Riverbed"} else {site.zone().name()};

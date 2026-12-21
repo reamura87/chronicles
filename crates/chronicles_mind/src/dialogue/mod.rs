@@ -9,6 +9,11 @@
 //! Protocol: [`Conversation::begin`], then per line [`Conversation::prepare`]
 //! (pure; produces the brief for the voice) and [`Conversation::commit`]
 //! (applies the outcome). [`Conversation::say`] does both for a blocking voice.
+//!
+//! A person may also speak first, to ask the player for a favour
+//! ([`crate::favour`]): [`Conversation::ask_for`], then
+//! [`Conversation::opening`] for the voice's brief and
+//! [`Conversation::open`] for their first line.
 pub mod analyze;
 pub mod brief;
 pub mod judge;
@@ -214,6 +219,8 @@ pub struct Outcome {
     pub ended: bool,
     /// Whether the reply came from the voice rather than templates.
     pub voiced: bool,
+    /// Favours this line answered or fulfilled.
+    pub favours: Vec<(u64, crate::favour::Answer)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -229,6 +236,9 @@ pub struct Conversation {
     pub ended: bool,
     /// Stable description of the person for the voice; fixed for the conversation so it can be cached.
     pub dossier: String,
+    /// The favour the listener asked of the player, still open, if any.
+    #[serde(default)]
+    pub favour: Option<u64>,
     turn: usize,
     recent: Vec<BTreeSet<String>>,
     ingratiating: Vec<bool>,
@@ -275,6 +285,13 @@ impl Conversation {
             .max(2.0);
         society.people[pi].bond(npc).contact(day, &rules);
         let dossier = brief::dossier(society, &society.people[i], &society.people[pi]);
+        // Something they asked before and the player has not settled.
+        let favour = society
+            .favours
+            .iter()
+            .rev()
+            .find(|f| f.asker == *npc && f.player == player && f.open())
+            .map(|f| f.id);
         Ok(Conversation {
             npc: npc.clone(),
             player,
@@ -285,6 +302,7 @@ impl Conversation {
             lines: Vec::new(),
             ended: false,
             dossier,
+            favour,
             turn: 0,
             recent: Vec::new(),
             ingratiating: Vec::new(),
@@ -353,10 +371,21 @@ impl Conversation {
             None => preview,
         };
         let changes = self.apply(society, &analysis, &judgement);
+        let favours = self.settle(society, &analysis, &judgement);
         let day = society.day;
         let voiced = spoken.as_ref().is_some_and(|s| !s.reply.trim().is_empty());
+        let answered = favours
+            .iter()
+            .find(|(id, _)| Some(*id) == self.favour)
+            .map(|(_, a)| *a);
+        let thanks = answered.and_then(|a| {
+            let npc = society.get(&self.npc)?;
+            let player = society.get(&self.player)?;
+            crate::favour::answer_line(society, npc, player, a, analysis.lang)
+        });
         let (reply, gesture) = match spoken {
             Some(s) if voiced => (clip(&s.reply, MAX_LINE), clip(&s.gesture, 160)),
+            _ if thanks.is_some() => thanks.expect("checked"),
             _ => {
                 let npc = society.get(&self.npc).expect("conversation partner exists");
                 let player = society.get(&self.player).expect("player exists");
@@ -414,6 +443,115 @@ impl Conversation {
             judgement,
             changes,
             voiced,
+            favours,
+        }
+    }
+
+    /// The player's line may answer what the listener asked, and may keep a
+    /// promise made to someone else, by speaking of them to this listener.
+    fn settle(
+        &self,
+        society: &mut Society,
+        a: &Analysis,
+        j: &Judgement,
+    ) -> Vec<(u64, crate::favour::Answer)> {
+        use crate::favour::{self, Answer, Plea};
+        let mut out = Vec::new();
+        if let Some(id) = self.favour {
+            match favour::answer(society, id, &j.acts) {
+                Some(answer) => out.push((id, answer)),
+                // Staying a while to listen is the comfort asked for.
+                None if self.turn >= 1
+                    && favour::get(society, id)
+                        .is_some_and(|f| f.plea == Plea::Solace && f.answer == Answer::Pending)
+                    && j.stance != Stance::Angry
+                    && j.resentment <= 0.0 =>
+                {
+                    if favour::keep(society, id, 1.0) {
+                        out.push((id, Answer::Kept));
+                    }
+                }
+                None => {}
+            }
+        }
+        for id in favour::spoken_for(society, &self.player, &self.npc, &a.mentions) {
+            out.push((id, Answer::Kept));
+        }
+        out
+    }
+
+    /// Set the favour this listener is about to ask for, recorded with
+    /// [`crate::favour::raise`].
+    pub fn ask_for(&mut self, favour: u64) {
+        self.favour = Some(favour);
+    }
+
+    /// The volatile brief for the listener's own first line.
+    pub fn opening(&self, society: &Society) -> String {
+        let npc = society.get(&self.npc).expect("conversation partner exists");
+        let player = society.get(&self.player).expect("player exists");
+        brief::opening(society, self, npc, player)
+    }
+
+    /// The listener speaks first, to ask for the favour: the voice's words,
+    /// or the mind's own when the voice is silent.
+    pub fn open(&mut self, society: &mut Society, spoken: Option<Spoken>) -> Outcome {
+        let plea = self
+            .favour
+            .and_then(|id| crate::favour::get(society, id))
+            .map(|f| f.plea.clone());
+        let npc = society.get(&self.npc).expect("conversation partner exists");
+        let player = society.get(&self.player).expect("player exists");
+        let kin = npc
+            .bonds
+            .get(&self.player)
+            .is_some_and(|b| b.kin.is_some() || b.romance == Romance::Married);
+        let stance = plea.as_ref().map_or(Stance::Polite, |p| p.stance(kin));
+        let voiced = spoken.as_ref().is_some_and(|s| !s.reply.trim().is_empty());
+        let (reply, gesture) = match (spoken, &plea) {
+            (Some(s), _) if voiced => (clip(&s.reply, MAX_LINE), clip(&s.gesture, 160)),
+            (_, Some(plea)) => crate::favour::opening_line(society, npc, player, plea, self.lang),
+            (_, None) => (
+                reply::address(society, npc, player, self.lang),
+                String::new(),
+            ),
+        };
+        self.lines.push(Line {
+            speaker: Speaker::Npc,
+            text: reply.clone(),
+            gesture: gesture.clone(),
+            day: society.day,
+        });
+        Outcome {
+            reply,
+            gesture,
+            stance,
+            judgement: Judgement {
+                acts: vec![Act::Greet, Act::Request],
+                register: 0.0,
+                expected: 0.0,
+                face_threat: 0.0,
+                sincerity: 1.0,
+                repeated: false,
+                flattery: false,
+                affection: 0.0,
+                respect: 0.0,
+                trust: 0.0,
+                fear: 0.0,
+                resentment: 0.0,
+                attraction: 0.0,
+                patience_cost: 0.0,
+                stance,
+                ends: false,
+                notes: Vec::new(),
+                effects: Vec::new(),
+                proposal: None,
+                explains: false,
+            },
+            changes: Changes::default(),
+            ended: false,
+            voiced,
+            favours: Vec::new(),
         }
     }
 

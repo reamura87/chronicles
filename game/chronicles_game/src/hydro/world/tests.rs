@@ -89,12 +89,80 @@ fn moving_window_recovers_the_same_world_after_eviction() {
 }
 
 #[test]
+fn cached_mesh_matches_direct_river_geometry_and_tracks_new_floodwater() {
+    let p = example();
+    let at = GroundPoint {
+        x: p.x * 10,
+        z: p.y * 10,
+    };
+    let mut c = direct::Control {
+        origin: planet::origin(at),
+        ..default()
+    };
+    let local = c.local(at);
+    let key = terrain::chunk(local.x, local.y);
+    for rain in [false, true] {
+        if rain {
+            for _ in 0..90 {
+                c.water.clock += 1;
+                c.water.history.step(Pattern::Monsoon, false);
+            }
+        }
+        c.window = default();
+        let reference = water_view::remote_mesh(&c, key);
+        c.window.update(at, c.water.epoch());
+        let cached = water_view::remote_mesh(&c, key);
+        let ground = landscape::sample_remote(&c, key);
+        assert!(!c.dry_window(key) && cached.count_vertices() > 0);
+        for attr in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
+            let vertices = cached.attribute(attr).unwrap().as_float3().unwrap();
+            assert_eq!(
+                reference.attribute(attr).unwrap().as_float3().unwrap(),
+                vertices
+            );
+            assert!(vertices.iter().flatten().all(|v| v.is_finite()));
+            assert!(
+                ground
+                    .attribute(attr)
+                    .unwrap()
+                    .as_float3()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .all(|v| v.is_finite())
+            );
+        }
+    }
+}
+
+#[test]
+fn polar_and_equatorial_regions_do_not_receive_cyclone_surge() {
+    for z in [0, planet::POLE / 10, -planet::POLE / 10] {
+        let p = IVec2::new(4321000, z);
+        assert_eq!(exposure(p.x, p.y), 0.);
+        let quiet = Runoff::new(p, Epoch::default());
+        let forced = Runoff::new(
+            p,
+            Epoch {
+                cyclone: 5,
+                wear: 5,
+                surge: 120,
+                ..default()
+            },
+        );
+        assert_eq!(quiet.rain, forced.rain);
+        assert_eq!(quiet.wear, forced.wear);
+    }
+}
+
+#[test]
 fn dry_manual_weather_and_clock_history_are_bounded() {
     assert!(
         !History {
             wet: 10,
             dry: 22,
-            storage: 0
+            storage: 0,
+            ..default()
         }
         .valid(31)
     );

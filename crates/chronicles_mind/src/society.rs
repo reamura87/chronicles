@@ -144,6 +144,9 @@ pub struct Society {
     /// The weather as the host reports it, and disasters remembered.
     #[serde(default)]
     pub nature: crate::nature::Nature,
+    /// What people asked the player, and what became of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favours: Vec<crate::favour::Favour>,
     #[serde(skip)]
     index: BTreeMap<CharacterId, usize>,
 }
@@ -215,6 +218,7 @@ impl Society {
             next_story: 1,
             next_person: 1,
             nature: Default::default(),
+            favours: Vec::new(),
             index: BTreeMap::new(),
         };
         let faiths = faith_weights(c, era);

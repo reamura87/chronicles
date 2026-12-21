@@ -49,7 +49,7 @@ impl Ecosystem {
 // still water. Stagnant ponds, open ocean and ungrounded seeds are sinks.
 fn drift(c: &direct::Control, mut p: IVec2, salt: u64) -> Option<IVec2> {
     if !planet::home(p.x, p.y) {
-        return drift_world(c.water.epoch(), p, salt);
+        return drift_surface(|q|c.surface(q), p, salt);
     }
     for n in 0..24 {
         if p.abs().max_element() >= terrain::HALF - 1 || LAND.ocean(p.x as f32, p.y as f32) <= 0. {
@@ -83,7 +83,10 @@ fn drift(c: &direct::Control, mut p: IVec2, salt: u64) -> Option<IVec2> {
 
 // Follow the very same vector field used by the surface streaks. Gradual
 // cross-stream drift strands buoyant seeds on the receding margin.
-pub(super) fn drift_world(time: hydro::world::Epoch, mut p: IVec2, salt: u64) -> Option<IVec2> {
+pub(super) fn drift_world(time: hydro::world::Epoch, p: IVec2, salt: u64) -> Option<IVec2> {
+    drift_surface(|q|time.at(q.x,q.y),p,salt)
+}
+fn drift_surface(sample:impl Fn(IVec2)->hydro::world::Sample,mut p:IVec2,salt:u64)->Option<IVec2>{
     let side = if LAND.hash(p.x, p.y, salt) > 0.5 {
         1.
     } else {
@@ -94,7 +97,7 @@ pub(super) fn drift_world(time: hydro::world::Epoch, mut p: IVec2, salt: u64) ->
         if p.y.abs() >= planet::POLE / 10 || planet::home(p.x, p.y) {
             return None;
         }
-        let water = time.at(p.x, p.y);
+        let water = sample(p);
         if water.site.ocean {
             return None;
         }

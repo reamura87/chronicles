@@ -127,6 +127,7 @@ pub fn advance(c: &mut direct::Control, engine: &mut SimulationEngine) -> bool {
     let front = weather::Front::new(&c.water);
     dispersal::scatter(c, engine, front);
     let time = c.water.epoch();
+    let lod=&c.water.lod;
     let eco = &mut c.water.ecology;
     eco.moisture.resize(CELLS, 0);
     for (k, memory) in eco.moisture.iter_mut().enumerate() {
@@ -183,7 +184,7 @@ pub fn advance(c: &mut direct::Control, engine: &mut SimulationEngine) -> bool {
                 c.water.litres[i],
             )
         } else {
-            let sample = time.at(x, z);
+            let sample = lod.apply(IVec2::new(x,z),time.at(x,z));
             let s = sample.site;
             let local = hydro::world::climate_at(x, z, s, front.tick);
             (

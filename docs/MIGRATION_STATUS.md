@@ -1,5 +1,7 @@
 # Migration Status
 
+The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust at the owner's request. See the source list, regeneration instructions and portrait controls there.
+
 **Permanent project rule: all game visuals come from code.** No imported or embedded artwork, image files, traced reference pixels or precomputed image payloads. Generate meshes, sprites, alpha and material maps algorithmically. Reference pictures guide style only. Keep screenshots outside the repository.
 
 ## Current baseline
@@ -18,7 +20,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 34 — Talking with residents.
+Stage 34.1 — Quicker replies, and each person's own pace.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -649,13 +651,47 @@ Tests:
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
 - The game ran with `--capture-talk` on an RTX 3050 laptop: the local model answered in 10 s, in Indonesian and aware of the rain.
 
+## Stage 34.1 — Quicker replies, and each person's own pace
+
+Owner request: faster replies, with memory and the graphics card given to the model; the far world hidden in the conversation shot; a thinking time for each person, long for the slow but not too long, with satisfying answers from the sharp; a base of at most 2 s before a person speaks. See PROJECT_CONTEXT.md, Stage 34.1.
+
+- `crates/chronicles_voice`: streamed answers with the gesture and reply first (`ask_streaming`, `partial`, `schema_text`, `encode`); `Voice::heard`, `cancel`, `prime` and `up`; a read-ahead dropped when other work waits; llama-server started with flash attention and an 8-bit key/value cache, with a fallback; `examples/pace.rs` measures the pace.
+- `crates/chronicles_mind/src/wits.rs`: quickness, the thinking pause, the speaking pace, and a `Mind:` line in the dossier.
+- `talk.rs`: the pause before a reply, the reply spoken as it arrives and finished in place, the voice started at world load, dossiers read ahead, typing ahead, timing in the debug panel and the log. `talk/mood.rs`: a thinking face.
+- `talk/look.rs`, `viewpoint.rs`, `water_view/mirror.rs`, `daylight.rs`: in the settled shot, a far plane 60 m past the face, fog to the horizon colour, a smaller sky dome, two short shadow cascades, and no reflection rendering; 24 frames a second while the voice works.
+- `talk/preview.rs`: the capture waits for the voice like a player, then sends a second line.
+
+Measured in the game on an RTX 3050 6 GB laptop (`--capture-talk`): Sena (sharp, pause 1.07 s) began both replies 1.0–1.1 s after the line, against about 10 s before. Generation ran at 37 tokens a second in the game and 48 alone. Graphics memory peaked at 4.1 GB of 6 GB.
+
+Tests:
+
+- `chronicles_voice`: the schema asks for the gesture and reply first; a reply is read while still being written; a streamed reply is heard before the reading and can be stopped; the integration tests now expect streaming.
+- `chronicles_mind`: most people are ordinary, the slow take longer but not too long; each kind of mind is described to the voice; a person takes a little more or less time over each line.
+- `chronicles_game`: the listener thinks for their own pause, then speaks at their own pace; a reply spoken as it arrives is finished in place; a thinking face looks up, and a slow one frowns harder; the shot systems ask for disjoint data.
+
+## Water simulation LOD
+
+The direct control mode activates litre-based flow on remote continents and coasts. Use `cargo run -p chronicles_game -- --seed 42 --river-preview`, then F6 to inspect surface litres, soil litres and the update interval at the player. F12 cycles accelerated weather. Shift+F12 restores automatic weather. The simulation pauses with the game and during conversations.
+
+| Area around the resident | Volume representation | Update cadence at 1× |
+|---|---|---|
+| Central 5 × 5 tiles | Litres per m² | 0.5 s |
+| Next ring through 7 × 7 | Litres per m² | 2 s |
+| Outer ring through 9 × 9 | Litres per m² | 6 s |
+| Recently unloaded tiles | Surface and soil totals per 16 × 16 m tile | Reconstructed on return, with four game hours of recovery |
+| Remaining planet | Regional drainage and climate, sampled to the nearest litre per m² | On demand |
+
+`--profile-watershed` also times the litre solver for stationary, moving, wet and long-distance workloads. It checks the budget after each step. These CPU timings exclude the renderer and other world systems.
+
 ## Stage 33.9 — Worldwide rivers, flooding, erosion and forest recruitment
 
 Run `cargo run -p chronicles_game -- --seed 42 --river-preview` to visit a river on another continent. The preview uses the `saves/river-preview` directory. F6 shows local depth, estimated discharge, root-zone moisture and signed bed change. Walk along the river or use Page Up to explore. F12 cycles through the accelerated weather demonstrations. During monsoon, water can spread beyond the channel. Drought drains the channel while preserving erosion. Shift+F12 restores automatic weather. F11 remains visual only.
 
 The original watershed retains detailed litre-based routing. Other regions use a seeded downhill drainage graph and estimate runoff from local climate, recent rain and upstream area. Bank wear and tree recruitment depend on elapsed simulation time. Re-entering a region reconstructs its state, including periods without a player nearby. Background forests use deterministic seed cohorts. Harvested trees and individual established sites retain their saved identities.
 
-Run `cargo run -p chronicles_game -- --seed 42 --profile-watershed` to compare repeated sampling of the same 81 × 81 surface with and without the moving window. The command checks equal results before reporting CPU timings. These measurements exclude graphics, window construction and simulation ticks.
+Run `cargo run -p chronicles_game -- --seed 42 --profile-watershed` to compare repeated sampling of the same 81 × 81 surface with and without the moving window. The command checks equal results and builds a terrain and water mesh in memory. It reports separate CPU times for sampling, a stationary window, one-tile crossings, rain changes and 300 km jumps. These measurements exclude GPU rendering and the full simulation tick.
+
+The regional water renderer skips dry tiles. It reuses the sample window for depth, bed and current. A forced cyclone contributes additional runoff only in eligible tropical regions exposed to warm coastal water. Use monsoon for a flood demonstration on inland rivers.
 
 ## Stage 33.8 — Planetary travel and seed dispersal
 
