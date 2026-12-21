@@ -193,6 +193,14 @@ impl WorldState {
     pub fn step_controlled(
         &mut self, id: &CharacterId, delta: GroundPoint, area: &WalkArea,
     ) -> Result<Option<WalkingStep>, WorldError> {
+        self.step_on_map(id, delta, area, false)
+    }
+
+    /// In a cylindrical world the eastern endpoint aliases the western
+    /// endpoint. Diagonal steps still check both corners across the seam.
+    pub fn step_on_map(
+        &mut self, id: &CharacterId, delta: GroundPoint, area: &WalkArea, wrap: bool,
+    ) -> Result<Option<WalkingStep>, WorldError> {
         self.require_walker(id)?;
         if delta.x.unsigned_abs() > 1 || delta.z.unsigned_abs() > 1 {
             return Err(WorldError::InvalidWalkingRoute);
@@ -200,6 +208,11 @@ impl WorldState {
         let state = self.spatial.get_mut(id).ok_or_else(|| WorldError::CharacterNotPlaced(id.clone()))?;
         let from = state.position;
         let Some(x) = from.x.checked_add(delta.x) else { return Ok(None) };
+        let x = if wrap && area.bounds.max.x > area.bounds.min.x {
+            if x >= area.bounds.max.x {area.bounds.min.x}
+            else if x < area.bounds.min.x {area.bounds.max.x - 1}
+            else {x}
+        } else {x};
         let Some(z) = from.z.checked_add(delta.z) else { return Ok(None) };
         let to = GroundPoint { x, z };
         if from == to || !area.open(to)
@@ -211,6 +224,16 @@ impl WorldState {
         state.stop();
         state.position = to;
         Ok(Some(WalkingStep { from, to, finished: true }))
+    }
+
+    /// Explicit debug transport. Ordinary walking retains the one-step limit.
+    pub fn relocate_debug(&mut self,id:&CharacterId,to:GroundPoint,area:&WalkArea)->Result<bool,WorldError>{
+        self.require_walker(id)?;
+        if !area.open(to) {return Ok(false);}
+        let state=self.spatial.get_mut(id).ok_or_else(||WorldError::CharacterNotPlaced(id.clone()))?;
+        state.stop();
+        state.position=to;
+        Ok(true)
     }
 
     fn require_walker(&self, character: &CharacterId) -> Result<(), WorldError> {

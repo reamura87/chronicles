@@ -58,6 +58,7 @@ impl Kind {
 
 #[derive(Resource, Default)]
 pub struct Weather {
+    latitude:Option<f32>,
     pub storm: Vec4,
     pattern: Pattern,
     forced: bool,
@@ -74,6 +75,9 @@ pub struct Weather {
     serial: i32,
 }
 impl Weather {
+    pub fn surface_conditions(&self)->Vec4 {
+        (Vec4::new(self.wet,self.cover,self.cloud(),self.latitude.unwrap_or(100.))*64.).round()/64.
+    }
     pub fn label(&self) -> String {
         format!(
             "{}{}  F11   {}{}  F12",
@@ -122,7 +126,7 @@ impl Weather {
             1. - (-dt * if self.preview.is_some() { 3.2 } else { 1.1 }).exp()
         };
         self.levels = self.levels.lerp(kind.levels(), blend);
-        let drying = 0.036 + 0.082 * light;
+        let drying = (0.036 + 0.082 * light) * self.focus.map_or(1.,biome::wind_gain);
         self.wet =
             (self.wet + dt * (self.rain() * 0.78 - drying * (1. - self.rain()))).clamp(0., 1.);
         self.cover = (self.cover
@@ -158,7 +162,7 @@ impl Weather {
 
 // A moving seeded front is sampled every 30 simulation ticks. The local
 // climate supplies the precipitation threshold and freezing point.
-fn forecast(
+pub(crate) fn forecast(
     climate: biome::Climate,
     zone: biome::Zone,
     day: daylight::Day,
@@ -214,14 +218,23 @@ pub(super) fn update(
         w.next(keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]));
     }
     let p = view.landmark().unwrap_or(rig.target).xz();
-    let climate = biome::climate(p.x, p.y);
-    let zone = control.zone().unwrap_or_else(|| climate.zone());
+    let g=control.global(p.x.floor() as i32,p.y.floor() as i32);
     if keys.just_pressed(KeyCode::F12) || keys.just_pressed(KeyCode::F9) { w.preview=None; }
     let front=Front::new(&control.water);
-    w.storm=front.storm;
+    let local=planet::home(g.x,g.y);
+    w.latitude=(!local).then(||planet::latitude(g.y));
+    w.storm=if local {front.storm}else{Vec4::ZERO};
     w.pattern=front.pattern;
     w.forced=control.water.mode!=Pattern::Auto;
-    let kind=w.preview.unwrap_or_else(|| front.kind(p,climate,zone));
+    let kind=w.preview.unwrap_or_else(|| {
+        if local {
+            let climate=biome::climate(p.x,p.y);
+            return front.kind(p,climate,control.zone().unwrap_or_else(||climate.zone()));
+        }
+        let s=planet::site(g.x,g.y);
+        let mode=if control.water.desert && control.water.mode==Pattern::Auto {Pattern::Drought}else{control.water.mode};
+        hydro::world::sky(g.x,g.y,s,front.tick,mode)
+    });
     let reset =
         w.focus.is_none_or(|q| q.distance_squared(p) > 24. * 24.) || keys.just_pressed(KeyCode::F9);
     if reset {
@@ -241,7 +254,7 @@ pub(super) fn update(
 
 fn surfaces(w: Res<Weather>, mut materials: ResMut<Assets<breeze::Foliage>>) {
     // Quantize slowly changing surface properties to limit bind group churn.
-    let levels = (Vec4::new(w.wet, w.cover, w.cloud(), 0.) * 64.).round() / 64.;
+    let levels=w.surface_conditions();
     if materials.iter().any(|(_, m)| m.extension.weather != levels || m.extension.storm!=w.storm) {
         for (_, m) in materials.iter_mut() {
             m.extension.weather = levels;

@@ -579,15 +579,17 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             }
         }
         pose.previous=position;
+        let afloat=motor.as_ref().is_some_and(|c|c.afloat(pose.display.x,pose.display.z));
+        if afloat {pose.motion=0.;pose.landing=None;}
         let (phase,weight)=view.study().map_or((pose.phase,pose.motion),|phase|(phase,1.));
         pose.walk=if let Some(control)=motor.as_ref() && !view.portrait() {
             let at=pose.display;
             let scale=pose.profile.scale();
             let rotation=Quat::from_rotation_y(pose.facing);
-            let centre=control.earth.height(at.x,at.z);
+            let centre=control.ground_y(at.x,at.z);
             gait::Walk::on_ground(phase,weight,pose.profile.broad,|x,z|{
                 let sample=at+rotation*Vec3::new(x,0.,z)*scale;
-                (control.earth.height(sample.x,sample.z)-centre)/scale
+                (control.ground_y(sample.x,sample.z)-centre)/scale
             })
         } else {gait::Walk::sample(phase,weight,pose.profile.broad)};
         let mut clock=pose.idle.time;
@@ -597,7 +599,9 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         } else {Idle::sample(clock,pose.profile.seed,phase,weight)};
         if view.blink_preview {pose.idle.closed=12;}
         t.translation=pose.display;
-        if let Some(control)=motor.as_ref() {t.translation.y=control.earth.height(t.translation.x,t.translation.z);}
+        if let Some(control)=motor.as_ref() {
+            t.translation.y=control.ground_y(t.translation.x,t.translation.z)+if afloat {0.09}else{0.};
+        }
         t.rotation=Quat::from_rotation_y(pose.facing);
     }
     for (parent,part,mut t) in &mut pieces {

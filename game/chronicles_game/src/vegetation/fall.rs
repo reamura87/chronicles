@@ -28,10 +28,7 @@ impl Fall {
     pub(super) fn new(key: (i32, i32), c: &direct::Control) -> Option<Self> {
         let mut sources = Vec::new();
         for prop in LAND.props(key.0, key.1) {
-            if prop.rock || c.removed.contains(&prop.id()) || c.water.forest.fallen(prop.id()) {
-                continue;
-            }
-            let tree = Tree::new(prop, &c.earth, c.zone());
+            let Some(tree)=Tree::living(prop,c) else {continue;};
             if !tree.open_crown() {
                 continue;
             }

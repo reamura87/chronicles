@@ -31,7 +31,9 @@ const fn threshold(kind: BiologicalNeedKind) -> u8 {
 
 pub(super) fn advance(engine: &mut SimulationEngine,area:Option<&chronicles_core::WalkArea>) -> bool {
     if super::market::enabled(engine) {
-        engine.advance_in(MARKET_COST,area)
+        let interval=u64::from((engine.ticks_per_day()/MARKET_DAY_TICKS).max(1));
+        let cost=if (engine.tick()+1)%interval==0 {MARKET_COST} else {NeedPolicy::default()};
+        engine.advance_in(cost,area)
     } else {
         engine.advance()
     }
@@ -46,8 +48,8 @@ pub(super) fn status(engine: &SimulationEngine, index: usize) -> String {
         if levels.level(kind) <= threshold(kind) { due.push(label); }
     }
     let message = if due.is_empty() { "comfortable".to_string() } else { due.join(", ") };
-    let elapsed = engine.tick() % u64::from(MARKET_DAY_TICKS);
-    let minutes = elapsed * 1440 / u64::from(MARKET_DAY_TICKS);
+    let period=u64::from(engine.ticks_per_day());
+    let minutes = (engine.tick()%period) * 1440 / period;
     format!("\nDay clock {:02}:{:02} | Needs: {message}", minutes / 60, minutes % 60)
 }
 

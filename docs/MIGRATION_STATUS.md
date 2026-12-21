@@ -18,7 +18,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 33.6 — The village minds in the game.
+Stage 33.9 — Worldwide rivers, flooding, erosion and forest recruitment.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -618,6 +618,42 @@ return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
 
+## Stage 33.9 — Worldwide rivers, flooding, erosion and forest recruitment
+
+Run `cargo run -p chronicles_game -- --seed 42 --river-preview` to visit a river on another continent. The preview uses the `saves/river-preview` directory. F6 shows local depth, estimated discharge, root-zone moisture and signed bed change. Walk along the river or use Page Up to explore. F12 cycles through the accelerated weather demonstrations. During monsoon, water can spread beyond the channel. Drought drains the channel while preserving erosion. Shift+F12 restores automatic weather. F11 remains visual only.
+
+The original watershed retains detailed litre-based routing. Other regions use a seeded downhill drainage graph and estimate runoff from local climate, recent rain and upstream area. Bank wear and tree recruitment depend on elapsed simulation time. Re-entering a region reconstructs its state, including periods without a player nearby. Background forests use deterministic seed cohorts. Harvested trees and individual established sites retain their saved identities.
+
+Run `cargo run -p chronicles_game -- --seed 42 --profile-watershed` to compare repeated sampling of the same 81 × 81 surface with and without the moving window. The command checks equal results before reporting CPU timings. These measurements exclude graphics, window construction and simulation ticks.
+
+## Stage 33.8 — Planetary travel and seed dispersal
+
+The procedural cylinder now spans 40,075,264 m around the equator and 20,003,840 m from north to south. Longitude wraps at the date line. Polar travel stops at the boundary. The layout of continents, ocean, elevations and vegetation depends on the world seed. The original 256 m square retains its editable watershed, village, local climate demonstration and detailed hydrology.
+
+| Control | Effect |
+|---|---|
+| WASD | Walk or cross the sea with an automatic wooden skiff |
+| Page Up / Page Down | Change debug travel speed by factors of ten from 1× to 1,000,000× |
+| Home | Return to the starting point at normal speed |
+| F6 | Show the panel with latitude, longitude and speed multiplier |
+| F5 / F9 | Save or restore the global position. Loading resets the speed multiplier |
+
+Accelerated travel skips intermediate collision checks. At 100× and above, distant woodland detail returns when movement stops. At maximum speed a straight east–west circuit takes about 20 seconds of simulated frame time. A translucent silhouette follows the player behind opaque terrain.
+
+Run `cargo run -p chronicles_game -- --seed 42 --expedition-preview` to start on a distant continent. Use `--ocean-preview` instead for a crossing. Each preview uses its own save directory.
+
+Every four game hours, adult trees can seed new sites downwind. The watershed carries seeds along currents and deposits them on banks. Viable sites grow through the existing sapling stages and eventually produce wood and seeds. The save holds up to 4,096 new sites. See PROJECT_CONTEXT.md for simulation boundaries.
+
+## Stage 33.7 — Circumnavigation, climate and forest succession
+
+Stage 33.7 introduced a 256 m test circumference, expanded in Stage 33.8. At normal speed a full calendar day lasts one real hour. The market and patrol previews keep their original demonstration clocks.
+
+Run `cargo run -p chronicles_game -- --seed 42` to play a specific world. Each non-default seed uses its own player save. Run `cargo run -p chronicles_game -- --seed 42 --climate-report` to inspect twelve years of climate phases and cyclone starts without loading or modifying a game.
+
+The climate varies with latitude, season, relief, ocean exposure and a regional ENSO signal. The ITCZ migrates, subtropical high-pressure belts suppress rainfall, and circulation changes direction by latitude. Automatic cyclones require conducive ocean and atmospheric conditions. F12 remains an accelerated manual demonstration.
+
+Habitat memory affects ground pigment, grasses, shrubs and tree species. Damaged and harvested forest sites recover through ten growth intervals. Extreme cold, flooding, drought and paving can prevent recovery. Mature sites can supply wood again. The simulation does not grow replacement boulders.
+
 ## Stage 33.6 — The village minds in the game
 
 Owner request: connect the NPC minds to the Bevy game, so the residents react to its weather. See PROJECT_CONTEXT.md, Stage 33.6.
@@ -667,11 +703,11 @@ Since Stage 33.6 the Bevy game hosts a `Society` and calls `Society::weather`.
 
 The main game now simulates runoff on a 257 × 257 metre-sample grid. Rain fills soil and irrigation plots, collects in depressions and can overtop the banks. A dry spell can expose riverbeds and stop the waterfall. The sea maintains its own level. Erosion and coastal abrasion alter the ground separately from digging and filling.
 
-Prevailing westerlies create wetter mountain approaches and warmer, drier lee slopes. A moving cyclone bends vegetation and can topple trees along its local wind vector. Tree damage, direction, ground changes and water stores survive saves. Fallen trees remain harvestable at the root. Collision still represents the root, so the length of the fallen trunk does not block paths.
+Prevailing westerlies create wetter mountain approaches and warmer, drier lee slopes. The foehn accelerates soil and surface drying on the lee side and increases the response of grass, shrubs, trunks, crowns, airborne leaves and rain to the wind. A moving cyclone bends vegetation and can topple trees along its local wind vector. Tree damage, direction, ground changes and water stores survive saves. Fallen trees remain harvestable at the root. Collision still represents the root, so the length of the fallen trunk does not block paths.
 
 Press F12 to cycle the actual world through monsoon, cyclone, drought and automatic weather. Shift+F12 returns to automatic weather. A forced event affects the saved game and returning to automatic leaves the damage in place. F11 remains a visual override. Press F10 five times from the initial view to inspect the wooded river. F4 shows depth and natural sediment at the target, regional rainfall and flow under the crossing.
 
-The automatic schedule uses a compressed twelve-day cycle. Wet spells, a possible cyclone and two dry days provide repeatable gameplay tests. Wind exposure uses the generated relief. Snow is visual only. Long-term climate oscillations, evolving ecosystems, NPC interpretation, sediment mass accounting and fully resolved ocean waves remain future work.
+Stage 33.7 supersedes the compressed twelve-day weather schedule. Wind exposure uses the generated relief. Snow is visual only. Sediment mass accounting and fully resolved ocean waves remain future work.
 
 ## Stage 33.3 — Local weather preview
 
@@ -683,7 +719,7 @@ Manual visual previews do not modify water stores. Stage 33.4 connects the under
 
 ## Stage 33.2 — Daylight, nature sounds and footfalls
 
-In the main game the sun, moon, ambient light, shadow direction, fog and water tint follow the existing day clock. The perspective view also has a procedural sky and stars. A day spans 120 half-second ticks, or one minute at normal speed. Use 1, 2 and 4 to change the simulation speed. Pause freezes daylight, and restoring the simulation also restores the time of day. The portrait studio keeps neutral lighting.
+In the main game the sun, moon, ambient light, shadow direction, fog and water tint follow the existing day clock. The perspective view also has a procedural sky and stars. A day spans 7,200 half-second ticks, or one hour at normal speed. Use 1, 2 and 4 to change the simulation speed. Pause freezes daylight, and restoring the simulation also restores the time of day. The portrait studio keeps neutral lighting.
 
 Outdoor ambience uses live stereo synthesis. Wind follows the same field as vegetation. Bird calls and insect trills respond to daylight and biome. River sounds, waterfall noise and waves respond to the listener's location. Rain follows the simulated shower. The F10 scenery camera moves the listener to its landmark.
 

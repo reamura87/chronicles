@@ -23,6 +23,7 @@ pub(super) struct Batch {
 }
 
 impl Batch {
+    pub(super) fn vertex_count(&self)->usize { self.positions.len() }
     // Interleave indexed patches with the existing triangle soup. Flush
     // only the unindexed gap, preserving all earlier offsets and draw order.
     fn begin_patch(&mut self)->u32 {
@@ -92,12 +93,15 @@ impl Batch {
         self.indices = indices;
         self.indexed_until = self.positions.len();
     }
-    pub(super) fn wind(&mut self, start: usize, root: f32, height: f32) {
+    pub(super) fn wind(&mut self, start: usize, root: Vec3, height: f32) {
+        // Bake the lee gust response into the existing flex attribute once
+        // per plant. The main, shadow and reflection passes share this mesh.
+        let lever=0.47*biome::wind_gain(root.xz());
         for (p, c) in self.positions[start..]
             .iter()
             .zip(&mut self.colors[start..])
         {
-            c[3] = 1. - 0.47 * ((p[1] - root) / height).clamp(0., 1.);
+            c[3] = 1. - lever * ((p[1] - root.y) / height).clamp(0., 1.);
         }
     }
     fn tri(&mut self,a:Vec3,b:Vec3,c:Vec3,color:Vec3) {
@@ -178,9 +182,7 @@ impl Batch {
 
             return;
         }
-        let start=self.positions.len();
         vegetation::trunk(self,prop,earth,zone);
-        self.wind(start,p.y,4.*s);
     }
 
     fn grass(&mut self,x:i32,z:i32,earth:&terrain::Earth,zone:Zone) {
@@ -192,7 +194,7 @@ impl Batch {
             let u=x as f32+LAND.hash(x,z,131+clump*3);
             let v=z as f32+LAND.hash(x,z,132+clump*3);
             let y=earth.height(u,v);
-            if y<WATER || (v>70. && LAND.coast(u,v)<4.) || LAND.outer_depth(u.round() as i32,v.round() as i32,y)>0. || LAND.path(u,v)<0.93 || u.hypot(v)<2. || earth.steps(x,z)!=0 {continue;}
+            if y<WATER || LAND.ocean(u,v)<4. || LAND.outer_depth(u.round() as i32,v.round() as i32,y)>0. || LAND.path(u,v)<0.93 || u.hypot(v)<2. || earth.steps(x,z)!=0 {continue;}
             let base=Vec3::new(u,y-0.017,v);
             let tint=LAND.hash(x,z,133+clump*3);
             let sun=Vec3::new(0.137,0.264,0.046);
@@ -238,8 +240,8 @@ fn ground(x:i32,z:i32,earth:&terrain::Earth,zone:Option<Zone>)->(Vec3,Vec3,Vec3)
         }
         grass=grass.lerp(pigment/8.,0.83);
     }
-    if v>70. {
-        let beach=1.-smooth((LAND.coast(u,v)-2.)/5.);
+    if v>20. {
+        let beach=1.-smooth((LAND.ocean(u,v)-2.)/5.);
         grass=grass.lerp(Vec3::new(0.83,0.667,0.39),beach);
     }
     if !region.bare() && !matches!(region,Zone::Alpine | Zone::Taiga | Zone::Savanna) {
@@ -284,7 +286,7 @@ fn finish(x:i32,z:i32,paved:bool,earth:&terrain::Earth,zone:Option<Zone>,height:
     let lane=LAND.path(u,v).min(u.hypot(v)-1.4);
     if paved || (lane<0.6 && u.hypot(v)<4.8) {
         Finish::Setts
-    } else if (v>70. && LAND.coast(u,v)<5.) || biome::at(zone,u,v).bare() || lane<0.85 || earth.steps(x,z)!=0 || height< -0.05 {
+    } else if LAND.ocean(u,v)<5. || biome::at(zone,u,v).bare() || lane<0.85 || earth.steps(x,z)!=0 || height< -0.05 {
         Finish::Earth
     } else if up<0.78 {Finish::Crag} else {Finish::Meadow}
 }
@@ -294,11 +296,18 @@ pub(super) fn underfoot(c:&direct::Control,x:i32,z:i32)->Finish {
     finish(x,z,c.paving.0.contains(&(x,z)),&c.earth,c.zone(),point.y,normal.y)
 }
 
-fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&terrain::Earth,zone:Option<Zone>)->Batch {
+fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&terrain::Earth,zone:Option<Zone>,eco:&ecology::Ecosystem)->Batch {
     let mut m=Batch::default();
     let mut grid=Vec::new();
     for j in 0..=SIDE {
-        for i in 0..=SIDE {grid.push(ground(cx*SIDE+i,cz*SIDE+j,earth,zone));}
+        for i in 0..=SIDE {
+            let (x,z)=(cx*SIDE+i,cz*SIDE+j);
+            let mut v=ground(x,z,earth,zone);
+            let old=biome::at(zone,x as f32,z as f32);
+            let new=eco.zone(zone,x as f32,z as f32);
+            if new!=old {v.2=v.2.lerp(new.flora().0,0.55);}
+            grid.push(v);
+        }
     }
     let stride=(SIDE+1) as usize;
     // Shade root zones in world coordinates, including trees across seams.
@@ -339,7 +348,7 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
     {
         for x in cx*SIDE..(cx+1)*SIDE {
             for z in cz*SIDE..(cz+1)*SIDE {
-                let region=biome::at(zone,x as f32+0.5,z as f32+0.5);
+                let region=eco.zone(zone,x as f32+0.5,z as f32+0.5);
                 let heights=[earth.vertex(x,z),earth.vertex(x+1,z),earth.vertex(x,z+1),earth.vertex(x+1,z+1)];
                 let lo=heights.into_iter().fold(f32::INFINITY,f32::min);
                 let hi=heights.into_iter().fold(f32::NEG_INFINITY,f32::max);
@@ -356,10 +365,66 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
         }
     }
     for prop in LAND.props(cx,cz) {
-        if !removed.contains(&prop.id()) {m.feature(prop,earth,zone);}
+        if !removed.contains(&prop.id()) {
+            let region=eco.zone(zone,scene_units(prop.x),scene_units(prop.z));
+            m.feature(eco.tree(prop),earth,Some(region));
+        }
     }
     // Vegetation shares the draw call and samples a neutral texel.
     m.uv.resize(m.positions.len(),ground_art::NEUTRAL);
+    m
+}
+
+fn frontier(c:&direct::Control,key:(i32,i32))->Batch {
+    let mut m=Batch::default();
+    let (x0,z0)=(key.0*SIDE,key.1*SIDE);
+    // One sample per vertex plus a one-metre halo for shared edge normals.
+    let mut patch=Vec::with_capacity(19*19);
+    for z in z0-1..=z0+SIDE+1 {for x in x0-1..=x0+SIDE+1 {
+        let g=c.global(x,z);
+        let sample=c.surface(g);
+        let site=sample.site;
+        let height=if planet::home(g.x,g.y) {c.earth.vertex(g.x,g.y)} else {site.bed};
+        patch.push((height,site.zone(),sample.channel));
+    }}
+    let mut grid=Vec::with_capacity(17*17);
+    for z in z0..=z0+SIDE {for x in x0..=x0+SIDE {
+        let g=c.global(x,z);
+        let k=((z-z0+1)*19+x-x0+1) as usize;
+        let p=Vec3::new(x as f32,patch[k].0,z as f32);
+        let n=Vec3::new(patch[k-1].0-patch[k+1].0,2.,patch[k-19].0-patch[k+19].0).normalize();
+        let zone=c.zone().unwrap_or(patch[k].1);
+        let shore=1.-smooth((p.y-WATER)/1.35);
+        let base=if patch[k].2 {Vec3::new(0.24,0.20,0.13)}else{zone.flora().0};
+        let color=base.lerp(Vec3::new(0.69,0.53,0.30),shore)
+            .lerp(Vec3::new(0.31,0.29,0.27),smooth((0.88-n.y)*3.));
+        let pigment=color*(0.77+0.35*LAND.hash(g.x,g.y,9063));
+        grid.push((p,n,pigment,zone));
+    }}
+    for j in 0..16 {for i in 0..16 {
+        let k=i+j*17;
+        let (root,n,color,zone)=grid[k];
+        let (x,z)=(root.x as i32,root.z as i32);
+        let g=c.global(x,z);
+        let channel=patch[(j+1)*19+i+1].2;
+        let mat=if n.y<0.8 {Finish::Crag} else if channel || root.y<0.6 || zone.bare(){Finish::Earth}else{Finish::Meadow};
+        for t in [0,17,1,1,17,18] {
+            let (p,n,rgb,_)=grid[k+t];
+            m.vertex(p,n,rgb);
+            m.uv.push(ground_art::uv(mat,x,z,p));
+        }
+        if c.rushing() || root.y<WATER {continue;}
+        let r=LAND.hash(g.x,g.y,9623);
+        if r<0.06 {
+            let a=0.11+0.26*LAND.hash(g.x,g.y,9624);
+            rock(&mut m,root,Vec3::new(a,a*0.74,a*1.14),Vec3::new(0.34,0.32,0.26),r*80.,zone);
+        } else if !channel && root.y>0.32 && n.y>0.74 && r<zone.flora().1 {
+            let start=m.vertex_count();
+            detail::rosette(&mut m,root,0.35*zone.flora().2,0.033,color*1.05,r,6);
+            m.wind(start,root,0.65);
+        }
+        m.uv.resize(m.positions.len(),ground_art::NEUTRAL);
+    }}
     m
 }
 
@@ -386,6 +451,10 @@ pub(crate) fn parallel<T: Sync, R: Send + 'static>(
 
 #[derive(Resource, Default)]
 pub struct Chunks {
+    terrain_age:(u64,u64),
+    origin:IVec2,
+    fast:bool,
+    ecology:ecology::Ecosystem,
     zone:Option<Zone>,
     earth:terrain::Earth,
     paving:terrain::Paving,
@@ -399,23 +468,45 @@ pub struct Chunks {
 pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,view:Option<Res<viewpoint::View>>,mut images:Option<ResMut<Assets<Image>>>,
     mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<breeze::Foliage>>) {
     let (x,z)=terrain::focus(&rig,view.as_deref());
-    if chunks.zone!=control.zone() {
+    if chunks.zone!=control.zone() || chunks.origin!=control.origin || chunks.fast!=control.rushing() {
+        chunks.origin=control.origin;
+        chunks.fast=control.rushing();
         for entity in chunks.live.values() {commands.entity(*entity).despawn();}
         chunks.live.clear();
         chunks.zone=control.zone();
     }
+    let epoch=control.water.epoch();
+    let age=(epoch.wear,epoch.growth);
+    if chunks.terrain_age!=age {
+        let plants=chunks.terrain_age.1!=age.1;
+        chunks.live.retain(|&key,entity|{
+            if control.is_home_tile(key) {return true;}
+            let g=control.tile_origin(key);
+            // Include the halo of the shared normals when testing for bank wear.
+            if !plants && !(-1..=SIDE+1).any(|z|(-1..=SIDE+1).any(|x|
+                control.surface(g+IVec2::new(x,z)).wear!=0.)) {return true;}
+            commands.entity(*entity).despawn();
+            false
+        });
+        chunks.terrain_age=age;
+    }
     let toppled=control.water.forest.toppled().collect();
-    if chunks.earth!=control.earth || chunks.paving!=control.paving || chunks.removed!=control.removed || chunks.toppled!=toppled {
+    if chunks.earth!=control.earth || chunks.paving!=control.paving || chunks.removed!=control.removed || chunks.toppled!=toppled || chunks.ecology!=control.water.ecology {
         let dirty:std::collections::BTreeSet<_>=chunks.paving.0.symmetric_difference(&control.paving.0)
             .map(|&(a,b)|(a.div_euclid(SIDE),b.div_euclid(SIDE)))
             .chain(chunks.earth.dirty(&control.earth))
+            .chain(control.water.ecology.dirty(&chunks.ecology))
             .chain(chunks.removed.symmetric_difference(&control.removed).copied().flat_map(root_chunks))
             .chain(chunks.toppled.symmetric_difference(&toppled).flat_map(|&(id,_,_)|root_chunks(id)))
             .collect();
-        for key in dirty {
-            if let Some(entity)=chunks.live.remove(&key) {commands.entity(entity).despawn();}
-        }
+        chunks.live.retain(|&key,entity|{
+            let g=control.tile_origin(key);
+            if !dirty.contains(&(g.x.div_euclid(16),g.y.div_euclid(16))){return true;}
+            commands.entity(*entity).despawn();
+            false
+        });
         chunks.earth=control.earth.clone();
+        chunks.ecology=control.water.ecology.clone();
         chunks.paving=control.paving.clone();
         chunks.removed=control.removed.clone();
         chunks.toppled=toppled;
@@ -434,16 +525,21 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
         .collect();
     let zone = control.zone();
     let mut hidden=control.removed.clone();
+    hidden.retain(|id|!control.water.ecology.sprouted(*id));
     hidden.extend(chunks.toppled.iter().map(|entry|entry.0));
     let built = parallel(&missing, |&(i, j)| {
-        let mut batch = build(
+        let mut batch = if !control.is_home_tile((i,j)) {
+            frontier(&control,(i,j))
+        } else {build(
             i,
             j,
             &control.paving,
             &hidden,
             &control.earth,
             zone,
-        );
+            &control.water.ecology,
+        )};
+        if !control.rushing() {vegetation::extra_wood(&mut batch,&control,(i,j));}
         let stones = std::mem::take(&mut batch.stones);
         (batch.mesh(), stones)
     });
@@ -592,9 +688,9 @@ mod tests {
 
     #[test]
     fn rebuilding_after_eviction_preserves_geometry_and_colours() {
-        let a=build(-1,0,&default(),&default(),&default(),None);
-        let _neighbor=build(0,0,&default(),&default(),&default(),None);
-        let b=build(-1,0,&default(),&default(),&default(),None);
+        let a=build(-1,0,&default(),&default(),&default(),None,&default());
+        let _neighbor=build(0,0,&default(),&default(),&default(),None,&default());
+        let b=build(-1,0,&default(),&default(),&default(),None,&default());
         assert_eq!(a.positions,b.positions);
         assert_eq!(a.uv.len(),a.positions.len());
         for cell in a.positions[..(SIDE*SIDE*6) as usize].chunks_exact(6) {

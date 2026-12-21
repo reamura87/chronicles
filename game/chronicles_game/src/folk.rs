@@ -97,7 +97,7 @@ impl Folk {
             self.heard = Some(now);
             self.society.weather(now);
         }
-        if control.water.clock % u64::from(needs::MARKET_DAY_TICKS) == 0 {
+        if engine.tick() % u64::from(engine.ticks_per_day()) == 0 {
             self.society.tick_day();
         }
         let rules = &self.society.rules.nature;

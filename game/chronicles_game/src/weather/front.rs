@@ -35,10 +35,11 @@ pub fn vortex(storm: Vec4, p: Vec2) -> Vec2 {
     if storm.z == 0. {
         return Vec2::ZERO;
     }
-    let radial = p - storm.xy();
+    let radial = Vec2::new(terrain::longitude(p.x - storm.x), p.y - storm.y);
     let r = radial.length().max(0.01);
-    let ratio = (r / storm.w).min(storm.w / r);
-    (radial.perp() - radial * 0.23) * (storm.z * ratio / r)
+    let radius = storm.w.abs();
+    let ratio = (r / radius).min(radius / r);
+    (-storm.w.signum() * radial.perp() - radial * 0.23) * (storm.z * ratio / r)
 }
 
 #[derive(Clone, Copy)]
@@ -46,52 +47,66 @@ pub struct Front {
     pub tick: u64,
     pub pattern: Pattern,
     pub storm: Vec4,
+    pub ocean: climate::Ocean,
     day: daylight::Day,
 }
 impl Front {
+    pub fn pulse(self) -> u64 {
+        self.tick / if self.pattern == Pattern::Auto { 60 } else { 1 }
+    }
     pub fn new(w: &hydro::Water) -> Self {
         let tick = w.clock;
-        let day_len = u64::from(needs::MARKET_DAY_TICKS);
-        let day = tick / day_len;
-        let cycle = day / 12;
-        let roll = LAND.hash(cycle as i32, 0, 7223);
-        let (pattern, age) = if w.mode != Pattern::Auto {
-            (w.mode, tick.saturating_sub(w.since))
-        } else if w.desert || (9..=10).contains(&(day % 12)) {
-            (Pattern::Drought, 0)
-        } else if day % 12 == 5 && (cycle == 0 || roll < 0.58) {
-            (Pattern::Cyclone, tick % day_len)
-        } else if day % 12 == 3 {
-            (Pattern::Monsoon, 0)
+        let ocean = climate::Ocean::sample(*LAND, tick);
+        let day = tick / u64::from(DAY);
+        let hour = tick % u64::from(DAY);
+        let start = climate::landfall_time(day);
+        let forced = w.mode == Pattern::Cyclone;
+        let age = if forced {
+            tick.saturating_sub(w.since) % 120
         } else {
-            (Pattern::Auto, 0)
+            hour.saturating_sub(start)
         };
-        let storm = if pattern == Pattern::Cyclone {
-            let t = (age % day_len) as f32 / day_len as f32;
-            let envelope = smooth(t * 6.) * smooth((1. - t) * 6.);
-            Vec4::new(
-                20. + (roll - 0.5) * 60. + 26. * (t * 5.).sin(),
-                143. - 297. * t,
-                (52. + 5. * (t * 39.).sin()) * envelope,
-                26.,
+        let possible = (start..start + 360).contains(&hour)
+            && LAND.hash(day as i32, 0, 7223) < 0.045 + 0.025 * ocean.enso.abs();
+        let mut pattern = if w.mode == Pattern::Auto && w.desert {
+            Pattern::Drought
+        } else {
+            w.mode
+        };
+        let mut storm = Vec4::ZERO;
+        if (forced || (possible && pattern == Pattern::Auto))
+            && let Some(origin) = climate::genesis(
+                *LAND,
+                climate::Ocean::sample(*LAND, day * u64::from(DAY)),
+                day,
+                forced,
             )
-        } else {
-            Vec4::ZERO
-        };
+        {
+            pattern = Pattern::Cyclone;
+            storm = climate::track(origin, age as f32 / if forced { 120. } else { 360. }, day);
+        }
         Self {
             tick,
             pattern,
             storm,
-            day: daylight::Day::sample(tick, needs::MARKET_DAY_TICKS, 0.),
+            ocean,
+            day: daylight::Day::sample(tick, DAY, 0.),
         }
     }
     pub fn kind(&self, p: Vec2, c: biome::Climate, zone: biome::Zone) -> Kind {
         if self.pattern == Pattern::Drought {
             return Kind::Clear;
         }
-        let slot = self.tick / 30;
-        let pressure = LAND.noise(p.x, p.y, 75., slot.wrapping_add(8244));
-        let mut front = pressure;
+        let c = self.ocean.local(p, c);
+        let lat = climate::latitude(p.y);
+        let itcz = climate::convergence(lat, self.ocean.axis);
+        let slot = self.tick / 180;
+        let x = terrain::longitude(p.x - climate::wind_at(p).x * (self.tick % 180) as f32 * 0.032);
+        let pressure = LAND.noise(x, p.y, 48., slot.wrapping_add(8244));
+        let blend = smooth((x.abs() - 100.) / 28.) * 0.5;
+        let seam = LAND.noise(x - x.signum() * 256., p.y, 48., slot.wrapping_add(8244));
+        let mut front = pressure.lerp(seam, blend) + 0.27 * climate::horse(lat) - 0.31 * itcz;
+        front -= 0.24 * self.ocean.anomaly(p);
         if self.pattern == Pattern::Monsoon {
             front *= 0.25;
         }
@@ -101,6 +116,9 @@ impl Front {
             if wind > 14. && c.temp > 3. {
                 return Kind::Storm;
             }
+        }
+        if itcz > 0.48 && c.temp > 16. && c.moisture > 0.5 && front < 0.24 {
+            return Kind::Storm;
         }
         forecast(c, zone, self.day, front)
     }
@@ -138,7 +156,8 @@ mod tests {
     #[test]
     fn storm_has_calm_eye_and_opposite_winds_across_it() {
         let mut w = hydro::Water::default();
-        w.clock = 5 * 120 + 60;
+        w.mode = Pattern::Cyclone;
+        w.clock = 48;
         let f = Front::new(&w);
         assert_eq!(f.pattern, Pattern::Cyclone);
         assert_eq!(vortex(f.storm, f.storm.xy()), Vec2::ZERO);
@@ -146,7 +165,8 @@ mod tests {
         assert!(field(26.).length() > 40.);
         assert!(field(100.).length() < 20.);
         assert!(field(26.).dot(field(-26.)) < 0.);
-        w.clock = 9 * 120;
+        w.mode = Pattern::Drought;
+        w.clock = 9 * u64::from(DAY);
         assert_eq!(Front::new(&w).pattern, Pattern::Drought);
     }
 }

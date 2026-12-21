@@ -754,11 +754,41 @@ The inspect line shows what the inspected resident's mind is doing. A `Village` 
 
 ### Stage 33.4 — Watershed and storm damage
 
-`weather::Front` samples the saved water clock once per simulation tick. The camera and `hydro/watershed.rs` use the same front. Prevailing west winds sample elevation differences and upwind barriers in `biome::exposure`. F12 selects monsoon, cyclone, drought or automatic weather and Shift+F12 restores automatic scheduling. Both the forced mode and its start tick are saved. The compressed automatic cycle lasts twelve game days. The first cyclone passes on day six. Snow remains a surface effect.
+`weather::Front` samples the saved water clock once per simulation tick. The camera and `hydro/watershed.rs` use the same front. Prevailing winds sample elevation differences and upwind barriers in `biome::exposure`. F12 selects monsoon, cyclone, drought or automatic weather and Shift+F12 restores automatic scheduling. Both the forced mode and its start tick are saved. Snow remains a surface effect.
 
 Water is measured in litres over one-square-metre cells. The balance includes surface water, plots, soil retention, delayed recharge and any legacy vapour. Net exchange accounts for rain, springs, evaporation, drainage and the sea boundary. Older 81 × 81 basins expand on restore. `Earth` stores millimetres of natural sediment separately from quarter-metre player edits. A resident caught by rising water can wade out. Navigation blocks entry at 180 mm depth.
 
+The foehn effect uses the same upwind barrier for temperature, humidity and drying. The watershed caches extra evaporation opportunities per sixteen ticks for each cell. `biome::wind_gain` interpolates that exposure for sound, rain, leaves and surface drying. Plant meshes bake it into the bending response at the root. The trunk and crown share their generated height and root position, including for young trees.
+
 The moving vortex drives the vegetation and reflected-scene shaders, rain, leaves, wind audio and persistent tree stress. `vegetation/windfall.rs` uses the original resource IDs and a sorted damage list. It derives storm resistance from the generated tree, stores the direction at failure and rotates the wood and crown around the root over 3.4 ticks. The harvest site and collider stay at the root. All gameplay calculations are independent of streamed mesh lifetimes.
+
+### Stage 33.7 — Circumnavigation, climate and forest succession
+
+The executable chooses one immutable terrain seed at startup. `--seed N` accepts an unsigned decimal integer. The default retains the original player slot. Non-default seeds use `player-N.json`. Cached geography, tree anchors and the ocean cycle share that seed. The existing cast keeps its own identity seed. Stage 33.8 replaces the original 256 m loop.
+
+A live player day uses 7,200 fixed steps at 0.5 s each. The calendar, daylight, daily village update and metabolism use that period. On load, the clock migrates old 120-tick player days while preserving calendar phase. Natural runoff normally samples every 60 ticks, with faster routing for earthworks and storms. F12 explicitly accelerates forced weather. F11 only affects presentation.
+
+`climate.rs` combines seasonal migration of the convergence belt, Hadley, Ferrel and polar circulation, an upwind rain shadow and opposite longitudinal responses to warm and cold ENSO phases. A seeded multi-year curve approximates the oscillation. The latitudes, event rates, intensity and track equations are gameplay parameters. The model draws on NOAA's descriptions of [ENSO](https://www.climate.gov/enso), [the ITCZ](https://oceanservice.noaa.gov/facts/doldrums.html), [subtropical high pressure](https://oceanservice.noaa.gov/facts/horse-latitudes.html) and [tropical cyclone formation](https://www.aoml.noaa.gov/hrd/tcfaq/A15.html?print=yes). Automatic genesis checks sea surface temperature, humidity, shear and latitude. The manual demonstration still requires ocean and latitude but bypasses other thresholds. Run `--climate-report` to sample phases and storm counts without advancing a save.
+
+`ecology.rs` samples the watershed six times per game day. Each 8 m cell tracks moisture history and updates habitat in discrete bands. The persisted growth list tracks harvested and toppled trees by site. Growth depends on local climate, soil, surface water and species habitat. The harvest ledger accounts for earlier yields when a recovered site becomes harvestable again.
+
+### Stage 33.8 — Planetary travel and seed dispersal
+
+`planet.rs` keeps signed decimetres in the simulation and save. It subtracts a moving integer origin before projecting to local Bevy positions. The 5 × 5 active tiles use 16 m sides. Longitude repeats after 40,075,264 m and latitude reaches ±90° at 10,001,920 m from the equator. This cylindrical projection preserves east–west game distance at every latitude. It uses fictional seeded geography and a common world clock. The equatorial scale approximates [Earth's circumference](https://pwg.gsfc.nasa.gov/stargaze/Srotfram1.htm).
+
+Inside the original basin, the detailed soil, flood, river and cyclone models retain their compressed climate zones. Outside, periodic fields generate continents, temperature, moisture, elevation and ocean. The weather presentation uses geographic latitude and a seasonal ocean anomaly. Ocean crossings automatically display a generated skiff. Stage 33.9 adds regional drainage. Sailing physics and long-distance NPC routes remain future work.
+
+`ecology/dispersal.rs` samples established forest and natural woodland near travelling residents at six intervals a day. A seed can drift through up to 24 cells of the simulated watershed before landing. Cold, water depth, paving, crowded sites and drought limit establishment. At most three new sites establish per interval, with a 4,096-site save limit. Each site keeps its global resource identity through growth, harvest and regrowth. Old saves default to an empty colony list.
+
+Page Up and Page Down adjust debug speed. Home resets it and returns the player. `silhouette.rs` reuses the active character meshes and the depth prepass to tint occluded surfaces. Portrait mode omits the overlay.
+
+### Stage 33.9 — Worldwide rivers, flooding, erosion and forest recruitment
+
+`hydro/world.rs` chooses the steepest descending neighbour of each jittered 128 m drainage node. Contributing area includes two upstream edges. Cells without a lower outlet form pools. Tile generation uses a halo and wrapped integer coordinates. Shared channel samples supply the ground mesh, water surface, reflections, sound, boat, habitat and panel. Precipitation depends on latitude, season, ENSO, temperature, windward lift and rain shadow. The local weather and regional runoff share the same forecast function.
+
+Regional runoff weights twelve recent weather samples and stored wetness. The natural erosion estimate uses up to 24 historical samples and extrapolates their mean for older terrain, with a bedrock limit. The save stores cumulative forced wet and dry time and a decaying water reserve. This regional approximation omits exact per-litre and sediment balance. The detailed editable basin remains a separate solver. Save files without the history field start with neutral forcing.
+
+`ecology/wild.rs` reconstructs background tree cohorts from upwind stands and stream transport at seed release. Growing time excludes forced drought. Resident areas also retain the individually tracked growth and harvest ledger. Dry windows skip repeated water mesh uploads and reflection rendering. The 85 × 85 active sample window reuses its overlap as the player moves. Bounded per-worker caches keep the drainage graph independent of the travel distance.
 
 ## 6. Migration stage map
 
@@ -803,6 +833,11 @@ The project has progressed through these foundations:
 | 33.2 | Calendar lighting, synthesized outdoor ambience and surface footsteps | Local implementation |
 | 33.3 | Local weather, wet surfaces, snow cover and rain ripples | Local implementation |
 | 33.4 | Regional runoff, flooding, drought, weathering, rain shadows and windthrow | Local implementation |
+| 33.5 | NPC personality, weather reactions and local voice | Local implementation |
+| 33.6 | Village minds in the game | Local implementation |
+| 33.7 | Circumnavigation, one-hour player day, ENSO and forest succession | Local implementation |
+| 33.8 | Earth-scale circumference, long-range travel, wind and river dispersal, occlusion overlay | Local implementation |
+| 33.9 | Global drainage, regional climate, persistent erosion and forest recruitment | Local implementation |
 | 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
 | 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |
 | 32.10 | Erosion, rock faces, tree ages, shoots, shrub cover, wind and haze | Local implementation |

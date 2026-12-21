@@ -126,6 +126,7 @@ pub(super) fn tuft(
     kind: Grass,
     earth: &terrain::Earth,
 ) {
+    let gain = biome::wind_gain(p.xz());
     let (count, steps, width, foot) = match kind {
         Grass::Short => (6, 6, 0.012, 0.059),
         Grass::Sedge => (13, 10, 0.014, 0.051),
@@ -172,7 +173,7 @@ pub(super) fn tuft(
         );
         // Flex is the bending lever in metres. Both edges of each section
         // get identical weights, irrespective of slope or blade direction.
-        let lever = (h * (0.76 + 0.24 * rand(key + 7))).min(0.98);
+        let lever = (gain * h * (0.76 + 0.24 * rand(key + 7))).min(0.98);
         let offset = m.positions.len() as u32;
         for k in 0..steps {
             let u = k as f32 / steps as f32;
@@ -216,7 +217,7 @@ pub(super) fn tuft(
             let start = m.positions.len();
             let top = stem(m, p, stalk, tint);
             seed_head(m, top, stalk.normalize(), kind, seed + i as f32);
-            bend_stalk(m, start, p.y, stalk.y);
+            bend_stalk(m, start, p, stalk.y);
         }
     }
 }
@@ -261,10 +262,11 @@ pub(super) fn rosette(
     m.end_patch();
 }
 
-fn bend_stalk(m: &mut Batch, start: usize, root: f32, height: f32) {
+fn bend_stalk(m: &mut Batch, start: usize, root: Vec3, height: f32) {
+    let lever = (0.69 * height * biome::wind_gain(root.xz())).min(0.92);
     for (p, c) in m.positions[start..].iter().zip(&mut m.colors[start..]) {
-        let f = ((p[1] - root) / height).clamp(0., 1.);
-        c[3] = 1. - (0.69 * height).min(0.92) * f * f;
+        let f = ((p[1] - root.y) / height).clamp(0., 1.);
+        c[3] = 1. - lever * f * f;
     }
 }
 
@@ -394,7 +396,7 @@ pub(super) fn flower_head(m: &mut Batch, p: Vec3, tint: Vec3, petal: Vec3, seed:
         m.end_patch();
     }
     m.crown(st, 0.019, 0.014, Vec3::new(0.86, 0.32, 0.039), seed * TAU);
-    bend_stalk(m, start, p.y, st.y - p.y);
+    bend_stalk(m, start, p, st.y - p.y);
 }
 
 #[cfg(test)]

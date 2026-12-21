@@ -46,6 +46,9 @@ pub struct HarvestLedger {
     #[serde(default)]
     products: BTreeMap<CharacterId, craft::Goods>,
     removed:BTreeSet<NodeId>,
+    // Completed tree harvests whose resource sites have since recovered.
+    #[serde(default)]
+    renewed:u64,
     pub(crate) carried:BTreeMap<CharacterId,Materials>,
 }
 
@@ -73,11 +76,21 @@ pub struct HarvestReceipt {
 pub enum HarvestError {Paused,Unknown,Unavailable,Depleted,TooFar,Overflow}
 
 impl WorldState {
+    pub fn renew_tree(&mut self, node:NodeId)->bool {
+        if node.source!=Source::Tree || !self.harvest.removed.contains(&node) {return false;}
+        let Some(count)=self.harvest.renewed.checked_add(1) else {return false;};
+        self.harvest.renewed=count;
+        self.harvest.removed.remove(&node)
+    }
+
     pub fn harvest_valid(&self)->bool {
-        let mut available=(0_u64,0_u64);
+        let Some(wood)=self.harvest.renewed.checked_mul(u64::from(Source::Tree.yield_amount().wood))
+            else {return false;};
+        let mut available=(wood,0_u64);
         for id in &self.harvest.removed {
             let gain=id.source.yield_amount();
-            available.0+=u64::from(gain.wood);
+            let Some(total)=available.0.checked_add(u64::from(gain.wood)) else {return false;};
+            available.0=total;
             available.1+=u64::from(gain.stone);
         }
         for (id, goods) in &self.harvest.products {

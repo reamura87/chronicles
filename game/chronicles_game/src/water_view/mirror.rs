@@ -24,6 +24,8 @@ const LAYER: usize = 2;
 const SHADER: Handle<Shader> = bevy::asset::weak_handle!("97cf904f-fee2-41bd-bbb6-94ff30b6e614");
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 struct Silhouette {
+    #[uniform(100)]
+    conditions:Vec4,
     #[uniform(101)]
     storm: Vec4,
 }
@@ -138,7 +140,7 @@ fn instances(
                     cull_mode: None,
                     ..default()
                 },
-                extension: Silhouette {storm:source.extension.storm},
+                extension: Silhouette {storm:source.extension.storm,conditions:source.extension.weather},
             })
         });
         commands.spawn((
@@ -175,12 +177,17 @@ fn sync(
     weather: Res<weather::Weather>,
     mut scenery: ResMut<Assets<Scenery>>,
 ) {
-    if scenery.iter().any(|(_,s)|s.extension.storm!=weather.storm) {
-        for (_,s) in scenery.iter_mut() {s.extension.storm=weather.storm;}
+    let conditions=weather.surface_conditions();
+    if scenery.iter().any(|(_,s)|s.extension.storm!=weather.storm || s.extension.conditions!=conditions) {
+        for (_,s) in scenery.iter_mut() {
+            s.extension.storm=weather.storm;
+            s.extension.conditions=conditions;
+        }
     }
     let (eye, lens, layers) = *main;
     let (transform, projection, camera) = &mut *mirror;
-    camera.is_active = layers.intersects(&RenderLayers::layer(0));
+    camera.is_active = layers.intersects(&RenderLayers::layer(0))
+        && !control.dry_window(terrain::focus(&rig,Some(&view)));
     if !camera.is_active {
         return;
     }
@@ -194,7 +201,18 @@ fn sync(
     let center = view.landmark().unwrap_or(rig.target);
     let z=center.z.round() as i32;
     let x=terrain::LAND.river(center.z).round() as i32;
-    let plane=if (center.x-x as f32).abs()<18. && control.water.depth(x,z)>0. {
+    let plane=if !planet::home(center.x as i32,z) {
+        let g=control.global(center.x.round() as i32,z);
+        let mut plane=terrain::WATER;
+        let mut closest=i32::MAX;
+        for i in -4..=4 {for j in -4..=4 {
+            if i*i+j*j>=closest {continue;}
+            let sample=control.surface(g+IVec2::new(i,j)*2).site;
+            if sample.water>0.02 {plane=sample.surface();closest=i*i+j*j;}
+        }}
+        plane
+    }
+    else if (center.x-x as f32).abs()<18. && control.water.depth(x,z)>0. {
         control.earth.vertex(x,z)+control.water.depth(x,z)
     } else {terrain::LAND.stage(center.z)};
     if let Ok(handle) = surface.single() {

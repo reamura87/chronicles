@@ -10,6 +10,11 @@ mod relief;
 mod breeze;
 mod daylight;
 mod weather;
+mod climate;
+mod planet;
+mod silhouette;
+mod skiff;
+mod ecology;
 mod soundscape;
 mod biome;
 mod landscape;
@@ -42,6 +47,7 @@ use chronicles_sim::{SimulationCommand, SimulationEngine};
 use chronicles_time::GameDate;
 
 const TICK_SECONDS: f32 = 0.5;
+const DAY: u32 = 7200;
 
 struct ResidentPreview {
     id: &'static str,
@@ -105,7 +111,7 @@ struct ResidentVisual(CharacterId);
 
 fn preview_engine(market_day: bool) -> SimulationEngine {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
-    let mut simulation = SimulationEngine::new(start_date, profile::SEED, if market_day { needs::MARKET_DAY_TICKS } else { 4 });
+    let mut simulation = SimulationEngine::new(start_date, terrain::LAND.0, if market_day { needs::MARKET_DAY_TICKS } else { 4 });
 
     for resident in RESIDENTS {
         simulation
@@ -136,6 +142,14 @@ fn preview_engine(market_day: bool) -> SimulationEngine {
 }
 
 fn main() {
+    if std::env::args().any(|a|a=="--profile-watershed") {
+        hydro::world::profile();
+        return;
+    }
+    if std::env::args().any(|a|a=="--climate-report") {
+        climate::report();
+        return;
+    }
     if std::env::args().any(|a|a=="--flora-preview") {
         App::new().add_plugins(DefaultPlugins)
             .insert_resource(ClearColor(Color::srgb(0.71,0.84,0.86)))
@@ -152,6 +166,8 @@ fn main() {
     let mut simulation = preview_engine(!patrol);
     let mut app = App::new();
     if !patrol && !legacy {
+        simulation.rescale_day(DAY).expect("valid world clock");
+        println!("World seed {} | one hour per day at 1x",terrain::LAND.0);
         let player=direct::initialize(&mut simulation);
         let mut control=direct::Control::default();
         if std::env::args().any(|arg|arg=="--harvest-preview") {
@@ -189,10 +205,20 @@ fn main() {
             app.insert_resource(WaterSurvey);
             app.insert_resource(save::Slot{directory:"saves/water".into(),..default()});
         }
+        let at_sea=std::env::args().any(|arg|arg=="--ocean-preview");
+        let river=std::env::args().any(|arg|arg=="--river-preview");
+        if river || at_sea || std::env::args().any(|arg|arg=="--expedition-preview") {
+            let p=if river {hydro::world::preview()}else if at_sea {GroundPoint{x:12_000,z:0}} else {planet::expedition()};
+            simulation.relocate_debug(&direct::actor(player.index),p,&planet::bounds()).expect("expedition start");
+            control.origin=planet::origin(p);
+            let path=if river {"saves/river-preview"}else if at_sea {"saves/ocean-preview"}else{"saves/expedition-preview"};
+            app.insert_resource(save::Slot{directory:path.into(),..default()});
+        }
         app.insert_resource(folk::Folk::new(&simulation));
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
+        app.add_systems(Startup,skiff::setup).add_systems(Update,skiff::follow.after(direct::follow));
         app.add_systems(PreUpdate,biome::cycle.after(bevy::input::InputSystem))
             .init_resource::<landscape::Chunks>()
             .add_systems(Update,(landscape::stream,vegetation::stream.after(landscape::stream),
@@ -208,7 +234,7 @@ fn main() {
     }
     app.add_plugins(DefaultPlugins);
     if !legacy && !patrol {
-        app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature));
+        app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature,silhouette::PlayerOutline));
     }
     app.add_plugins(MaterialPlugin::<breeze::Foliage>::default())
         .add_plugins(MaterialPlugin::<water_view::light::Water>::default())
@@ -253,6 +279,7 @@ impl Plugin for PreviewControls {
                     (identity::request, direct::input).chain().run_if(resource_exists::<direct::Control>),
                     vision::update_vision,
                     advance_simulation,
+                    planet::rebase.run_if(resource_exists::<direct::Control>),
                 ).chain().run_if(save::ordinary_frame).run_if(studio::closed),
                 sync_camera.run_if(legacy_controls),
                 vision::sync_screen,
@@ -281,6 +308,7 @@ fn setup_scene(
 ) {
     commands.spawn((
         Camera3d::default(),
+        bevy::core_pipeline::prepass::DepthPrepass,
         DistanceFog {
             color:Color::srgba(0.36,0.476,0.56,0.53),
             directional_light_color:Color::srgba(1.,0.845,0.60,0.11),
@@ -468,9 +496,11 @@ fn advance_simulation(
         if accumulator.0 < TICK_SECONDS { break; }
         accumulator.0 = 0.0;
         if needs::advance(&mut session.0,motor.as_ref().map(|m|&m.area)) {
-            if let Some(c)=motor.as_deref_mut()
-                && c.water.simulate(&mut c.earth,&mut c.motion,&c.removed) {
-                c.area=direct::area(&c.removed,&c.earth,&c.water);
+            if let Some(c)=motor.as_deref_mut() {
+                let changed=c.water.simulate(&mut c.earth,&mut c.motion,&c.removed);
+                if ecology::advance(c,&mut session.0) || changed {
+                    c.area=direct::area(&c.removed,&c.earth,&c.water);
+                }
             }
             if let (Some(f), Some(c)) = (folk.as_deref_mut(), motor.as_deref()) {
                 f.tick(&mut session.0, c, player.index);
@@ -503,7 +533,8 @@ fn render_residents(
         let to = state.next_position_in(motor.as_ref().map(|m|&m.area));
         let start = Vec2::new(scene_units(from.x), scene_units(from.z));
         let end = Vec2::new(scene_units(to.x), scene_units(to.z));
-        let point = start.lerp(end, fraction);
+        let point = if let Some(c)=motor.as_deref(){c.local(from).lerp(c.local(to),fraction)}
+            else {start.lerp(end,fraction)};
         transform.translation.x = point.x;
         transform.translation.z = point.y;
     }
@@ -1217,7 +1248,18 @@ mod tests {
         assert_eq!(where_is(&app, 0), GroundPoint { x: 0, z: -20 });
         keys(&mut app, &[KeyCode::KeyD], 600);
         keys(&mut app, &[KeyCode::KeyW], 70000);
-        assert_eq!(where_is(&app, 0), GroundPoint { x: 12, z: -terrain::LIMIT });
+        let at=where_is(&app,0);
+        assert_eq!(at.x,12);
+        assert!(at.z < -terrain::LIMIT && at.z >= -1420, "unexpected position {at:?}");
+        if at.z > -1419 {
+            // The seeded forest outside the basin can stop an ordinary walker.
+            let c=app.world().resource::<direct::Control>();
+            assert!(c.sites.iter().any(|tree|
+                (tree.x-at.x).abs()<=5 && tree.z==at.z-6 && !c.removed.contains(tree)
+            ),"no trunk at the stopping point {at:?}");
+            keys(&mut app,&[KeyCode::KeyW],500);
+            assert_eq!(where_is(&app,0),at);
+        }
     }
 
     #[test]
@@ -1583,6 +1625,61 @@ mod tests {
         assert_eq!(earth(&app).steps(16,0),-1);
         assert_eq!(earth(&app).soil(),1);
         let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn full_play_day_has_3600_seconds_and_preserves_calendar_phase() {
+        let mut sim=preview_engine(true);
+        for _ in 0..30 {sim.advance();}
+        sim.rescale_day(DAY).unwrap();
+        assert_eq!(daylight::Day::sample(sim.tick(),sim.ticks_per_day(),0.).hour,6.);
+        assert_eq!(DAY as f32*TICK_SECONDS,3600.);
+        let start=sim.date();
+        for _ in sim.tick()..u64::from(DAY)-1 {sim.advance();}
+        assert_eq!(sim.date(),start);
+        sim.advance();
+        assert_ne!(sim.date(),start);
+    }
+
+    #[test]
+    fn expedition_keeps_decimetres_on_save_and_resets_debug_speed() {
+        let mut app=direct_app();
+        let dir=slot_directory(&mut app,"expedition");
+        for _ in 0..6 {keys(&mut app,&[KeyCode::PageUp],0);}
+        keys(&mut app,&[KeyCode::KeyD],500);
+        let p=where_is(&app,0);
+        assert_eq!(p.x,10_000_000);
+        assert_eq!(app.world().resource::<direct::Control>().origin,planet::origin(p));
+        keys(&mut app,&[KeyCode::F5],0);
+        keys(&mut app,&[KeyCode::Home],0);
+        assert_eq!(where_is(&app,0),RESIDENTS[0].position);
+        keys(&mut app,&[KeyCode::F9],0);
+        assert_eq!(where_is(&app,0),p);
+        assert_eq!(app.world().resource::<direct::Control>().fast,0);
+        keys(&mut app,&[KeyCode::KeyD],50);
+        assert_eq!(where_is(&app,0).x,p.x+1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cylindrical_world_allows_a_complete_east_and_west_lap() {
+        let mut sim=preview_engine(true);
+        direct::initialize(&mut sim);
+        let mut c=direct::Control::default();
+        // Isolate the world from the two service stalls at the origin.
+        c.area=terrain::LAND.area(vec![],&c.removed,&c.earth,Some(&c.water));
+        for x in [-1,1] {
+            c.direction=GroundPoint{x,z:0};
+            let start=GroundPoint{x:x*(planet::EAST-10),z:0};
+            sim.relocate_debug(&direct::actor(0),start,&planet::bounds()).unwrap();
+            c.walk(0,&mut sim,1.);
+            let at=sim.world().spatial_state(&direct::actor(0)).unwrap().position();
+            assert_eq!(at.x,-start.x);
+            assert_eq!(planet::destination(at,c.direction,i64::from(planet::WIDTH)*10-20),start);
+        }
+        for z in -128..=128 {
+            assert_eq!(planet::site(-planet::WIDTH/2,z).bed,planet::site(planet::WIDTH/2,z).bed);
+        }
     }
 
     #[test]

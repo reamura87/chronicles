@@ -5,6 +5,17 @@ pub const FALL: f32 = -72.;
 pub const DROP: f32 = 6.4;
 
 impl Region {
+    // Warm-water arm of the ocean straddling the date line.
+    pub fn gulf(self,x:f32,z:f32)->f32 {
+        let edge=super::terrain::HALF as f32-super::terrain::longitude(x).abs();
+        let width=17.+self.hash(0,0,9702)*10.;
+        let north=34.+self.hash(0,1,9703)*12.;
+        let distance=edge.hypot((north-z).max(0.)*1.6);
+        distance-width+5.*(self.noise(edge,z,16.,9704)-0.5)
+    }
+    pub fn ocean(self,x:f32,z:f32)->f32 {
+        self.coast(x,z).min(self.gulf(x,z))
+    }
     pub fn coast(self, x: f32, z: f32) -> f32 {
         let edge = 106. + 9. * (x * 0.061).sin() + 14. * (self.noise(x, z, 26., 908) - 0.5);
         edge - z

@@ -19,11 +19,12 @@ pub struct View {
 #[derive(Clone,Copy,Default,Eq,PartialEq)]
 enum Mode { #[default] Iso, Shoulder, Portrait }
 
-pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<View>) {
+pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<View>,control:Option<Res<direct::Control>>) {
     let mode=if editor.open { Mode::Portrait } else if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
         else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
         else {Mode::Iso};
-    if mode!=Mode::Iso || keys.any_pressed([KeyCode::KeyW,KeyCode::KeyA,KeyCode::KeyS,KeyCode::KeyD,KeyCode::Escape]) {
+    if mode!=Mode::Iso || control.is_some_and(|c|c.origin!=IVec2::ZERO)
+        || keys.any_pressed([KeyCode::KeyW,KeyCode::KeyA,KeyCode::KeyS,KeyCode::KeyD,KeyCode::Escape]) {
         view.survey=0;
     } else if keys.just_pressed(KeyCode::F10) {
         view.survey=(view.survey+1)%6;
@@ -138,7 +139,7 @@ pub fn sync((control,survey):(Res<direct::Control>,Option<Res<WaterSurvey>>),
         for i in 1..=32 {
             let d=limit*i as f32/32.;
             let p=focus+ray*d;
-            if p.y<control.earth.camera_floor(p.x,p.z,&control.water)+0.18 {
+            if p.y<control.floor(p.x,p.z,true)+0.18 {
                 reach=(d-limit/32.).max(0.12);
                 break;
             }

@@ -58,6 +58,17 @@ enum Foot {
 fn foot(c: &direct::Control, p: Vec3) -> Foot {
     use ground_art::Finish::*;
     let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
+    let g=c.global(x,z);
+    if !planet::home(g.x,g.y) {
+        let s=c.surface(g).site;
+        return match s.zone() {
+            _ if s.water>0.014=>Foot::Water,
+            Polar|Alpine|Tundra=>Foot::Snow,
+            Desert|Badlands=>Foot::Sand,
+            _ if s.bed<1.=>Foot::Sand,
+            _=>Foot::Grass,
+        };
+    }
     if c.water.depth(p.x.round() as i32, p.z.round() as i32) > 0.014 {
         return Foot::Water;
     }
@@ -69,7 +80,7 @@ fn foot(c: &direct::Control, p: Vec3) -> Foot {
         {
             Foot::Snow
         }
-        _ if matches!(zone, Desert | Badlands) || terrain::LAND.coast(p.x, p.z) < 5. => Foot::Sand,
+        _ if matches!(zone, Desert | Badlands) || terrain::LAND.ocean(p.x, p.z) < 5. => Foot::Sand,
         Meadow => Foot::Grass,
         _ => Foot::Soil,
     }
@@ -88,19 +99,31 @@ const CHANNELS: usize = 9;
 type Levels = [f32; CHANNELS];
 
 fn environment(c: &direct::Control, p: Vec2, d: daylight::Day, time: f32) -> Levels {
-    let zone = biome::at(c.zone(), p.x, p.y);
+    let g=c.global(p.x.floor() as i32,p.y.floor() as i32);
+    let remote=(!planet::home(g.x,g.y)).then(||c.surface(g).site);
+    let zone=remote.map_or_else(||biome::at(c.zone(),p.x,p.y),|s|s.zone());
     let cold = matches!(zone, Polar | Tundra | Alpine);
     let dry = matches!(zone, Desert | Badlands);
     let lush = matches!(zone, Rainforest | Tropical | Wetland);
-    let land = terrain::LAND;
+    let land = *terrain::LAND;
     let distance = (p.x - land.river(p.y)).abs() - land.width(p.y);
     let flow=|z:f32|smooth(c.water.depth(land.river(z).round() as i32,z.round() as i32)/0.34);
-    let stream = smooth(1. - distance.max(0.) / 10.)*flow(p.y);
+    let stream = if remote.is_some(){
+        let mut volume=0.0_f32;
+        for i in -2..=2 {for j in -2..=2 {
+            let offset=IVec2::new(i,j)*3;
+            let water=c.surface(g+offset);
+            if !water.site.ocean {
+                volume=volume.max(smooth(water.discharge/0.85)*(1.-offset.as_vec2().length()/10.));
+            }
+        }}
+        volume
+    }else{smooth(1. - distance.max(0.) / 10.)*flow(p.y)};
     let falls = smooth(1. - p.distance(Vec2::new(land.river(relief::FALL), relief::FALL)) / 21.)*flow(relief::FALL-1.);
-    let coast = smooth(1. - land.coast(p.x, p.y).abs() / 14.);
+    let coast = remote.map_or_else(||smooth(1. - land.ocean(p.x, p.y).abs() / 14.),|s|smooth(1.-s.bed/5.));
     let gust = breeze::velocity(p, time).length();
     let wind = (0.30 + 0.53 * gust) * if cold || dry { 1.19 } else { 0.84 };
-    let life = if cold {
+    let life = if remote.is_some_and(|s|s.ocean) {0.} else if cold {
         0.06
     } else if dry {
         0.21

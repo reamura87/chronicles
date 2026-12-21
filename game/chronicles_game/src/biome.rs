@@ -97,18 +97,20 @@ pub struct Climate {
 }
 
 pub fn climate(x: f32, z: f32) -> Climate {
+    let x=super::terrain::longitude(x);
+    let lat=super::climate::latitude(z);
     let elevation = super::terrain::base(x.round() as i32, z.round() as i32);
     // Prevailing westerlies. Rising air condenses on the approach to a
     // ridge. On descent it warms and retains a decaying rain shadow.
     let (lift, lee) = exposure(x, z, elevation);
     let inland = LAND.noise(x, z, 36., 703);
     let weather = LAND.noise(x, z, 17., 704);
-    let temp = 14. + z * 0.238 + (inland - 0.5) * 10. - 0.58 * elevation.max(0.)
+    let temp = (14. + z * 0.238).min(32.-lat.abs()*0.56) + (inland - 0.5) * 10. - 0.58 * elevation.max(0.)
         + 5.2 * lee - 1.6 * lift;
     let river = 1. - super::terrain::smooth(((x - LAND.river(z)).abs() - 2.) / 11.);
-    let ocean = 1. - super::terrain::smooth(LAND.coast(x, z) / 19.);
+    let ocean = 1. - super::terrain::smooth(LAND.ocean(x, z) / 19.);
     let regional = (0.46
-        + 0.0035 * x
+        + 0.0035 * x * (1.-super::terrain::smooth((x.abs()-95.)/33.))
         + 0.38 * (weather - 0.5)
         + 0.24 * (inland - 0.5)
         + 0.39 * river
@@ -117,7 +119,8 @@ pub fn climate(x: f32, z: f32) -> Climate {
     .clamp(0., 1.);
     // Bound the regional supply first. The dry western highland is far
     // below zero and would otherwise erase condensation on its windward slopes.
-    let moisture = (regional + 0.31 * lift - 0.39 * lee).clamp(0., 1.);
+    let moisture = (regional + 0.31 * lift - 0.39 * lee
+        + 0.19*super::climate::convergence(lat,0.)-0.30*super::climate::horse(lat)).clamp(0., 1.);
     Climate {
         temp,
         moisture,
@@ -126,12 +129,31 @@ pub fn climate(x: f32, z: f32) -> Climate {
 }
 
 pub fn exposure(x: f32, z: f32, h: f32) -> (f32, f32) {
-    let up = |dx| super::terrain::base(x.round() as i32 - dx, z.round() as i32);
+    let dir=if super::climate::wind_at(Vec2::new(x,z)).x<0. {-1} else {1};
+    let up = |dx| super::terrain::base(x.round() as i32 - dir*dx, z.round() as i32);
     let rise = (h - up(9)) * 0.65 + (up(-6) - h) * 0.35;
     let barrier = [6, 13, 23, 36].into_iter()
         .map(|d| up(d) - h - 0.22 * d as f32)
         .fold(0., f32::max);
     (super::terrain::smooth(rise / 10.), super::terrain::smooth(barrier / 15.))
+}
+
+// Sample the same lee field for rooted plants, airborne leaves, rain and
+// the listener. Interpolate at sub-metre positions to avoid gusts snapping
+// at cell boundaries. The immutable relief is shared with Climate.
+pub fn foehn(p: Vec2) -> f32 {
+    let at = |x: i32, z: i32| {
+        let h = super::terrain::base(x, z);
+        exposure(x as f32, z as f32, h).1
+    };
+    let cell = p.floor().as_ivec2();
+    let t = p - p.floor();
+    let row = |z| at(cell.x, z).lerp(at(cell.x + 1, z), t.x);
+    row(cell.y).lerp(row(cell.y + 1), t.y)
+}
+
+pub fn wind_gain(p: Vec2) -> f32 {
+    1. + 0.68 * foehn(p)
 }
 
 impl Climate {

@@ -29,6 +29,9 @@ impl Default for Slot {
 
 fn path(world: &World) -> PathBuf {
     let name = if world.contains_resource::<direct::Control>() {
+        if terrain::LAND.0!=profile::SEED {
+            return world.resource::<Slot>().directory.join(format!("player-{}.json",terrain::LAND.0));
+        }
         "player.json"
     } else if market::enabled(&world.resource::<SimulationSession>().0) {
         "market.json"
@@ -106,7 +109,7 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
         wading: world.get_resource::<direct::Control>().is_some_and(|c|
             engine.world().spatial_state(&direct::actor(world.resource::<market::Player>().index))
-                .is_some_and(|s|!c.area.open(s.position()))),
+                .is_some_and(|s|s.position().x.abs().max(s.position().z.abs())<=terrain::LIMIT && !c.area.open(s.position()) && !c.on_sea(s.position()))),
         trip: Some(world.resource::<market::Player>().trip),
         speed: world.resource::<SimulationSpeed>().0.max(1),
         remainder: world.resource::<TickAccumulator>().0,
@@ -156,12 +159,19 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let direct_mode = matches!(envelope.format.as_str(), DIRECT | V2 | DIRECT_V1);
     if !direct_mode && envelope.format != FORMAT && envelope.format != LEGACY { return Err("Unsupported version"); }
     if envelope.checksum != checksum(envelope.payload.as_bytes()) { return Err("Damaged save"); }
-    let data: Session<SimulationEngine, PreviewVision> =
+    let mut data: Session<SimulationEngine, PreviewVision> =
         serde_json::from_str(&envelope.payload).map_err(|_| "Invalid session")?;
     if direct_mode != world.contains_resource::<direct::Control>() {
         return Err("Wrong scenario");
     }
-    let day_ticks = if data.market_day { needs::MARKET_DAY_TICKS } else { 4 };
+    let day_ticks=world.resource::<SimulationSession>().0.ticks_per_day();
+    if direct_mode && day_ticks==DAY && data.engine.ticks_per_day()==needs::MARKET_DAY_TICKS {
+        data.engine.rescale_day(DAY).ok_or("Invalid calendar")?;
+        if let Some(w)=&mut data.water {
+            w.clock=w.clock.checked_mul(u64::from(DAY/needs::MARKET_DAY_TICKS)).ok_or("Invalid weather clock")?;
+            w.since=w.clock;
+        }
+    }
     if data.market_day != market::enabled(&world.resource::<SimulationSession>().0)
         || data.market_day != market::enabled(&data.engine)
         || data.engine.ticks_per_day() != day_ticks
@@ -221,11 +231,22 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     if !direct_mode && !removed.is_empty() {return Err("Wrong harvest scenario");}
     let mut rebuilt=None;
     if let Some(control) = world.get_resource::<direct::Control>() {
-        if !removed.is_subset(&control.sites) {return Err("Unknown harvest site");}
+        let catalog=gathering::catalog();
+        if !removed.difference(&catalog).all(|&id| {
+            if water.ecology.established(id) || planet::natural(id){return true;}
+            let key=terrain::chunk(scene_units(id.x),scene_units(id.z));
+            (-terrain::CHUNKS..terrain::CHUNKS).contains(&key.0)
+                && (-terrain::CHUNKS..terrain::CHUNKS).contains(&key.1)
+                && terrain::LAND.anchors(key.0,key.1).iter().any(|p|p.id()==id)
+        }) {return Err("Unknown harvest site");}
+        if !water.ecology.valid(&catalog) {return Err("Invalid ecosystem");}
         let area=direct::area(removed,&earth,&water);
         let (direction, fraction) = data.motor.ok_or("Missing movement")?;
         let p = state.spatial_state(&data.player).ok_or("Missing player")?.position();
-        let allowed=if data.wading {
+        if !planet::bounds().open(p) || p.x==planet::EAST {return Err("Outside planet");}
+        let allowed=if p.x.abs().max(p.z.abs())>terrain::LIMIT || control.on_sea(p) {
+            true
+        }else if data.wading {
             !area.open(p) && water.clock>0 && direct::navigation(removed,&earth,None).open(p)
         }else {area.open(p)};
         if !data.market_day || trip != travel::Trip::Hold || !allowed
@@ -241,9 +262,16 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     if let Some((direction, fraction)) = data.motor {
         let mut control = world.resource_mut::<direct::Control>();
         control.area=rebuilt.expect("validated direct movement");
+        control.origin=planet::origin(state.spatial_state(&data.player).expect("validated player").position());
+        control.fast=0;
         control.removed=removed.clone();
+        control.sites=gathering::catalog();
+        control.sites.extend(water.ecology.mature());
+        control.sites.extend(removed.iter().copied().filter(|id|water.ecology.established(*id)));
         control.action=default();
         control.water=water;
+        control.nearby=None;
+        control.refresh_trees(state.spatial_state(&data.player).expect("validated player").position());
         control.motion=default();
         control.earth=earth;
         control.aim=None;
