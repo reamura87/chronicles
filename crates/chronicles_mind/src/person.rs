@@ -1,0 +1,218 @@
+//! A whole person: identity, inner life, family ties, livelihood and memory.
+use crate::bond::{Bond, Kin};
+use crate::conscience::Grievance;
+use crate::culture::{CultureKey, FaithKey, culture, faith};
+use crate::lang::{Bi, Lang};
+use crate::memory::Memory;
+use crate::soul::{Affect, Disposition, Needs, Rank, Sex, Traits, Values, dispositions};
+use crate::work::Place;
+use chronicles_ids::CharacterId;
+use chronicles_time::GameDate;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Activity {
+    Sleep,
+    Eat,
+    Work,
+    Worship,
+    Socialize,
+    Court,
+    Family,
+    Leisure,
+    Shop,
+    Brood,
+    Mourn,
+    Petition,
+    Scheme,
+    Beg,
+    Steal,
+    Study,
+    Play,
+}
+
+impl Activity {
+    pub fn name(self) -> Bi {
+        match self {
+            Activity::Sleep => Bi::new("sleeping", "tidur"),
+            Activity::Eat => Bi::new("eating", "makan"),
+            Activity::Work => Bi::new("working", "bekerja"),
+            Activity::Worship => Bi::new("praying", "beribadah"),
+            Activity::Socialize => Bi::new("chatting with neighbours", "mengobrol dengan tetangga"),
+            Activity::Court => Bi::new(
+                "spending time with a sweetheart",
+                "menghabiskan waktu dengan kekasih",
+            ),
+            Activity::Family => Bi::new("tending to family", "mengurus keluarga"),
+            Activity::Leisure => Bi::new("taking it easy", "bersantai"),
+            Activity::Shop => Bi::new("buying supplies", "berbelanja"),
+            Activity::Brood => Bi::new("brooding alone", "termenung sendirian"),
+            Activity::Mourn => Bi::new("mourning", "berkabung"),
+            Activity::Petition => Bi::new("seeking justice", "mencari keadilan"),
+            Activity::Scheme => Bi::new("meeting in secret", "bertemu diam-diam"),
+            Activity::Beg => Bi::new("begging for help", "meminta-minta bantuan"),
+            Activity::Steal => Bi::new(
+                "looking for something to take",
+                "mencari sesuatu untuk diambil",
+            ),
+            Activity::Study => Bi::new("studying", "belajar"),
+            Activity::Play => Bi::new("playing", "bermain"),
+        }
+    }
+
+    /// Activities during which a person is willing to be interrupted for a chat.
+    pub fn open_to_talk(self) -> f32 {
+        match self {
+            Activity::Sleep => 0.05,
+            Activity::Scheme | Activity::Steal => 0.2,
+            Activity::Work | Activity::Petition | Activity::Worship | Activity::Mourn => 0.45,
+            Activity::Brood | Activity::Court => 0.35,
+            _ => 0.9,
+        }
+    }
+}
+
+/// An inner thought worth telling the voice about, in both languages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Thought {
+    pub day: i64,
+    pub en: String,
+    pub id: String,
+}
+
+impl Thought {
+    pub fn text(&self, lang: Lang) -> &str {
+        match lang {
+            Lang::En => &self.en,
+            Lang::Id => &self.id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Person {
+    pub id: CharacterId,
+    pub name: String,
+    pub sex: Sex,
+    pub birth: GameDate,
+    #[serde(default)]
+    pub death: Option<GameDate>,
+    pub culture: CultureKey,
+    pub faith: FaithKey,
+    /// Personal devotion, `[0, 1]`.
+    pub piety: f32,
+    /// Index of the person's lineage in the society's houses.
+    pub house: u32,
+    pub household: u32,
+    pub traits: Traits,
+    pub values: Values,
+    pub needs: Needs,
+    pub affect: Affect,
+    pub rank: Rank,
+    pub job: Option<String>,
+    pub skill: f32,
+    /// Appearance genes, mixed from both parents.
+    pub looks: u64,
+    pub beauty: f32,
+    pub attracted_to: Vec<Sex>,
+    pub wants_children: f32,
+    pub spouse: Option<CharacterId>,
+    pub parents: Vec<CharacterId>,
+    pub children: Vec<CharacterId>,
+    pub bonds: BTreeMap<CharacterId, Bond>,
+    pub memory: Memory,
+    pub grievances: Vec<Grievance>,
+    pub thoughts: Vec<Thought>,
+    pub doing: Activity,
+    pub place: Place,
+    pub dispositions: Vec<Disposition>,
+    #[serde(default)]
+    pub is_player: bool,
+}
+
+impl Person {
+    pub fn alive(&self) -> bool {
+        self.death.is_none()
+    }
+
+    pub fn age(&self, today: GameDate) -> u32 {
+        let mut years = today.year - self.birth.year;
+        if (today.month, today.day) < (self.birth.month, self.birth.day) {
+            years -= 1;
+        }
+        years.max(0) as u32
+    }
+
+    pub fn bond(&mut self, other: &CharacterId) -> &mut Bond {
+        // Look up first: most bonds exist, and `entry` would clone the key every time.
+        if !self.bonds.contains_key(other) {
+            self.bonds.insert(other.clone(), Bond::default());
+        }
+        self.bonds.get_mut(other).expect("inserted above")
+    }
+
+    pub fn kin_of(&self, other: &CharacterId) -> Option<Kin> {
+        self.bonds.get(other).and_then(|b| b.kin)
+    }
+
+    pub fn has(&self, d: Disposition) -> bool {
+        self.dispositions.contains(&d)
+    }
+
+    pub fn refresh_dispositions(&mut self) {
+        let c = culture(self.culture);
+        let f = faith(self.faith);
+        self.dispositions = dispositions(
+            &self.traits,
+            &self.values,
+            self.piety,
+            c.honor,
+            f.tenets.forgiveness,
+        );
+    }
+
+    pub fn think(&mut self, day: i64, en: String, id: String) {
+        if self.thoughts.last().is_some_and(|t| t.en == en) {
+            return;
+        }
+        self.thoughts.push(Thought { day, en, id });
+        if self.thoughts.len() > 10 {
+            self.thoughts.remove(0);
+        }
+    }
+
+    /// How strongly this person resists doing harm, `[0, 1]`.
+    pub fn conscience(&self) -> f32 {
+        let f = faith(self.faith);
+        (self.traits.honesty * 0.4
+            + self.traits.agreeableness * 0.3
+            + f.tenets.forgiveness * self.piety.max(0.3) * 0.3)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Weights for need urgency, shaped by temperament and values.
+    pub fn need_weights(&self) -> [f32; 9] {
+        let t = &self.traits;
+        let v = &self.values;
+        [
+            1.6,
+            1.2,
+            0.8 + v.security * 0.6 + t.emotionality * 0.3,
+            0.6 + t.extraversion * 0.6 + t.agreeableness * 0.2,
+            0.5 + v.achievement * 0.4 + v.power * 0.4,
+            0.4 + t.emotionality * 0.3 + v.pleasure * 0.3,
+            0.4 + t.conscientiousness * 0.4 + v.achievement * 0.3,
+            self.piety * 1.2,
+            0.3 + v.pleasure * 0.5 + v.security * 0.2,
+        ]
+    }
+
+    pub fn pronoun(&self, lang: Lang) -> &'static str {
+        match (lang, self.sex) {
+            (Lang::En, Sex::Female) => "she",
+            (Lang::En, Sex::Male) => "he",
+            (Lang::Id, _) => "dia",
+        }
+    }
+}

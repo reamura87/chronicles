@@ -377,35 +377,88 @@ pub fn gallery(mut commands:Commands,mut meshes:ResMut<Assets<Mesh>>,
         Transform::from_xyz(0.,7.4,23.).looking_at(Vec3::Y*2.65,Vec3::Y)));
 }
 
-pub fn stream(chunks:Res<landscape::Chunks>,control:Res<direct::Control>,rig:Res<CameraRig>,view:Option<Res<viewpoint::View>>,
-    mut commands:Commands,mut cache:Local<Cache>,mut meshes:ResMut<Assets<Mesh>>,
-    (mut materials,mut images):(ResMut<Assets<breeze::Foliage>>,ResMut<Assets<Image>>)) {
-    let (x,z)=terrain::focus(&rig,view.as_deref());
-    let desert=control.water.desert;
-    let material=cache.material.get_or_insert_with(||materials.add(breeze::Foliage{base:leaf_material(&mut images),extension:default()})).clone();
-    cache.live.retain(|id,_|chunks.live.values().any(|v|v==id));
-    for (&key,&parent) in &chunks.live {
-        let near=(key.0-x).abs().max((key.1-z).abs())<=1;
-        if let Some(&(last,dry,child))=cache.live.get(&parent) {
-            if (near,desert)==(last,dry) {continue;}
-            if let Some(id)=child {commands.entity(id).despawn();}
-        }
-        let mut cards=canopy(key,&control,near);
-        shrubs(&mut cards,key,&control,near);
-        let child=if cards.uv.is_empty() {None} else {
-            let mesh=cards.batch.mesh().with_inserted_attribute(Mesh::ATTRIBUTE_UV_0,cards.uv);
-            let canopy=commands.spawn((Mesh3d(meshes.add(mesh)),MeshMaterial3d(material.clone()),
-                Transform::default(),ChildOf(parent),Name::new("Canopy"))).id();
-            if near {
-                if let Some(mut fall)=fall::Fall::new(key,&control) {
-                    let leaves=meshes.add(fall.mesh(&control,0.));
-                    commands.spawn((fall,Mesh3d(leaves),MeshMaterial3d(material.clone()),
-                        bevy::render::view::NoFrustumCulling,ChildOf(canopy),Transform::default(),Name::new("Leaf fall")));
-                }
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+pub fn stream(
+    chunks: Res<landscape::Chunks>,
+    control: Res<direct::Control>,
+    rig: Res<CameraRig>,
+    view: Option<Res<viewpoint::View>>,
+    mut commands: Commands,
+    mut cache: Local<Cache>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    (mut materials, mut images): (ResMut<Assets<breeze::Foliage>>, ResMut<Assets<Image>>),
+) {
+    let (x, z) = terrain::focus(&rig, view.as_deref());
+    let desert = control.water.desert;
+    let material = cache
+        .material
+        .get_or_insert_with(|| {
+            materials.add(breeze::Foliage {
+                base: leaf_material(&mut images),
+                extension: default(),
+            })
+        })
+        .clone();
+    let live: std::collections::HashSet<Entity> = chunks.live.values().copied().collect();
+    cache.live.retain(|id, _| live.contains(id));
+    let mut pending = Vec::new();
+    for (&key, &parent) in &chunks.live {
+        let near = (key.0 - x).abs().max((key.1 - z).abs()) <= 1;
+        if let Some(&(last, dry, child)) = cache.live.get(&parent) {
+            if (near, desert) == (last, dry) {
+                continue;
             }
-            Some(canopy)
-        };
-        cache.live.insert(parent,(near,desert,child));
+            if let Some(id) = child {
+                commands.entity(id).despawn();
+            }
+        }
+        pending.push((key, parent, near));
+    }
+    let control = &*control;
+    let built = landscape::parallel(&pending, |&(key, _, near)| {
+        let mut cards = canopy(key, control, near);
+        shrubs(&mut cards, key, control, near);
+        if cards.uv.is_empty() {
+            return None;
+        }
+        let mesh = cards
+            .batch
+            .mesh()
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, cards.uv);
+        let fall = near
+            .then(|| fall::Fall::new(key, control))
+            .flatten()
+            .map(|mut fall| {
+                let leaves = fall.mesh(control, 0.);
+                (fall, leaves)
+            });
+        Some((mesh, fall))
+    });
+    for ((_, parent, near), built) in pending.into_iter().zip(built) {
+        let child = built.map(|(mesh, fall)| {
+            let canopy = commands
+                .spawn((
+                    Mesh3d(meshes.add(mesh)),
+                    MeshMaterial3d(material.clone()),
+                    Transform::default(),
+                    ChildOf(parent),
+                    Name::new("Canopy"),
+                ))
+                .id();
+            if let Some((fall, leaves)) = fall {
+                commands.spawn((
+                    fall,
+                    Mesh3d(meshes.add(leaves)),
+                    MeshMaterial3d(material.clone()),
+                    bevy::render::view::NoFrustumCulling,
+                    ChildOf(canopy),
+                    Transform::default(),
+                    Name::new("Leaf fall"),
+                ));
+            }
+            canopy
+        });
+        cache.live.insert(parent, (near, desert, child));
     }
 }
 
@@ -457,166 +510,6 @@ pub fn profile() {
     }
     times.sort_unstable();
     println!("water triangles={} median_build_us={}",vertices/3,times[4]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn all_regions_build_finite_meshes_and_keep_the_same_resource_id() {
-        let mut prop=LAND.props(-1,0).into_iter().find(|p|!p.rock).unwrap();
-        let id=prop.id();
-        for zone in biome::REGIONS {
-            for t in [0.1,0.65,0.95] {
-                prop.tint=t;
-                let tree=Tree::grow(prop,Vec3::ZERO,Species::habitat(zone,terrain::Biome::Grass,t));
-                let mut wood=Batch::default();
-                tree.wood(&mut wood,None);
-                let mesh=wood.mesh();
-                assert!(mesh.count_vertices()>0);
-                for attr in [Mesh::ATTRIBUTE_POSITION,Mesh::ATTRIBUTE_NORMAL] {
-                    assert!(mesh.attribute(attr).unwrap().as_float3().unwrap().iter().flatten().all(|v|v.is_finite()));
-                }
-                let mut cards=Cards::default();
-                tree.shade(&mut cards,true,false);
-                assert!(cards.uv.iter().flatten().all(|v|(0.0..=1.).contains(v)));
-                assert_eq!(tree.prop.id(),id);
-            }
-        }
-    }
-
-    #[test]
-    fn age_and_leaf_detail_are_seeded(){
-        let grow=|x|Tree::grow(terrain::Prop{x,z:84,size:1.,rock:false,tint:0.45},Vec3::ZERO,Oak);
-        let heights:Vec<_>=(0..128).map(|x|grow(x).height).collect();
-        assert!(heights.iter().any(|&h|h<2.7));
-        assert!(heights.iter().any(|&h|h>4.1));
-        let tree=grow(5);
-        let mut detail=Cards::default();
-        let mut skin=Cards::default();
-        tree.shade(&mut detail,true,false);
-        tree.shade(&mut skin,false,false);
-        assert!(detail.uv.len()>skin.uv.len());
-        assert_eq!(detail.uv.len(),detail.batch.mesh().count_vertices());
-        let mut repeated=Cards::default();
-        grow(5).shade(&mut repeated,true,false);
-        assert_eq!(detail.uv,repeated.uv);
-    }
-
-    #[test]
-    fn broadleaf_crowns_have_open_edges_at_both_detail_levels(){
-        for kind in [Oak,Maple,Birch,Banyan,Olive,Willow,Acacia,Sakura] {
-            for near in [false,true] {
-                let geometry=|x| {
-                    let prop=terrain::Prop{x,z:5,size:1.,rock:false,tint:0.5};
-                    let mut cards=Cards::default();
-                    Tree::grow(prop,Vec3::ZERO,kind).shade(&mut cards,near,false);
-                    assert!(cards.uv.contains(&foliage::twig_uv()));
-                    assert!(cards.uv.contains(&foliage::uv(foliage::leaf_tile(kind),0.5,1.)));
-                    let mesh=cards.batch.mesh();
-                    assert_eq!(mesh.count_vertices(),cards.uv.len());
-                    mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap().to_vec()
-                };
-                let positions=geometry(13);
-                assert_eq!(positions,geometry(13));
-                assert_ne!(positions,geometry(14));
-                // Each terminal twig begins with a free edge at its base.
-                let edge=&positions[..2];
-                assert_ne!(edge[0],edge[1]);
-                assert!(!positions[3..].chunks_exact(3).any(|tri|tri.contains(&edge[0]) && tri.contains(&edge[1])));
-            }
-        }
-    }
-
-    #[test]
-    fn cypress_shell_has_no_open_edges_and_varies_by_anchor(){
-        let geometry=|x|{
-            let prop=terrain::Prop{x,z:5,size:1.,rock:false,tint:0.5};
-            let tree=Tree::grow(prop,Vec3::ZERO,Cypress);
-            let mut cards=Cards::default();
-            tree.shell(&mut cards,true,false);
-            let mesh=cards.batch.mesh();
-            mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap().to_vec()
-        };
-        let first=geometry(13);
-        assert_eq!(first,geometry(13));
-        assert_ne!(first,geometry(14));
-        let mut edges=BTreeMap::new();
-        for tri in first.chunks_exact(3){
-            for j in 0..3 {
-                let mut edge=[tri[j].map(f32::to_bits),tri[(j+1)%3].map(f32::to_bits)];
-                assert_ne!(edge[0],edge[1]);
-                edge.sort_unstable();
-                *edges.entry(edge).or_insert(0)+=1;
-            }
-        }
-        assert!(edges.values().all(|&count|count==2));
-    }
-
-    #[test]
-    fn generated_leaves_have_air_gaps_and_opaque_centres() {
-        let image=foliage::texture(42);
-        let pixels=image.data.unwrap();
-        let opaque=pixels.chunks_exact(4).filter(|p|p[3]>220).count();
-        let holes=pixels.chunks_exact(4).filter(|p|p[3]==0).count();
-        assert!(opaque>10000 && holes>30000);
-    }
-
-    #[test]
-    fn lod_is_deterministic_and_harvest_removes_the_entire_spray() {
-        let mut c=direct::Control::default();
-        let key=(-1,0);
-        let near=canopy(key,&c,true);
-        let far=canopy(key,&c,false);
-        assert!(near.uv.len()>far.uv.len());
-        assert!(near.uv.len()>=far.uv.len()*2);
-        assert_eq!(near.uv,canopy(key,&c,true).uv);
-        assert_eq!(near.batch.mesh().count_vertices(),near.uv.len());
-        for prop in LAND.props(key.0,key.1) {c.removed.insert(prop.id());}
-        assert!(canopy(key,&c,true).uv.is_empty());
-        assert!(canopy(key,&c,false).uv.is_empty());
-    }
-
-    #[test]
-    fn climate_changes_density_without_changing_anchors() {
-        let mut control=direct::Control::default();
-        let key=(-1,0);
-        let sites=control.sites.clone();
-        let a=canopy(key,&control,true);
-        let b=canopy(key,&control,true);
-        assert_eq!(a.batch.mesh().attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3(),
-            b.batch.mesh().attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3());
-        control.water.desert=true;
-        let dry=canopy(key,&control,true);
-        assert_ne!(dry.uv,a.uv);
-        assert_eq!(control.sites,sites);
-    }
-
-    #[test]
-    fn stream_shares_material_and_retires_children() {
-        let mut app=App::new();
-        app.init_resource::<landscape::Chunks>().init_resource::<direct::Control>()
-            .init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>()
-            .init_resource::<Assets<StandardMaterial>>().init_resource::<Assets<breeze::Foliage>>()
-            .insert_resource(CameraRig{target:Vec3::ZERO,distance:19.})
-            .add_systems(Update,(landscape::stream,stream).chain());
-        app.update();
-        let parent=app.world().resource::<landscape::Chunks>().live[&(-1,0)];
-        let child=app.world().get::<Children>(parent).unwrap()[0];
-        let material=app.world().get::<MeshMaterial3d<breeze::Foliage>>(child).unwrap().0.clone();
-        app.world_mut().resource_mut::<CameraRig>().target.x=16.;
-        app.update();
-        let far=app.world().get::<Children>(parent).unwrap()[0];
-        assert_ne!(child,far);
-        assert!(app.world().get_entity(child).is_err());
-        assert_eq!(app.world().get::<MeshMaterial3d<breeze::Foliage>>(far).unwrap().0,material);
-        app.world_mut().resource_mut::<CameraRig>().target.x=32.;
-        app.update();
-        assert!(app.world().get_entity(far).is_err());
-        // One leaf atlas plus shared terrain albedo, normal and packed AO/roughness.
-        assert_eq!(app.world().resource::<Assets<Image>>().len(),4);
-    }
 }
 
 impl Tree {
@@ -902,5 +795,165 @@ impl Tree {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_regions_build_finite_meshes_and_keep_the_same_resource_id() {
+        let mut prop=LAND.props(-1,0).into_iter().find(|p|!p.rock).unwrap();
+        let id=prop.id();
+        for zone in biome::REGIONS {
+            for t in [0.1,0.65,0.95] {
+                prop.tint=t;
+                let tree=Tree::grow(prop,Vec3::ZERO,Species::habitat(zone,terrain::Biome::Grass,t));
+                let mut wood=Batch::default();
+                tree.wood(&mut wood,None);
+                let mesh=wood.mesh();
+                assert!(mesh.count_vertices()>0);
+                for attr in [Mesh::ATTRIBUTE_POSITION,Mesh::ATTRIBUTE_NORMAL] {
+                    assert!(mesh.attribute(attr).unwrap().as_float3().unwrap().iter().flatten().all(|v|v.is_finite()));
+                }
+                let mut cards=Cards::default();
+                tree.shade(&mut cards,true,false);
+                assert!(cards.uv.iter().flatten().all(|v|(0.0..=1.).contains(v)));
+                assert_eq!(tree.prop.id(),id);
+            }
+        }
+    }
+
+    #[test]
+    fn age_and_leaf_detail_are_seeded(){
+        let grow=|x|Tree::grow(terrain::Prop{x,z:84,size:1.,rock:false,tint:0.45},Vec3::ZERO,Oak);
+        let heights:Vec<_>=(0..128).map(|x|grow(x).height).collect();
+        assert!(heights.iter().any(|&h|h<2.7));
+        assert!(heights.iter().any(|&h|h>4.1));
+        let tree=grow(5);
+        let mut detail=Cards::default();
+        let mut skin=Cards::default();
+        tree.shade(&mut detail,true,false);
+        tree.shade(&mut skin,false,false);
+        assert!(detail.uv.len()>skin.uv.len());
+        assert_eq!(detail.uv.len(),detail.batch.mesh().count_vertices());
+        let mut repeated=Cards::default();
+        grow(5).shade(&mut repeated,true,false);
+        assert_eq!(detail.uv,repeated.uv);
+    }
+
+    #[test]
+    fn broadleaf_crowns_have_open_edges_at_both_detail_levels(){
+        for kind in [Oak,Maple,Birch,Banyan,Olive,Willow,Acacia,Sakura] {
+            for near in [false,true] {
+                let geometry=|x| {
+                    let prop=terrain::Prop{x,z:5,size:1.,rock:false,tint:0.5};
+                    let mut cards=Cards::default();
+                    Tree::grow(prop,Vec3::ZERO,kind).shade(&mut cards,near,false);
+                    assert!(cards.uv.contains(&foliage::twig_uv()));
+                    assert!(cards.uv.contains(&foliage::uv(foliage::leaf_tile(kind),0.5,1.)));
+                    let mesh=cards.batch.mesh();
+                    assert_eq!(mesh.count_vertices(),cards.uv.len());
+                    mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap().to_vec()
+                };
+                let positions=geometry(13);
+                assert_eq!(positions,geometry(13));
+                assert_ne!(positions,geometry(14));
+                // Each terminal twig begins with a free edge at its base.
+                let edge=&positions[..2];
+                assert_ne!(edge[0],edge[1]);
+                assert!(!positions[3..].chunks_exact(3).any(|tri|tri.contains(&edge[0]) && tri.contains(&edge[1])));
+            }
+        }
+    }
+
+    #[test]
+    fn cypress_shell_has_no_open_edges_and_varies_by_anchor(){
+        let geometry=|x|{
+            let prop=terrain::Prop{x,z:5,size:1.,rock:false,tint:0.5};
+            let tree=Tree::grow(prop,Vec3::ZERO,Cypress);
+            let mut cards=Cards::default();
+            tree.shell(&mut cards,true,false);
+            let mesh=cards.batch.mesh();
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap().to_vec()
+        };
+        let first=geometry(13);
+        assert_eq!(first,geometry(13));
+        assert_ne!(first,geometry(14));
+        let mut edges=BTreeMap::new();
+        for tri in first.chunks_exact(3){
+            for j in 0..3 {
+                let mut edge=[tri[j].map(f32::to_bits),tri[(j+1)%3].map(f32::to_bits)];
+                assert_ne!(edge[0],edge[1]);
+                edge.sort_unstable();
+                *edges.entry(edge).or_insert(0)+=1;
+            }
+        }
+        assert!(edges.values().all(|&count|count==2));
+    }
+
+    #[test]
+    fn generated_leaves_have_air_gaps_and_opaque_centres() {
+        let image=foliage::texture(42);
+        let pixels=image.data.unwrap();
+        let opaque=pixels.chunks_exact(4).filter(|p|p[3]>220).count();
+        let holes=pixels.chunks_exact(4).filter(|p|p[3]==0).count();
+        assert!(opaque>10000 && holes>30000);
+    }
+
+    #[test]
+    fn lod_is_deterministic_and_harvest_removes_the_entire_spray() {
+        let mut c=direct::Control::default();
+        let key=(-1,0);
+        let near=canopy(key,&c,true);
+        let far=canopy(key,&c,false);
+        assert!(near.uv.len()>far.uv.len());
+        assert!(near.uv.len()>=far.uv.len()*2);
+        assert_eq!(near.uv,canopy(key,&c,true).uv);
+        assert_eq!(near.batch.mesh().count_vertices(),near.uv.len());
+        for prop in LAND.props(key.0,key.1) {c.removed.insert(prop.id());}
+        assert!(canopy(key,&c,true).uv.is_empty());
+        assert!(canopy(key,&c,false).uv.is_empty());
+    }
+
+    #[test]
+    fn climate_changes_density_without_changing_anchors() {
+        let mut control=direct::Control::default();
+        let key=(-1,0);
+        let sites=control.sites.clone();
+        let a=canopy(key,&control,true);
+        let b=canopy(key,&control,true);
+        assert_eq!(a.batch.mesh().attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3(),
+            b.batch.mesh().attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3());
+        control.water.desert=true;
+        let dry=canopy(key,&control,true);
+        assert_ne!(dry.uv,a.uv);
+        assert_eq!(control.sites,sites);
+    }
+
+    #[test]
+    fn stream_shares_material_and_retires_children() {
+        let mut app=App::new();
+        app.init_resource::<landscape::Chunks>().init_resource::<direct::Control>()
+            .init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>().init_resource::<Assets<breeze::Foliage>>()
+            .insert_resource(CameraRig{target:Vec3::ZERO,distance:19.})
+            .add_systems(Update,(landscape::stream,stream).chain());
+        app.update();
+        let parent=app.world().resource::<landscape::Chunks>().live[&(-1,0)];
+        let child=app.world().get::<Children>(parent).unwrap()[0];
+        let material=app.world().get::<MeshMaterial3d<breeze::Foliage>>(child).unwrap().0.clone();
+        app.world_mut().resource_mut::<CameraRig>().target.x=16.;
+        app.update();
+        let far=app.world().get::<Children>(parent).unwrap()[0];
+        assert_ne!(child,far);
+        assert!(app.world().get_entity(child).is_err());
+        assert_eq!(app.world().get::<MeshMaterial3d<breeze::Foliage>>(far).unwrap().0,material);
+        app.world_mut().resource_mut::<CameraRig>().target.x=32.;
+        app.update();
+        assert!(app.world().get_entity(far).is_err());
+        // One leaf atlas plus shared terrain albedo, normal and packed AO/roughness.
+        assert_eq!(app.world().resource::<Assets<Image>>().len(),4);
     }
 }

@@ -1,0 +1,16 @@
+[package]
+rust-version.workspace = true
+name = "chronicles_mind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic, engine-independent NPC souls: needs, memory, bonds, conscience, family, economy, politics and dialogue judgement."
+
+[dependencies]
+serde.workspace = true
+chronicles_ids = { path = "../chronicles_ids" }
+chronicles_time = { path = "../chronicles_time" }
+chronicles_core = { path = "../chronicles_core" }
+
+[dev-dependencies]
+serde_json.workspace = true

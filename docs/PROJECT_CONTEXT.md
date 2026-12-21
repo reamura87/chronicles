@@ -42,6 +42,8 @@ The workspace currently contains these crates:
 | `chronicles_core` | Serializable domain state, invariants, validation, domain queries | Must remain engine-independent and Bevy-free |
 | `chronicles_sim` | Commands, notifications, deterministic orchestration, schedulers | Must not use Bevy Entity as persistent identity |
 | `chronicles_game` | Bevy application, presentation, preview and input | May depend on simulation and Bevy |
+| `chronicles_mind` | NPC souls: temperament, needs, bonds, memory, conscience, family lore, work, politics and typed dialogue judgement | Bevy-free, no networking, MSRV 1.85 |
+| `chronicles_voice` | Optional local language-model voice for typed dialogue and the `talk` terminal harness | Depends on `chronicles_mind`; never changes state itself; talks only to a model server on the player's machine |
 
 ### Dependency and identity rules
 
@@ -581,6 +583,70 @@ Keep the Rust and WGSL wind functions in `breeze.rs` in sync. Landscape and foli
 
 The water shader in `water_view/light.rs` reflects a procedural sky and directional lighting. The landscape supplies rock bounds to `water_view/wakes.rs`. Use one flow vector per stone across cell boundaries and sample displaced shallows for foam height. Waves and flow around stones are render effects and must leave the water budget intact.
 
+### Stage 33 — NPC souls and typed dialogue
+
+Requested by the project owner on 21 December 2026. Only NPC systems were added: no UI, environment or time changes. The game does not run these systems yet.
+
+`chronicles_mind` simulates a society one day at a time with `Society::tick_day`. Each NPC has the following:
+
+- A HEXACO-style temperament.
+- Values, needs and moods.
+- Directed bonds: affection, two-sided trust, respect, fear, resentment, attraction, obligation, sincerity and habits.
+- Memories that keep their source (seen, told by someone, rumour).
+- A household with money and food.
+- A lineage with ancestors, legends and feuds.
+- A culture and faith whose taboos and courtesy rules shape judgement.
+
+A household works for wages or food, sells its surplus, buys what it lacks and borrows when short. NPCs court, marry and have children; no romance is allowed with minors.
+
+Grievances never trigger instant revenge. `conscience.rs` moves each grievance through these stages: noticing, questioning (is it true, was I wronged first, did they mean it), brooding, then a choice that fits the person. Rumours must reach a certainty threshold before an NPC acts on them.
+
+`politics.rs` covers offices, decrees, popularity, schemes, recruitment, exposure and planted stories. A player can hold any rank, including ruler.
+
+All ten real-world eras are supported, from Paleolithic to Modern. Each era sets which technologies NPCs know (`era.rs`), and naming anything from a later era confuses them.
+
+**Dialogue.** Dialogue (`dialogue/`) is free text in English or Indonesian. `analyze` reads the speech register, rudeness, speech acts, topics, mentions, claims, denials and anachronisms. `judge` scores the line against this NPC's expectations. The checks cover:
+
+- Rank and the register a speaker of that rank is expected to use.
+- Face threats and taboos.
+- Repetition and flattery.
+- Sincerity.
+- A daily cap and a familiarity ceiling on affection from talk.
+- Patience.
+
+Spamming one line therefore stops paying off: repeated compliments and apologies wear thin.
+
+**Ruleset.** `rules.rs` holds `SoulRules` v1, which contains every tunable number. These are a *proposed calibration* requested by the owner, not values from the legacy design. The ruleset is versioned and saved with each society, so any change to it must bump the version.
+
+**AI is not the authority.** `Conversation::prepare` builds a dossier and the moment. An optional voice may then return a `Reading` (acts, register, sincerity, hostility) and a phrased reply. `Reading::from_voice` sanitizes and clamps the reading, and `Conversation::commit` alone changes state. Without a voice, deterministic fallback replies keep the dialogue usable.
+
+**Situation.** `dialogue/situation.rs` gives each person a reason for what they are doing now (young children, an empty larder, money, hunger, grief, faith, their trade) and what holds them back from switching. A question about their activity ("kenapa kamu mengurus rumah", "apakah kamu tidak menenun?") gets that reason. A request, suggestion or order to do something becomes a `Proposal`. They weigh it against their objection, their regard for the player and the player's authority. If they agree, `Effect::Doing` changes what they are doing. An order from someone without standing is defied. A trade that is not theirs is turned down ("Aku bukan petani"). Speaking up to a superior in Indonesian switches "aku" to "hamba" before the industrial era and to "saya" after it.
+
+**Voice crate: local only.** The game is GPL-3.0 and open source, so the voice uses no cloud API. `chronicles_voice` talks over plain HTTP to a model server on the player's machine:
+
+- Ollama (`/api/chat` with a JSON-schema `format` and `think: false`);
+- any OpenAI-compatible server (`/v1/chat/completions` with `response_format`), such as llama.cpp `llama-server`, LM Studio, KoboldCpp, Jan or vLLM.
+
+It finds a server on the usual local ports, loads the model before the first line, and reads answers leniently. Requests that a server rejects are retried in a simpler form. The HTTP client is `ureq` (MIT or Apache-2.0) without TLS. No model weights ship with the game. The default model is `qwen3:4b-instruct-2507-q4_K_M` (Qwen3-4B-Instruct-2507, Apache-2.0), which fits a 6 GB GPU. Players may choose any model, but documentation should recommend only models under OSI-approved licences such as Apache-2.0 or MIT. Calls run on a background thread, so a caller never blocks a frame.
+
+| Variable | Purpose |
+|---|---|
+| `CHRONICLES_LLM_URL` | Server address; unset tries ports 11434, 8080, 1234 and 5001 on 127.0.0.1 |
+| `CHRONICLES_LLM_API` | `ollama` or `openai`; unset detects it |
+| `CHRONICLES_LLM_MODEL` | Model name; unset uses the default on Ollama, or the model the server serves |
+| `CHRONICLES_LLM_TIMEOUT_SECS` | Longest wait for one reply |
+| `CHRONICLES_LLM_TEMPERATURE` | Sampling temperature |
+| `CHRONICLES_LLM_CONTEXT` | Context window requested from Ollama |
+| `CHRONICLES_LLM_MAX_TOKENS` | Longest answer |
+
+The whole workspace keeps MSRV 1.85.
+
+**Harness.** Install Ollama, run `ollama pull qwen3:4b-instruct-2507-q4_K_M`, then try `cargo run -p chronicles_voice --bin talk -- --era medieval --lang id`. Add `--offline` to run without the voice, or `--debug` to show the judgement.
+
+**Performance.** With `chronicles_mind` at opt-level 3, one simulated day costs about 0.5 ms for 100 people and 15 ms for 1,000. Bond upkeep is spread across the week, so there is no weekly spike.
+
+Still open: wiring societies into the Bevy game and the `WorldState` event ledger, and calibrating `SoulRules` against play.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -619,6 +685,7 @@ The project has progressed through these foundations:
 | 32 | Generated valley, chunk streaming, terrain IK and obstacle routing | Merged #38 |
 | 32.13 | Rounded stones, curved grass, seed heads and ground texture | Local implementation |
 | 32.14 | Travelling gusts, falling leaves, water reflections and rock wakes | Local implementation |
+| 33 | NPC souls, society simulation and typed dialogue (`chronicles_mind`, `chronicles_voice`) | Local implementation |
 | 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
 | 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |
 | 32.10 | Erosion, rock faces, tree ages, shoots, shrub cover, wind and haze | Local implementation |

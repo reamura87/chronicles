@@ -15,26 +15,103 @@ type Shallows=std::collections::BTreeMap<(i32,i32),Heights>;
 pub struct Surface;
 
 struct Frame<'a> {
-    c:&'a direct::Control,
-    alpha:f32,
-    time:f32,
+    c: &'a direct::Control,
+    alpha: f32,
+    time: f32,
+    grid: Option<Grid>,
 }
 
-impl Frame<'_> {
-    fn depth(&self,x:i32,z:i32)->f32 {
-        if x.abs().max(z.abs())>R {return self.c.water.depth(x,z);}
-        let d=self.c.water.at(x,z) as f32;
-        let old=self.c.motion.before.get(index(x,z)).map_or(d,|&v|v as f32);
-        (old+(d-old)*self.alpha)*0.001
+// Per-frame memo of the pure lattice samples. Each lattice point is shared by
+// up to four cells and queried several times per cell, and outside the
+// simulated basin every query evaluates the procedural terrain. Caching
+// returns exactly the same values, so the rendered surface is unchanged.
+struct Grid {
+    x0: i32,
+    z0: i32,
+    width: i32,
+    depth: Vec<f32>,
+    bed: Vec<std::sync::OnceLock<f32>>,
+    current: Vec<std::sync::OnceLock<Vec2>>,
+}
+
+impl Grid {
+    fn slot(&self, x: i32, z: i32) -> Option<usize> {
+        let (i, j) = (x - self.x0, z - self.z0);
+        (i >= 0 && j >= 0 && i < self.width && j < self.width)
+            .then(|| (j * self.width + i) as usize)
+    }
+}
+
+impl<'a> Frame<'a> {
+    fn new(c: &'a direct::Control, alpha: f32, time: f32) -> Self {
+        Frame {
+            c,
+            alpha,
+            time,
+            grid: None,
+        }
     }
 
-    fn current(&self,x:i32,z:i32)->Vec2 {
-        if x.abs().max(z.abs())>R {
-            let land=terrain::LAND;
-            let z=z as f32;
-            if land.coast(x as f32,z)<0. {return Vec2::new(5.,-14.);}
-            let speed=if (z-relief::FALL).abs()<2. {94.} else {38.};
-            return Vec2::new(land.river(z+1.)-land.river(z),1.)*speed;
+    fn depth(&self, x: i32, z: i32) -> f32 {
+        match self
+            .grid
+            .as_ref()
+            .and_then(|g| g.slot(x, z).map(|k| g.depth[k]))
+        {
+            Some(d) => d,
+            None => self.raw_depth(x, z),
+        }
+    }
+
+    fn bed(&self, x: i32, z: i32) -> f32 {
+        match self
+            .grid
+            .as_ref()
+            .and_then(|g| g.slot(x, z).map(|k| &g.bed[k]))
+        {
+            Some(cell) => *cell.get_or_init(|| self.c.earth.vertex(x, z)),
+            None => self.c.earth.vertex(x, z),
+        }
+    }
+
+    fn current(&self, x: i32, z: i32) -> Vec2 {
+        match self
+            .grid
+            .as_ref()
+            .and_then(|g| g.slot(x, z).map(|k| &g.current[k]))
+        {
+            Some(cell) => *cell.get_or_init(|| self.raw_current(x, z)),
+            None => self.raw_current(x, z),
+        }
+    }
+
+    fn raw_depth(&self, x: i32, z: i32) -> f32 {
+        if x.abs().max(z.abs()) > R {
+            return self.c.water.depth(x, z);
+        }
+        let d = self.c.water.at(x, z) as f32;
+        let old = self
+            .c
+            .motion
+            .before
+            .get(index(x, z))
+            .map_or(d, |&v| v as f32);
+        (old + (d - old) * self.alpha) * 0.001
+    }
+
+    fn raw_current(&self, x: i32, z: i32) -> Vec2 {
+        if x.abs().max(z.abs()) > R {
+            let land = terrain::LAND;
+            let z = z as f32;
+            if land.coast(x as f32, z) < 0. {
+                return Vec2::new(5., -14.);
+            }
+            let speed = if (z - relief::FALL).abs() < 2. {
+                94.
+            } else {
+                38.
+            };
+            return Vec2::new(land.river(z + 1.) - land.river(z), 1.) * speed;
         }
         let [u,v]=self.c.motion.flux.get(index(x,z)).copied().unwrap_or_default();
         let [a,b]=self.c.motion.previous_flux.get(index(x,z)).copied().unwrap_or_default();
@@ -49,28 +126,35 @@ impl Frame<'_> {
         } else {flux}
     }
 
-    fn sample(&self,x:i32,z:i32)->(Vec3,Vec3,Vec3) {
-        let d=self.depth(x,z);
-        let bed=self.c.earth.vertex(x,z);
-        let p=Vec2::new(x as f32,z as f32);
-        let flux=self.current(x,z);
-        let speed=(flux.length()/70.).min(1.);
-        let dir=flux.normalize_or_zero();
-        let phase=2.8*p.dot(dir)-self.time*4.;
-        let a=p.x*1.12+p.y*1.75-self.time*1.7;
-        let b=p.x*2.23-p.y*0.94+self.time*1.23;
-        let wave=(a.sin()+b.sin())*0.009+phase.sin()*0.028*speed;
-        let h=if d>0. {bed+d+wave.clamp(-d*0.4,d*0.4)+0.002}
-            else {bed.min(terrain::LAND.stage(p.y))-0.012};
-        let n=Vec3::new(-0.11*a.cos()-0.15*speed*dir.x*phase.cos(),1.,
-            -0.10*b.cos()-0.15*speed*dir.y*phase.cos()).normalize();
-        let shallow=Vec3::new(0.115,0.358,0.234);
-        let deep=Vec3::new(0.018,0.134,0.166);
-        let mut c=shallow.lerp(deep,(d*2.1).min(1.))
-            +Vec3::splat(0.016*(1.+a.cos()*b.sin())+0.066*speed*phase.sin().max(0.));
-        if z < -R && (p.y-relief::FALL).abs()<=2. {
-            let foam=(0.5+0.5*(a*3.+phase).sin())*0.22+0.14;
-            c=c.lerp(Vec3::new(0.74,0.98,1.),foam);
+    fn sample(&self, x: i32, z: i32) -> (Vec3, Vec3, Vec3) {
+        let d = self.depth(x, z);
+        let bed = self.bed(x, z);
+        let p = Vec2::new(x as f32, z as f32);
+        let flux = self.current(x, z);
+        let speed = (flux.length() / 70.).min(1.);
+        let dir = flux.normalize_or_zero();
+        let phase = 2.8 * p.dot(dir) - self.time * 4.;
+        let a = p.x * 1.12 + p.y * 1.75 - self.time * 1.7;
+        let b = p.x * 2.23 - p.y * 0.94 + self.time * 1.23;
+        let wave = (a.sin() + b.sin()) * 0.009 + phase.sin() * 0.028 * speed;
+        let h = if d > 0. {
+            bed + d + wave.clamp(-d * 0.4, d * 0.4) + 0.002
+        } else {
+            bed.min(terrain::LAND.stage(p.y)) - 0.012
+        };
+        let n = Vec3::new(
+            -0.11 * a.cos() - 0.15 * speed * dir.x * phase.cos(),
+            1.,
+            -0.10 * b.cos() - 0.15 * speed * dir.y * phase.cos(),
+        )
+        .normalize();
+        let shallow = Vec3::new(0.115, 0.358, 0.234);
+        let deep = Vec3::new(0.018, 0.134, 0.166);
+        let mut c = shallow.lerp(deep, (d * 2.1).min(1.))
+            + Vec3::splat(0.016 * (1. + a.cos() * b.sin()) + 0.066 * speed * phase.sin().max(0.));
+        if z < -R && (p.y - relief::FALL).abs() <= 2. {
+            let foam = (0.5 + 0.5 * (a * 3. + phase).sin()) * 0.22 + 0.14;
+            c = c.lerp(Vec3::new(0.74, 0.98, 1.), foam);
         }
         if z>R && d<0.31 {
             c=c.lerp(Vec3::new(0.53,0.69,0.59),0.56*(1.-d/0.31));
@@ -169,6 +253,8 @@ impl Frame<'_> {
                 let ripple=0.006*(p.x*7.+p.z*11.-self.time*1.9).sin();
                 p.y+=blend*((coarse-0.5)*0.071+(grain-0.5)*0.039+ripple);
                 let depth=(p.y-floor).max(0.);
+                // 0.318 is a sediment colour channel, not 1/π.
+                #[allow(clippy::approx_constant)]
                 let bottom=Vec3::new(0.081,0.118,0.069).lerp(Vec3::new(0.318,0.309,0.163),grain);
                 let pool=Vec3::new(0.056,0.259,0.185)*(0.76+0.39*coarse);
                 let shallow=bottom.lerp(pool,terrain::smooth(depth*8.));
@@ -200,11 +286,35 @@ impl Frame<'_> {
         heights
     }
 
-    fn mesh<'a>(&self,center:(i32,i32),stones:impl Iterator<Item=&'a Stone>)->Mesh {
-        let mut batch=Batch::default();
-        let mut levels=Shallows::new();
-        let mut affected=std::collections::BTreeMap::<(i32,i32),Vec<(&Stone,Vec2)>>::new();
-        let mut moving=Vec::new();
+    fn mesh<'s>(&self, center: (i32, i32), stones: impl Iterator<Item = &'s Stone>) -> Mesh {
+        // Lattice points of the 5x5 chunk window, inclusive of the far edge.
+        let side = terrain::SIDE;
+        let (x0, z0, width) = ((center.0 - 2) * side, (center.1 - 2) * side, 5 * side + 1);
+        let len = (width * width) as usize;
+        let depth = (0..len as i32)
+            .map(|k| self.raw_depth(x0 + k % width, z0 + k / width))
+            .collect();
+        let cached = Frame {
+            c: self.c,
+            alpha: self.alpha,
+            time: self.time,
+            grid: Some(Grid {
+                x0,
+                z0,
+                width,
+                depth,
+                bed: std::iter::repeat_with(Default::default).take(len).collect(),
+                current: std::iter::repeat_with(Default::default).take(len).collect(),
+            }),
+        };
+        cached.build(center, stones)
+    }
+
+    fn build<'s>(&self, center: (i32, i32), stones: impl Iterator<Item = &'s Stone>) -> Mesh {
+        let mut batch = Batch::default();
+        let mut levels = Shallows::new();
+        let mut affected = std::collections::BTreeMap::<(i32, i32), Vec<(&Stone, Vec2)>>::new();
+        let mut moving = Vec::new();
         for stone in stones {
             let p=stone.base.xz();
             // One incoming direction per obstacle, including across tile seams.
@@ -218,51 +328,91 @@ impl Frame<'_> {
                 }
             }
         }
-        let side=terrain::SIDE;
-        for j in center.1-2..=center.1+2 {
-            for i in center.0-2..=center.0+2 {
-                for z in j*side..(j+1)*side {
-                    for x in i*side..(i+1)*side {
-                        let points=[(x,z),(x+1,z),(x,z+1),(x+1,z+1)];
-                        if points.iter().all(|&(a,b)|self.depth(a,b)<0.0005) {continue;}
-                        let corners=points.map(|(a,b)|self.sample(a,b));
-                        let rocks=affected.get(&(x,z)).map_or(&[][..],Vec::as_slice);
-                        if !rocks.is_empty() || points.iter().any(|&(a,b)|self.depth(a,b)==0.) {
-                            let heights=self.shallows(&mut batch,corners,points.map(|(a,b)|self.c.earth.vertex(a,b)),rocks);
-                            if !moving.is_empty() {levels.insert((x,z),heights);}
-                        } else {
-                            for k in [0,2,1,1,2,3] {
-                                let (p,n,c)=corners[k];
-                                batch.vertex(p,n,c);
-                            }
-                            self.streak(&mut batch,x,z,&corners);
+        let side = terrain::SIDE;
+        // Chunks are independent: build them on every core, then append in
+        // the original order so the vertex stream is identical.
+        let tiles: Vec<(i32, i32)> = (center.1 - 2..=center.1 + 2)
+            .flat_map(|j| (center.0 - 2..=center.0 + 2).map(move |i| (i, j)))
+            .collect();
+        let parts = landscape::parallel(&tiles, |&(i, j)| {
+            let mut batch = Batch::default();
+            let mut levels = Shallows::new();
+            for z in j * side..(j + 1) * side {
+                for x in i * side..(i + 1) * side {
+                    let points = [(x, z), (x + 1, z), (x, z + 1), (x + 1, z + 1)];
+                    if points.iter().all(|&(a, b)| self.depth(a, b) < 0.0005) {
+                        continue;
+                    }
+                    let corners = points.map(|(a, b)| self.sample(a, b));
+                    let rocks = affected.get(&(x, z)).map_or(&[][..], Vec::as_slice);
+                    if !rocks.is_empty() || points.iter().any(|&(a, b)| self.depth(a, b) == 0.) {
+                        let heights = self.shallows(
+                            &mut batch,
+                            corners,
+                            points.map(|(a, b)| self.bed(a, b)),
+                            rocks,
+                        );
+                        if !moving.is_empty() {
+                            levels.insert((x, z), heights);
                         }
+                    } else {
+                        for k in [0, 2, 1, 1, 2, 3] {
+                            let (p, n, c) = corners[k];
+                            batch.vertex(p, n, c);
+                        }
+                        self.streak(&mut batch, x, z, &corners);
                     }
                 }
             }
+            batch.weld();
+            (batch, levels)
+        });
+        for (part, part_levels) in parts {
+            batch.append(part);
+            levels.extend(part_levels);
         }
         let falls=terrain::chunk(terrain::LAND.river(relief::FALL),relief::FALL);
         if (falls.0-center.0).abs().max((falls.1-center.1).abs())<=2 {
             self.cascade(&mut batch);
         }
         // A marked plot retains moisture after the surface drains.
-        for z in -R+1..R {
-            for x in -R+1..R {
-                let Some(stored)=self.c.water.field(x,z) else {continue};
-                let (i,j)=terrain::chunk(x as f32,z as f32);
-                if (i-center.0).abs().max((j-center.1).abs())>2 {continue;}
-                let color=Vec3::new(0.68,0.39,0.09).lerp(Vec3::new(0.16,0.72,0.33),stored as f32/120.);
-                let y=self.c.earth.vertex(x,z)+self.depth(x,z);
-                let p=Vec3::new(x as f32,y+0.2,z as f32);
-                for d in [Vec3::X,Vec3::Z] {
-                    for q in [p-0.025*d-Vec3::Y*0.2,p+0.025*d-Vec3::Y*0.2,p+Vec3::Y*0.26,
-                        p+Vec3::Y*0.25,p+Vec3::Y*0.13,p+0.22*d+Vec3::Y*0.18] {
-                        batch.vertex(q,Vec3::Y,color);
+        for z in -R + 1..R {
+            for x in -R + 1..R {
+                let Some(stored) = self.c.water.field(x, z) else {
+                    continue;
+                };
+                let (i, j) = terrain::chunk(x as f32, z as f32);
+                if (i - center.0).abs().max((j - center.1).abs()) > 2 {
+                    continue;
+                }
+                let color = Vec3::new(0.68, 0.39, 0.09)
+                    .lerp(Vec3::new(0.16, 0.72, 0.33), stored as f32 / 120.);
+                let y = self.bed(x, z) + self.depth(x, z);
+                let p = Vec3::new(x as f32, y + 0.2, z as f32);
+                for d in [Vec3::X, Vec3::Z] {
+                    for q in [
+                        p - 0.025 * d - Vec3::Y * 0.2,
+                        p + 0.025 * d - Vec3::Y * 0.2,
+                        p + Vec3::Y * 0.26,
+                        p + Vec3::Y * 0.25,
+                        p + Vec3::Y * 0.13,
+                        p + 0.22 * d + Vec3::Y * 0.18,
+                    ] {
+                        batch.vertex(q, Vec3::Y, color);
                     }
                 }
             }
         }
-        for (stone,flow) in moving { self.wake(&mut batch,stone,flow,&levels); }
+        // Each stone's wake is independent; append them in the original order.
+        let wakes = landscape::parallel(&moving, |&(stone, flow)| {
+            let mut out = Batch::default();
+            self.wake(&mut out, stone, flow, &levels);
+            out.weld();
+            out
+        });
+        for wake in wakes {
+            batch.append(wake);
+        }
         // World coordinates keep ripples continuous as chunks stream.
         // Include height so the map flows down the waterfall face too.
         batch.project_uv(|p|[(p.x+0.03*self.time)/5.,(p.z-0.68*p.y-0.16*self.time)/5.]);
@@ -270,9 +420,9 @@ impl Frame<'_> {
     }
 }
 
-pub fn sample_vertices(c:&direct::Control,alpha:f32)->usize {
-    let frame=Frame{c,alpha,time:alpha*TICK_SECONDS};
-    std::hint::black_box(frame.mesh((0,0),std::iter::empty())).count_vertices()
+pub fn sample_vertices(c: &direct::Control, alpha: f32) -> usize {
+    let frame = Frame::new(c, alpha, alpha * TICK_SECONDS);
+    std::hint::black_box(frame.mesh((0, 0), std::iter::empty())).count_vertices()
 }
 
 // Tileable, broken wave crests. One phase field drives colour and normals.
@@ -320,17 +470,42 @@ fn water_material(images:&mut Assets<Image>)->StandardMaterial {
     }
 }
 
-pub fn draw(mut commands:Commands,c:Res<direct::Control>,rig:Res<CameraRig>,view:Option<Res<viewpoint::View>>,
-    obstacles:Query<&Obstacles>,
-    clock:Res<TickAccumulator>,mut meshes:ResMut<Assets<Mesh>>,
-    mut materials:ResMut<Assets<light::Water>>,mut images:ResMut<Assets<Image>>,surface:Query<&Mesh3d,With<Surface>>) {
-    let alpha=(clock.0/TICK_SECONDS).clamp(0.,1.);
-    let frame=Frame{c:&c,alpha,time:((c.water.clock%65536) as f32+alpha)*TICK_SECONDS};
-    let focus=view.as_deref().and_then(viewpoint::View::landmark).unwrap_or(rig.target).xz();
-    let stones=obstacles.iter().flat_map(|o| &o.0).filter(|s|s.base.xz().distance_squared(focus)<32.*32.);
-    let mesh=frame.mesh(terrain::focus(&rig,view.as_deref()),stones);
-    if let Ok(handle)=surface.single() {
-        if let Some(existing)=meshes.get_mut(&handle.0) {*existing=mesh;}
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+pub fn draw(
+    mut commands: Commands,
+    c: Res<direct::Control>,
+    rig: Res<CameraRig>,
+    view: Option<Res<viewpoint::View>>,
+    obstacles: Query<&Obstacles>,
+    clock: Res<TickAccumulator>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<light::Water>>,
+    mut images: ResMut<Assets<Image>>,
+    surface: Query<&Mesh3d, With<Surface>>,
+) {
+    let alpha = (clock.0 / TICK_SECONDS).clamp(0., 1.);
+    let frame = Frame::new(
+        &c,
+        alpha,
+        ((c.water.clock % 65536) as f32 + alpha) * TICK_SECONDS,
+    );
+    let focus = view
+        .as_deref()
+        .and_then(viewpoint::View::landmark)
+        .unwrap_or(rig.target)
+        .xz();
+    let stones = obstacles
+        .iter()
+        .flat_map(|o| &o.0)
+        .filter(|s| s.base.xz().distance_squared(focus) < 32. * 32.);
+    let mut mesh = frame.mesh(terrain::focus(&rig, view.as_deref()), stones);
+    // Rebuilt every frame, so the main world never needs to keep a copy.
+    // Render-world-only meshes are moved into the renderer instead of cloned.
+    mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+    if let Ok(handle) = surface.single() {
+        meshes.insert(handle.0.id(), mesh);
+        // Insert reports Added; flag Modified too so the old GPU allocation is freed.
+        let _ = meshes.get_mut(&handle.0);
     } else {
         let material=light::Water{base:water_material(&mut images),extension:default()};
         commands.spawn((Surface,Mesh3d(meshes.add(mesh)),MeshMaterial3d(materials.add(material)),
@@ -341,19 +516,27 @@ pub fn draw(mut commands:Commands,c:Res<direct::Control>,rig:Res<CameraRig>,view
 #[cfg(test)]
 #[test]
 fn shallow_cells_share_the_waterline_without_changing_storage() {
-    let c=direct::Control::default();
-    let stored=c.water.total();
-    let frame=Frame{c:&c,alpha:1.,time:1.8};
-    let seam=|x:i32| {
-        let mut out=Batch::default();
-        let corners=[(x,0),(x+1,0),(x,1),(x+1,1)].map(|(u,v)|(
-            Vec3::new(u as f32,0.,v as f32),Vec3::Y,Vec3::ONE));
-        frame.shallows(&mut out,corners,[-0.11,-0.11,0.16,0.16],&[]);
-        let mesh=out.mesh();
-        let points=mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
-        let mut edge:Vec<_>=points.iter().filter(|p|p[0].abs()<1e-6).copied().collect();
-        edge.sort_by(|a,b|a[2].total_cmp(&b[2]));
-        edge.dedup_by(|a,b|(a[2]-b[2]).abs()<1e-6);
+    let c = direct::Control::default();
+    let stored = c.water.total();
+    let frame = Frame::new(&c, 1., 1.8);
+    let seam = |x: i32| {
+        let mut out = Batch::default();
+        let corners = [(x, 0), (x + 1, 0), (x, 1), (x + 1, 1)]
+            .map(|(u, v)| (Vec3::new(u as f32, 0., v as f32), Vec3::Y, Vec3::ONE));
+        frame.shallows(&mut out, corners, [-0.11, -0.11, 0.16, 0.16], &[]);
+        let mesh = out.mesh();
+        let points = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        let mut edge: Vec<_> = points
+            .iter()
+            .filter(|p| p[0].abs() < 1e-6)
+            .copied()
+            .collect();
+        edge.sort_by(|a, b| a[2].total_cmp(&b[2]));
+        edge.dedup_by(|a, b| (a[2] - b[2]).abs() < 1e-6);
         edge
     };
     let a=seam(-1);
@@ -374,5 +557,27 @@ fn ripple_height_repeats_in_both_directions() {
         for step in [Vec2::X,Vec2::Y] {
             assert!((waves(p)-waves(p+step)).abs()<0.0002);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lattice_cache_reproduces_the_uncached_surface_exactly() {
+    let c = direct::Control { direction: GroundPoint { x: 1, z: 0 }, ..Default::default() };
+    for center in [(0, 0), (1, 0), (0, -3)] {
+        let frame = Frame::new(&c, 0.37, 2.9);
+        let cached = frame.mesh(center, std::iter::empty());
+        let plain = frame.build(center, std::iter::empty());
+        for attr in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
+            assert_eq!(
+                cached.attribute(attr).unwrap().as_float3(),
+                plain.attribute(attr).unwrap().as_float3()
+            );
+        }
+        let colors = |m: &Mesh| match m.attribute(Mesh::ATTRIBUTE_COLOR).unwrap() {
+            bevy::render::mesh::VertexAttributeValues::Float32x4(v) => v.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(colors(&cached), colors(&plain));
     }
 }

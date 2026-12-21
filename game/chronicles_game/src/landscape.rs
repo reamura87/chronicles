@@ -39,9 +39,65 @@ impl Batch {
         self.normals.push(n.to_array());
         self.colors.push(c.extend(1.).to_array());
     }
-    pub(super) fn wind(&mut self,start:usize,root:f32,height:f32) {
-        for (p,c) in self.positions[start..].iter().zip(&mut self.colors[start..]){
-            c[3]=1.-0.47*((p[1]-root)/height).clamp(0.,1.);
+    // Concatenate geometry built elsewhere, e.g. on another thread. Draw order
+    // is preserved: other's triangles follow ours, indexed or not.
+    pub(super) fn append(&mut self, mut other: Batch) {
+        debug_assert!(
+            other.uv.is_empty() && other.stones.is_empty() && !other.has_bark && self.uv.is_empty()
+        );
+        if !self.indices.is_empty() || !other.indices.is_empty() {
+            self.begin_patch();
+            other.begin_patch();
+            let offset = self.positions.len() as u32;
+            self.indices
+                .extend(other.indices.iter().map(|i| i + offset));
+        }
+        self.positions.extend(other.positions);
+        self.normals.extend(other.normals);
+        self.colors.extend(other.colors);
+        if !self.indices.is_empty() {
+            self.end_patch();
+        }
+    }
+
+    // Share bit-identical vertices of a plain triangle soup through an index
+    // buffer. Every triangle keeps its exact corner values and order, so the
+    // rasterized result is unchanged while far less vertex data is uploaded.
+    pub(super) fn weld(&mut self) {
+        debug_assert!(self.indices.is_empty() && self.uv.is_empty() && !self.has_bark);
+        let count = self.positions.len();
+        let mut seen =
+            bevy::platform::collections::HashMap::<[u32; 10], u32>::with_capacity(count / 3);
+        let (mut positions, mut normals, mut colors) = (
+            Vec::with_capacity(count / 3),
+            Vec::with_capacity(count / 3),
+            Vec::with_capacity(count / 3),
+        );
+        let mut indices = Vec::with_capacity(count);
+        for k in 0..count {
+            let (p, n, c) = (self.positions[k], self.normals[k], self.colors[k]);
+            let key =
+                [p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2], c[3]].map(f32::to_bits);
+            let index = *seen.entry(key).or_insert_with(|| {
+                positions.push(p);
+                normals.push(n);
+                colors.push(c);
+                (positions.len() - 1) as u32
+            });
+            indices.push(index);
+        }
+        self.positions = positions;
+        self.normals = normals;
+        self.colors = colors;
+        self.indices = indices;
+        self.indexed_until = self.positions.len();
+    }
+    pub(super) fn wind(&mut self, start: usize, root: f32, height: f32) {
+        for (p, c) in self.positions[start..]
+            .iter()
+            .zip(&mut self.colors[start..])
+        {
+            c[3] = 1. - 0.47 * ((p[1] - root) / height).clamp(0., 1.);
         }
     }
     fn tri(&mut self,a:Vec3,b:Vec3,c:Vec3,color:Vec3) {
@@ -295,7 +351,28 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
     m
 }
 
-#[derive(Resource,Default)]
+// Build independent chunk meshes on every core within the same frame.
+// Results come back in input order, so spawn order and output are unchanged;
+// only the wall time of a chunk crossing shrinks.
+pub(crate) fn parallel<T: Sync, R: Send + 'static>(
+    items: &[T],
+    build: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() < 2 {
+        return items.iter().map(build).collect();
+    }
+    let pool = bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+    let build = &build;
+    let mut out = pool.scope(|s| {
+        for (k, item) in items.iter().enumerate() {
+            s.spawn(async move { (k, build(item)) });
+        }
+    });
+    out.sort_unstable_by_key(|&(k, _)| k);
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
+#[derive(Resource, Default)]
 pub struct Chunks {
     zone:Option<Zone>,
     earth:terrain::Earth,
@@ -305,6 +382,7 @@ pub struct Chunks {
     material:Option<Handle<breeze::Foliage>>,
 }
 
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,view:Option<Res<viewpoint::View>>,mut images:Option<ResMut<Assets<Image>>>,
     mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<breeze::Foliage>>) {
     let (x,z)=terrain::focus(&rig,view.as_deref());
@@ -334,15 +412,34 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
         commands.entity(*entity).despawn();
         false
     });
-    for i in x-2..=x+2 {
-        for j in z-2..=z+2 {
-            chunks.live.entry((i,j)).or_insert_with(||{
-                let mut batch=build(i,j,&control.paving,&control.removed,&control.earth,control.zone());
-                let stones=water_view::Obstacles(std::mem::take(&mut batch.stones));
-                commands.spawn((Mesh3d(meshes.add(batch.mesh())),MeshMaterial3d(material.clone()),
-                    stones,Transform::default(),Name::new(format!("Region {i} {j}")))).id()
-            });
-        }
+    let missing: Vec<(i32, i32)> = (x - 2..=x + 2)
+        .flat_map(|i| (z - 2..=z + 2).map(move |j| (i, j)))
+        .filter(|key| !chunks.live.contains_key(key))
+        .collect();
+    let zone = control.zone();
+    let built = parallel(&missing, |&(i, j)| {
+        let mut batch = build(
+            i,
+            j,
+            &control.paving,
+            &control.removed,
+            &control.earth,
+            zone,
+        );
+        let stones = std::mem::take(&mut batch.stones);
+        (batch.mesh(), stones)
+    });
+    for ((i, j), (mesh, stones)) in missing.into_iter().zip(built) {
+        let id = commands
+            .spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(material.clone()),
+                water_view::Obstacles(stones),
+                Transform::default(),
+                Name::new(format!("Region {i} {j}")),
+            ))
+            .id();
+        chunks.live.insert((i, j), id);
     }
 }
 
@@ -442,7 +539,7 @@ mod tests {
         let cleared=count(&app);
         assert!(initial>cleared);
         assert_eq!(old.values().filter(|e|app.world().get_entity(**e).is_ok()).count(),24);
-        app.world_mut().resource_mut::<CameraRig>().target.x=-39.;
+        app.world_mut().resource_mut::<CameraRig>().target.x = -39.;
         app.update();
         assert!(!app.world().resource::<Chunks>().live.contains_key(&key));
         app.world_mut().resource_mut::<CameraRig>().target.x=0.;
@@ -705,4 +802,48 @@ fn cliff(m:&mut Batch,x:i32,z:i32,h:[f32;4],zone:Zone) {
         rock(m,center.lerp(center+Vec3::Y*(hi-lo),seed)-downhill*0.24,
             Vec3::new(0.67,0.43,0.56),stone*1.16,seed*TAU,zone);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn welding_keeps_every_triangle_corner_and_order() {
+    let mut soup = Batch::default();
+    let corners = [Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::ONE];
+    for k in [0, 2, 1, 1, 2, 3, 0, 2, 1] {
+        soup.vertex(corners[k], Vec3::Y, Vec3::splat(0.5));
+    }
+    let mut tail = Batch::default();
+    for k in [3, 2, 1] {
+        tail.vertex(corners[k], Vec3::X, Vec3::ONE);
+    }
+    let expand = |b: &Batch| -> Vec<[f32; 3]> {
+        if b.indices.is_empty() {
+            b.positions.clone()
+        } else {
+            b.indices.iter().map(|&i| b.positions[i as usize]).collect()
+        }
+    };
+    let mut plain = Batch::default();
+    plain.append(Batch {
+        positions: soup.positions.clone(),
+        normals: soup.normals.clone(),
+        colors: soup.colors.clone(),
+        ..default()
+    });
+    plain.append(Batch {
+        positions: tail.positions.clone(),
+        normals: tail.normals.clone(),
+        colors: tail.colors.clone(),
+        ..default()
+    });
+    soup.weld();
+    tail.weld();
+    assert_eq!(soup.positions.len(), 4);
+    let mut welded = Batch::default();
+    welded.append(soup);
+    welded.append(tail);
+    welded.vertex(Vec3::NEG_ONE, Vec3::Y, Vec3::ZERO);
+    plain.vertex(Vec3::NEG_ONE, Vec3::Y, Vec3::ZERO);
+    welded.begin_patch();
+    assert_eq!(expand(&welded), expand(&plain));
 }

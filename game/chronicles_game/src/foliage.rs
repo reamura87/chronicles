@@ -220,6 +220,45 @@ pub fn texture(seed:u64)->Image {
         TextureDimension::D2,pixels,TextureFormat::Rgba8UnormSrgb,default())
 }
 
+// A continuous opaque skin for cypress and heather. Leaves cross the longitude
+// seam by wrapping writes in X. The conifer and frond rows above stay intact.
+fn crown_texture(pixels:&mut [u8],seed:u64) {
+    let region=terrain::Region(seed);
+    for px in pixels.chunks_exact_mut(4) {px.copy_from_slice(&[112,125,103,255]);}
+    for i in 0..11500 {
+        let rand=|k|region.hash(i,0,k);
+        let x=rand(901)*WIDTH as f32;
+        let y=rand(902)*(2*TILE) as f32;
+        let a=rand(903)*TAU;
+        let axis=Vec2::new(a.cos(),a.sin());
+        let radius=2.8+rand(904)*4.;
+        let light=0.57+0.4*rand(905);
+        for j in -7..=7 {
+            let row=y as i32+j;
+            if !(0..(2*TILE) as i32).contains(&row){continue;}
+            for k in -7..=7 {
+                let q=Vec2::new(k as f32,j as f32)/radius;
+                let u=q.dot(axis);
+                let v=q.perp_dot(axis);
+                if u*u+v.abs()*1.94>1. {continue;}
+                let l=light*(1.+0.13*u+0.24*v+if v.abs()<0.06 {0.11}else{0.});
+                let col=(x as i32+k).rem_euclid(WIDTH as i32) as usize;
+                let idx=(row as usize*WIDTH+col)*4;
+                pixels[idx..idx+3].copy_from_slice(&[(246.*l) as u8,(252.*l) as u8,(234.*l) as u8]);
+            }
+        }
+    }
+}
+
+// Equal-area discs meet at the equator. No longitude pinch at the poles.
+pub fn crown_uv(d:Vec3,phase:f32)->[f32;2] {
+    let r=(TILE-2) as f32/(1.+d.y.abs()).sqrt();
+    [(WIDTH as f32*0.5+(phase-0.5)*TILE as f32+d.x*r)/WIDTH as f32,
+        (7.*TILE as f32+d.z*r)/HEIGHT as f32]
+}
+
+pub fn twig_uv()->[f32;2] { [0.5/WIDTH as f32,0.5/HEIGHT as f32] }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,42 +313,3 @@ mod tests {
         assert_eq!(kind(Savanna),Acacia);
     }
 }
-
-// A continuous opaque skin for cypress and heather. Leaves cross the longitude
-// seam by wrapping writes in X. The conifer and frond rows above stay intact.
-fn crown_texture(pixels:&mut [u8],seed:u64) {
-    let region=terrain::Region(seed);
-    for px in pixels.chunks_exact_mut(4) {px.copy_from_slice(&[112,125,103,255]);}
-    for i in 0..11500 {
-        let rand=|k|region.hash(i,0,k);
-        let x=rand(901)*WIDTH as f32;
-        let y=rand(902)*(2*TILE) as f32;
-        let a=rand(903)*TAU;
-        let axis=Vec2::new(a.cos(),a.sin());
-        let radius=2.8+rand(904)*4.;
-        let light=0.57+0.4*rand(905);
-        for j in -7..=7 {
-            let row=y as i32+j;
-            if !(0..(2*TILE) as i32).contains(&row){continue;}
-            for k in -7..=7 {
-                let q=Vec2::new(k as f32,j as f32)/radius;
-                let u=q.dot(axis);
-                let v=q.perp_dot(axis);
-                if u*u+v.abs()*1.94>1. {continue;}
-                let l=light*(1.+0.13*u+0.24*v+if v.abs()<0.06 {0.11}else{0.});
-                let col=(x as i32+k).rem_euclid(WIDTH as i32) as usize;
-                let idx=(row as usize*WIDTH+col)*4;
-                pixels[idx..idx+3].copy_from_slice(&[(246.*l) as u8,(252.*l) as u8,(234.*l) as u8]);
-            }
-        }
-    }
-}
-
-// Equal-area discs meet at the equator. No longitude pinch at the poles.
-pub fn crown_uv(d:Vec3,phase:f32)->[f32;2] {
-    let r=(TILE-2) as f32/(1.+d.y.abs()).sqrt();
-    [(WIDTH as f32*0.5+(phase-0.5)*TILE as f32+d.x*r)/WIDTH as f32,
-        (7.*TILE as f32+d.z*r)/HEIGHT as f32]
-}
-
-pub fn twig_uv()->[f32;2] { [0.5/WIDTH as f32,0.5/HEIGHT as f32] }

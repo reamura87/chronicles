@@ -178,6 +178,7 @@ pub fn lighting(view:Res<View>,mut fog:Query<&mut DistanceFog>, mut cameras:Quer
 
 pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
     if let Ok(mut text)=hud.single_mut() {
+        let text=text.bypass_change_detection();
         text.0.push_str(match view.mode {
             Mode::Iso if view.survey!=0=>"\nScenery   F10 Next   Esc Return",
             Mode::Iso if view.overview=>"\nTerrain overview   Release F3",

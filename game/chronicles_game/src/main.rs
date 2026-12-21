@@ -14,6 +14,7 @@ mod ground_art;
 mod hamlet;
 mod vegetation;
 mod foliage;
+mod overlay;
 mod studio;
 mod surface;
 mod gait;
@@ -217,6 +218,7 @@ fn main() {
         .init_resource::<PreviewVision>()
         .add_systems(Startup, (setup_scene, studio::spawn, vision::spawn_screen, needs::spawn_sites))
         .add_plugins(PreviewControls)
+        .add_plugins(overlay::Overlay)
         .run();
 }
 
@@ -255,7 +257,7 @@ impl Plugin for PreviewControls {
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
-                (viewpoint::hint,studio::draw,studio::hide_hud).chain().run_if(resource_exists::<direct::Control>),
+                (viewpoint::hint,studio::draw).chain().run_if(resource_exists::<direct::Control>),
             )
                 .chain(),
         );
@@ -502,6 +504,8 @@ fn refresh_hud(
     let Ok(mut text) = hud.single_mut() else {
         return;
     };
+    // overlay::commit_panel flags the change only when the content differs.
+    let text = text.bypass_change_detection();
 
     let notice = &slot.message;
     let date = session.0.date();

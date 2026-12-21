@@ -1,0 +1,14 @@
+[package]
+name = "chronicles_voice"
+description = "Optional local language-model voice for chronicles_mind conversations. The mind stays the authority; this crate only reads lines and writes replies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chronicles_ids = { path = "../chronicles_ids" }
+chronicles_mind = { path = "../chronicles_mind" }
+serde_json.workspace = true
+# Plain HTTP to a server on the player's machine: no TLS stack is needed.
+ureq = { version = "3.6", default-features = false }

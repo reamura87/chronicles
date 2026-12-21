@@ -301,6 +301,8 @@ pub(super) fn refresh(
     mut hud: Query<&mut Text, With<SimulationHud>>,
 ) {
     if let Ok(mut text) = hud.single_mut() {
+        // overlay::commit_panel flags the change only when the content differs.
+        let text=text.bypass_change_detection();
         text.0 = panel(&session.0, selection.0, speed.0.max(1), &player, &slot.message, control.history.disabled);
         if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
             let p=state.position();

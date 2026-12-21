@@ -66,7 +66,7 @@ pub fn input(keys:Res<ButtonInput<KeyCode>>, mouse:Option<Res<ButtonInput<MouseB
     windows:Query<&Window>, mut editor:ResMut<Editor>,mut selection:ResMut<ResidentSelection>,
     cast:Res<figure::Cast>,mut edits:ResMut<Edits>) {
     if keys.just_pressed(KeyCode::F2) || (editor.open && keys.just_pressed(KeyCode::Escape)) {
-        editor.open=!editor.open;
+        editor.open = !editor.open;
         editor.drag=None;
         editor.full=false;
         return;
@@ -77,7 +77,7 @@ pub fn input(keys:Res<ButtonInput<KeyCode>>, mouse:Option<Res<ButtonInput<MouseB
         editor.drag=None;
         return;
     }
-    if keys.just_pressed(KeyCode::KeyH) {editor.full=!editor.full;}
+    if keys.just_pressed(KeyCode::KeyH) {editor.full = !editor.full;}
     let id=direct::actor(selection.0);
     if keys.just_pressed(KeyCode::Home) { edits.0.remove(&id); return; }
     let Some(p)=cast.profiles.get(&id) else {return};
@@ -123,7 +123,3 @@ pub fn draw(editor:Res<Editor>,selection:Res<ResidentSelection>,cast:Res<figure:
 
 #[derive(Component)]
 pub struct HudBox;
-pub fn hide_hud(editor:Res<Editor>,keys:Res<ButtonInput<KeyCode>>,mut hidden:Local<bool>,mut hud:Query<&mut Visibility,With<HudBox>>) {
-    if keys.just_pressed(KeyCode::F6) { *hidden=!*hidden; }
-    for mut v in &mut hud { *v=if editor.open || *hidden {Visibility::Hidden} else {Visibility::Inherited}; }
-}

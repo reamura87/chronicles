@@ -6,7 +6,9 @@ members = [
     "crates/chronicles_core",
     "game/chronicles_game",
     "crates/chronicles_time",
-    "crates/chronicles_sim"
+    "crates/chronicles_sim",
+    "crates/chronicles_mind",
+    "crates/chronicles_voice"
 ]
 
 [workspace.package]
@@ -20,3 +22,37 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 bevy = "0.16"
+
+# Bevy and the procedural mesh builders are far too slow without optimization:
+# an unoptimized water surface alone costs ~20 ms per frame. Optimize every
+# dependency fully and our own crates moderately so `cargo run` stays smooth
+# while incremental rebuilds remain quick. These settings change speed only,
+# never the rendered output.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+# Debug assertions in wgpu turn on per-call API validation, which costs
+# several milliseconds of CPU per frame. Our own crates keep their checks.
+debug-assertions = false
+overflow-checks = false
+
+# Our crates generate terrain, foliage and water meshes and advance the
+# simulation every frame, so they need full optimization too.
+[profile.dev.package.chronicles_game]
+opt-level = 3
+
+[profile.dev.package.chronicles_core]
+opt-level = 3
+
+[profile.dev.package.chronicles_sim]
+opt-level = 3
+
+# NPC minds tick a whole village each game day.
+[profile.dev.package.chronicles_mind]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

@@ -209,11 +209,7 @@ mod tests {
     #[test]
     fn foam_follows_both_triangles_of_a_deformed_surface() {
         let c = direct::Control::default();
-        let frame = Frame {
-            c: &c,
-            alpha: 1.,
-            time: 0.,
-        };
+        let frame = Frame::new(&c, 1., 0.);
         let mut grid = [[20.; N + 1]; N + 1];
         grid[2][1] += 1.;
         grid[3][2] += 2.;

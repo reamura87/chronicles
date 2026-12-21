@@ -1,0 +1,165 @@
+//! A small frame-time readout and a toggle for the information panel.
+//! The panel starts hidden so the world is unobstructed; F6 or the corner
+//! button shows it. Nothing here touches the world, camera or lighting.
+use super::*;
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+
+#[derive(Resource, Default)]
+pub struct Panel {
+    pub shown: bool,
+}
+
+#[derive(Component)]
+struct Readout;
+
+#[derive(Component)]
+struct Toggle;
+
+#[derive(Component)]
+struct ToggleLabel;
+
+pub struct Overlay;
+
+impl Plugin for Overlay {
+    fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
+            app.add_plugins(FrameTimeDiagnosticsPlugin::default());
+        }
+        app.init_resource::<Panel>()
+            .add_systems(Startup, spawn)
+            .add_systems(Update, (toggle, readout))
+            .add_systems(
+                PostUpdate,
+                (show_panel, commit_panel).before(bevy::ui::UiSystem::Prepare),
+            );
+    }
+}
+
+const QUIET: Color = Color::srgba(0.90, 0.93, 0.88, 0.72);
+
+fn label(shown: bool) -> &'static str {
+    if shown { "Hide UI  F6" } else { "Show UI  F6" }
+}
+
+fn spawn(mut commands: Commands) {
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(8.),
+                right: Val::Px(10.),
+                column_gap: Val::Px(8.),
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            ZIndex(20),
+        ))
+        .with_children(|row| {
+            row.spawn((
+                Readout,
+                Text::new(""),
+                TextFont {
+                    font_size: 12.,
+                    ..default()
+                },
+                TextColor(QUIET),
+            ));
+            row.spawn((
+                Toggle,
+                Button,
+                Node {
+                    padding: UiRect::axes(Val::Px(7.), Val::Px(3.)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.035, 0.045, 0.04, 0.55)),
+            ))
+            .with_children(|button| {
+                button.spawn((
+                    ToggleLabel,
+                    Text::new(label(false)),
+                    TextFont {
+                        font_size: 12.,
+                        ..default()
+                    },
+                    TextColor(QUIET),
+                ));
+            });
+        });
+}
+
+fn toggle(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Query<&Interaction, (Changed<Interaction>, With<Toggle>)>,
+    mut panel: ResMut<Panel>,
+    mut labels: Query<&mut Text, With<ToggleLabel>>,
+) {
+    let clicked = buttons.iter().any(|i| *i == Interaction::Pressed);
+    if keys.just_pressed(KeyCode::F6) || clicked {
+        panel.shown = !panel.shown;
+    }
+    if panel.is_changed() {
+        for mut text in &mut labels {
+            text.0 = label(panel.shown).into();
+        }
+    }
+}
+
+// Refresh four times a second so the readout itself costs no layout per frame.
+// The worst frame of each window exposes hitches that an average hides.
+fn readout(
+    store: Res<DiagnosticsStore>,
+    time: Res<Time<Real>>,
+    mut window: Local<(f32, f32)>,
+    mut text: Query<&mut Text, With<Readout>>,
+) {
+    let delta = time.delta_secs();
+    window.0 += delta;
+    window.1 = window.1.max(delta);
+    if window.0 < 0.25 {
+        return;
+    }
+    let worst = std::mem::take(&mut *window).1 * 1000.;
+    let fps = store
+        .get(&FrameTimeDiagnosticsPlugin::FPS)
+        .and_then(|d| d.smoothed());
+    let ms = store
+        .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+        .and_then(|d| d.smoothed());
+    if let (Some(fps), Some(ms), Ok(mut text)) = (fps, ms, text.single_mut()) {
+        text.0 = format!("{fps:.0} FPS   {ms:.1} ms   max {worst:.0} ms");
+    }
+}
+
+fn show_panel(
+    panel: Res<Panel>,
+    editor: Option<Res<studio::Editor>>,
+    mut hud: Query<&mut Visibility, With<studio::HudBox>>,
+) {
+    let shown = panel.shown && !editor.is_some_and(|e| e.open);
+    let next = if shown {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    for mut v in &mut hud {
+        v.set_if_neq(next);
+    }
+}
+
+// Panel writers rebuild the string every frame without flagging a change.
+// Re-shape the text only when it is visible and its content actually differs.
+fn commit_panel(
+    panel: Res<Panel>,
+    mut last: Local<String>,
+    mut texts: Query<&mut Text, With<SimulationHud>>,
+) {
+    if !panel.shown {
+        return;
+    }
+    for mut text in &mut texts {
+        if text.0 != *last {
+            last.clone_from(&text.0);
+            text.set_changed();
+        }
+    }
+}

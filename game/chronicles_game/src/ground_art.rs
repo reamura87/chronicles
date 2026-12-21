@@ -298,7 +298,7 @@ mod tests {
             let [u, v] = uv(Finish::Bark, 0, 0, p);
             assert!(u < 0.5 && v > 2. / 3. && v < 1.);
         }
-        assert!(NEUTRAL[0] > 0.5 && NEUTRAL[1] > 2. / 3.);
+        const { assert!(NEUTRAL[0] > 0.5 && NEUTRAL[1] > 2. / 3.) };
     }
 
     #[test]

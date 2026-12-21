@@ -1,0 +1,930 @@
+//! An optional voice for `chronicles_mind` conversations, run by a language
+//! model on the player's own machine.
+//!
+//! The mind decides what happens; the voice only reads the player's line
+//! more finely and writes what the person says back. No cloud service is
+//! involved: the voice talks over plain HTTP to a local model server, either
+//! [Ollama](https://ollama.com) or any server with the OpenAI-compatible chat
+//! API (llama.cpp's `llama-server`, LM Studio, KoboldCpp, Jan, vLLM). The
+//! player chooses and installs the model; no weights ship with the game. The
+//! default, Qwen3-4B-Instruct-2507, is released under Apache-2.0.
+//!
+//! Requests run on one background thread, so a game loop can [`Voice::ask`]
+//! and later [`Voice::try_take`] without blocking a frame. If no server
+//! answers, callers commit the line without a voice and the mind's own
+//! replies are used.
+//!
+//! Requests keep the stable part first (instructions, then the person's
+//! dossier) and the moment last, so local servers can reuse their prompt
+//! cache across the turns of one conversation.
+use chronicles_mind::act::Act;
+use chronicles_mind::dialogue::{Reading, Spoken};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// The Ollama model used when none is configured: small enough for a 6 GB
+/// graphics card, good in English and Indonesian, Apache-2.0 licensed.
+pub const DEFAULT_MODEL: &str = "qwen3:4b-instruct-2507-q4_K_M";
+
+/// How long Ollama keeps the model loaded between lines.
+const KEEP_ALIVE: &str = "30m";
+
+/// The protocol a local server speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Api {
+    /// Ollama's native `/api/chat`.
+    Ollama,
+    /// The OpenAI-compatible `/v1/chat/completions`.
+    OpenAi,
+}
+
+impl Api {
+    fn parse(text: &str) -> Option<Api> {
+        match text.trim().to_lowercase().as_str() {
+            "ollama" => Some(Api::Ollama),
+            "openai" | "llamacpp" | "llama.cpp" | "lmstudio" | "koboldcpp" => Some(Api::OpenAi),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Api::Ollama => "Ollama",
+            Api::OpenAi => "OpenAI-compatible server",
+        }
+    }
+}
+
+/// Where local servers listen by default, tried in this order.
+pub const LOCAL_SERVERS: &[(&str, Api)] = &[
+    ("http://127.0.0.1:11434", Api::Ollama),
+    // llama.cpp llama-server
+    ("http://127.0.0.1:8080", Api::OpenAi),
+    // LM Studio
+    ("http://127.0.0.1:1234", Api::OpenAi),
+    // KoboldCpp
+    ("http://127.0.0.1:5001", Api::OpenAi),
+];
+
+/// How the voice reaches its model. Read from the environment by default:
+///
+/// | Variable | Meaning |
+/// |---|---|
+/// | `CHRONICLES_LLM_URL` | Server address; unset tries [`LOCAL_SERVERS`] |
+/// | `CHRONICLES_LLM_API` | `ollama` or `openai`; unset detects it |
+/// | `CHRONICLES_LLM_MODEL` | Model name; unset uses [`DEFAULT_MODEL`] on Ollama, or the model the server serves |
+/// | `CHRONICLES_LLM_TIMEOUT_SECS` | Longest wait for one reply |
+/// | `CHRONICLES_LLM_TEMPERATURE` | Sampling temperature |
+/// | `CHRONICLES_LLM_CONTEXT` | Context window requested from Ollama, in tokens |
+/// | `CHRONICLES_LLM_MAX_TOKENS` | Longest answer, in tokens |
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub url: Option<String>,
+    pub api: Option<Api>,
+    pub model: Option<String>,
+    pub timeout: Duration,
+    pub temperature: f32,
+    pub context: u32,
+    pub max_tokens: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            url: None,
+            api: None,
+            model: None,
+            // The first answer also loads the model from disk.
+            timeout: Duration::from_secs(120),
+            temperature: 0.7,
+            context: 8192,
+            max_tokens: 400,
+        }
+    }
+}
+
+impl Settings {
+    pub fn from_env() -> Self {
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let mut s = Self {
+            url: var("CHRONICLES_LLM_URL"),
+            api: var("CHRONICLES_LLM_API").and_then(|v| Api::parse(&v)),
+            model: var("CHRONICLES_LLM_MODEL"),
+            ..Self::default()
+        };
+        if let Some(secs) = var("CHRONICLES_LLM_TIMEOUT_SECS").and_then(|v| v.parse::<u64>().ok()) {
+            s.timeout = Duration::from_secs(secs.clamp(5, 900));
+        }
+        if let Some(t) = var("CHRONICLES_LLM_TEMPERATURE").and_then(|v| v.parse::<f32>().ok()) {
+            if t.is_finite() {
+                s.temperature = t.clamp(0.0, 2.0);
+            }
+        }
+        if let Some(n) = var("CHRONICLES_LLM_CONTEXT").and_then(|v| v.parse::<u32>().ok()) {
+            s.context = n.clamp(2048, 131_072);
+        }
+        if let Some(n) = var("CHRONICLES_LLM_MAX_TOKENS").and_then(|v| v.parse::<u32>().ok()) {
+            s.max_tokens = n.clamp(64, 4096);
+        }
+        s
+    }
+}
+
+/// A local server and the model it will use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub base: String,
+    pub api: Api,
+    pub model: String,
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} via {} at {}", self.model, self.api.name(), self.base)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceError {
+    /// No local model server answered at these addresses.
+    NoServer(String),
+    /// The server runs but does not have the model.
+    NoModel {
+        model: String,
+        installed: Vec<String>,
+    },
+    /// The answer was cut off.
+    CutOff,
+    Timeout,
+    /// The model's answer could not be understood.
+    BadAnswer(String),
+    /// The request failed for another reason.
+    Failed(String),
+    /// The background worker has stopped.
+    Closed,
+}
+
+impl VoiceError {
+    /// Troubles that may pass by the next line.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            VoiceError::CutOff | VoiceError::Timeout | VoiceError::BadAnswer(_)
+        )
+    }
+}
+
+impl std::fmt::Display for VoiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VoiceError::NoServer(tried) => write!(
+                f,
+                "no local model server answered (tried {tried}); start Ollama or llama-server, or set CHRONICLES_LLM_URL"
+            ),
+            VoiceError::NoModel { model, installed } => {
+                write!(f, "the model {model} is not installed")?;
+                if !installed.is_empty() {
+                    write!(f, " (installed: {})", installed.join(", "))?;
+                }
+                write!(f, "; run `ollama pull {model}` or set CHRONICLES_LLM_MODEL")
+            }
+            VoiceError::CutOff => write!(f, "the answer was cut off"),
+            VoiceError::Timeout => write!(f, "the model took too long to answer"),
+            VoiceError::BadAnswer(why) => write!(f, "could not read the model's answer: {why}"),
+            VoiceError::Failed(why) => write!(f, "request failed: {why}"),
+            VoiceError::Closed => write!(f, "the voice has stopped"),
+        }
+    }
+}
+
+impl std::error::Error for VoiceError {}
+
+/// The voice's answer for one line: its reading of the player's words, then
+/// the reply. Flat, so that small models fill it reliably.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VoiceTurn {
+    /// Speech-act keys the listener hears in the line.
+    pub acts: Vec<String>,
+    /// -1 crude to 1 courtly.
+    pub register: Option<f32>,
+    pub sincerity: Option<f32>,
+    pub hostility: Option<f32>,
+    /// Strength of reasons given, 0 to 1.
+    pub argument: Option<f32>,
+    pub sarcasm: bool,
+    pub denies: bool,
+    /// What the person says aloud.
+    pub reply: String,
+    /// A brief third-person stage direction, or empty.
+    pub gesture: String,
+}
+
+impl VoiceTurn {
+    /// Did the model give a reading, not only a reply?
+    pub fn has_reading(&self) -> bool {
+        !self.acts.is_empty() || self.register.is_some() || self.sincerity.is_some()
+    }
+
+    /// Validate into what the mind accepts.
+    pub fn into_spoken(self) -> Spoken {
+        let reading = self.has_reading().then(|| {
+            Reading::from_voice(
+                &self.acts,
+                self.register.unwrap_or(0.0),
+                self.sincerity.unwrap_or(0.5),
+                self.hostility.unwrap_or(0.0),
+                self.argument.unwrap_or(0.0),
+                self.sarcasm,
+                self.denies,
+            )
+        });
+        Spoken {
+            reading,
+            reply: self.reply.trim().to_owned(),
+            gesture: self
+                .gesture
+                .trim()
+                .trim_matches(|c| c == '(' || c == ')' || c == '*' || c == '[' || c == ']')
+                .trim()
+                .to_owned(),
+        }
+    }
+}
+
+/// The JSON schema local servers use to constrain the answer.
+pub fn schema() -> Value {
+    let acts: Vec<&str> = Act::ALL.iter().map(|a| a.key()).collect();
+    json!({
+        "type": "object",
+        "properties": {
+            "acts": {"type": "array", "items": {"type": "string", "enum": acts}, "maxItems": 4},
+            "register": {"type": "number"},
+            "sincerity": {"type": "number"},
+            "hostility": {"type": "number"},
+            "argument": {"type": "number"},
+            "sarcasm": {"type": "boolean"},
+            "denies": {"type": "boolean"},
+            "reply": {"type": "string"},
+            "gesture": {"type": "string"}
+        },
+        "required": ["acts", "register", "sincerity", "hostility", "argument", "sarcasm", "denies", "reply", "gesture"],
+        "additionalProperties": false
+    })
+}
+
+const ANSWER_FORMAT: &str = "Answer with one JSON object only, with the keys acts, register, \
+sincerity, hostility, argument, sarcasm, denies, reply and gesture.";
+
+/// Read a model's answer. Tolerates reasoning blocks, code fences, text
+/// around the JSON and a plain-text reply.
+pub fn parse_answer(content: &str) -> Result<VoiceTurn, VoiceError> {
+    let text = strip_reasoning(content);
+    let text = text.trim();
+    if let Some(object) = json_object(text) {
+        let value: Value = serde_json::from_str(object)
+            .map_err(|e| VoiceError::BadAnswer(format!("invalid JSON: {e}")))?;
+        let turn = turn_from_value(&value);
+        if turn.reply.trim().is_empty() {
+            return Err(VoiceError::BadAnswer("the reply is empty".into()));
+        }
+        return Ok(turn);
+    }
+    // Some models answer in plain words; take them as the reply.
+    let plain = clean_reply(text);
+    if plain.is_empty() || plain.contains('{') {
+        return Err(VoiceError::BadAnswer("no reply found".into()));
+    }
+    Ok(VoiceTurn {
+        reply: plain,
+        ..VoiceTurn::default()
+    })
+}
+
+fn strip_reasoning(text: &str) -> String {
+    let mut out = text.to_owned();
+    while let Some(start) = out.find("<think>") {
+        match out[start..].find("</think>") {
+            Some(end) => out.replace_range(start..start + end + "</think>".len(), ""),
+            None => out.truncate(start),
+        }
+    }
+    // A reasoning block whose opening tag the server swallowed.
+    if let Some(end) = out.find("</think>") {
+        out.replace_range(..end + "</think>".len(), "");
+    }
+    out
+}
+
+/// The first balanced `{...}` in the text, ignoring braces inside strings.
+fn json_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in text[start..].char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..start + i + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn turn_from_value(v: &Value) -> VoiceTurn {
+    // Some models nest the reading as the cloud schema did.
+    let reading = v.get("reading").filter(|r| r.is_object()).unwrap_or(v);
+    let number = |key: &str| {
+        reading.get(key).and_then(|x| match x {
+            Value::Number(n) => n.as_f64().map(|f| f as f32),
+            Value::String(s) => s.trim().parse::<f32>().ok(),
+            _ => None,
+        })
+    };
+    let flag = |key: &str| {
+        reading.get(key).is_some_and(|x| match x {
+            Value::Bool(b) => *b,
+            Value::String(s) => s.trim().eq_ignore_ascii_case("true"),
+            _ => false,
+        })
+    };
+    let text = |key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_default()
+    };
+    let acts = match reading.get("acts") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .collect(),
+        Some(Value::String(s)) => s.split(',').map(|x| x.trim().to_lowercase()).collect(),
+        _ => Vec::new(),
+    };
+    let reply = ["reply", "response", "say", "text"]
+        .iter()
+        .map(|k| text(k))
+        .find(|r| !r.trim().is_empty())
+        .unwrap_or_default();
+    VoiceTurn {
+        acts,
+        register: number("register"),
+        sincerity: number("sincerity"),
+        hostility: number("hostility"),
+        argument: number("argument"),
+        sarcasm: flag("sarcasm"),
+        denies: flag("denies"),
+        reply: clean_reply(&reply),
+        gesture: text("gesture"),
+    }
+}
+
+/// Tidy a reply: no wrapping quotes, no "Name:" prefix copied from the transcript.
+fn clean_reply(text: &str) -> String {
+    let mut t = text.trim();
+    if let Some((head, rest)) = t.split_once(':') {
+        let words = head.split_whitespace().count();
+        let looks_like_name = (1..=2).contains(&words)
+            && head.len() <= 24
+            && head.chars().next().is_some_and(char::is_uppercase)
+            && head
+                .chars()
+                .all(|c| c.is_alphabetic() || c == ' ' || c == '\'')
+            && !rest.trim().is_empty();
+        if looks_like_name {
+            t = rest.trim();
+        }
+    }
+    let quotes: &[char] = &['"', '“', '”', '\''];
+    if t.len() > 2 && t.starts_with(quotes) && t.ends_with(quotes) {
+        t = t.trim_matches(quotes);
+    }
+    t.trim().to_owned()
+}
+
+fn agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_millis(800)))
+        .timeout_global(Some(timeout))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn transport(error: ureq::Error, url: &str) -> VoiceError {
+    use std::io::ErrorKind;
+    match error {
+        // Windows takes seconds to refuse a closed local port, so a slow
+        // connect means nothing is listening.
+        ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => {
+            VoiceError::NoServer(url.to_owned())
+        }
+        ureq::Error::Timeout(_) => VoiceError::Timeout,
+        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
+            VoiceError::NoServer(url.to_owned())
+        }
+        ureq::Error::Io(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+                    | ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            VoiceError::NoServer(url.to_owned())
+        }
+        ureq::Error::Io(e) if e.kind() == ErrorKind::TimedOut => VoiceError::Timeout,
+        other => VoiceError::Failed(other.to_string()),
+    }
+}
+
+fn get(agent: &ureq::Agent, url: &str) -> Result<(u16, String), VoiceError> {
+    let mut response = agent.get(url).call().map_err(|e| transport(e, url))?;
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| transport(e, url))?;
+    Ok((status, body))
+}
+
+fn post(agent: &ureq::Agent, url: &str, body: &Value) -> Result<(u16, String), VoiceError> {
+    let mut response = agent
+        .post(url)
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .map_err(|e| transport(e, url))?;
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| transport(e, url))?;
+    Ok((status, body))
+}
+
+/// The error text a server put in its body, or the body itself.
+fn error_message(body: &str) -> String {
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let message = parsed.as_ref().and_then(|v| {
+        v.get("error")
+            .and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(Value::as_str))
+            })
+            .map(str::to_owned)
+    });
+    let mut m = message.unwrap_or_else(|| body.trim().to_owned());
+    if m.len() > 300 {
+        let cut = (0..=300)
+            .rev()
+            .find(|&i| m.is_char_boundary(i))
+            .unwrap_or(0);
+        m.truncate(cut);
+    }
+    m
+}
+
+fn base_of(url: &str) -> String {
+    let mut base = url.trim().trim_end_matches('/').to_owned();
+    for suffix in ["/v1", "/api"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.to_owned();
+        }
+    }
+    if !base.contains("://") {
+        base = format!("http://{base}");
+    }
+    base
+}
+
+/// The models a server offers, or why it did not answer as `api`.
+fn list_models(agent: &ureq::Agent, base: &str, api: Api) -> Result<Vec<String>, VoiceError> {
+    let (url, list, field) = match api {
+        Api::Ollama => (format!("{base}/api/tags"), "models", "name"),
+        Api::OpenAi => (format!("{base}/v1/models"), "data", "id"),
+    };
+    let (status, body) = get(agent, &url)?;
+    if status != 200 {
+        return Err(VoiceError::Failed(format!("HTTP {status} from {url}")));
+    }
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|_| VoiceError::Failed(format!("{url} did not return JSON")))?;
+    let items = value
+        .get(list)
+        .and_then(Value::as_array)
+        .ok_or_else(|| VoiceError::Failed(format!("{url} has no model list")))?;
+    Ok(items
+        .iter()
+        .filter_map(|m| {
+            m.get(field)
+                .or_else(|| m.get("model"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned)
+        .collect())
+}
+
+fn same_model(installed: &str, wanted: &str) -> bool {
+    installed == wanted
+        || installed.strip_suffix(":latest") == Some(wanted)
+        || wanted.strip_suffix(":latest") == Some(installed)
+}
+
+/// Find a local server and settle which model to use.
+pub fn discover(settings: &Settings) -> Result<Endpoint, VoiceError> {
+    let agent = agent(Duration::from_secs(4));
+    let candidates: Vec<(String, Option<Api>)> = match &settings.url {
+        Some(url) => vec![(base_of(url), settings.api)],
+        None => LOCAL_SERVERS
+            .iter()
+            .filter(|(_, api)| settings.api.is_none_or(|a| a == *api))
+            .map(|(url, api)| ((*url).to_owned(), Some(*api)))
+            .collect(),
+    };
+    let mut tried = Vec::new();
+    for (base, api) in candidates {
+        let apis = match api {
+            Some(a) => vec![a],
+            None => vec![Api::Ollama, Api::OpenAi],
+        };
+        for api in apis {
+            match list_models(&agent, &base, api) {
+                Ok(installed) => return choose(base, api, installed, settings),
+                // Nothing listens here; do not knock twice.
+                Err(VoiceError::NoServer(_)) => break,
+                Err(_) => {}
+            }
+        }
+        tried.push(base);
+    }
+    Err(VoiceError::NoServer(tried.join(", ")))
+}
+
+fn choose(
+    base: String,
+    api: Api,
+    installed: Vec<String>,
+    settings: &Settings,
+) -> Result<Endpoint, VoiceError> {
+    let model = match (api, &settings.model) {
+        (Api::Ollama, wanted) => {
+            let wanted = wanted.as_deref().unwrap_or(DEFAULT_MODEL);
+            match installed.iter().find(|m| same_model(m, wanted)) {
+                Some(found) => found.clone(),
+                None => {
+                    return Err(VoiceError::NoModel {
+                        model: wanted.to_owned(),
+                        installed,
+                    });
+                }
+            }
+        }
+        // OpenAI-compatible servers usually serve what they were started with.
+        (Api::OpenAi, Some(wanted)) => wanted.clone(),
+        (Api::OpenAi, None) => installed
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "local".to_owned()),
+    };
+    Ok(Endpoint { base, api, model })
+}
+
+/// Talks to one endpoint. Remembers what the server would not accept.
+pub struct Client {
+    agent: ureq::Agent,
+    endpoint: Endpoint,
+    settings: Settings,
+    /// Ollama refused the `think` switch, so it is left out.
+    no_think: bool,
+    /// How an OpenAI-compatible server is asked for JSON: 0 by schema, 1 any object, 2 not at all.
+    format: u8,
+}
+
+impl Client {
+    pub fn new(endpoint: Endpoint, settings: Settings) -> Client {
+        Client {
+            agent: agent(settings.timeout),
+            endpoint,
+            settings,
+            no_think: false,
+            format: 0,
+        }
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Load the model before the first line, so the player waits less.
+    pub fn warm_up(&self) {
+        if self.endpoint.api == Api::Ollama {
+            let url = format!("{}/api/generate", self.endpoint.base);
+            let _ = post(
+                &self.agent,
+                &url,
+                &json!({"model": self.endpoint.model, "keep_alive": KEEP_ALIVE}),
+            );
+        }
+    }
+
+    fn messages(system: &str, dossier: &str, moment: &str) -> Value {
+        json!([
+            {"role": "system", "content": format!("{system}\n\n{dossier}")},
+            {"role": "user", "content": format!("{moment}\n{ANSWER_FORMAT}")}
+        ])
+    }
+
+    /// The request for one line: its URL and body.
+    pub fn request(&self, system: &str, dossier: &str, moment: &str) -> (String, Value) {
+        let e = &self.endpoint;
+        let s = &self.settings;
+        let messages = Self::messages(system, dossier, moment);
+        match e.api {
+            Api::Ollama => {
+                let mut body = json!({
+                    "model": e.model,
+                    "messages": messages,
+                    "stream": false,
+                    "format": schema(),
+                    "keep_alive": KEEP_ALIVE,
+                    "options": {
+                        "temperature": s.temperature,
+                        "num_ctx": s.context,
+                        "num_predict": s.max_tokens,
+                    },
+                });
+                if !self.no_think {
+                    // Conversation wants quick turns; hybrid models skip their reasoning.
+                    body["think"] = json!(false);
+                }
+                (format!("{}/api/chat", e.base), body)
+            }
+            Api::OpenAi => {
+                let mut body = json!({
+                    "model": e.model,
+                    "messages": messages,
+                    "stream": false,
+                    "temperature": s.temperature,
+                    "max_tokens": s.max_tokens,
+                });
+                match self.format {
+                    0 => {
+                        body["response_format"] = json!({
+                            "type": "json_schema",
+                            "json_schema": {"name": "voice_turn", "strict": true, "schema": schema()},
+                        });
+                        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                    }
+                    1 => body["response_format"] = json!({"type": "json_object"}),
+                    _ => {}
+                }
+                (format!("{}/v1/chat/completions", e.base), body)
+            }
+        }
+    }
+
+    /// Ask the model for one line. Blocks until it answers.
+    pub fn ask(&mut self, system: &str, dossier: &str, moment: &str) -> Result<Spoken, VoiceError> {
+        for _ in 0..3 {
+            let (url, body) = self.request(system, dossier, moment);
+            let (status, text) = post(&self.agent, &url, &body)?;
+            if status == 200 {
+                return self.answer(&text);
+            }
+            let message = error_message(&text);
+            match self.endpoint.api {
+                Api::Ollama if status == 404 => {
+                    return Err(VoiceError::NoModel {
+                        model: self.endpoint.model.clone(),
+                        installed: Vec::new(),
+                    });
+                }
+                Api::Ollama if !self.no_think && message.to_lowercase().contains("think") => {
+                    self.no_think = true;
+                }
+                Api::OpenAi if (400..500).contains(&status) && status != 404 && self.format < 2 => {
+                    self.format += 1;
+                }
+                _ => return Err(VoiceError::Failed(format!("HTTP {status}: {message}"))),
+            }
+        }
+        Err(VoiceError::Failed(
+            "the server rejected every request form".into(),
+        ))
+    }
+
+    fn answer(&self, body: &str) -> Result<Spoken, VoiceError> {
+        let value: Value = serde_json::from_str(body)
+            .map_err(|_| VoiceError::BadAnswer("the server did not return JSON".into()))?;
+        let (content, cut) = match self.endpoint.api {
+            Api::Ollama => (
+                value["message"]["content"].as_str().unwrap_or(""),
+                value["done_reason"] == "length",
+            ),
+            Api::OpenAi => (
+                value["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or(""),
+                value["choices"][0]["finish_reason"] == "length",
+            ),
+        };
+        match parse_answer(content) {
+            Ok(turn) => Ok(turn.into_spoken()),
+            Err(_) if cut => Err(VoiceError::CutOff),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// A request waiting in the voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ticket(u64);
+
+struct Job {
+    id: u64,
+    system: String,
+    dossier: String,
+    moment: String,
+}
+
+/// A voice running on a background thread.
+pub struct Voice {
+    jobs: Option<Sender<Job>>,
+    done: Receiver<(u64, Result<Spoken, VoiceError>)>,
+    ready: BTreeMap<u64, Result<Spoken, VoiceError>>,
+    next: u64,
+    worker: Option<JoinHandle<()>>,
+    pub endpoint: Endpoint,
+    pub settings: Settings,
+}
+
+impl Voice {
+    /// Find a local server using [`Settings::from_env`] and start.
+    pub fn from_env() -> Result<Voice, VoiceError> {
+        let settings = Settings::from_env();
+        let endpoint = discover(&settings)?;
+        Ok(Voice::start(endpoint, settings))
+    }
+
+    /// Start a worker for this endpoint. It loads the model at once.
+    pub fn start(endpoint: Endpoint, settings: Settings) -> Voice {
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let (outbox, done) = mpsc::channel();
+        let mut client = Client::new(endpoint.clone(), settings.clone());
+        let worker = std::thread::Builder::new()
+            .name("chronicles-voice".into())
+            .spawn(move || {
+                client.warm_up();
+                while let Ok(job) = inbox.recv() {
+                    let result = client.ask(&job.system, &job.dossier, &job.moment);
+                    if outbox.send((job.id, result)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Voice {
+            jobs: Some(jobs),
+            done,
+            ready: BTreeMap::new(),
+            next: 0,
+            worker,
+            endpoint,
+            settings,
+        }
+    }
+
+    /// Queue a line for the voice. Returns at once.
+    pub fn ask(&mut self, system: &str, dossier: &str, moment: &str) -> Ticket {
+        let id = self.next;
+        self.next += 1;
+        let job = Job {
+            id,
+            system: system.to_owned(),
+            dossier: dossier.to_owned(),
+            moment: moment.to_owned(),
+        };
+        if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
+            self.ready.insert(id, Err(VoiceError::Closed));
+        }
+        Ticket(id)
+    }
+
+    fn drain(&mut self) {
+        while let Ok((id, result)) = self.done.try_recv() {
+            self.ready.insert(id, result);
+        }
+    }
+
+    /// The answer, if it has arrived. Never blocks.
+    pub fn try_take(&mut self, ticket: Ticket) -> Option<Result<Spoken, VoiceError>> {
+        self.drain();
+        self.ready.remove(&ticket.0)
+    }
+
+    /// Wait up to `timeout` for the answer.
+    pub fn wait(&mut self, ticket: Ticket, timeout: Duration) -> Result<Spoken, VoiceError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(result) = self.try_take(ticket) {
+                return result;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.done.recv_timeout(left) {
+                Ok((id, result)) => {
+                    self.ready.insert(id, result);
+                }
+                Err(RecvTimeoutError::Timeout) => return Err(VoiceError::Timeout),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return self.try_take(ticket).unwrap_or(Err(VoiceError::Closed));
+                }
+            }
+        }
+    }
+
+    /// Ask and wait. For tools and tests; a game should use `ask` and `try_take`.
+    pub fn speak(
+        &mut self,
+        system: &str,
+        dossier: &str,
+        moment: &str,
+    ) -> Result<Spoken, VoiceError> {
+        let ticket = self.ask(system, dossier, moment);
+        // Room for the model to load on the first line.
+        let timeout = self.settings.timeout * 2 + Duration::from_secs(5);
+        self.wait(ticket, timeout)
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        // Closing the queue ends the worker after any request in flight; it is
+        // not joined, so quitting never waits on the model.
+        self.jobs.take();
+        self.worker.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_read_leniently() {
+        let fenced = "<think>hm</think>\n```json\n{\"acts\":[\"ask\"],\"register\":0.2,\"sincerity\":\"0.8\",\"hostility\":0,\"argument\":0,\"sarcasm\":false,\"denies\":false,\"reply\":\"Saka: \\\"Anak-anak perlu makan {dulu}.\\\"\",\"gesture\":\"*menghela napas*\"}\n```";
+        let turn = parse_answer(fenced).unwrap();
+        assert_eq!(turn.reply, "Anak-anak perlu makan {dulu}.");
+        assert_eq!(turn.sincerity, Some(0.8));
+        let spoken = turn.into_spoken();
+        assert_eq!(spoken.gesture, "menghela napas");
+        assert!(spoken.reading.is_some());
+
+        let plain = parse_answer("Nanti saja, kisanak. Rumah belum beres.").unwrap();
+        assert!(!plain.has_reading());
+        assert!(plain.into_spoken().reading.is_none());
+
+        let nested = parse_answer(
+            r#"{"reading":{"acts":["greet"],"register":0.5},"reply":"Salam.","gesture":""}"#,
+        )
+        .unwrap();
+        assert_eq!(nested.acts, vec!["greet"]);
+        assert!(parse_answer("{\"reply\": \"\"}").is_err());
+        assert!(parse_answer("").is_err());
+    }
+
+    #[test]
+    fn addresses_are_normalised() {
+        assert_eq!(base_of("localhost:11434/"), "http://localhost:11434");
+        assert_eq!(base_of("http://127.0.0.1:8080/v1"), "http://127.0.0.1:8080");
+        assert!(
+            same_model("qwen3:4b:latest", "qwen3:4b") || same_model("mistral:latest", "mistral")
+        );
+    }
+}

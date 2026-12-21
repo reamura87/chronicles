@@ -1,0 +1,739 @@
+//! Typed conversation. The player writes free text; the mind reads it,
+//! judges how it lands on this particular person and updates their soul.
+//!
+//! An optional voice (a language model) may read the line more finely and
+//! write the reply. The voice only proposes: its reading is validated and
+//! merged with the deterministic one, and every state change is made here.
+//! Without a voice, replies come from bilingual era-aware templates.
+//!
+//! Protocol: [`Conversation::begin`], then per line [`Conversation::prepare`]
+//! (pure; produces the brief for the voice) and [`Conversation::commit`]
+//! (applies the outcome). [`Conversation::say`] does both for a blocking voice.
+pub mod analyze;
+pub mod brief;
+pub mod judge;
+pub mod lexicon;
+pub mod reply;
+pub mod situation;
+
+use crate::act::Act;
+use crate::bond::{Romance, push};
+use crate::conscience::apology;
+use crate::culture::faith;
+use crate::deed::Deed;
+use crate::lang::{Lang, shingles};
+use crate::memory::{Episode, Promise, Source};
+use crate::rand::{clamp01, hash_str};
+use crate::society::{Society, Witnesses};
+use crate::soul::{Emotion, Need};
+use analyze::{Analysis, Claim, analyze};
+use chronicles_ids::CharacterId;
+use judge::{Effect, Judgement, Scene, judge};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// How the listener takes the line, which colours the reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Stance {
+    Warm,
+    Polite,
+    Cold,
+    Pleased,
+    Engaged,
+    Moved,
+    Intrigued,
+    Agreeable,
+    Obeying,
+    Flustered,
+    Softening,
+    Doubtful,
+    Suspicious,
+    Unconvinced,
+    Uncomfortable,
+    Confused,
+    Inquiring,
+    Irritated,
+    Offended,
+    Defiant,
+    Refusing,
+    Confronting,
+    Angry,
+    Afraid,
+    Leaving,
+}
+
+impl Stance {
+    pub fn is_hostile(self) -> bool {
+        matches!(
+            self,
+            Stance::Irritated
+                | Stance::Offended
+                | Stance::Defiant
+                | Stance::Confronting
+                | Stance::Angry
+        )
+    }
+
+    /// A note for the voice, in English.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Stance::Warm => "warm and at ease with the player",
+            Stance::Polite => "polite, neither warm nor cold",
+            Stance::Cold => "cool and guarded; answers briefly",
+            Stance::Pleased => "pleased by what was said and believes it",
+            Stance::Engaged => "interested; the topic matters to them",
+            Stance::Moved => "touched; it meant something to them",
+            Stance::Intrigued => "intrigued by the news, wants to know more",
+            Stance::Agreeable => "willing to go along with the request",
+            Stance::Obeying => "complies because the player has authority, whatever they feel",
+            Stance::Flustered => "flustered but not displeased by the romantic interest",
+            Stance::Softening => "starting to soften toward the apology, though not fully healed",
+            Stance::Doubtful => "doubtful; not sure whether to believe it",
+            Stance::Suspicious => "suspicious of the sweet talk; wonders what the player wants",
+            Stance::Unconvinced => "unconvinced; words are not enough",
+            Stance::Uncomfortable => "uncomfortable; wants to turn the advance aside without drama",
+            Stance::Confused => "puzzled by words that make no sense in their world",
+            Stance::Inquiring => {
+                "has heard something troubling about the player and wants to ask about it before judging"
+            }
+            Stance::Irritated => "irritated by repetition or pestering",
+            Stance::Offended => "offended by the manner of speech or the content",
+            Stance::Defiant => "refuses to be ordered about by someone with no authority over them",
+            Stance::Refusing => "declines the request",
+            Stance::Confronting => {
+                "confronts the player about the wrong they believe the player did"
+            }
+            Stance::Angry => "angry",
+            Stance::Afraid => "afraid of the player",
+            Stance::Leaving => "ending the conversation",
+        }
+    }
+}
+
+/// A voice's reading of the player's line, validated before use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reading {
+    pub acts: Vec<Act>,
+    /// -1 crude to 1 courtly.
+    pub register: f32,
+    pub sincerity: f32,
+    pub hostility: f32,
+    /// Strength of the reasons given, for persuasion.
+    pub argument: f32,
+    pub sarcasm: bool,
+    pub denies: bool,
+}
+
+fn finite(x: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if x.is_finite() {
+        x.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+impl Reading {
+    /// Build a reading from untrusted voice output: unknown acts are dropped,
+    /// numbers clamped, and at most six acts kept.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_voice(
+        acts: &[String],
+        register: f32,
+        sincerity: f32,
+        hostility: f32,
+        argument: f32,
+        sarcasm: bool,
+        denies: bool,
+    ) -> Reading {
+        let mut list: Vec<Act> = acts
+            .iter()
+            .filter_map(|k| Act::from_key(k.trim()))
+            .collect();
+        list.dedup();
+        list.truncate(6);
+        Reading {
+            acts: list,
+            register: finite(register, -1.0, 1.0, 0.0),
+            sincerity: finite(sincerity, 0.0, 1.0, 0.5),
+            hostility: finite(hostility, 0.0, 1.0, 0.0),
+            argument: finite(argument, 0.0, 1.0, 0.4),
+            sarcasm,
+            denies,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Speaker {
+    Player,
+    Npc,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Line {
+    pub speaker: Speaker,
+    pub text: String,
+    pub gesture: String,
+    pub day: i64,
+}
+
+/// What the voice returned for a line.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Spoken {
+    pub reading: Option<Reading>,
+    pub reply: String,
+    pub gesture: String,
+}
+
+/// Everything the mind worked out about a line before the voice answers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prepared {
+    pub analysis: Analysis,
+    pub preview: Judgement,
+    /// Volatile part of the brief for the voice.
+    pub moment: String,
+}
+
+/// Bond changes actually applied this turn.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Changes {
+    pub affection: f32,
+    pub respect: f32,
+    pub trust: f32,
+    pub fear: f32,
+    pub resentment: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub reply: String,
+    pub gesture: String,
+    pub stance: Stance,
+    pub judgement: Judgement,
+    pub changes: Changes,
+    pub ended: bool,
+    /// Whether the reply came from the voice rather than templates.
+    pub voiced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub npc: CharacterId,
+    pub player: CharacterId,
+    pub started: i64,
+    pub lang: Lang,
+    /// How public the talk is, `[0, 1]`.
+    pub audience: f32,
+    pub patience: f32,
+    pub lines: Vec<Line>,
+    pub ended: bool,
+    /// Stable description of the person for the voice; fixed for the conversation so it can be cached.
+    pub dossier: String,
+    turn: usize,
+    recent: Vec<BTreeSet<String>>,
+    ingratiating: Vec<bool>,
+}
+
+const MAX_LINE: usize = 600;
+
+fn clip(text: &str, max: usize) -> String {
+    let t = text.trim();
+    match t.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &t[..i]),
+        None => t.to_owned(),
+    }
+}
+
+impl Conversation {
+    /// Start talking with someone. `audience` is how many others are
+    /// listening, from 0 (alone) to 1 (a crowd).
+    pub fn begin(
+        society: &mut Society,
+        npc: &CharacterId,
+        audience: f32,
+    ) -> Result<Conversation, &'static str> {
+        let player = society.player.clone().ok_or("there is no player")?;
+        let i = society.idx(npc).ok_or("no such person")?;
+        let pi = society
+            .idx(&player)
+            .ok_or("the player is not in the society")?;
+        if i == pi {
+            return Err("cannot talk to yourself");
+        }
+        if !society.people[i].alive() {
+            return Err("they are dead");
+        }
+        let day = society.day;
+        let rules = society.rules.clone();
+        let p = &mut society.people[i];
+        let open = p.doing.open_to_talk();
+        let bond = p.bond(&player);
+        bond.contact(day, &rules);
+        let regard = bond.regard();
+        let patience = (rules.patience * (0.6 + p.traits.extraversion * 0.6) * (0.5 + open * 0.5)
+            + regard * 3.0)
+            .max(2.0);
+        society.people[pi].bond(npc).contact(day, &rules);
+        let dossier = brief::dossier(society, &society.people[i], &society.people[pi]);
+        Ok(Conversation {
+            npc: npc.clone(),
+            player,
+            started: day,
+            lang: society.lang,
+            audience: clamp01(audience),
+            patience,
+            lines: Vec::new(),
+            ended: false,
+            dossier,
+            turn: 0,
+            recent: Vec::new(),
+            ingratiating: Vec::new(),
+        })
+    }
+
+    /// The frozen instructions for the voice.
+    pub fn system() -> &'static str {
+        brief::system()
+    }
+
+    fn scene(&self) -> Scene<'_> {
+        Scene {
+            audience: self.audience,
+            patience: self.patience,
+            recent: &self.recent,
+            ingratiating_recent: self
+                .ingratiating
+                .iter()
+                .rev()
+                .take(3)
+                .filter(|x| **x)
+                .count(),
+            turn: self.turn,
+        }
+    }
+
+    /// Read and pre-judge a line without changing anything.
+    pub fn prepare(&self, society: &Society, text: &str) -> Prepared {
+        let text = clip(text, MAX_LINE);
+        let npc = society.get(&self.npc).expect("conversation partner exists");
+        let player = society.get(&self.player).expect("player exists");
+        let names: Vec<(String, CharacterId)> = society
+            .people
+            .iter()
+            .filter(|p| p.id != self.npc && p.id != self.player)
+            .map(|p| (p.name.to_lowercase(), p.id.clone()))
+            .collect();
+        let analysis = analyze(&text, society.era, self.lang, &npc.name, &names);
+        let preview = judge(society, npc, player, &analysis, None, &self.scene());
+        let moment = brief::moment(society, self, npc, player, &analysis, &preview);
+        Prepared {
+            analysis,
+            preview,
+            moment,
+        }
+    }
+
+    /// Apply a prepared line, with what the voice said if it answered.
+    pub fn commit(
+        &mut self,
+        society: &mut Society,
+        prepared: Prepared,
+        spoken: Option<Spoken>,
+    ) -> Outcome {
+        let Prepared {
+            analysis, preview, ..
+        } = prepared;
+        let reading = spoken.as_ref().and_then(|s| s.reading.clone());
+        let judgement = match &reading {
+            Some(r) => {
+                let npc = society.get(&self.npc).expect("conversation partner exists");
+                let player = society.get(&self.player).expect("player exists");
+                judge(society, npc, player, &analysis, Some(r), &self.scene())
+            }
+            None => preview,
+        };
+        let changes = self.apply(society, &analysis, &judgement);
+        let day = society.day;
+        let voiced = spoken.as_ref().is_some_and(|s| !s.reply.trim().is_empty());
+        let (reply, gesture) = match spoken {
+            Some(s) if voiced => (clip(&s.reply, MAX_LINE), clip(&s.gesture, 160)),
+            _ => {
+                let npc = society.get(&self.npc).expect("conversation partner exists");
+                let player = society.get(&self.player).expect("player exists");
+                let seed = society.seed
+                    ^ hash_str(&self.npc.0)
+                    ^ (self.turn as u64).wrapping_mul(0x9E37_79B9);
+                let last = self
+                    .lines
+                    .iter()
+                    .rev()
+                    .find(|l| l.speaker == Speaker::Npc)
+                    .map(|l| l.text.as_str());
+                reply::fallback(
+                    society,
+                    npc,
+                    player,
+                    &analysis,
+                    &judgement,
+                    analysis.lang,
+                    seed,
+                    last,
+                )
+            }
+        };
+        self.lang = analysis.lang;
+        self.lines.push(Line {
+            speaker: Speaker::Player,
+            text: analysis.text.clone(),
+            gesture: String::new(),
+            day,
+        });
+        self.lines.push(Line {
+            speaker: Speaker::Npc,
+            text: reply.clone(),
+            gesture: gesture.clone(),
+            day,
+        });
+        self.recent.push(shingles(&analysis.tokens));
+        if self.recent.len() > 8 {
+            self.recent.remove(0);
+        }
+        self.ingratiating
+            .push(judgement.acts.iter().any(|a| judge::flatters(*a)));
+        if self.ingratiating.len() > 6 {
+            self.ingratiating.remove(0);
+        }
+        self.patience -= judgement.patience_cost;
+        self.turn += 1;
+        self.ended = judgement.ends;
+        Outcome {
+            reply,
+            gesture,
+            stance: judgement.stance,
+            ended: judgement.ends,
+            judgement,
+            changes,
+            voiced,
+        }
+    }
+
+    /// Prepare, ask a blocking voice, and commit. The voice receives the
+    /// frozen system text, the dossier and the moment.
+    pub fn say(
+        &mut self,
+        society: &mut Society,
+        text: &str,
+        voice: impl FnOnce(&str, &str, &str) -> Option<Spoken>,
+    ) -> Outcome {
+        let prepared = self.prepare(society, text);
+        let spoken = voice(Self::system(), &self.dossier, &prepared.moment);
+        self.commit(society, prepared, spoken)
+    }
+
+    fn apply(&self, society: &mut Society, a: &Analysis, j: &Judgement) -> Changes {
+        let day = society.day;
+        let rules = society.rules.clone();
+        let Some(i) = society.idx(&self.npc) else {
+            return Changes::default();
+        };
+        let player = self.player.clone();
+        let before = society.people[i]
+            .bonds
+            .get(&player)
+            .cloned()
+            .unwrap_or_default();
+        {
+            let p = &mut society.people[i];
+            let b = p.bond(&player);
+            b.contact(day, &rules);
+            b.talk_affection(j.affection, day, &rules);
+            push(&mut b.respect, j.respect, -1.0, 1.0);
+            if j.trust > 0.0 {
+                b.reliable(j.trust * 0.5);
+            } else if j.trust < 0.0 {
+                b.betrayed(-j.trust * 0.3, &rules);
+            }
+            push(&mut b.fear, j.fear, 0.0, 1.0);
+            push(&mut b.resentment, j.resentment, 0.0, 1.0);
+            push(&mut b.attraction, j.attraction, 0.0, 1.0);
+            if j.acts.iter().any(|x| x.ingratiating()) {
+                b.sincerity = b.sincerity * 0.85 + j.sincerity * 0.15;
+            }
+            if j.flattery {
+                b.sincerity *= 0.92;
+            }
+            match j.stance {
+                Stance::Angry => p.affect.feel(Emotion::Anger, 0.2),
+                Stance::Offended | Stance::Defiant => p.affect.feel(Emotion::Anger, 0.08),
+                Stance::Afraid => p.affect.feel(Emotion::Fear, 0.25),
+                Stance::Moved => p.affect.feel(Emotion::Gratitude, 0.2),
+                Stance::Pleased | Stance::Warm | Stance::Engaged => {
+                    p.affect.feel(Emotion::Joy, 0.04)
+                }
+                Stance::Flustered => p.affect.feel(Emotion::Love, 0.05),
+                _ => {}
+            }
+            if !j.stance.is_hostile() {
+                p.needs.add(Need::Belonging, 0.03);
+            }
+            if j.acts.contains(&Act::Compliment) && j.sincerity > 0.5 {
+                p.needs.add(Need::Esteem, 0.04);
+            }
+        }
+        for effect in &j.effects {
+            match effect {
+                Effect::Wronged(deed) => {
+                    let witnesses = if self.audience > 0.3 {
+                        Witnesses::Nearby
+                    } else {
+                        Witnesses::Nobody
+                    };
+                    society.deed(
+                        &player,
+                        *deed,
+                        Some(&self.npc),
+                        witnesses,
+                        &clip(&a.text, 120),
+                    );
+                }
+                Effect::Apology { sincerity } => {
+                    let p = &mut society.people[i];
+                    let forgiveness =
+                        faith(p.faith).tenets.forgiveness * 0.5 + p.traits.agreeableness * 0.5;
+                    let name = player_name(society, &player);
+                    let p = &mut society.people[i];
+                    if let Some(g) = p
+                        .grievances
+                        .iter_mut()
+                        .find(|g| g.against == player && g.open())
+                    {
+                        let relief = apology(g, *sincerity, 0.0, forgiveness);
+                        let (en, id) = if relief > 0.15 {
+                            (
+                                format!("{name} said sorry, and I think they meant it."),
+                                format!("{name} minta maaf, dan kurasa dia tulus."),
+                            )
+                        } else {
+                            (
+                                format!("{name} says sorry. Words cost nothing."),
+                                format!("{name} minta maaf. Kata-kata itu murah."),
+                            )
+                        };
+                        p.think(day, en, id);
+                    }
+                }
+                Effect::Denied => self.denied(society, i),
+                Effect::Comforted => {
+                    let p = &mut society.people[i];
+                    p.affect.calm(Emotion::Grief, 0.85);
+                    p.affect.calm(Emotion::Sadness, 0.75);
+                    p.affect.calm(Emotion::Fear, 0.85);
+                    p.affect.stress *= 0.85;
+                }
+                Effect::Promise(words) => {
+                    let p = &mut society.people[i];
+                    p.memory.promises.push(Promise {
+                        by: player.clone(),
+                        day,
+                        words: clip(words, 200),
+                        due: day + 30,
+                        settled: None,
+                    });
+                    if p.memory.promises.len() > 16 {
+                        p.memory.promises.remove(0);
+                    }
+                }
+                Effect::Claim(claim) => self.claim(society, i, claim),
+                Effect::Admit(claim) => self.admit(society, claim),
+                Effect::Romance(r) => {
+                    society.people[i].bond(&player).romance = *r;
+                    if matches!(r, Romance::Courting | Romance::Betrothed) {
+                        if let Some(pi) = society.idx(&player) {
+                            society.people[pi].bond(&self.npc).romance = *r;
+                        }
+                    }
+                }
+                Effect::Memorable => {
+                    let p = &mut society.people[i];
+                    p.memory.sayings.push((day, clip(&a.text, 200)));
+                    if p.memory.sayings.len() > 24 {
+                        p.memory.sayings.remove(0);
+                    }
+                }
+                Effect::Doing(activity) => society.people[i].doing = *activity,
+                Effect::Complied | Effect::Refused | Effect::Persuaded => {}
+            }
+        }
+        let after = society.people[i]
+            .bonds
+            .get(&player)
+            .cloned()
+            .unwrap_or_default();
+        Changes {
+            affection: after.affection - before.affection,
+            respect: after.respect - before.respect,
+            trust: after.trust() - before.trust(),
+            fear: after.fear - before.fear,
+            resentment: after.resentment - before.resentment,
+        }
+    }
+
+    /// The player denies what this person holds against them.
+    fn denied(&self, society: &mut Society, i: usize) {
+        let day = society.day;
+        let rules = society.rules.clone();
+        let name = player_name(society, &self.player);
+        let p = &mut society.people[i];
+        let trust = p.bonds.get(&self.player).map_or(0.4, |b| b.trust());
+        let player = self.player.clone();
+        let saw_it = p
+            .memory
+            .episodes
+            .iter()
+            .any(|e| e.actor == player && e.source.firsthand() && e.deed.is_harm());
+        let Some(g) = p
+            .grievances
+            .iter_mut()
+            .find(|g| g.against == player && g.open())
+        else {
+            return;
+        };
+        if saw_it {
+            p.bond(&player).betrayed(0.5, &rules);
+            p.think(
+                day,
+                format!("{name} denies it to my face. I know what I saw."),
+                format!("{name} menyangkal di depan mukaku. Aku tahu apa yang kulihat."),
+            );
+        } else {
+            g.certainty = clamp01(g.certainty * (1.0 - trust * 0.35));
+            g.intent = clamp01(g.intent * (1.0 - trust * 0.2));
+            p.think(
+                day,
+                format!("{name} swears it was not them. Could the talk be wrong?"),
+                format!("{name} bersumpah bukan dia. Mungkinkah kabar itu salah?"),
+            );
+        }
+    }
+
+    /// The player tells this person that someone did something.
+    fn claim(&self, society: &mut Society, i: usize, claim: &Claim) {
+        if claim.about == self.npc {
+            // An accusation to their face.
+            let guilty = society.people.iter().any(|p| {
+                p.memory
+                    .episodes
+                    .iter()
+                    .any(|e| e.actor == claim.about && e.deed == claim.deed && e.source.firsthand())
+            });
+            let p = &mut society.people[i];
+            p.affect.feel(
+                if guilty {
+                    Emotion::Shame
+                } else {
+                    Emotion::Anger
+                },
+                0.2,
+            );
+            if !guilty {
+                society.deed(
+                    &self.player,
+                    Deed::Slander,
+                    Some(&self.npc),
+                    Witnesses::Nobody,
+                    "",
+                );
+            }
+            return;
+        }
+        let known = society
+            .people
+            .iter()
+            .flat_map(|p| p.memory.episodes.iter())
+            .find(|e| {
+                e.actor == claim.about
+                    && e.deed == claim.deed
+                    && claim
+                        .victim
+                        .as_ref()
+                        .is_none_or(|v| e.target.as_ref() == Some(v))
+            })
+            .map(|e| (e.story, e.target.clone()));
+        match known {
+            Some((story, target)) => {
+                let p = &society.people[i];
+                let trust = p.bonds.get(&self.player).map_or(0.4, |b| b.trust());
+                let doubt = p
+                    .bonds
+                    .get(&claim.about)
+                    .map_or(0.0, |b| b.affection.max(0.0) * 0.6);
+                let ep = Episode {
+                    story,
+                    day: society.day,
+                    deed: claim.deed,
+                    actor: claim.about.clone(),
+                    target,
+                    source: Source::Told(self.player.clone()),
+                    certainty: clamp01(
+                        trust * society.rules.hearsay_discount * (1.0 - doubt) + 0.1,
+                    ),
+                    salience: 0.6,
+                    feeling: 0.0,
+                    permanent: false,
+                    note: String::new(),
+                };
+                society.inform(&self.npc, ep);
+            }
+            None => {
+                society.plant_rumour(
+                    &self.player,
+                    &claim.about,
+                    claim.deed,
+                    claim.victim.as_ref(),
+                    &self.npc,
+                );
+            }
+        }
+    }
+
+    /// The player owns up to a deed.
+    fn admit(&self, society: &mut Society, claim: &Claim) {
+        let known = society
+            .people
+            .iter()
+            .flat_map(|p| p.memory.episodes.iter())
+            .find(|e| {
+                e.actor == self.player
+                    && e.deed == claim.deed
+                    && claim
+                        .victim
+                        .as_ref()
+                        .is_none_or(|v| e.target.as_ref() == Some(v))
+            })
+            .map(|e| (e.story, e.target.clone()));
+        let (story, target) = match known {
+            Some(k) => k,
+            None => (society.story(), claim.victim.clone()),
+        };
+        let ep = Episode {
+            story,
+            day: society.day,
+            deed: claim.deed,
+            actor: self.player.clone(),
+            target,
+            source: Source::Told(self.player.clone()),
+            certainty: 0.95,
+            salience: 0.8,
+            feeling: 0.0,
+            permanent: claim.deed.is_grave(),
+            note: "confessed".into(),
+        };
+        society.inform(&self.npc, ep);
+    }
+}
+
+fn player_name(society: &Society, player: &CharacterId) -> String {
+    society
+        .get(player)
+        .map_or_else(|| player.0.clone(), |p| p.name.clone())
+}

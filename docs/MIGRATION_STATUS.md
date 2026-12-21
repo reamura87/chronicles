@@ -18,7 +18,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 32.14 — Wind, falling leaves and water reflections.
+Stage 33 — NPC souls and typed dialogue (after Stage 32.14).
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -617,6 +617,28 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 33 — NPC souls and typed dialogue
+
+New crates `chronicles_mind` (Bevy-free) and `chronicles_voice` (optional local LLM voice through Ollama or an OpenAI-compatible local server, plus the `talk` harness). No cloud API is used. See PROJECT_CONTEXT.md, Stage 33.
+
+These ideas were ported from the Godot repository `reamura87/the-chronicles` and rewritten in Rust:
+
+- Culture and faith profiles that shape names, taboos and the expected speech register.
+- Lineage lore with ancestors and legends.
+- Gossip with source trust.
+- Revenge that is deliberated rather than instant.
+- The register rule from the Godot design: a commoner speaking plainly to a noble loses affection, while courtly or polite speech is expected.
+
+Every number lives in the owner-requested `SoulRules` v1 proposal, not in the legacy illustrative formulas.
+
+Tests:
+
+- `chronicles_mind`: 24 unit tests, 13 dialogue tests and 5 life tests (1 performance test ignored). The dialogue tests cover spam caps, register penalties, memory of insults, rumours, anachronisms and minors. The life tests cover determinism, deliberate revenge, rulers legislating, all eras and self-fed households.
+- `chronicles_mind` also replays the owner's terminal session: a why-question, an urging, a negated question, a bare order, and a request outside the person's trade.
+- `chronicles_voice`: 7 tests against an in-process HTTP server playing Ollama and an OpenAI-compatible server.
+
+No real local model has been run yet. The game does not call these crates yet.
 
 ## Stage 32.14 — Wind, falling leaves and water reflections
 
