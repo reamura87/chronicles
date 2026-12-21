@@ -107,15 +107,17 @@ pub fn climate(x: f32, z: f32) -> Climate {
         + 5.2 * lee - 1.6 * lift;
     let river = 1. - super::terrain::smooth(((x - LAND.river(z)).abs() - 2.) / 11.);
     let ocean = 1. - super::terrain::smooth(LAND.coast(x, z) / 19.);
-    let moisture = (0.46
+    let regional = (0.46
         + 0.0035 * x
         + 0.38 * (weather - 0.5)
         + 0.24 * (inland - 0.5)
         + 0.39 * river
         + 0.34 * ocean
-        + 0.31 * lift - 0.39 * lee
         - 0.061 * (elevation - 9.).max(0.))
     .clamp(0., 1.);
+    // Bound the regional supply first. The dry western highland is far
+    // below zero and would otherwise erase condensation on its windward slopes.
+    let moisture = (regional + 0.31 * lift - 0.39 * lee).clamp(0., 1.);
     Climate {
         temp,
         moisture,
