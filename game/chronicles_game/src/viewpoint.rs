@@ -98,7 +98,7 @@ impl View {
 pub fn sync((control,survey):(Res<direct::Control>,Option<Res<WaterSurvey>>),
     rig:Res<CameraRig>, view:Res<View>, player:Res<market::Player>, selection:Res<ResidentSelection>,
     roots:Query<(&ResidentVisual,&Transform,&figure::Pose),Without<Camera3d>>,
-    mut camera:Query<(&mut Transform,&mut Projection),With<Camera3d>>,
+    mut camera:Query<(&mut Transform,&mut Projection),water_view::mirror::MainCamera>,
 ) {
     let Ok((mut t,mut projection))=camera.single_mut() else {return};
     if view.mode==Mode::Iso {
@@ -157,7 +157,7 @@ pub fn sync((control,survey):(Res<direct::Control>,Option<Res<WaterSurvey>>),
 #[derive(Component)]
 pub struct PortraitFill;
 
-pub fn lighting(view:Res<View>,mut fog:Query<&mut DistanceFog>, mut cameras:Query<(&Transform,&mut Camera),With<Camera3d>>,
+pub fn lighting(view:Res<View>,mut fog:Query<&mut DistanceFog>, mut cameras:Query<(&Transform,&mut Camera),water_view::mirror::MainCamera>,
     mut lights:Query<(&mut DirectionalLight,&mut Transform),Without<Camera3d>>,
     fill:Query<Entity,With<PortraitFill>>) {
     let Ok((camera,mut lens))=cameras.single_mut() else {return};
@@ -192,7 +192,7 @@ pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
 }
 
 pub fn isolate(view:Res<View>, selection:Res<ResidentSelection>,
-    mut cameras:Query<&mut RenderLayers,With<Camera3d>>,
+    mut cameras:Query<&mut RenderLayers,water_view::mirror::MainCamera>,
     mut roots:Query<(&ResidentVisual,&mut Visibility),With<figure::Pose>>) {
     // Props remain in the world. Only the inspection lens excludes them.
     let layers=RenderLayers::layer(usize::from(view.mode==Mode::Portrait));

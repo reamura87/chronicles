@@ -489,6 +489,7 @@ pub(super) fn blink(roots:Query<&Pose>,mut eyes:Query<(&ChildOf,&Mesh3d,&mut Lid
 #[derive(Component)]
 pub struct Pose {
     pub facing: f32,
+    pub landing: Option<Vec3>,
     idle:Idle,
     phase:f32,
     motion:f32,
@@ -529,7 +530,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         let previous=Vec3::new(scene_units(pos.x),0.,scene_units(pos.z));
         let root=commands.spawn((ResidentVisual(id),Visibility::default(),
             Transform::from_translation(previous).with_scale(Vec3::splat(p.scale())),
-            Pose {idle:Idle::default(),facing:0.,phase:0.,motion:0.,previous,display:previous,walk:gait::Walk::sample(0.,0.,p.broad),profile:p})).id();
+            Pose {idle:Idle::default(),facing:0.,landing:None,phase:0.,motion:0.,previous,display:previous,walk:gait::Walk::sample(0.,0.,p.broad),profile:p})).id();
         for part in [Part::Body,Part::Face,Part::Eyes,Part::Hair,Part::Locks,Part::Waist,Part::Arm(-1.),Part::Arm(1.),Part::Thigh(-1.),Part::Thigh(1.),
             Part::Shin(-1.),Part::Shin(1.),Part::Shoe(-1.),Part::Shoe(1.)] {
             let geometry=part.geometry(p);
@@ -550,6 +551,7 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         // Interpolate grid steps only on the rendered root. Travel phase
         // follows actual displayed distance, independently of frame rate.
         let position=t.translation;
+        pose.landing=None;
         let dt=time.delta_secs();
         if position.distance(pose.previous)>1.2 {
             pose.display=position;
@@ -567,7 +569,13 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             if moved>0.00001 {
                 let turn=delta.x.atan2(delta.z)-pose.facing;
                 pose.facing+=turn.sin().atan2(turn.cos())*mix;
-                pose.phase=(pose.phase+moved/gait::stride(pose.profile.broad)).fract();
+                let stride=gait::stride(pose.profile.broad);
+                let phase=pose.phase+moved/stride;
+                if let Some(side)=gait::heel_strike(pose.phase,phase) {
+                    let foot=Vec3::new(side*0.092,0.,0.25*stride*pose.motion);
+                    pose.landing=Some(next+Quat::from_rotation_y(pose.facing)*foot*pose.profile.scale());
+                }
+                pose.phase=phase.fract();
             }
         }
         pose.previous=position;

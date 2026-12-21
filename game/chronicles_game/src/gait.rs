@@ -37,6 +37,19 @@ fn solve(hip:Vec3, target:Vec3) -> Leg {
 
 pub fn stride(broad:bool) -> f32 { if broad {1.12} else {0.96} }
 
+// The half-cycle boundaries below are contacts, including the wrap at 1.
+pub fn heel_strike(before:f32,after:f32)->Option<f32> {
+    if after>=1. {Some(1.)} else if before<0.5 && after>=0.5 {Some(-1.)} else {None}
+}
+
+#[test]
+fn heel_strikes_alternate_only_on_crossing(){
+    assert_eq!(heel_strike(0.45,0.5),Some(-1.));
+    assert_eq!(heel_strike(0.5,0.5),None);
+    assert_eq!(heel_strike(0.5,0.62),None);
+    assert_eq!(heel_strike(0.97,1.02),Some(1.));
+}
+
 // The first half-cycle cancels the root's forward travel. A cubic return
 // joins it with the same velocity at toe-off and heel strike.
 fn step(phase:f32,side:f32,stride:f32) -> Vec3 {

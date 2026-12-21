@@ -5,6 +5,7 @@ use hydro::{R,index};
 use landscape::Batch;
 use std::f32::consts::TAU;
 pub mod light;
+pub mod mirror;
 mod wakes;
 pub(super) use wakes::{Obstacles,Stone};
 const N:usize=6;
@@ -86,7 +87,7 @@ impl<'a> Frame<'a> {
     }
 
     fn raw_depth(&self, x: i32, z: i32) -> f32 {
-        if x.abs().max(z.abs()) > R {
+        if x.abs().max(z.abs()) > hydro::EXTENT {
             return self.c.water.depth(x, z);
         }
         let d = self.c.water.at(x, z) as f32;
@@ -96,33 +97,24 @@ impl<'a> Frame<'a> {
             .before
             .get(index(x, z))
             .map_or(d, |&v| v as f32);
-        (old + (d - old) * self.alpha) * 0.001
+        let mm=old + (d - old) * self.alpha;
+        // A thin film is handled by the wet-ground shader. Only standing
+        // water gets a free surface and reflections.
+        mm * 0.001 * terrain::smooth((mm-6.)/8.)
     }
 
     fn raw_current(&self, x: i32, z: i32) -> Vec2 {
-        if x.abs().max(z.abs()) > R {
-            let land = terrain::LAND;
-            let z = z as f32;
-            if land.coast(x as f32, z) < 0. {
-                return Vec2::new(5., -14.);
-            }
-            let speed = if (z - relief::FALL).abs() < 2. {
-                94.
-            } else {
-                38.
-            };
-            return Vec2::new(land.river(z + 1.) - land.river(z), 1.) * speed;
-        }
+        if terrain::LAND.coast(x as f32,z as f32)<0. {return Vec2::new(5.,-14.);}
+        if x.abs().max(z.abs())>hydro::EXTENT {return Vec2::ZERO;}
         let [u,v]=self.c.motion.flux.get(index(x,z)).copied().unwrap_or_default();
         let [a,b]=self.c.motion.previous_flux.get(index(x,z)).copied().unwrap_or_default();
         let flux=Vec2::new(a as f32,b as f32).lerp(Vec2::new(u as f32,v as f32),self.alpha);
-        // The closed valley can reach hydrostatic equilibrium. Keep a
-        // visual downstream drift in the channel, never on ponds or fields.
+        // Sub-grid drift fades with the last water in the channel.
         let z=z as f32;
         let river=terrain::LAND.river(z);
         if (x as f32-river).abs()<terrain::LAND.width(z)+0.75 && z.abs()>1.5 {
             let tangent=Vec2::new(terrain::LAND.river(z+0.5)-terrain::LAND.river(z-0.5),1.).normalize();
-            flux+tangent*23.*(1.-terrain::smooth(flux.length()/22.))
+            flux+tangent*23.*terrain::smooth(self.depth(x,z as i32)/0.32)*(1.-terrain::smooth(flux.length()/22.))
         } else {flux}
     }
 
@@ -140,7 +132,7 @@ impl<'a> Frame<'a> {
         let h = if d > 0. {
             bed + d + wave.clamp(-d * 0.4, d * 0.4) + 0.002
         } else {
-            bed.min(terrain::LAND.stage(p.y)) - 0.012
+            bed - 0.024
         };
         let n = Vec3::new(
             -0.11 * a.cos() - 0.15 * speed * dir.x * phase.cos(),
@@ -192,11 +184,15 @@ impl<'a> Frame<'a> {
     fn cascade(&self,out:&mut Batch){
         let z=relief::FALL;
         let land=terrain::LAND;
-        let upper=land.stage(z-1.);
-        let lower=land.stage(z);
+        let lip_x=land.river(z-1.).round() as i32;
+        let pool_x=land.river(z).round() as i32;
+        let depth=self.depth(lip_x,z as i32-1);
+        if depth<0.04 {return;}
+        let upper=self.bed(lip_x,z as i32-1)+depth;
+        let lower=self.bed(pool_x,z as i32)+self.depth(pool_x,z as i32);
         let point=|i:i32,t:f32|{
             let f=i as f32/56.;
-            let dx=(f-0.5)*land.width(z-1.)*1.75;
+            let dx=(f-0.5)*land.width(z-1.)*1.75*(depth/0.83).sqrt().min(1.18);
             let streak=land.noise(i as f32,t*6.-self.time*6.,2.8,777);
             let front=1.93+0.16*(f*25.).sin()+0.23*streak;
             let p=Vec3::new(land.river(z-1.+t)+dx*(1.+0.16*t),
@@ -313,7 +309,7 @@ impl<'a> Frame<'a> {
     fn build<'s>(&self, center: (i32, i32), stones: impl Iterator<Item = &'s Stone>) -> Mesh {
         let mut batch = Batch::default();
         let mut levels = Shallows::new();
-        let mut affected = std::collections::BTreeMap::<(i32, i32), Vec<(&Stone, Vec2)>>::new();
+        let mut affected = wakes::Neighborhood::new();
         let mut moving = Vec::new();
         for stone in stones {
             let p=stone.base.xz();
@@ -321,7 +317,7 @@ impl<'a> Frame<'a> {
             let flow=self.current(p.x.round() as i32,p.y.round() as i32);
             if flow.length_squared()<9. {continue;}
             moving.push((stone,flow));
-            let r=stone.axes.x.max(stone.axes.z)*2.7;
+            let r=stone.axes.x.max(stone.axes.z)*4.;
             for z in (p.y-r).floor() as i32..=(p.y+r).floor() as i32 {
                 for x in (p.x-r).floor() as i32..=(p.x+r).floor() as i32 {
                     affected.entry((x,z)).or_default().push((stone,flow));
@@ -406,7 +402,7 @@ impl<'a> Frame<'a> {
         // Each stone's wake is independent; append them in the original order.
         let wakes = landscape::parallel(&moving, |&(stone, flow)| {
             let mut out = Batch::default();
-            self.wake(&mut out, stone, flow, &levels);
+            self.wake(&mut out, stone, flow, &levels, &affected);
             out.weld();
             out
         });
@@ -481,6 +477,8 @@ pub fn draw(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<light::Water>>,
     mut images: ResMut<Assets<Image>>,
+    reflection: Res<mirror::Target>,
+    weather: Res<weather::Weather>,
     surface: Query<&Mesh3d, With<Surface>>,
 ) {
     let alpha = (clock.0 / TICK_SECONDS).clamp(0., 1.);
@@ -502,12 +500,18 @@ pub fn draw(
     // Rebuilt every frame, so the main world never needs to keep a copy.
     // Render-world-only meshes are moved into the renderer instead of cloned.
     mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+    let rain=if weather.rain()>0.01 {Vec4::new(weather.rain(),weather.time,0.,0.)}else{Vec4::ZERO};
     if let Ok(handle) = surface.single() {
+        if materials.iter().any(|(_,m)|m.extension.weather!=rain) {
+            for (_,m) in materials.iter_mut(){m.extension.weather=rain;}
+        }
         meshes.insert(handle.0.id(), mesh);
         // Insert reports Added; flag Modified too so the old GPU allocation is freed.
         let _ = meshes.get_mut(&handle.0);
     } else {
-        let material=light::Water{base:water_material(&mut images),extension:default()};
+        let material=light::Water{base:water_material(&mut images),extension:light::Reflection {
+            scene:reflection.0.clone(),plane:terrain::WATER,weather:rain,
+        }};
         commands.spawn((Surface,Mesh3d(meshes.add(mesh)),MeshMaterial3d(materials.add(material)),
             Transform::default(),bevy::render::view::NoFrustumCulling,Name::new("Water")));
     }

@@ -5,12 +5,22 @@ use bevy::{
     prelude::*,
     render::render_resource::{AsBindGroup, ShaderRef},
 };
-const WIND: Handle<Shader> = bevy::asset::weak_handle!("fec14513-d39a-4dbc-8ec4-3f0471477f63");
+pub(crate) const WIND: Handle<Shader> =
+    bevy::asset::weak_handle!("fec14513-d39a-4dbc-8ec4-3f0471477f63");
 pub type Foliage = ExtendedMaterial<StandardMaterial, Breeze>;
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
-pub struct Breeze {}
+pub struct Breeze {
+    #[uniform(100)]
+    pub weather: Vec4,
+    #[uniform(101)]
+    pub storm: Vec4,
+}
+const SURFACE: Handle<Shader> = bevy::asset::weak_handle!("b00b8353-c4cd-4500-a868-93009bb24d82");
 impl MaterialExtension for Breeze {
+    fn fragment_shader() -> ShaderRef {
+        SURFACE.into()
+    }
     fn vertex_shader() -> ShaderRef {
         WIND.into()
     }
@@ -30,10 +40,66 @@ pub fn velocity(p: Vec2, t: f32) -> Vec2 {
 
 pub fn setup(mut shaders: ResMut<Assets<Shader>>) {
     shaders.insert(
+        SURFACE.id(),
+        Shader::from_wgsl(SURFACE_SHADER, "chronicles_damp_ground.wgsl"),
+    );
+    shaders.insert(
         WIND.id(),
         Shader::from_wgsl(SOURCE, "chronicles_breeze.wgsl"),
     );
 }
+
+const SURFACE_SHADER: &str = r#"
+#import bevy_pbr::{
+    forward_io::{VertexOutput,FragmentOutput},
+    mesh_view_bindings::globals,
+    pbr_fragment::pbr_input_from_standard_material,
+    pbr_functions::{alpha_discard,apply_pbr_lighting,main_pass_post_lighting_processing},
+}
+@group(2) @binding(100) var<uniform> weather:vec4<f32>;
+fn grain(p:vec2<f32>)->f32 {
+    let u=fract(vec3<f32>(p.xyx)*vec3<f32>(0.1031,0.1157,0.0922));
+    let v=u+dot(u,u.yzx+33.33);
+    return fract((v.x+v.y)*v.z);
+}
+fn damp_noise(q:vec2<f32>)->f32 {
+    let p=floor(q);
+    let f=smoothstep(vec2<f32>(0.),vec2<f32>(1.),fract(q));
+    return mix(mix(grain(p),grain(p+vec2<f32>(1.,0.)),f.x),
+        mix(grain(p+vec2<f32>(0.,1.)),grain(p+1.),f.x),f.y);
+}
+@fragment
+fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
+    var pbr=pbr_input_from_standard_material(in,front);
+    let base=alpha_discard(pbr.material,pbr.material.base_color);
+    let p=in.world_position.xyz;
+    let flat=smoothstep(0.33,0.95,in.world_normal.y);
+    var color=base.rgb;
+    if weather.z>0.01 {
+        let shade=damp_noise(p.xz*0.118-globals.time*vec2<f32>(0.092,0.046));
+        color*=1.-0.21*weather.z*smoothstep(0.24,0.76,shade);
+    }
+    var film=0.;
+    if weather.x+weather.y>0.001 {
+        let q=p.xz+vec2<f32>(0.29,-0.39)*p.y;
+        let mask=0.54*damp_noise(q*1.2)+0.30*damp_noise(q*4.6)+0.16*damp_noise(q*21.);
+        let snow=smoothstep(0.24,0.66,weather.y*flat*0.88+mask*0.47-0.22);
+        let wet=weather.x*(0.29+0.71*flat)*(1.-snow);
+        film=smoothstep(0.47,0.72,mask)*wet*flat;
+        color*=1.-wet*(0.27+0.27*mask);
+        color=mix(color,vec3<f32>(0.69,0.81,0.94)*(0.71+0.31*mask),snow);
+        pbr.material.perceptual_roughness=mix(pbr.material.perceptual_roughness,0.22,0.44*wet+0.54*film);
+        pbr.N=normalize(mix(pbr.N,vec3<f32>(0.,1.,0.),0.52*film));
+    }
+    pbr.material.base_color=vec4<f32>(color,base.a);
+    var lit=apply_pbr_lighting(pbr);
+    let sheen=0.016+0.17*pow(1.-clamp(dot(pbr.N,pbr.V),0.,1.),3.);
+    lit=vec4<f32>(lit.rgb+vec3<f32>(0.55,0.78,0.97)*film*sheen,lit.a);
+    var out:FragmentOutput;
+    out.color=main_pass_post_lighting_processing(pbr,lit);
+    return out;
+}
+"#;
 
 const SOURCE: &str = r#"
 #import bevy_pbr::{
@@ -49,12 +115,21 @@ const SOURCE: &str = r#"
 #import bevy_pbr::forward_io::{Vertex,VertexOutput}
 #endif
 
+@group(2) @binding(101) var<uniform> storm:vec4<f32>;
 fn velocity(p:vec2<f32>,t:f32)->vec2<f32> {
     let front=dot(p,vec2<f32>(0.61,0.27))-1.55*t;
     let veer=0.41+0.44*sin(0.19*t)+0.19*sin(front*0.32);
     let gust=0.92+0.52*sin(front*0.4+sin(0.23*p.y-0.58*t))
         +0.25*sin(front+0.42*sin(t*1.7));
-    return vec2<f32>(cos(veer),sin(veer))*gust;
+    var air=vec2<f32>(cos(veer),sin(veer))*gust;
+    if storm.z>0.0 {
+        let radial=p-storm.xy;
+        let r=max(length(radial),0.01);
+        let ratio=min(r/storm.w,storm.w/r);
+        let vortex=(vec2<f32>(-radial.y,radial.x)-radial*0.23)*(storm.z*ratio/r);
+        air=air*0.65+vortex*(0.148+0.014*sin(front*0.78-2.5*t));
+    }
+    return air;
 }
 
 @vertex

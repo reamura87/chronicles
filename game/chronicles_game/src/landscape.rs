@@ -178,7 +178,9 @@ impl Batch {
 
             return;
         }
+        let start=self.positions.len();
         vegetation::trunk(self,prop,earth,zone);
+        self.wind(start,p.y,4.*s);
     }
 
     fn grass(&mut self,x:i32,z:i32,earth:&terrain::Earth,zone:Zone) {
@@ -276,6 +278,22 @@ fn root_chunks(node:chronicles_core::harvest::NodeId)->impl Iterator<Item=(i32,i
     (left..=right).flat_map(move|i|(top..=bottom).map(move|j|(i,j)))
 }
 
+// A footfall and the visible terrain must agree even after paving or digging.
+fn finish(x:i32,z:i32,paved:bool,earth:&terrain::Earth,zone:Option<Zone>,height:f32,up:f32)->Finish {
+    let (u,v)=(x as f32+0.5,z as f32+0.5);
+    let lane=LAND.path(u,v).min(u.hypot(v)-1.4);
+    if paved || (lane<0.6 && u.hypot(v)<4.8) {
+        Finish::Setts
+    } else if (v>70. && LAND.coast(u,v)<5.) || biome::at(zone,u,v).bare() || lane<0.85 || earth.steps(x,z)!=0 || height< -0.05 {
+        Finish::Earth
+    } else if up<0.78 {Finish::Crag} else {Finish::Meadow}
+}
+
+pub(super) fn underfoot(c:&direct::Control,x:i32,z:i32)->Finish {
+    let (point,normal,_)=ground(x,z,&c.earth,c.zone());
+    finish(x,z,c.paving.0.contains(&(x,z)),&c.earth,c.zone(),point.y,normal.y)
+}
+
 fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&terrain::Earth,zone:Option<Zone>)->Batch {
     let mut m=Batch::default();
     let mut grid=Vec::new();
@@ -307,13 +325,7 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
             let x=cx*SIDE+i;
             let z=cz*SIDE+j;
             let paved=paving.0.contains(&(x,z));
-            let (u,v)=(x as f32+0.5,z as f32+0.5);
-            let lane=LAND.path(u,v).min(u.hypot(v)-1.4);
-            let finish=if paved || (lane<0.6 && u.hypot(v)<4.8) {
-                Finish::Setts
-            } else if (v>70. && LAND.coast(u,v)<5.) || biome::at(zone,u,v).bare() || lane<0.85 || earth.steps(x,z)!=0 || grid[k].0.y< -0.05 {
-                Finish::Earth
-            } else if grid[k].1.y<0.78 {Finish::Crag} else {Finish::Meadow};
+            let finish=finish(x,z,paved,earth,zone,grid[k].0.y,grid[k].1.y);
             for idx in indices {
                 let (p,n,c)=grid[idx];
                 let tint=Vec3::new(0.34,0.32,0.27)*(0.8+0.39*LAND.hash(x,z,71));
@@ -379,7 +391,8 @@ pub struct Chunks {
     paving:terrain::Paving,
     removed:gathering::Sites,
     pub(super) live:BTreeMap<(i32,i32),Entity>,
-    material:Option<Handle<breeze::Foliage>>,
+    pub(super) material:Option<Handle<breeze::Foliage>>,
+    toppled:std::collections::BTreeSet<(chronicles_core::harvest::NodeId,u64,[i16;2])>,
 }
 
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
@@ -391,11 +404,13 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
         chunks.live.clear();
         chunks.zone=control.zone();
     }
-    if chunks.earth!=control.earth || chunks.paving!=control.paving || chunks.removed!=control.removed {
+    let toppled=control.water.forest.toppled().collect();
+    if chunks.earth!=control.earth || chunks.paving!=control.paving || chunks.removed!=control.removed || chunks.toppled!=toppled {
         let dirty:std::collections::BTreeSet<_>=chunks.paving.0.symmetric_difference(&control.paving.0)
             .map(|&(a,b)|(a.div_euclid(SIDE),b.div_euclid(SIDE)))
             .chain(chunks.earth.dirty(&control.earth))
             .chain(chunks.removed.symmetric_difference(&control.removed).copied().flat_map(root_chunks))
+            .chain(chunks.toppled.symmetric_difference(&toppled).flat_map(|&(id,_,_)|root_chunks(id)))
             .collect();
         for key in dirty {
             if let Some(entity)=chunks.live.remove(&key) {commands.entity(entity).despawn();}
@@ -403,6 +418,7 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
         chunks.earth=control.earth.clone();
         chunks.paving=control.paving.clone();
         chunks.removed=control.removed.clone();
+        chunks.toppled=toppled;
     }
     let material=chunks.material.get_or_insert_with(||materials.add(breeze::Foliage {
         base:images.as_deref_mut().map(ground_art::material).unwrap_or_default(),extension:default()
@@ -417,12 +433,14 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
         .filter(|key| !chunks.live.contains_key(key))
         .collect();
     let zone = control.zone();
+    let mut hidden=control.removed.clone();
+    hidden.extend(chunks.toppled.iter().map(|entry|entry.0));
     let built = parallel(&missing, |&(i, j)| {
         let mut batch = build(
             i,
             j,
             &control.paving,
-            &control.removed,
+            &hidden,
             &control.earth,
             zone,
         );

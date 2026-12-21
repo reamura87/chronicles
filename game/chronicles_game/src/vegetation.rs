@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 use crate::foliage::{self,Species::{self,*}};
 pub(crate) mod fall;
+pub(crate) mod windfall;
+pub use windfall::Windfall;
 struct Tree {
     base: Vec3,
     prop: terrain::Prop,
@@ -316,7 +318,7 @@ impl Cards {
 fn canopy(key:(i32,i32),control:&direct::Control,near:bool)->Cards {
     let mut out=Cards::default();
     for prop in LAND.props(key.0,key.1) {
-        if !prop.rock && !control.removed.contains(&prop.id()) {
+        if !prop.rock && !control.removed.contains(&prop.id()) && !control.water.forest.fallen(prop.id()) {
             let start=out.uv.len();
             let tree=Tree::new(prop,&control.earth,control.zone());
             tree.shade(&mut out,near,control.water.desert);
@@ -403,6 +405,9 @@ pub fn stream(
     cache.live.retain(|id, _| live.contains(id));
     let mut pending = Vec::new();
     for (&key, &parent) in &chunks.live {
+        if !cache.live.contains_key(&parent) && let Some(wood)=&chunks.material {
+            windfall::spawn(key,parent,&control,&mut commands,&mut meshes,wood,&material);
+        }
         let near = (key.0 - x).abs().max((key.1 - z).abs()) <= 1;
         if let Some(&(last, dry, child)) = cache.live.get(&parent) {
             if (near, desert) == (last, dry) {

@@ -108,6 +108,9 @@ fn toggle(
 // The worst frame of each window exposes hitches that an average hides.
 fn readout(
     store: Res<DiagnosticsStore>,
+    day: Option<Res<daylight::Day>>,
+    weather: Option<Res<weather::Weather>>,
+    volume: Option<Res<soundscape::Volume>>,
     time: Res<Time<Real>>,
     mut window: Local<(f32, f32)>,
     mut text: Query<&mut Text, With<Readout>>,
@@ -127,6 +130,12 @@ fn readout(
         .and_then(|d| d.smoothed());
     if let (Some(fps), Some(ms), Ok(mut text)) = (fps, ms, text.single_mut()) {
         text.0 = format!("{fps:.0} FPS   {ms:.1} ms   max {worst:.0} ms");
+        if let (Some(day),Some(sound))=(day,volume) {
+            let minutes=(day.hour*60.) as u32;
+            let level=if sound.muted {"Off".to_owned()} else {format!("{}%",sound.percent)};
+            let sky=weather.as_deref().map_or_else(String::new,weather::Weather::label);
+            text.0=format!("{:02}:{:02}   {sky}   Sound {level}  N  −/+     {}",minutes/60,minutes%60,text.0);
+        }
     }
 }
 

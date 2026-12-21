@@ -8,7 +8,15 @@ const LIGHT: Handle<Shader> = bevy::asset::weak_handle!("8e9a07af-51b6-4459-9f65
 pub type Water = ExtendedMaterial<StandardMaterial, Reflection>;
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
-pub struct Reflection {}
+pub struct Reflection {
+    #[texture(100)]
+    #[sampler(101)]
+    pub scene: Handle<Image>,
+    #[uniform(102)]
+    pub plane: f32,
+    #[uniform(103)]
+    pub weather: Vec4,
+}
 impl MaterialExtension for Reflection {
     fn fragment_shader() -> ShaderRef {
         LIGHT.into()
@@ -30,6 +38,27 @@ const SOURCE: &str = r#"
     pbr_functions::{apply_pbr_lighting,main_pass_post_lighting_processing},
 }
 
+@group(2) @binding(100) var scene:texture_2d<f32>;
+@group(2) @binding(101) var scene_sampler:sampler;
+@group(2) @binding(102) var<uniform> plane:f32;
+@group(2) @binding(103) var<uniform> weather:vec4<f32>;
+
+// Each cell contains an independently timed drop. Its ring dissipates
+// before reaching the cell boundary. Offset the second grid to hide seams.
+fn impact(q:vec2<f32>,time:f32)->vec3<f32>{
+    let cell=floor(q);
+    let seed=fract(sin(dot(cell,vec2<f32>(45.73,13.17)))*2571.41);
+    let clock=time*(1.14+0.61*seed)+seed;
+    let age=fract(clock);
+    let seed2=fract((seed+floor(clock)*0.17)*vec2<f32>(91.32,321.26));
+    let delta=fract(q)-0.5-(seed2-0.5)*0.22;
+    let r=length(delta);
+    let d=r-0.37*age;
+    let env=(1.-age)*smoothstep(0.,0.075,age);
+    let ring=exp(-abs(d)*66.)+0.46*exp(-abs(d+0.067)*73.)*smoothstep(0.20,0.38,age);
+    return vec3<f32>(delta/max(r,0.001)*sign(d),1.)*ring*env;
+}
+
 @fragment
 fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
     var pbr=pbr_input_from_standard_material(in,front);
@@ -41,7 +70,11 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
     let a=dot(q,vec2<f32>(8.2,17.1))-2.6*t+1.6*sin(q.x*5.4+t);
     let b=dot(q,vec2<f32>(-18.7,31.3))+3.1*t+sin(a);
     let ripple=vec3<f32>(0.074*cos(b),0.0,0.063*sin(a)+0.034*cos(a+b));
-    let n=normalize(pbr.N+ripple);
+    var drops=vec3<f32>(0.);
+    if weather.x>0.01 && in.world_normal.y>0.72 {
+        drops=weather.x*(impact(p.xz*1.41,weather.y)+impact(p.zx*2.15+11.72,weather.y+7.).yxz);
+    }
+    let n=normalize(pbr.N+ripple+vec3<f32>(drops.x,0.,drops.y)*0.53);
     pbr.N=n;
     let ray=reflect(-pbr.V,n);
     let fresnel=0.032+0.45*pow(1.-clamp(dot(n,pbr.V),0.,1.),4.);
@@ -50,14 +83,36 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
     var lit=apply_pbr_lighting(pbr);
     let exposure=smoothstep(0.012,0.24,dot(lit.rgb,vec3<f32>(0.21,0.72,0.07)));
     var sun=vec3<f32>(0.);
+    var irradiance=vec3<f32>(0.);
     for(var i=0u;i<lights.n_directional_lights;i=i+1u) {
         let light=lights.directional_lights[i];
+        irradiance+=light.color.rgb;
         let alignment=clamp(dot(ray,light.direction_to_light),0.,1.);
         sun+=light.color.rgb*view.exposure*(0.065*pow(alignment,32.)+0.64*pow(alignment,170.));
     }
     let sheen=smoothstep(0.82,1.,0.51*sin(a)+0.49*cos(b))*smoothstep(0.28,0.84,ray.y);
-    let reflection=sky*(0.041+fresnel+0.23*sheen)+sun;
-    lit=vec4<f32>(lit.rgb*(1.-fresnel)+reflection*(0.22+0.78*exposure),lit.a);
+    // Project through the mirrored eye. Waves disturb the reflected outline
+    // independently of the much finer specular glints.
+    let clip=view.clip_from_world*vec4<f32>(p.x,2.*plane-p.y,p.z,1.);
+    let uv=0.5+0.5*clip.xy/max(0.001,clip.w);
+    let warp=vec2<f32>(sin(a)+0.41*cos(b),cos(a*0.77)+0.36*sin(b));
+    let st=uv+0.0032*warp+0.014*n.xz;
+    let border=min(st,1.-st);
+    let edge=smoothstep(0.,0.035,min(border.x,border.y));
+    let image=textureSample(scene,scene_sampler,st);
+    let face=smoothstep(0.48,0.94,in.world_normal.y);
+    let foam=smoothstep(0.27,0.64,in.color.r);
+    let mask=image.a*face*edge*(1.-foam)*step(0.,clip.w);
+    let reflected=image.rgb/max(0.15,image.a)*vec3<f32>(0.83,0.91,0.96);
+    let scene_weight=mask*clamp(0.43+1.22*fresnel,0.,0.83);
+    let light=0.22+0.78*exposure;
+    // The offscreen pass supplies albedo. Tint it and the reflected sky
+    // with the same sun, moon and rim intensities as the visible banks.
+    let tint=clamp(irradiance/vec3<f32>(8650.,6980.,5450.),vec3<f32>(0.054,0.081,0.16),vec3<f32>(1.12));
+    let sky_light=sky*(0.041+fresnel+0.23*sheen)*light*tint;
+    let base=lit.rgb*(1.-fresnel)+sky_light*(1.-mask);
+    let rings=vec3<f32>(0.33,0.55,0.64)*drops.z*(0.14+0.86*tint);
+    lit=vec4<f32>(mix(base,reflected*tint,scene_weight)+sun*light*(1.-0.67*mask)+rings,lit.a);
     var out:FragmentOutput;
     out.color=main_pass_post_lighting_processing(pbr,lit);
     return out;

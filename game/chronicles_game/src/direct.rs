@@ -35,6 +35,12 @@ pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
 }
 
 pub(super) fn area(removed:&gathering::Sites,earth:&terrain::Earth,water:&hydro::Water)->WalkArea {
+    navigation(removed,earth,Some(water))
+}
+
+// A resident already overtaken by water can wade back to dry ground.
+// Solid obstacles, the coast and cliffs remain impassable during retreat.
+pub(super) fn navigation(removed:&gathering::Sites,earth:&terrain::Earth,water:Option<&hydro::Water>)->WalkArea {
         // In tenths of a scene unit. Include capsule clearance. Props sit
         // 0.85 scene units behind each interaction point in spawn_sites.
         let mut obstacles = vec![rect(0, -30, 9, 9)];
@@ -127,6 +133,13 @@ pub(super) fn input(
     time: Res<Time>,
 ) {
     let held = |key| i32::from(keys.pressed(key));
+    if keys.just_pressed(KeyCode::F12) {
+        control.water.mode=if keys.any_pressed([KeyCode::ShiftLeft,KeyCode::ShiftRight]) {
+            weather::Pattern::Auto
+        } else {control.water.mode.next()};
+        control.water.since=control.water.clock;
+        player.feedback=format!("World weather  {}",control.water.mode.name());
+    }
     let direction = GroundPoint {
         x: held(KeyCode::KeyD) - held(KeyCode::KeyA),
         z: held(KeyCode::KeyS) - held(KeyCode::KeyW),
@@ -250,8 +263,13 @@ impl Control {
         self.fraction = (self.fraction - f64::from(count)).max(0.0);
         let id = actor(index);
         if !identity::alive(engine, &id) { return; }
+        let mut escape=None;
         for _ in 0..count {
-            if !matches!(engine.step_controlled(&id, d, &self.area), Ok(true)) {
+            let Some(state)=engine.world().spatial_state(&id) else {break;};
+            let route=if self.area.open(state.position()) {&self.area} else {
+                &*escape.get_or_insert_with(||navigation(&self.removed,&self.earth,None))
+            };
+            if !matches!(engine.step_controlled(&id, d, route), Ok(true)) {
                 self.trail=None;
                 break;
             }
@@ -317,13 +335,18 @@ pub(super) fn refresh(
                     control.earth.soil(),control.earth.vertex(i,j),f32::from(control.earth.steps(i,j))*0.25));
                 let field=control.water.field(i,j).map_or_else(||"G Mark plot".to_owned(),
                     |v|format!("Field {v}/120 L"));
-                let climate=if control.water.desert {"Desert"} else {"Valley"};
-                text.0.push_str(&format!("\nWater {} L   Pool {} L   {}\n{}   Rain {} L/tick   {field}",
-                    control.water.at(i,j),control.water.total(),
-                    if control.water.at(i,j)==0 {"Dry"} else {"Wet"},climate,control.motion.rain));
+                text.0.push_str(&format!("\nDepth {} mm   Sediment {:+} mm   {field}\nRain {} L/tick   Crossing {} L/tick",
+                    control.water.at(i,j),control.earth.wear(i,j),control.motion.rain,control.motion.discharge));
                 return;
             }
             let inventory=gathering::hint(&session.0,&control,player.index,p);
+            let (lift,lee)=biome::exposure(x,z,climate.elevation);
+            let slope=if lee>0.15 {"Foehn"} else if lift>0.15 {"Windward"} else {""};
+            let front=weather::Front::new(&control.water);
+            let wind=weather::vortex(front.storm,Vec2::new(x,z)).length();
+            text.0.push_str(&format!("\n{}  {slope}   River {} L/tick   Downed {}",
+                front.pattern.name(),control.motion.discharge,control.water.forest.toppled().count()));
+            if wind>1. {text.0.push_str(&format!("   Wind {wind:.0} m/s"));}
             text.0.push_str(&format!("\n{inventory}\nF7/F8 Biome {}\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave   F4 Dig",if control.preview_zone.is_some() {"preview"} else {"auto"}));
         }
     }

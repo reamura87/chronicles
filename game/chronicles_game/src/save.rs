@@ -58,6 +58,8 @@ struct Session<E, V> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paving: Option<terrain::Paving>,
     motor: Option<(GroundPoint, f64)>,
+    #[serde(default)]
+    wading: bool,
     speed: u8,
     remainder: f32,
     target: [f32; 3],
@@ -98,6 +100,9 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         paving:world.get_resource::<direct::Control>().map(|c|&c.paving)
             .filter(|v|!v.0.is_empty()).cloned(),
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
+        wading: world.get_resource::<direct::Control>().is_some_and(|c|
+            engine.world().spatial_state(&direct::actor(world.resource::<market::Player>().index))
+                .is_some_and(|s|!c.area.open(s.position()))),
         trip: Some(world.resource::<market::Player>().trip),
         speed: world.resource::<SimulationSpeed>().0.max(1),
         remainder: world.resource::<TickAccumulator>().0,
@@ -197,7 +202,8 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     };
     if data.earth.is_some() && envelope.format!=DIRECT {return Err("Wrong earthworks scenario");}
     if data.water.is_some() && envelope.format!=DIRECT {return Err("Wrong water scenario");}
-    let water=data.water.unwrap_or_default();
+    let mut water=data.water.unwrap_or_default();
+    water.upgrade();
     if !water.valid() {return Err("Invalid water balance");}
     let earth=data.earth.unwrap_or_default();
     if !earth.valid() {return Err("Invalid earthworks");}
@@ -209,7 +215,10 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         let area=direct::area(removed,&earth,&water);
         let (direction, fraction) = data.motor.ok_or("Missing movement")?;
         let p = state.spatial_state(&data.player).ok_or("Missing player")?.position();
-        if !data.market_day || trip != travel::Trip::Hold || !area.open(p)
+        let allowed=if data.wading {
+            !area.open(p) && water.clock>0 && direct::navigation(removed,&earth,None).open(p)
+        }else {area.open(p)};
+        if !data.market_day || trip != travel::Trip::Hold || !allowed
             || direction.x.unsigned_abs() > 1 || direction.z.unsigned_abs() > 1
             || !(0.0..1.0).contains(&fraction)
         {

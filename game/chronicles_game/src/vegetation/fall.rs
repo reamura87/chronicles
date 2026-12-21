@@ -28,7 +28,7 @@ impl Fall {
     pub(super) fn new(key: (i32, i32), c: &direct::Control) -> Option<Self> {
         let mut sources = Vec::new();
         for prop in LAND.props(key.0, key.1) {
-            if prop.rock || c.removed.contains(&prop.id()) {
+            if prop.rock || c.removed.contains(&prop.id()) || c.water.forest.fallen(prop.id()) {
                 continue;
             }
             let tree = Tree::new(prop, &c.earth, c.zone());
@@ -85,7 +85,8 @@ impl Source {
         let launch = t - age;
         let phase = TAU * self.seed;
         let mut pos = self.origin;
-        let wind = breeze::velocity(pos.xz(), launch);
+        let storm=weather::Front::new(&c.water).storm;
+        let wind = breeze::velocity(pos.xz(), launch)+weather::vortex(storm,pos.xz())*0.19;
         pos += Vec3::new(wind.x, 0., wind.y) * 0.045;
         let mut vel = Vec3::new(0., -0.23, 0.);
         let mut elapsed = 0.;
@@ -99,7 +100,7 @@ impl Source {
         // final step keeps the motion smooth even at variable frame rates.
         while !resting && elapsed < age {
             let dt = (age - elapsed).min(0.18);
-            let flow = breeze::velocity(pos.xz(), launch + elapsed);
+            let flow = breeze::velocity(pos.xz(), launch + elapsed)+weather::vortex(storm,pos.xz())*0.19;
             let flutter = (elapsed * 4.5 + phase).sin();
             let drift = flow * 0.43 + flow.perp() * flutter * 0.62;
             let terminal = Vec3::new(drift.x, -0.68 - 0.46 * self.seed + 0.27 * flutter, drift.y);

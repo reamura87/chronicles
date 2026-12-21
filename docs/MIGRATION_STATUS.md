@@ -18,7 +18,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 33 — NPC souls and typed dialogue (after Stage 32.14).
+Stage 33.4 — Watershed, mountain climate and windthrow.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -617,6 +617,40 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 33.4 — Watershed, mountain climate and windthrow
+
+The main game now simulates runoff on a 257 × 257 metre-sample grid. Rain fills soil and irrigation plots, collects in depressions and can overtop the banks. A dry spell can expose riverbeds and stop the waterfall. The sea maintains its own level. Erosion and coastal abrasion alter the ground separately from digging and filling.
+
+Prevailing westerlies create wetter mountain approaches and warmer, drier lee slopes. A moving cyclone bends vegetation and can topple trees along its local wind vector. Tree damage, direction, ground changes and water stores survive saves. Fallen trees remain harvestable at the root. Collision still represents the root, so the length of the fallen trunk does not block paths.
+
+Press F12 to cycle the actual world through monsoon, cyclone, drought and automatic weather. Shift+F12 returns to automatic weather. A forced event affects the saved game and returning to automatic leaves the damage in place. F11 remains a visual override. Press F10 five times from the initial view to inspect the wooded river. F4 shows depth and natural sediment at the target, regional rainfall and flow under the crossing.
+
+The automatic schedule uses a compressed twelve-day cycle. Wet spells, a possible cyclone and two dry days provide repeatable gameplay tests. Wind exposure uses the generated relief. Snow is visual only. Long-term climate oscillations, evolving ecosystems, NPC interpretation, sediment mass accounting and fully resolved ocean waves remain future work.
+
+## Stage 33.3 — Local weather preview
+
+The landscape game starts in automatic weather mode. Local temperature, moisture, elevation, biome, time of day and seeded regional variation influence the forecast. Rain and snow drift with the wind. Overcast skies soften direct light, fog obscures distant details, and storms produce a branching bolt, a short pulse of light and delayed thunder. Rain wets exposed surfaces and generates expanding rings in water. Wet surfaces dry gradually and snow lingers briefly on upward-facing surfaces.
+
+Press F11 to cycle through rain, thunderstorm, fog, snow, overcast, clear and automatic weather. The asterisk denotes a manual preview, including when the selection would be unusual in that biome. Shift+F11 restores automatic weather immediately. F10 cycles through camera landmarks. The wooded riverbank on the fifth press is convenient for viewing rain ripples.
+
+Manual visual previews do not modify water stores. Stage 33.4 connects the underlying regional forecast to the simulation.
+
+## Stage 33.2 — Daylight, nature sounds and footfalls
+
+In the main game the sun, moon, ambient light, shadow direction, fog and water tint follow the existing day clock. The perspective view also has a procedural sky and stars. A day spans 120 half-second ticks, or one minute at normal speed. Use 1, 2 and 4 to change the simulation speed. Pause freezes daylight, and restoring the simulation also restores the time of day. The portrait studio keeps neutral lighting.
+
+Outdoor ambience uses live stereo synthesis. Wind follows the same field as vegetation. Bird calls and insect trills respond to daylight and biome. River sounds, waterfall noise and waves respond to the listener's location. Rain follows the simulated shower. The F10 scenery camera moves the listener to its landmark.
+
+The controlled character's heel strikes trigger different sounds on stone, soil, grass, sand, snow and in shallow water. The game fades sound out on pause and in portrait mode. Press N to mute or unmute and use the minus and equals keys to change the session volume. No imported music, samples or visual art are required.
+
+## Stage 33.1 — Scenery reflections and local river flow
+
+The water renderer uses a reflected camera to draw streamed vegetation, banks, cliffs and stones into a transparent target. The pass shares mesh and atlas handles with the world and uses the same wind deformation. The water shader distorts the result with small waves and mixes it with sky and sun highlights. Fast white water, the vertical waterfall face and the edges of the target fade towards the base water material.
+
+River stones expose an elliptical section at the local water height. A potential-flow approximation slows the current at the bow and accelerates it along the sides. Alternating eddies disturb the downstream surface. Foam traces the combined velocity field of neighbouring stones using midpoint integration. The local surface model takes its incoming flow from the water renderer. It does not feed visual displacements into the metre-scale water budget, saves or navigation.
+
+From the initial isometric view, press F10 once for the waterfall, twice for the estuary or five times for the wooded riverbank. Q and E adjust the zoom. The reflection pass stays off in portrait mode.
 
 ## Stage 33 — NPC souls and typed dialogue
 

@@ -141,7 +141,7 @@ impl Region {
         out
     }
 
-    pub fn area(self,mut obstacles:Vec<WalkRect>,removed:&gathering::Sites, earth:&Earth,water:&hydro::Water)->WalkArea {
+    pub fn area(self,mut obstacles:Vec<WalkRect>,removed:&gathering::Sites, earth:&Earth,water:Option<&hydro::Water>)->WalkArea {
         let limit=LIMIT/10;
         // Merge contiguous unsafe cells into a single run for each row.
         for z in -limit..limit {
@@ -150,7 +150,11 @@ impl Region {
                 let ys=earth.corners(x,z);
                 let low=ys.into_iter().fold(f32::INFINITY,f32::min);
                 let high=ys.into_iter().fold(f32::NEG_INFINITY,f32::max);
-                if x<limit && (water.blocked(x,z) || high-low>0.87) {
+                let unsafe_ground=match water {
+                    Some(w)=>w.blocked(x,z) || high-low>0.87,
+                    None=>self.coast(x as f32,z as f32)< -1.5 || high-low>1.5,
+                };
+                if x<limit && unsafe_ground {
                     run.get_or_insert(x);
                 } else if let Some(left)=run.take() {
                     obstacles.push(WalkRect{min:GroundPoint{x:left*10-2,z:z*10-2},
@@ -304,7 +308,23 @@ fn interpolate(x:f32,z:f32,vertex:impl Fn(i32,i32)->f32)->f32 {
 // Ordered sparse vertex deltas, measured in quarter metres. Only interior
 // vertices may change, so each step displaces the same volume (0.25 m³).
 #[derive(Clone,Debug,Default,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
-pub struct Earth(Vec<(i32,i32,i8)>);
+#[serde(from="EarthData")]
+pub struct Earth(Vec<(i32,i32,i8)>,Vec<(i32,i32,i16)>);
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum EarthData {
+    Layers(Vec<(i32,i32,i8)>,Vec<(i32,i32,i16)>),
+    Legacy(Vec<(i32,i32,i8)>),
+}
+impl From<EarthData> for Earth {
+    fn from(data:EarthData)->Self {
+        match data {
+            EarthData::Layers(work,wear)=>Self(work,wear),
+            EarthData::Legacy(work)=>Self(work,vec![]),
+        }
+    }
+}
 
 impl Earth {
     fn find(&self,x:i32,z:i32)->Result<usize,usize> {
@@ -316,7 +336,28 @@ impl Earth {
     }
 
     pub fn vertex(&self,x:i32,z:i32)->f32 {
-        base(x,z)+0.25*f32::from(self.steps(x,z))
+        base(x,z)+0.25*f32::from(self.steps(x,z))+0.001*f32::from(self.wear(x,z))
+    }
+
+    pub fn wear(&self,x:i32,z:i32)->i16 {
+        self.1.binary_search_by_key(&(x,z),|&(i,j,_)|(i,j)).map_or(0,|i|self.1[i].2)
+    }
+
+    // Natural sediment in millimetres never credits the player's soil stock.
+    pub fn weather(&mut self,x:i32,z:i32,mm:i16)->bool {
+        if !Self::exposed(x,z) {return false;}
+        let d=self.wear(x,z)+mm;
+        if !(-450..=180).contains(&d) {return false;}
+        match self.1.binary_search_by_key(&(x,z),|&(i,j,_)|(i,j)) {
+            Ok(i) if d==0=>{self.1.remove(i);}
+            Ok(i)=>self.1[i].2=d,
+            Err(i)=>self.1.insert(i,(x,z,d)),
+        }
+        true
+    }
+
+    fn exposed(x:i32,z:i32)->bool {
+        x.unsigned_abs().max(z.unsigned_abs())< (LIMIT/10) as u32 && x*x+z*z>=64
     }
 
     pub fn height(&self,x:f32,z:f32)->f32 {
@@ -336,7 +377,7 @@ impl Earth {
         -self.0.iter().map(|v|i32::from(v.2)).sum::<i32>()
     }
 
-    pub fn empty(&self)->bool {self.0.is_empty()}
+    pub fn empty(&self)->bool {self.0.is_empty() && self.1.is_empty()}
 
     fn allowed(x:i32,z:i32)->bool {
         x.unsigned_abs().max(z.unsigned_abs())<40 && x*x+z*z>=49
@@ -347,6 +388,8 @@ impl Earth {
         self.0.iter().all(|&(x,z,d)|Self::allowed(x,z) && (1..=12).contains(&d.unsigned_abs()))
             && self.0.windows(2).all(|w|(w[0].0,w[0].1)<(w[1].0,w[1].1))
             && self.soil()>=0
+            && self.1.iter().all(|&(x,z,d)|Self::exposed(x,z) && d!=0 && (-450..=180).contains(&d))
+            && self.1.windows(2).all(|w|(w[0].0,w[0].1)<(w[1].0,w[1].1))
     }
 
     pub fn change(&mut self,(x,z):(i32,i32),fill:bool)->Result<(),&'static str> {
@@ -366,8 +409,10 @@ impl Earth {
     // sharing any of these five vertices need a fresh mesh, even after load.
     pub fn dirty(&self,other:&Self)->std::collections::BTreeSet<(i32,i32)> {
         let mut out=std::collections::BTreeSet::new();
-        for &(x,z,_) in self.0.iter().chain(&other.0) {
-            if self.steps(x,z)==other.steps(x,z) {continue;}
+        let edits=self.0.iter().chain(&other.0).map(|&(x,z,_)|(x,z));
+        let wear=self.1.iter().chain(&other.1).map(|&(x,z,_)|(x,z));
+        for (x,z) in edits.chain(wear) {
+            if self.steps(x,z)==other.steps(x,z) && self.wear(x,z)==other.wear(x,z) {continue;}
             for (i,j) in [(x,z),(x-1,z),(x+1,z),(x,z-1),(x,z+1)] {
                 for a in [i-1,i] {
                     for b in [j-1,j] {out.insert((a.div_euclid(SIDE),b.div_euclid(SIDE)));}
@@ -388,9 +433,9 @@ mod earth_tests {
         assert!(earth.change((8,0),true).is_err());
         assert!(earth.change((0,0),false).is_err());
         assert!(earth.change((-19,-7),false).is_err());
-        assert!(!Earth(vec![(8,0,1)]).valid());
-        assert!(!Earth(vec![(8,0,-1),(8,0,-1)]).valid());
-        assert!(!Earth(vec![(i32::MIN,0,-1)]).valid());
+        assert!(!Earth(vec![(8,0,1)],vec![]).valid());
+        assert!(!Earth(vec![(8,0,-1),(8,0,-1)],vec![]).valid());
+        assert!(!Earth(vec![(i32::MIN,0,-1)],vec![]).valid());
         for _ in 0..12 {earth.change((8,0),false).unwrap();}
         assert!(earth.change((8,0),false).is_err());
         for _ in 0..12 {earth.change((8,0),true).unwrap();}

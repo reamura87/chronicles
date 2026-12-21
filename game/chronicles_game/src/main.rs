@@ -8,6 +8,9 @@ struct WaterSurvey;
 mod terrain;
 mod relief;
 mod breeze;
+mod daylight;
+mod weather;
+mod soundscape;
 mod biome;
 mod landscape;
 mod ground_art;
@@ -192,7 +195,8 @@ fn main() {
             .init_resource::<landscape::Chunks>()
             .add_systems(Update,(landscape::stream,vegetation::stream.after(landscape::stream),
                 vegetation::fall::animate.after(vegetation::stream),
-                landscape::cursor,water_view::draw.after(landscape::stream)).after(direct::follow));
+                vegetation::windfall::animate.after(vegetation::stream),
+                landscape::cursor,water_view::draw.after(landscape::stream).after(weather::update)).after(direct::follow));
     }
 
     // Deterministic capture for software rendering, independent of wall-clock FPS.
@@ -200,8 +204,11 @@ fn main() {
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f64(1./24.)));
     }
-    app.add_plugins(DefaultPlugins)
-        .add_plugins(MaterialPlugin::<breeze::Foliage>::default())
+    app.add_plugins(DefaultPlugins);
+    if !legacy && !patrol {
+        app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature));
+    }
+    app.add_plugins(MaterialPlugin::<breeze::Foliage>::default())
         .add_plugins(MaterialPlugin::<water_view::light::Water>::default())
         .add_systems(Startup,water_view::light::setup)
         .add_systems(Startup,breeze::setup)
@@ -295,6 +302,7 @@ fn setup_scene(
 
     commands.spawn((
         RenderLayers::layer(0).with(1),
+        daylight::KeyLight,
         DirectionalLight {
             color: Color::srgb(1.,0.889,0.723),
             illuminance: 8_100.0,
@@ -315,6 +323,7 @@ fn setup_scene(
     // Soft cool edge light separates the hair and shoulders from the sky.
     commands.spawn((
         RenderLayers::layer(0).with(1),
+        daylight::RimLight,
         DirectionalLight {
             color: Color::srgb(0.74,0.83,1.0),
             illuminance: 1340.0,
@@ -456,7 +465,7 @@ fn advance_simulation(
         accumulator.0 = 0.0;
         if needs::advance(&mut session.0,motor.as_ref().map(|m|&m.area)) {
             if let Some(c)=motor.as_deref_mut()
-                && c.water.advance(&c.earth,&mut c.motion) {
+                && c.water.simulate(&mut c.earth,&mut c.motion,&c.removed) {
                 c.area=direct::area(&c.removed,&c.earth,&c.water);
             }
             needs::pack_spares(&mut session.0);
@@ -1555,15 +1564,38 @@ mod tests {
         keys(&mut app,&[KeyCode::KeyD],7000);
         assert_eq!(where_is(&app,0).x,140);
         keys(&mut app,&[KeyCode::F4],0);
+        let before=app.world().resource::<direct::Control>().earth.clone();
         keys(&mut app,&[KeyCode::KeyE],0);
         let earth=|app:&App|app.world().resource::<direct::Control>().earth.clone();
         assert_eq!(earth(&app).steps(16,0),-1);
         keys(&mut app,&[KeyCode::F5],0);
         keys(&mut app,&[KeyCode::KeyR],0);
-        assert!(earth(&app).empty());
+        assert_eq!(earth(&app),before);
         keys(&mut app,&[KeyCode::F9],0);
         assert_eq!(earth(&app).steps(16,0),-1);
         assert_eq!(earth(&app).soil(),1);
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn world_weather_buttons_survive_load_and_pause_freezes_water() {
+        let mut app=direct_app();
+        let dir=slot_directory(&mut app,"cyclone");
+        keys(&mut app,&[KeyCode::F12],0);
+        frame(&mut app,0);
+        keys(&mut app,&[KeyCode::F12],0);
+        let snapshot=|a:&App|a.world().resource::<direct::Control>().water.clone();
+        assert_eq!(snapshot(&app).mode,weather::Pattern::Cyclone);
+        frame(&mut app,35000);
+        let storm=snapshot(&app);
+        assert!(storm.forest.toppled().count()>0 && storm.valid());
+        keys(&mut app,&[KeyCode::F5],0);
+        keys(&mut app,&[KeyCode::F12],0);
+        assert_eq!(snapshot(&app).mode,weather::Pattern::Drought);
+        keys(&mut app,&[KeyCode::F9],0);
+        assert_eq!(snapshot(&app),storm);
+        keys(&mut app,&[KeyCode::Space],1000);
+        assert_eq!(snapshot(&app),storm);
         let _=std::fs::remove_dir_all(dir);
     }
 

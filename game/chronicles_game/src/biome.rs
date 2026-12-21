@@ -98,9 +98,13 @@ pub struct Climate {
 
 pub fn climate(x: f32, z: f32) -> Climate {
     let elevation = super::terrain::base(x.round() as i32, z.round() as i32);
+    // Prevailing westerlies. Rising air condenses on the approach to a
+    // ridge. On descent it warms and retains a decaying rain shadow.
+    let (lift, lee) = exposure(x, z, elevation);
     let inland = LAND.noise(x, z, 36., 703);
     let weather = LAND.noise(x, z, 17., 704);
-    let temp = 14. + z * 0.238 + (inland - 0.5) * 10. - 0.58 * elevation.max(0.);
+    let temp = 14. + z * 0.238 + (inland - 0.5) * 10. - 0.58 * elevation.max(0.)
+        + 5.2 * lee - 1.6 * lift;
     let river = 1. - super::terrain::smooth(((x - LAND.river(z)).abs() - 2.) / 11.);
     let ocean = 1. - super::terrain::smooth(LAND.coast(x, z) / 19.);
     let moisture = (0.46
@@ -109,6 +113,7 @@ pub fn climate(x: f32, z: f32) -> Climate {
         + 0.24 * (inland - 0.5)
         + 0.39 * river
         + 0.34 * ocean
+        + 0.31 * lift - 0.39 * lee
         - 0.061 * (elevation - 9.).max(0.))
     .clamp(0., 1.);
     Climate {
@@ -116,6 +121,15 @@ pub fn climate(x: f32, z: f32) -> Climate {
         moisture,
         elevation,
     }
+}
+
+pub fn exposure(x: f32, z: f32, h: f32) -> (f32, f32) {
+    let up = |dx| super::terrain::base(x.round() as i32 - dx, z.round() as i32);
+    let rise = (h - up(9)) * 0.65 + (up(-6) - h) * 0.35;
+    let barrier = [6, 13, 23, 36].into_iter()
+        .map(|d| up(d) - h - 0.22 * d as f32)
+        .fold(0., f32::max);
+    (super::terrain::smooth(rise / 10.), super::terrain::smooth(barrier / 15.))
 }
 
 impl Climate {

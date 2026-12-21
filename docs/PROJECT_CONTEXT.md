@@ -647,6 +647,32 @@ The whole workspace keeps MSRV 1.85.
 
 Still open: wiring societies into the Bevy game and the `WorldState` event ledger, and calibrating `SoulRules` against play.
 
+### Stage 33.1 — Scenery reflections and local river flow
+
+`water_view/mirror.rs` reserves render layer 2 for streamed scenery. The reflected camera renders before the player camera. Use the `MainCamera` filter for player camera queries in the landscape game. The target scales with the window up to 800 pixels on the longer axis. Only terrain and vegetation mesh instances are eligible. Exclude water and UI to avoid feedback. The reflection uses a local horizontal plane with regional clipping, so it approximates water at different elevations in the same view.
+
+`water_view/wakes.rs` evaluates velocity around each immersed rock section. Keep the spatial lookup radius consistent with the velocity cutoff. The local pressure response deforms shallow triangles, and foam follows the combined field over those triangles. Stone positions come from streamed geometry and must never affect saved simulation state through camera movement.
+
+### Stage 33.2 — Daylight, nature sounds and footfalls
+
+`daylight::Day` derives fractional time from the engine tick, ticks per day and the saved tick accumulator. Use it for cues that must respect pause, speed and restore. The sky dome follows only the perspective player camera. The water shader tints reflected radiance from the directional lights.
+
+`soundscape` runs a single Bevy audio source. The game thread publishes target levels and the controlled character's contact through atomics. The decoder synthesizes stereo frames at 24 kHz in real time. Keep synthesis independent of simulation speed to avoid pitch changes. `figure::Pose::landing` follows the displayed gait at phases 0 and 0.5. `landscape::underfoot` shares material selection with rendered terrain. The audio controls are session preferences outside the simulation save.
+
+### Stage 33.3 — Local weather preview
+
+`weather::forecast` reads climate and a seeded regional field sampled in 30-tick intervals. Manual F11 previews are local overrides. Camera movement, shader wetness, snow cover and F11 overrides never write to hydrology or NPC state.
+
+`weather/particles.rs` builds a single translucent mesh near the view. `daylight` handles optical effects, `breeze` shades damp or snowy terrain and vegetation, `water_view/light.rs` generates rain impacts in world space, and `soundscape` synthesizes rain and delayed thunder. No weather textures or sound files are loaded.
+
+### Stage 33.4 — Watershed and storm damage
+
+`weather::Front` samples the saved water clock once per simulation tick. The camera and `hydro/watershed.rs` use the same front. Prevailing west winds sample elevation differences and upwind barriers in `biome::exposure`. F12 selects monsoon, cyclone, drought or automatic weather and Shift+F12 restores automatic scheduling. Both the forced mode and its start tick are saved. The compressed automatic cycle lasts twelve game days. The first cyclone passes on day six. Snow remains a surface effect.
+
+Water is measured in litres over one-square-metre cells. The balance includes surface water, plots, soil retention, delayed recharge and any legacy vapour. Net exchange accounts for rain, springs, evaporation, drainage and the sea boundary. Older 81 × 81 basins expand on restore. `Earth` stores millimetres of natural sediment separately from quarter-metre player edits. A resident caught by rising water can wade out. Navigation blocks entry at 180 mm depth.
+
+The moving vortex drives the vegetation and reflected-scene shaders, rain, leaves, wind audio and persistent tree stress. `vegetation/windfall.rs` uses the original resource IDs and a sorted damage list. It derives storm resistance from the generated tree, stores the direction at failure and rotates the wood and crown around the root over 3.4 ticks. The harvest site and collider stay at the root. All gameplay calculations are independent of streamed mesh lifetimes.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -686,6 +712,10 @@ The project has progressed through these foundations:
 | 32.13 | Rounded stones, curved grass, seed heads and ground texture | Local implementation |
 | 32.14 | Travelling gusts, falling leaves, water reflections and rock wakes | Local implementation |
 | 33 | NPC souls, society simulation and typed dialogue (`chronicles_mind`, `chronicles_voice`) | Local implementation |
+| 33.1 | Reflected scenery and local currents around stones | Local implementation |
+| 33.2 | Calendar lighting, synthesized outdoor ambience and surface footsteps | Local implementation |
+| 33.3 | Local weather, wet surfaces, snow cover and rain ripples | Local implementation |
+| 33.4 | Regional runoff, flooding, drought, weathering, rain shadows and windthrow | Local implementation |
 | 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
 | 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |
 | 32.10 | Erosion, rock faces, tree ages, shoots, shrub cover, wind and haze | Local implementation |
