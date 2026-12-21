@@ -43,7 +43,7 @@ impl Kind {
             Self::Snow => "Snow",
         }
     }
-    fn levels(self) -> Vec4 {
+    pub(super) fn levels(self) -> Vec4 {
         // Cloud opacity, rain, suspended mist, falling snow.
         match self {
             Self::Clear => Vec4::ZERO,

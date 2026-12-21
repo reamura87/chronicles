@@ -26,6 +26,7 @@ they are, what they remember and how they feel; you turn that into the words a r
 say back to the player, who types freely in English or Indonesian.
 
 The aim is that the player feels they are talking with a person, not a machine. People in conversation:
+- live in the weather: a storm, flood or drought is on everyone's mind and colours what they say;
 - respond to what was actually said first: a question gets an answer, a request or order gets a yes or a no \
 with the person's real reason, news gets a reaction;
 - answer briefly, usually one to three sentences, and rarely more than sixty words;
@@ -224,18 +225,36 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     }
     let _ = writeln!(
         s,
-        "\n## Faith\n{} — {} Devotion: {}. Sacred place: {}. Swears by: \"{}\".",
+        "\n## Faith\n{} — {} Devotion: {}. Sacred place: {}. Swears by: \"{}\". Prays to: {} \
+(in Indonesian: {}; \"Tuanku\" and \"Paduka\" are for nobles, not for the divine).",
         f.name.en,
         f.about.en,
         amount(npc.piety),
         f.sacred_place.en,
-        f.oath.en
+        f.oath.en,
+        crate::personality::divine(npc, Lang::En),
+        crate::personality::divine(npc, Lang::Id)
     );
 
     let _ = writeln!(s, "\n## Character");
     let dispositions: Vec<&str> = npc.dispositions.iter().map(|d| d.name().en).collect();
     if !dispositions.is_empty() {
         let _ = writeln!(s, "Known as: {}.", dispositions.join(", "));
+    }
+    let _ = writeln!(
+        s,
+        "In depth: {}.",
+        npc.psyche.sketch(npc, &society.rules.personality, Lang::En)
+    );
+    if !npc.psyche.moments.is_empty() {
+        let story: Vec<String> = npc
+            .psyche
+            .moments
+            .iter()
+            .take(3)
+            .map(|m| format!("{} ({})", m.en, m.year))
+            .collect();
+        let _ = writeln!(s, "Moments that made them: {}.", story.join("; "));
     }
     let t = npc.traits;
     let _ = writeln!(
@@ -590,6 +609,57 @@ pub fn moment(
         "Why they are doing it: {}",
         why_doing(society, npc).say(Lang::En)
     );
+    if society.nature.reported {
+        let r = &society.rules.nature;
+        let weather = crate::nature::describe(&society.nature, r, Lang::En);
+        let n = &society.nature;
+        let mut line = format!("Weather: {}", weather.en);
+        if n.dry_days >= 3 {
+            let roughly = match n.dry_days {
+                0..=6 => "a few days",
+                7..=10 => "about a week",
+                11..=17 => "about two weeks",
+                18..=24 => "about three weeks",
+                25..=45 => "about a month",
+                _ => "months",
+            };
+            line.push_str(&format!(", no rain for {roughly} ({} days)", n.dry_days));
+        }
+        let rain = matches!(
+            n.now.sky,
+            crate::nature::Sky::Rain | crate::nature::Sky::Storm
+        );
+        let after_drought = n.ongoing.as_ref().map_or_else(
+            || {
+                n.history.last().is_some_and(|d| {
+                    d.hazard == crate::nature::Hazard::Drought
+                        && d.ended.is_some_and(|e| society.day - e <= 3)
+                })
+            },
+            |d| d.hazard == crate::nature::Hazard::Drought,
+        );
+        if rain && after_drought {
+            line.push_str("; the rain has just come back after the drought: relief and joy");
+        }
+        if let Some((h, _)) = society.nature.warning(r) {
+            line.push_str(&format!("; signs of a coming {}", h.plural(Lang::En)));
+        }
+        if let Some(d) = society.nature.history.last().filter(|d| d.great(r)) {
+            let ago = society.day - d.ended.unwrap_or(d.began);
+            let when = match ago {
+                0..=1 => "just yesterday".to_owned(),
+                2..=13 => format!("{ago} days ago"),
+                14..=59 => format!("{} weeks ago", ago / 7),
+                60..=729 => format!("{} months ago", ago / 30),
+                _ => format!("{} years ago", ago / 365),
+            };
+            line.push_str(&format!(
+                "; everyone remembers {} ({when})",
+                d.name(r, Lang::En)
+            ));
+        }
+        let _ = writeln!(s, "{line}.");
+    }
     let mood = npc.affect.dominant().map_or("calm".to_owned(), |(e, x)| {
         format!("{} {}", strength(x), e.name().en.to_lowercase())
     });
@@ -721,10 +791,16 @@ pub fn moment(
     }
     let _ = writeln!(
         s,
-        "Address the player as: {}.",
+        "Address the player as \"{}\" and by no other title.",
         super::reply::address(society, npc, player, a.lang)
     );
-    let _ = writeln!(s, "Reply as {} in {}.", npc.name, a.lang.name());
+    let _ = writeln!(
+        s,
+        "Reply as {} in {}; write the gesture in {} too.",
+        npc.name,
+        a.lang.name(),
+        a.lang.name()
+    );
     if era < Era::Industrial && a.lang == Lang::Id {
         let _ = writeln!(
             s,

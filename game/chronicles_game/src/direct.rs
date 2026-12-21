@@ -309,6 +309,7 @@ pub(super) fn follow(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub(super) fn refresh(
     control: Res<Control>,
     slot: Res<save::Slot>,
@@ -316,12 +317,14 @@ pub(super) fn refresh(
     session: Res<SimulationSession>,
     speed: Res<SimulationSpeed>,
     selection: Res<ResidentSelection>,
+    folk: Option<Res<folk::Folk>>,
     mut hud: Query<&mut Text, With<SimulationHud>>,
 ) {
     if let Ok(mut text) = hud.single_mut() {
         // overlay::commit_panel flags the change only when the content differs.
         let text=text.bypass_change_detection();
-        text.0 = panel(&session.0, selection.0, speed.0.max(1), &player, &slot.message, control.history.disabled);
+        text.0 = panel(&session.0, selection.0, speed.0.max(1), &player, &slot.message, control.history.disabled,
+            folk.as_deref());
         if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
             let p=state.position();
             let (x,z)=(scene_units(p.x),scene_units(p.z));
@@ -354,6 +357,7 @@ pub(super) fn refresh(
 
 fn panel(
     engine: &SimulationEngine, selected: usize, speed: u8, player: &market::Player, notice: &str, disabled: bool,
+    folk: Option<&folk::Folk>,
 ) -> String {
     let id = actor(player.index);
     let name = RESIDENTS[player.index].name;
@@ -379,8 +383,9 @@ fn panel(
     let date = engine.date();
     let inspected = &RESIDENTS[selected];
     let activity = world.spatial_state(&CharacterId::from(inspected.id)).map_or("Unknown", needs::activity);
+    let (mind, village) = folk.map_or_else(Default::default, |f| (f.doing(selected), f.village()));
     format!(
-        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying {name}   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\nAchievements {achievements}    P Switch\n{prompt}\n{feedback}\n\nTab  Inspect {}  |  {activity}\nWASD  Move    C  Eat    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
+        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying {name}   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\nAchievements {achievements}    P Switch\n{prompt}\n{feedback}\n\nTab  Inspect {}  |  {activity}{mind}{village}\nWASD  Move    C  Eat    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
         date.year, date.month, date.day, engine.tick(), needs::status(engine, player.index),
         at.x, at.z, levels.food, levels.water, levels.sleep, bag.food, inspected.name,
     )

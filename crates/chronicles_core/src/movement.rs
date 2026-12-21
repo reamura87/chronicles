@@ -78,6 +78,11 @@ impl SpatialState {
         self.position
     }
 
+    /// The committed route, if any, independent of a detour to a need site.
+    pub fn route(&self) -> Option<&WalkingRoute> {
+        self.route.as_ref()
+    }
+
     /// Final waypoint of the committed route, independent of the current leg.
     pub fn route_end(&self) -> Option<GroundPoint> {
         self.route.as_ref()?.waypoints.last().copied()

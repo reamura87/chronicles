@@ -1552,6 +1552,7 @@ dependencies = [
  "bevy",
  "chronicles_core",
  "chronicles_ids",
+ "chronicles_mind",
  "chronicles_sim",
  "chronicles_time",
  "serde",

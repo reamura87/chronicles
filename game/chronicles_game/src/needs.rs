@@ -129,10 +129,12 @@ pub fn start(engine: &mut SimulationEngine, market_day: bool) {
     for (resident, kind) in RESIDENTS.iter().zip(if market_day { [Food, Food, Sleep] } else { [Food, Water, Sleep] }) {
         set_deficit(engine, CharacterId::from(resident.id), kind);
     }
-    plan(engine, 0, false);
+    plan(engine, 0, false, &[]);
 }
 
-pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool) {
+/// `held` residents are waiting out the weather. They use their bag and
+/// their own bed but make no trip to the well or the stall.
+pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool, held: &[usize]) {
     let market = super::market::enabled(engine);
     for (index, resident) in RESIDENTS.iter().enumerate() {
         if manual && index == player { continue; }
@@ -159,14 +161,14 @@ pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool) {
             Some(ProvisionPlan::UseBag { kind, target_level }) => {
                 order(engine, ResourceAction::Consume { character, kind, target_level });
             }
-            Some(ProvisionPlan::Visit(goal)) => {
+            Some(ProvisionPlan::Visit(goal)) if !held.contains(&index) || goal.kind == Sleep => {
                 engine.execute(SimulationCommand::SeekNeeds {
                     character,
                     known_sites: vec![goal],
                     units_per_tick: 3,
                 }).expect("valid preview sites and resident");
             }
-            None => {}
+            Some(ProvisionPlan::Visit(_)) | None => {}
         }
     }
 }

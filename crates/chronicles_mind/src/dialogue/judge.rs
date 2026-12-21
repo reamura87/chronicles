@@ -265,6 +265,16 @@ pub fn judge(
             notes.push(format!("taboo broken: {}", taboo.note.en));
         }
     }
+    // "Get inside, now!" shouted in a storm is concern, not rudeness.
+    let alarm = matches!(a.target(), Some(Activity::Shelter | Activity::Flee))
+        && super::situation::danger(society).is_some()
+        && !acts
+            .iter()
+            .any(|x| matches!(x, Act::Insult | Act::Mock | Act::Threaten));
+    if alarm {
+        face_threat = 0.0;
+        notes.push("an urgent warning in dangerous weather, taken as concern".into());
+    }
     if face_threat > 0.03 {
         notes.push(format!(
             "speech too familiar for this listener (expected {:.2}, heard {:.2})",
@@ -734,11 +744,18 @@ pub fn judge(
             objection(society, npc, activity, trade.as_deref())
         };
         let weight = held.as_ref().map_or(0.0, Reason::weight);
+        // Told to get to safety in a storm, the frightened need no persuading.
+        let safety = if matches!(activity, Activity::Shelter | Activity::Flee) {
+            let danger = society.nature.severity(&society.rules.nature).acute();
+            danger * (0.5 + npc.psyche.facet(crate::personality::Facet::Fearfulness))
+        } else {
+            0.0
+        };
         let agreed = !already
             && weight < 1.0
             && if ordered {
-                // An order from someone with standing is obeyed unless grief forbids it.
-                authority && weight < 0.7
+                // An order from someone with standing is obeyed unless grief or danger forbids it.
+                (authority && weight < 0.7) || safety > 0.3
             } else {
                 let courtesy = delta.clamp(-0.4, 0.4) * 0.5;
                 let persuaded = effects.contains(&Effect::Persuaded);
@@ -748,6 +765,7 @@ pub fn judge(
                     + courtesy
                     + if authority { 0.2 } else { 0.0 }
                     + if persuaded { 0.15 } else { 0.0 }
+                    + safety
                     - weight
                     > 0.05
             };
@@ -755,7 +773,7 @@ pub fn judge(
         if agreed {
             effects.push(Effect::Complied);
             effects.push(Effect::Doing(activity));
-            stance = Some(if ordered {
+            stance = Some(if ordered && authority {
                 Stance::Obeying
             } else {
                 Stance::Agreeable

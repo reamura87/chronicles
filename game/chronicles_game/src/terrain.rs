@@ -248,7 +248,7 @@ mod tests {
                 assert!(area.open(p),"blocked {p:?}");
                 assert_eq!(engine.world().spatial_state(&direct::actor(i+1)).unwrap().position(),p);
             }
-            needs::plan(&mut engine,0,true);
+            needs::plan(&mut engine,0,true,&[]);
             engine.drain_events();
         }
     }

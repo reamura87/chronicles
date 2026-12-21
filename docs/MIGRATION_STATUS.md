@@ -18,7 +18,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 33.4 — Watershed, mountain climate and windthrow.
+Stage 33.6 — The village minds in the game.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -617,6 +617,51 @@ Arrow keys orbit while held. Release to
 return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
+
+## Stage 33.6 — The village minds in the game
+
+Owner request: connect the NPC minds to the Bevy game, so the residents react to its weather. See PROJECT_CONTEXT.md, Stage 33.6.
+
+- `game/chronicles_game/src/folk.rs`: a 40-person `Society` beside the simulation in the player scenario.
+  - It is fed each fixed tick from `weather::Front`, the cyclone `vortex` and `hydro::Water::depth` at the homes, and lives a day per weather day.
+  - Aru, Sena and Luma are three of its villagers.
+  - Non-player residents take cover at home, flee to dry ground, wait out the weather (bag and own bed only) and rejoin their patrol afterwards.
+- `chronicles_mind`: `Nature::braced` makes frequent, small weather reports work. An all-clear lets people out of cover.
+- `chronicles_core`: `SpatialState::route()` exposes the committed patrol.
+- Saves carry the village (optional `folk` field). Older player saves get a fresh village.
+- The panel's inspect line shows the mind's activity, with a `Village` line for the weather and the number of adults in cover.
+
+Tests:
+
+- `chronicles_mind` nature tests: 9. New: a storm that creeps up in 0.5 m/s steps still sends people in, frightens them no more than a sudden one, and the all-clear lets them out to repair.
+- `chronicles_game`: 128 pass, the whole suite. Three are new:
+  - the cast is deterministic, sex and age fit, and housemates share a household;
+  - a cyclone day sends both neighbours into cover while the player's resident is untouched, and after it they walk their own rounds again;
+  - the village survives save and load, a damaged village is refused before any swap, and old saves meet a fresh village.
+- The game ran for 75 s (one village day) without errors.
+- Fixed: `weather::front::tests::mountain_has_wet_approaches_and_a_warm_rain_shadow` had never passed since Stage 33.4, and it was a bug in the climate, not an outdated test.
+  - `biome::climate` added the windward and lee terms inside the same clamp as the regional moisture.
+  - On the western mountains that regional moisture is far below zero, so every windward slope was clamped to 0.
+  - The regional supply is now clamped first; the terms are added after. Windward is now 0.191 and lee 0.003 in the test area.
+  - Cells whose supply already lay between 0 and 1 are unchanged, and no zone changed anywhere on the map.
+
+## Stage 33.5 — NPC personality, weather reactions and the bundled local voice
+
+Owner request: install the local model inside the project folder only, develop the NPC personality structure, and make NPCs react to rain, drought, flood and cyclone wind. See PROJECT_CONTEXT.md, Stage 33.5.
+
+- `chronicles_mind/personality.rs`: a `Psyche` per person with 24 HEXACO facets, coping and attachment styles, locus of control, dreads, disasters lived through and self-defining moments. Old saves gain one on load.
+- `chronicles_mind/nature.rs`: `Society::weather(Conditions)`. Severity follows the Beaufort scale (WMO), US National Weather Service flood depths and the UK Met Office absolute drought. People shelter, prepare, flee, rescue, watch, pray, fetch water and repair. Homes, crops and health take damage, rulers send relief or are blamed, and great disasters become legends.
+- Dialogue reasons, refusals and replies about the weather. `SoulRules` v2 adds `nature` and `personality` proposals.
+- `tools/llm/setup.ps1` installs llama.cpp b13559 (MIT, Vulkan) and Qwen3-4B-Instruct-2507 Q4_K_M (Apache-2.0) into `tools/llm`, verified by SHA-256. `chronicles_voice` starts and stops that server by itself and keeps its shader cache and log in the folder.
+
+Tests:
+
+- `chronicles_mind`: 27 unit tests, 13 dialogue tests, 5 life tests (1 ignored) and 8 nature tests. The nature tests cover: no change without a weather report, cyclone shelter and fear, temperament deciding who hides, drought harvests and the return of rain, flight from deep water and learned dread, refusing to go out in a storm, old saves and determinism.
+- `chronicles_voice`: 4 unit tests (device choice, finding an install) and 5 against an in-process HTTP server.
+- Run with the real model through `talk` on an RTX 3050 6 GB: the server started from `tools/llm`, ran on the NVIDIA card, and stopped with the harness.
+- A `chronicles_game` test, `weather::front::tests::mountain_has_wet_approaches_and_a_warm_rain_shadow`, failed here (Stage 33.4 code). It was fixed in Stage 33.6.
+
+Since Stage 33.6 the Bevy game hosts a `Society` and calls `Society::weather`.
 
 ## Stage 33.4 — Watershed, mountain climate and windthrow
 

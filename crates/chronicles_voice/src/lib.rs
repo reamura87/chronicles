@@ -14,6 +14,10 @@
 //! answers, callers commit the line without a voice and the mind's own
 //! replies are used.
 //!
+//! When no server is running, the voice starts the llama.cpp server that
+//! `tools/llm/setup.ps1` installs inside the project folder, and stops it
+//! again when the voice is dropped (see [`launch`]).
+//!
 //! Requests keep the stable part first (instructions, then the person's
 //! dossier) and the moment last, so local servers can reuse their prompt
 //! cache across the turns of one conversation.
@@ -21,13 +25,20 @@ use chronicles_mind::act::Act;
 use chronicles_mind::dialogue::{Reading, Spoken};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub mod launch;
+pub use launch::Install;
+
 /// The Ollama model used when none is configured: small enough for a 6 GB
 /// graphics card, good in English and Indonesian, Apache-2.0 licensed.
 pub const DEFAULT_MODEL: &str = "qwen3:4b-instruct-2507-q4_K_M";
+
+/// The same model as a file for llama.cpp, as `tools/llm/setup.ps1` installs it.
+pub const DEFAULT_GGUF: &str = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 
 /// How long Ollama keeps the model loaded between lines.
 const KEEP_ALIVE: &str = "30m";
@@ -61,7 +72,8 @@ impl Api {
 /// Where local servers listen by default, tried in this order.
 pub const LOCAL_SERVERS: &[(&str, Api)] = &[
     ("http://127.0.0.1:11434", Api::Ollama),
-    // llama.cpp llama-server
+    // llama.cpp llama-server: its own default, then the older one
+    ("http://127.0.0.1:9931", Api::OpenAi),
     ("http://127.0.0.1:8080", Api::OpenAi),
     // LM Studio
     ("http://127.0.0.1:1234", Api::OpenAi),
@@ -80,6 +92,11 @@ pub const LOCAL_SERVERS: &[(&str, Api)] = &[
 /// | `CHRONICLES_LLM_TEMPERATURE` | Sampling temperature |
 /// | `CHRONICLES_LLM_CONTEXT` | Context window requested from Ollama, in tokens |
 /// | `CHRONICLES_LLM_MAX_TOKENS` | Longest answer, in tokens |
+/// | `CHRONICLES_LLM_LAUNCH` | `0` never starts the bundled llama.cpp server |
+/// | `CHRONICLES_LLM_HOME` | The llama.cpp install; unset finds `tools/llm` |
+/// | `CHRONICLES_LLM_GGUF` | Model file in `tools/llm/models`, or a full path |
+/// | `CHRONICLES_LLM_DEVICE` | Device for llama.cpp, such as `Vulkan1`; unset picks the graphics card |
+/// | `CHRONICLES_LLM_GPU_LAYERS` | Layers on the graphics card; `0` runs on the processor |
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub url: Option<String>,
@@ -89,6 +106,12 @@ pub struct Settings {
     pub temperature: f32,
     pub context: u32,
     pub max_tokens: u32,
+    /// Start the bundled llama.cpp server when none is running.
+    pub launch: bool,
+    pub home: Option<PathBuf>,
+    pub gguf: Option<String>,
+    pub device: Option<String>,
+    pub gpu_layers: u32,
 }
 
 impl Default for Settings {
@@ -102,6 +125,11 @@ impl Default for Settings {
             temperature: 0.7,
             context: 8192,
             max_tokens: 400,
+            launch: true,
+            home: None,
+            gguf: None,
+            device: None,
+            gpu_layers: 99,
         }
     }
 }
@@ -133,6 +161,15 @@ impl Settings {
         }
         if let Some(n) = var("CHRONICLES_LLM_MAX_TOKENS").and_then(|v| v.parse::<u32>().ok()) {
             s.max_tokens = n.clamp(64, 4096);
+        }
+        if let Some(v) = var("CHRONICLES_LLM_LAUNCH") {
+            s.launch = !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off");
+        }
+        s.home = var("CHRONICLES_LLM_HOME").map(PathBuf::from);
+        s.gguf = var("CHRONICLES_LLM_GGUF");
+        s.device = var("CHRONICLES_LLM_DEVICE");
+        if let Some(n) = var("CHRONICLES_LLM_GPU_LAYERS").and_then(|v| v.parse::<u32>().ok()) {
+            s.gpu_layers = n.min(999);
         }
         s
     }
@@ -187,7 +224,7 @@ impl std::fmt::Display for VoiceError {
         match self {
             VoiceError::NoServer(tried) => write!(
                 f,
-                "no local model server answered (tried {tried}); start Ollama or llama-server, or set CHRONICLES_LLM_URL"
+                "no local model server answered (tried {tried}) and none is installed in tools/llm; run tools/llm/setup.ps1, start Ollama or llama-server, or set CHRONICLES_LLM_URL"
             ),
             VoiceError::NoModel { model, installed } => {
                 write!(f, "the model {model} is not installed")?;
@@ -644,13 +681,31 @@ impl Client {
 
     /// Load the model before the first line, so the player waits less.
     pub fn warm_up(&self) {
-        if self.endpoint.api == Api::Ollama {
-            let url = format!("{}/api/generate", self.endpoint.base);
-            let _ = post(
-                &self.agent,
-                &url,
-                &json!({"model": self.endpoint.model, "keep_alive": KEEP_ALIVE}),
-            );
+        match self.endpoint.api {
+            Api::Ollama => {
+                let url = format!("{}/api/generate", self.endpoint.base);
+                let _ = post(
+                    &self.agent,
+                    &url,
+                    &json!({"model": self.endpoint.model, "keep_alive": KEEP_ALIVE}),
+                );
+            }
+            // A long prompt and a few tokens, so the graphics driver compiles
+            // its kernels for both now and not on the player's first line.
+            Api::OpenAi => {
+                let url = format!("{}/v1/chat/completions", self.endpoint.base);
+                let filler = "The river runs past the village and the fields. ".repeat(80);
+                let _ = post(
+                    &agent(Duration::from_secs(600)),
+                    &url,
+                    &json!({
+                        "model": self.endpoint.model,
+                        "messages": [{"role": "user", "content": filler}],
+                        "max_tokens": 4,
+                        "stream": false,
+                    }),
+                );
+            }
         }
     }
 
@@ -781,26 +836,81 @@ pub struct Voice {
     ready: BTreeMap<u64, Result<Spoken, VoiceError>>,
     next: u64,
     worker: Option<JoinHandle<()>>,
+    /// The llama.cpp server this voice started, stopped when it is dropped.
+    server: Option<launch::Server>,
     pub endpoint: Endpoint,
     pub settings: Settings,
+    /// The install it started, if it started one.
+    pub launched: Option<Install>,
 }
 
 impl Voice {
-    /// Find a local server using [`Settings::from_env`] and start.
+    /// Find a local server using [`Settings::from_env`] and start. With no
+    /// server running, start the one installed in `tools/llm`.
     pub fn from_env() -> Result<Voice, VoiceError> {
-        let settings = Settings::from_env();
-        let endpoint = discover(&settings)?;
-        Ok(Voice::start(endpoint, settings))
+        Voice::find(Settings::from_env())
+    }
+
+    pub fn find(settings: Settings) -> Result<Voice, VoiceError> {
+        match discover(&settings) {
+            Ok(endpoint) => Ok(Voice::start(endpoint, settings)),
+            Err(VoiceError::NoServer(tried)) if settings.launch && settings.url.is_none() => {
+                match launch::find_install(&settings) {
+                    Some(install) => Voice::launch(install, settings),
+                    None => Err(VoiceError::NoServer(tried)),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Start the llama.cpp server of `install` and a voice on it. Returns at
+    /// once; the model loads on the worker and the first answer waits for it.
+    pub fn launch(install: Install, settings: Settings) -> Result<Voice, VoiceError> {
+        let port = launch::port()?;
+        let endpoint = Endpoint {
+            base: format!("http://127.0.0.1:{port}"),
+            api: Api::OpenAi,
+            model: install.alias(),
+        };
+        let server = launch::Server::default();
+        let mut voice = Voice::spawn(
+            endpoint,
+            settings,
+            Some((install.clone(), port, server.clone())),
+        );
+        voice.server = Some(server);
+        voice.launched = Some(install);
+        Ok(voice)
     }
 
     /// Start a worker for this endpoint. It loads the model at once.
     pub fn start(endpoint: Endpoint, settings: Settings) -> Voice {
+        Voice::spawn(endpoint, settings, None)
+    }
+
+    fn spawn(
+        endpoint: Endpoint,
+        settings: Settings,
+        launching: Option<(Install, u16, launch::Server)>,
+    ) -> Voice {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (outbox, done) = mpsc::channel();
         let mut client = Client::new(endpoint.clone(), settings.clone());
         let worker = std::thread::Builder::new()
             .name("chronicles-voice".into())
             .spawn(move || {
+                if let Some((install, port, server)) = launching {
+                    if let Err(e) = server.run(&install, port, &client.settings) {
+                        // Every line asked of a server that never came up gets the reason.
+                        while let Ok(job) = inbox.recv() {
+                            if outbox.send((job.id, Err(e.clone()))).is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                }
                 client.warm_up();
                 while let Ok(job) = inbox.recv() {
                     let result = client.ask(&job.system, &job.dossier, &job.moment);
@@ -816,8 +926,10 @@ impl Voice {
             ready: BTreeMap::new(),
             next: 0,
             worker,
+            server: None,
             endpoint,
             settings,
+            launched: None,
         }
     }
 
@@ -889,6 +1001,9 @@ impl Drop for Voice {
         // not joined, so quitting never waits on the model.
         self.jobs.take();
         self.worker.take();
+        if let Some(server) = self.server.take() {
+            server.stop();
+        }
     }
 }
 

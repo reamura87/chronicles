@@ -32,10 +32,16 @@ impl Society {
         self.daily_needs();
         let mut worked = vec![0u8; self.people.len()];
         let flags = self.daily_flags();
+        self.nature.log = crate::nature::DayLog {
+            exposed: vec![0; self.people.len()],
+            prepared: vec![0; self.households.len()],
+            rescuers: Vec::new(),
+        };
         for slot in 0..SLOTS {
             let places = self.schedule(slot, &mut worked, &flags);
             self.meet(slot, &places, &mut report);
         }
+        self.nature_day(&mut report);
         self.economy(&worked, &mut report);
         self.reflect(&mut report);
         self.romance(&mut report);
@@ -151,6 +157,7 @@ impl Society {
             .collect();
         let today = self.date;
         let work_age = self.work_age();
+        let sky = self.nature.severity(&self.rules.nature);
         for i in 0..self.people.len() {
             let p = &self.people[i];
             if !p.alive() {
@@ -285,12 +292,29 @@ impl Society {
                     }
                 }
             }
+            crate::nature::weigh(self, i, &sky, &mut options);
             let (activity, place, _) =
                 options
                     .into_iter()
                     .fold((Activity::Leisure, Place::Home, f32::MIN), |best, o| {
                         if o.2 > best.2 { o } else { best }
                     });
+            let household = self.people[i].household as usize;
+            let log = &mut self.nature.log;
+            if sky.acute() > 0.0 && crate::nature::outdoors(place) {
+                if let Some(x) = log.exposed.get_mut(i) {
+                    *x += 1;
+                }
+            }
+            match activity {
+                Activity::Prepare => {
+                    if let Some(x) = log.prepared.get_mut(household) {
+                        *x += 1;
+                    }
+                }
+                Activity::Rescue => log.rescuers.push(i),
+                _ => {}
+            }
             let p = &mut self.people[i];
             p.doing = activity;
             p.place = place;
@@ -538,7 +562,8 @@ impl Society {
             let house = &mut self.households[p.household as usize];
             if work.is_some_and(|j| j.trade == crate::work::Trade::Food) {
                 // Producers feed their own first; a share goes to the lord as tribute.
-                let yield_days = wage as f32 * 1.6 * effort;
+                // Drought, flood and storm take their share of the yield first.
+                let yield_days = wage as f32 * 1.6 * effort * self.nature.harvest();
                 let levy = yield_days * tax;
                 house.food += yield_days - levy;
                 taxes += (levy * FOOD_PRICE as f32 * 0.5).round() as i64;
@@ -1334,6 +1359,34 @@ fn apply_activity(p: &mut crate::person::Person, activity: Activity) {
         Activity::Study => n.add(Need::Purpose, 0.1),
         Activity::Mourn => p.affect.calm(Emotion::Grief, 0.95),
         Activity::Beg => n.add(Need::Esteem, -0.15),
+        Activity::Shelter => {
+            n.add(Need::Safety, 0.15);
+            n.add(Need::Rest, 0.05);
+        }
+        Activity::Prepare => {
+            n.add(Need::Safety, 0.1);
+            n.add(Need::Purpose, 0.05);
+            n.add(Need::Rest, -0.05);
+        }
+        Activity::Flee => {
+            n.add(Need::Safety, 0.25);
+            n.add(Need::Comfort, -0.2);
+            n.add(Need::Rest, -0.1);
+        }
+        Activity::Rescue => {
+            n.add(Need::Purpose, 0.15);
+            n.add(Need::Esteem, 0.05);
+            n.add(Need::Rest, -0.15);
+        }
+        Activity::Repair => {
+            n.add(Need::Purpose, 0.1);
+            n.add(Need::Rest, -0.1);
+        }
+        Activity::FetchWater => {
+            n.add(Need::Purpose, 0.05);
+            n.add(Need::Rest, -0.15);
+        }
+        Activity::Watch => n.add(Need::Rest, 0.05),
         _ => {}
     }
 }

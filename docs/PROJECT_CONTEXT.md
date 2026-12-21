@@ -616,7 +616,7 @@ All ten real-world eras are supported, from Paleolithic to Modern. Each era sets
 
 Spamming one line therefore stops paying off: repeated compliments and apologies wear thin.
 
-**Ruleset.** `rules.rs` holds `SoulRules` v1, which contains every tunable number. These are a *proposed calibration* requested by the owner, not values from the legacy design. The ruleset is versioned and saved with each society, so any change to it must bump the version.
+**Ruleset.** `rules.rs` holds `SoulRules` (v1 here, v2 since Stage 33.5), which contains every tunable number. These are a *proposed calibration* requested by the owner, not values from the legacy design. The ruleset is versioned and saved with each society, so any change to it must bump the version.
 
 **AI is not the authority.** `Conversation::prepare` builds a dossier and the moment. An optional voice may then return a `Reading` (acts, register, sincerity, hostility) and a phrased reply. `Reading::from_voice` sanitizes and clamps the reading, and `Conversation::commit` alone changes state. Without a voice, deterministic fallback replies keep the dialogue usable.
 
@@ -631,7 +631,7 @@ It finds a server on the usual local ports, loads the model before the first lin
 
 | Variable | Purpose |
 |---|---|
-| `CHRONICLES_LLM_URL` | Server address; unset tries ports 11434, 8080, 1234 and 5001 on 127.0.0.1 |
+| `CHRONICLES_LLM_URL` | Server address; unset tries ports 11434, 9931, 8080, 1234 and 5001 on 127.0.0.1, then starts the server in `tools/llm` (Stage 33.5) |
 | `CHRONICLES_LLM_API` | `ollama` or `openai`; unset detects it |
 | `CHRONICLES_LLM_MODEL` | Model name; unset uses the default on Ollama, or the model the server serves |
 | `CHRONICLES_LLM_TIMEOUT_SECS` | Longest wait for one reply |
@@ -641,11 +641,98 @@ It finds a server on the usual local ports, loads the model before the first lin
 
 The whole workspace keeps MSRV 1.85.
 
-**Harness.** Install Ollama, run `ollama pull qwen3:4b-instruct-2507-q4_K_M`, then try `cargo run -p chronicles_voice --bin talk -- --era medieval --lang id`. Add `--offline` to run without the voice, or `--debug` to show the judgement.
+**Harness.** Run `tools/llm/setup.ps1` once (Stage 33.5; Ollama with `qwen3:4b-instruct-2507-q4_K_M` also works), then try `cargo run -p chronicles_voice --bin talk -- --era medieval --lang id`. `/cuaca <cerah|hujan|badai|siklon|banjir|kemarau>` changes the weather. Add `--offline` to run without the voice, or `--debug` to show the judgement.
 
 **Performance.** With `chronicles_mind` at opt-level 3, one simulated day costs about 0.5 ms for 100 people and 15 ms for 1,000. Bond upkeep is spread across the week, so there is no weekly spike.
 
 Still open: wiring societies into the Bevy game and the `WorldState` event ledger, and calibrating `SoulRules` against play.
+
+### Stage 33.5 — NPC personality, weather reactions and the bundled local voice
+
+Requested by the project owner on 21 December 2026: install the local model inside the project folder only (nothing on drive C, not even AppData), develop the NPC personality structure, and make NPCs react to rain, drought, flood and cyclone wind. Only `chronicles_mind`, `chronicles_voice` and `tools/llm` changed.
+
+**Personality (`personality.rs`).** Each person gets a `Psyche`, formed once from their temperament with a keyed draw, so a seed always gives the same person. Old saves gain one in `Society::after_load`. A psyche holds:
+
+- The 24 HEXACO facets (four per factor), drawn around their factor.
+- A coping style (act, seek others, pray, endure, avoid) and a fallback for when it fails.
+- An attachment style (secure, anxious, avoidant, fearful).
+- Where they place control: themselves, the powers, or fate (or what their faith calls it).
+- Dreads learned from disasters, which grow with harm and slowly fade, and a count of the disasters they lived through.
+- Up to five self-defining moments (loss, survival, kindness, love, joy).
+
+**Weather (`nature.rs`).** The host reports the weather with `Society::weather(Conditions)` whenever it changes: sky, season pattern (monsoon, cyclone, drought), rain, wind in m/s, flood depth in metres, drought level and lightning. Without a report nothing changes, so existing societies behave as before. Severity for each hazard (storm, flood, drought, lightning, cold) follows public reference scales held in `NatureRules`:
+
+- Wind: the lower bounds of Beaufort 6, 8, 10 and 12 (10.8, 17.2, 24.5 and 32.7 m/s, WMO).
+- Flood: 0.15 m can knock an adult down and 0.6 m can carry a car away (US National Weather Service).
+- Drought: 15 days without rain is an absolute drought (UK Met Office). The 30-day drought and 60-day famine marks are proposals.
+
+People re-decide at once when danger rises. They shelter, prepare, flee to high ground, rescue neighbours, watch the storm, pray, fetch water, repair homes or stay with family, and children stay in. Fear depends on fearfulness, dread, and composure from age and experience. At the end of the day:
+
+- Homes take damage; sturdier eras and preparation reduce it.
+- Crops are lost, and people caught outside may be hurt or die.
+- Rescues become deeds that the household witnesses.
+- The ruler sends relief from the treasury or loses legitimacy and is blamed.
+
+Each person makes sense of it by coping style and blame. A great disaster becomes a family legend and a moment in survivors' lives, and elders compare new ones to it. `Event::Disaster` announces a disaster once, when it strikes, and again when it ends.
+
+**Dialogue.** `situation` adds danger, flight, help, damage and drought as reasons. A proposal to go out in a storm is refused. An urgent "get inside" is taken as concern, not rudeness, and fear makes sheltering and fleeing easier to agree to. Fallback replies talk about the weather by hazard, fear, trade, blame, dread and remembered disasters. The voice brief adds the psyche sketch, the life story, the weather with its length and remembered disasters, the name the person prays to, and the exact form of address.
+
+`SoulRules` is now version 2. Its new `nature` and `personality` numbers are owner-requested proposals, apart from the reference scales above.
+
+**Bundled local voice.** `tools/llm/setup.ps1` downloads llama.cpp b13559 (MIT, Vulkan build) and `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (Apache-2.0, 2.5 GB) into `tools/llm`. Each file is checked against a pinned SHA-256, and nothing is written outside the project folder. When no model server is running, `chronicles_voice` starts `tools/llm/bin/*/llama-server` itself:
+
+- on 127.0.0.1:9931 with `--offline`;
+- on the discrete GPU picked from `--list-devices`;
+- with the driver's shader cache in `tools/llm/cache` (`__GL_SHADER_DISK_CACHE_PATH`) and the log in `tools/llm/logs`;
+- with no console window, and stopped again when the voice is dropped.
+
+`tools/llm/README.md` covers the settings, Linux and macOS, and licences.
+
+Measured on an RTX 3050 6 GB laptop GPU while another game shared it: prompts ran at 400–650 tokens/s and generation at 7–17 tokens/s, so a reply took 10–20 s. The first reply of a session waits about 8 s for the warm-up.
+
+The Bevy game hosts a `Society` since Stage 33.6.
+
+### Stage 33.6 — The village minds in the game
+
+Owner request: connect `chronicles_mind` to the Bevy game, so the residents react to the game's own weather (the F12 monsoon, cyclone and drought patterns, cyclone wind and flood depth).
+
+**Village.** In the player scenario (`direct::Control`), `folk.rs` holds a `Folk` resource. It contains a `Society` of 40 people, generated from `profile::SEED` (Medieval, RiverCurrent, Indonesian). The era, culture and size are owner-tunable proposals at the top of the file. Five days are lived before play. Three adults whose sex and age best fit the residents take the names Aru, Sena and Luma:
+
+- Aru and Luma share the west bed, so they come from one household;
+- Sena comes from another household.
+
+**Ticks.** Each fixed tick, after the watershed step, the village hears the weather over the two homes. A new day is lived when the weather clock (`hydro::Water::clock`) reaches a multiple of `MARKET_DAY_TICKS`, so a mind day is a weather day. The weather report is taken from the same fixed-tick sources as the watershed:
+
+| `Conditions` field | Game source |
+|---|---|
+| sky | `weather::Front::kind` between the homes (F11 previews are ignored) |
+| season | the front's `Pattern` |
+| rain | the kind's rain level |
+| wind | the `vortex` speed at the homes, in 0.5 m/s steps |
+| flood | `hydro::Water::depth` at the homes, in cm |
+| lightning | a thunderstorm |
+
+Conditions are reported only when they change.
+
+**Residents.** The player's resident is never moved by the village. For the other two:
+
+- **Shelter or Prepare:** they walk to their own bed.
+- **Any choice under a roof while danger is at or above `shelter_danger`:** they also go home. The hamlet has no hall, shrine or workshop. Those who chose to watch or to help stay out.
+- **Flee:** they walk to the driest, highest open site on their own side.
+- **While in cover:** `needs::plan` lets them use their bag and their own bed, but not the well or the stall.
+- **When the mind lets them go:** they walk to the nearest waypoint of the patrol they gave up and go on round it.
+
+The inspect line shows what the inspected resident's mind is doing. A `Village` line shows the weather as the village feels it, and how many adults are in cover.
+
+**Mind changes found through the game.** The game reports every half second, so danger creeps up in small steps. `Nature::braced` remembers the danger people last took cover from:
+
+- they re-decide whenever the danger rises 0.05 above it;
+- the fear felt scales with the new part of the danger, so a creeping cyclone frightens no more than a sudden one;
+- when the danger falls below half of `shelter_danger` and no warning remains, an all-clear sends those in cover out again: to repairs after a damaging storm or flood, otherwise to work or home life.
+
+**Saves.** `save::Session` has an optional `folk` field (player format only). Loading checks that each resident has a distinct mind. A player save from before this stage meets a freshly generated village.
+
+**Measured.** The cyclone arc over the hamlet rises from rain through a gale to 50 m/s and back within one weather day. Four days of monsoon raise water at the homes to 0.16 m, and a cyclone raises it to 0.40 m.
 
 ### Stage 33.1 — Scenery reflections and local river flow
 

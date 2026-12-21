@@ -30,6 +30,7 @@ mod identity;
 mod save;
 mod market;
 mod needs;
+mod folk;
 mod vision;
 
 use vision::{PreviewVision, scene_units};
@@ -188,6 +189,7 @@ fn main() {
             app.insert_resource(WaterSurvey);
             app.insert_resource(save::Slot{directory:"saves/water".into(),..default()});
         }
+        app.insert_resource(folk::Folk::new(&simulation));
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
@@ -437,8 +439,10 @@ fn sync_camera(rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camer
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn advance_simulation(
     mut motor: Option<ResMut<direct::Control>>,
+    mut folk: Option<ResMut<folk::Folk>>,
     mut player: ResMut<market::Player>,
     mut vision: ResMut<PreviewVision>,
     time: Res<Time>,
@@ -468,9 +472,13 @@ fn advance_simulation(
                 && c.water.simulate(&mut c.earth,&mut c.motion,&c.removed) {
                 c.area=direct::area(&c.removed,&c.earth,&c.water);
             }
+            if let (Some(f), Some(c)) = (folk.as_deref_mut(), motor.as_deref()) {
+                f.tick(&mut session.0, c, player.index);
+            }
             needs::pack_spares(&mut session.0);
             travel::arrive(&mut session.0, &mut player);
-            needs::plan(&mut session.0, player.index, player.trip != travel::Trip::Auto);
+            let held = folk.as_deref().map(folk::Folk::held).unwrap_or_default();
+            needs::plan(&mut session.0, player.index, player.trip != travel::Trip::Auto, &held);
             vision.sample_tick(&mut session.0);
         }
         // Arrival events have been handled. The HUD reads committed balances.

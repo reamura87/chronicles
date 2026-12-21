@@ -57,6 +57,9 @@ struct Session<E, V> {
     earth: Option<terrain::Earth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paving: Option<terrain::Paving>,
+    /// The village's minds. Saves from before Stage 33.6 meet a fresh village.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folk: Option<folk::Folk>,
     motor: Option<(GroundPoint, f64)>,
     #[serde(default)]
     wading: bool,
@@ -99,6 +102,7 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
             .filter(|v|!v.empty()).cloned(),
         paving:world.get_resource::<direct::Control>().map(|c|&c.paving)
             .filter(|v|!v.0.is_empty()).cloned(),
+        folk: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<folk::Folk>()).cloned(),
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
         wading: world.get_resource::<direct::Control>().is_some_and(|c|
             engine.world().spatial_state(&direct::actor(world.resource::<market::Player>().index))
@@ -202,6 +206,12 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     };
     if data.earth.is_some() && envelope.format!=DIRECT {return Err("Wrong earthworks scenario");}
     if data.water.is_some() && envelope.format!=DIRECT {return Err("Wrong water scenario");}
+    if data.folk.is_some() && envelope.format!=DIRECT {return Err("Wrong village scenario");}
+    let village = match data.folk {
+        Some(village) => Some(village.restored()?),
+        None if world.contains_resource::<folk::Folk>() => Some(folk::Folk::new(&data.engine)),
+        None => None,
+    };
     let mut water=data.water.unwrap_or_default();
     water.upgrade();
     if !water.valid() {return Err("Invalid water balance");}
@@ -245,6 +255,9 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         control.fraction = fraction;
     }
     world.insert_resource(data.looks.unwrap_or_default());
+    if let Some(village) = village {
+        world.insert_resource(village);
+    }
     world.insert_resource(SimulationSession(data.engine));
     world.insert_resource(data.vision);
     world.insert_resource(ResidentSelection(selected));
@@ -324,5 +337,41 @@ mod tests {
         assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()),
             Err("Invalid player history"));
         assert_eq!(encode(app.world()).unwrap(), before);
+    }
+
+    #[test]
+    fn the_village_is_saved_with_the_player_world_and_old_saves_meet_a_fresh_one() {
+        let mut app = crate::tests::direct_app();
+        let fresh = folk::Folk::new(&app.world().resource::<SimulationSession>().0);
+        app.world_mut().insert_resource(fresh.clone());
+        app.world_mut().resource_mut::<direct::Control>().water.mode = weather::Pattern::Cyclone;
+        for _ in 0..60 {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(500));
+            app.update();
+        }
+        let lived = |app: &App| serde_json::to_string(app.world().resource::<folk::Folk>()).unwrap();
+        let storm = lived(&app);
+        assert_ne!(storm, serde_json::to_string(&fresh).unwrap());
+        let saved = encode(app.world()).unwrap();
+        restore(app.world_mut(), &saved).unwrap();
+        assert_eq!(encode(app.world()).unwrap(), saved);
+        assert_eq!(lived(&app), storm);
+
+        let mut envelope: Envelope = serde_json::from_slice(&saved).unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
+        // Two residents cannot share one mind. Nothing is swapped.
+        let mut damaged = data.clone();
+        damaged["folk"]["minds"][1] = damaged["folk"]["minds"][0].clone();
+        envelope.payload = serde_json::to_string(&damaged).unwrap();
+        envelope.checksum = checksum(envelope.payload.as_bytes());
+        assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()), Err("Invalid village"));
+        assert_eq!(encode(app.world()).unwrap(), saved);
+        // A save from before the village meets the village as it began.
+        data.as_object_mut().unwrap().remove("folk");
+        envelope.payload = serde_json::to_string(&data).unwrap();
+        envelope.checksum = checksum(envelope.payload.as_bytes());
+        restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()).unwrap();
+        let engine = &app.world().resource::<SimulationSession>().0;
+        assert_eq!(lived(&app), serde_json::to_string(&folk::Folk::new(engine)).unwrap());
     }
 }

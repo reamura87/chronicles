@@ -246,8 +246,10 @@ mod tests {
     use super::*;
     #[test]
     fn meadow_and_falls_have_distinct_sounds() {
-        let mut c = direct::Control::default();
-        c.preview_zone = Some(Plains);
+        let mut c = direct::Control {
+            preview_zone: Some(Plains),
+            ..Default::default()
+        };
         let noon = daylight::Day::sample(60, 120, 0.);
         let day = environment(&c, Vec2::ZERO, noon, 1.);
         let night = environment(&c, Vec2::ZERO, default(), 1.);

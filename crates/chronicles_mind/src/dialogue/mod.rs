@@ -560,7 +560,13 @@ impl Conversation {
                         p.memory.sayings.remove(0);
                     }
                 }
-                Effect::Doing(activity) => society.people[i].doing = *activity,
+                Effect::Doing(activity) => {
+                    let p = &mut society.people[i];
+                    p.doing = *activity;
+                    if let Some(place) = situation::place_for(p, *activity) {
+                        p.place = place;
+                    }
+                }
                 Effect::Complied | Effect::Refused | Effect::Persuaded => {}
             }
         }

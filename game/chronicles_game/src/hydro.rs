@@ -315,10 +315,12 @@ mod tests {
     #[test]
     fn old_basin_migrates_without_resetting_irrigation_or_soil() {
         let original = Water::default();
-        let mut w = Water::default();
-        w.litres = (-R..=R)
-            .flat_map(|z| (-R..=R).map(move |x| basin(index(x, z))))
-            .collect();
+        let mut w = Water {
+            litres: (-R..=R)
+                .flat_map(|z| (-R..=R).map(move |x| basin(index(x, z))))
+                .collect(),
+            ..Water::default()
+        };
         w.fields = vec![None; 81 * 81];
         w.soil.clear();
         w.upgrade();

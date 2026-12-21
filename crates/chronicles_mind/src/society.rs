@@ -99,6 +99,12 @@ pub enum Event {
     Unrest {
         level: f32,
     },
+    /// A storm, flood or drought began or ended.
+    Disaster {
+        hazard: crate::nature::Hazard,
+        severity: f32,
+        began: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -135,6 +141,9 @@ pub struct Society {
     pub player: Option<CharacterId>,
     pub next_story: u64,
     pub next_person: u64,
+    /// The weather as the host reports it, and disasters remembered.
+    #[serde(default)]
+    pub nature: crate::nature::Nature,
     #[serde(skip)]
     index: BTreeMap<CharacterId, usize>,
 }
@@ -205,6 +214,7 @@ impl Society {
             player: None,
             next_story: 1,
             next_person: 1,
+            nature: Default::default(),
             index: BTreeMap::new(),
         };
         let faiths = faith_weights(c, era);
@@ -346,6 +356,17 @@ impl Society {
     /// Restore lookups after loading a save.
     pub fn after_load(&mut self) {
         self.reindex();
+        // Saves from before ruleset v2 lack the deeper layers; draw them now.
+        self.rules.version = self.rules.version.max(crate::rules::SOUL_RULES_VERSION);
+        for i in 0..self.people.len() {
+            if !self.people[i].psyche.formed {
+                self.people[i].psyche = crate::personality::Psyche::form(
+                    self.seed,
+                    &self.people[i],
+                    &self.rules.personality,
+                );
+            }
+        }
     }
 
     pub fn idx(&self, id: &CharacterId) -> Option<usize> {
@@ -496,8 +517,11 @@ impl Society {
             place: Place::Home,
             dispositions: Vec::new(),
             is_player: false,
+            psyche: Default::default(),
         };
         person.refresh_dispositions();
+        person.psyche =
+            crate::personality::Psyche::form(self.seed, &person, &self.rules.personality);
         let me = self.people.len();
         self.people.push(person);
         self.index.insert(id.clone(), me);

@@ -106,14 +106,23 @@ fn setup(
     commands.insert_resource(Target(target));
 }
 
+/// Foliage meshes that just received their material.
+type NewFoliage<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Mesh3d,
+        &'static MeshMaterial3d<breeze::Foliage>,
+    ),
+    Added<MeshMaterial3d<breeze::Foliage>>,
+>;
+
 // Child lifetime and transform follow streamed terrain, canopies and falling
 // leaves. Each procedural atlas needs just one extra material.
 fn instances(
     mut commands: Commands,
-    sources: Query<
-        (Entity, &Mesh3d, &MeshMaterial3d<breeze::Foliage>),
-        Added<MeshMaterial3d<breeze::Foliage>>,
-    >,
+    sources: NewFoliage,
     originals: Res<Assets<breeze::Foliage>>,
     mut materials: ResMut<Assets<Scenery>>,
     mut cache: Local<std::collections::HashMap<AssetId<breeze::Foliage>, Handle<Scenery>>>,

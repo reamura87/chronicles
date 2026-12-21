@@ -11,6 +11,7 @@ use crate::lang::Lang;
 use crate::person::{Activity, Person};
 use crate::rand::index;
 use crate::society::Society;
+use crate::soul::Emotion;
 use crate::soul::{Rank, Sex};
 
 /// How this person addresses the player.
@@ -438,6 +439,13 @@ pub fn fallback(
         }
     } else if j.explains && calm {
         text = explain(society, npc, a, &addr, lang);
+    } else if calm
+        && (a.topics.contains(&Topic::Weather)
+            // Nobody makes small talk in a storm.
+            || ((j.acts.contains(&Act::Greet) || j.acts.contains(&Act::SmallTalk))
+                && super::situation::danger(society).is_some()))
+    {
+        text = about_weather(society, npc, lang);
     } else if calm && a.question && a.claims.is_empty() {
         if let Some(answer) = about_topic(society, npc, a, lang) {
             text = answer;
@@ -463,7 +471,14 @@ pub fn fallback(
         };
         text = humble(&text, me);
     }
+    let afraid = npc.affect.get(Emotion::Fear) > 0.3 && super::situation::danger(society).is_some();
     let gesture = match (j.stance, lang) {
+        (Stance::Polite | Stance::Warm | Stance::Engaged | Stance::Cold, Lang::En) if afraid => {
+            "glances anxiously at the sky"
+        }
+        (Stance::Polite | Stance::Warm | Stance::Engaged | Stance::Cold, Lang::Id) if afraid => {
+            "melirik langit dengan cemas"
+        }
         (Stance::Offended | Stance::Angry, Lang::En) => "frowns",
         (Stance::Offended | Stance::Angry, Lang::Id) => "mengernyit",
         (Stance::Moved, Lang::En) => "looks away, eyes wet",
@@ -707,6 +722,174 @@ pub fn humble(text: &str, me: &str) -> String {
         }
     }
     flush(&mut word, &mut out);
+    out
+}
+
+/// What they say about the weather, from where they stand.
+fn about_weather(society: &Society, npc: &Person, lang: Lang) -> String {
+    use crate::nature::{Hazard, Sky, describe};
+    use crate::personality::{Blame, Facet, divine};
+    let r = &society.rules.nature;
+    let n = &society.nature;
+    let pick = |en: &str, id: &str| lang.pick(en, id).to_owned();
+    if !n.reported {
+        return pick("The weather? Same as ever.", "Cuacanya? Biasa saja.");
+    }
+    let s = n.severity(r);
+    let (h, level) = s.worst_acute();
+    let drought = s.get(Hazard::Drought);
+    let fear = npc.affect.get(Emotion::Fear);
+    let ps = &npc.psyche;
+    let land = npc
+        .job
+        .as_deref()
+        .and_then(crate::work::job)
+        .is_some_and(|j| j.trade == crate::work::Trade::Food);
+    let age = npc.age(society.date);
+    let mut out = if level >= r.shelter_danger {
+        let scared = fear > 0.4 || ps.facet(Facet::Fearfulness) > 0.65;
+        match (h, scared) {
+            (Hazard::Flood, true) => pick(
+                "The water keeps rising. I'm afraid we'll have to leave the house.",
+                "Airnya terus naik. Aku takut kami harus meninggalkan rumah.",
+            ),
+            (Hazard::Flood, false) => pick(
+                "Flooding again. We've moved everything up off the floor.",
+                "Banjir lagi. Barang-barang sudah kami naikkan semua.",
+            ),
+            (Hazard::Storm, true) => pick(
+                "Listen to that wind... I'm afraid the roof won't hold.",
+                "Dengar angin itu... Aku takut atapnya tak kuat.",
+            ),
+            (Hazard::Storm, false) => pick(
+                "Quite a wind. Let's hope the roofs hold.",
+                "Anginnya kencang sekali. Semoga atap-atap bertahan.",
+            ),
+            (Hazard::Lightning, _) => pick(
+                "The lightning keeps striking. Better to stay indoors.",
+                "Petirnya menyambar terus. Lebih baik di dalam saja.",
+            ),
+            _ => pick(
+                "It's bitterly cold. We're short of firewood.",
+                "Dingin sekali. Kayu bakar kami tinggal sedikit.",
+            ),
+        }
+    } else if drought >= 0.15 {
+        let days = n.dry_days;
+        let first = match (days, lang) {
+            (0, _) => pick(
+                "This dry season is dragging on.",
+                "Kemarau ini panjang sekali.",
+            ),
+            (d, Lang::En) => format!("Not a drop of rain in {d} days."),
+            (d, Lang::Id) => format!("Sudah {d} hari tak turun hujan."),
+        };
+        let second = if land {
+            pick(
+                "The fields are cracking and the young rice is yellowing.",
+                "Sawah mulai retak dan padi muda menguning.",
+            )
+        } else {
+            pick(
+                "Food is getting dear, and the well is low.",
+                "Bahan makanan makin mahal, dan air sumur makin surut.",
+            )
+        };
+        format!("{first} {second}")
+    } else if n.now.sky == Sky::Rain || n.now.sky == Sky::Storm {
+        let ended_drought = n.history.last().is_some_and(|d| {
+            d.hazard == Hazard::Drought && d.ended.is_some_and(|e| society.day - e <= 3)
+        });
+        if ended_drought {
+            pick("Rain at last! Thank heaven.", "Akhirnya hujan! Syukurlah.")
+        } else if land {
+            pick("Good rain for the fields.", "Hujan yang bagus untuk sawah.")
+        } else {
+            pick(
+                "Rain, rain. The roads are all mud.",
+                "Hujan terus. Jalanan jadi becek.",
+            )
+        }
+    } else if let Some((h, _)) = n.warning(r) {
+        match h {
+            Hazard::Flood => pick(
+                "The river's high and the rain won't stop. I don't like it.",
+                "Sungai sudah tinggi dan hujan tak berhenti. Perasaanku tak enak.",
+            ),
+            _ => pick(
+                "The sky looks strange. I think a storm is coming.",
+                "Langitnya aneh. Kurasa badai akan datang.",
+            ),
+        }
+    } else if n.ongoing.is_some() || society.households[npc.household as usize].comfort < 0.5 {
+        pick(
+            "We're still clearing up after the last of it.",
+            "Kami masih membereskan sisa-sisa kemarin.",
+        )
+    } else {
+        let what = describe(n, r, lang);
+        match lang {
+            Lang::En => format!("{}. A good day for work.", capital(what.en)),
+            Lang::Id => format!("{}. Hari yang baik untuk bekerja.", capital(what.id)),
+        }
+    };
+    // What they make of it, and what they remember.
+    let disaster = level >= r.shelter_danger || drought >= 0.3;
+    if disaster {
+        let powers = divine(npc, lang);
+        let form = crate::culture::faith(npc.faith).form;
+        let blame = match (ps.control.main(), form) {
+            (Blame::Fate, crate::culture::FaithForm::Secular) => Blame::Own,
+            (Blame::Fate, crate::culture::FaithForm::Contemplative) => Blame::Own,
+            (b, _) => b,
+        };
+        let belief = match (blame, h == Hazard::Drought || drought >= 0.3, lang) {
+            (Blame::Fate, true, Lang::En) => {
+                format!("We pray every day for {powers} to send rain.")
+            }
+            (Blame::Fate, true, Lang::Id) => {
+                format!("Setiap hari kami berdoa agar {powers} menurunkan hujan.")
+            }
+            (Blame::Fate, false, Lang::En) => format!("May {powers} spare us."),
+            (Blame::Fate, false, Lang::Id) => format!("Semoga {powers} melindungi kita."),
+            (Blame::Powers, _, Lang::En) => "And those in power? Not a word from them.".to_owned(),
+            (Blame::Powers, _, Lang::Id) => "Lalu para penguasa? Diam saja.".to_owned(),
+            (Blame::Own, true, Lang::En) => "We're digging the well deeper.".to_owned(),
+            (Blame::Own, true, Lang::Id) => "Kami menggali sumur lebih dalam.".to_owned(),
+            (Blame::Own, false, Lang::En) => "We did what we could to get ready.".to_owned(),
+            (Blame::Own, false, Lang::Id) => "Kami sudah bersiap sebisanya.".to_owned(),
+        };
+        out = format!("{out} {belief}");
+        let hazard = if drought >= 0.3 && level < r.shelter_danger {
+            Hazard::Drought
+        } else {
+            h
+        };
+        if let Some(d) = ps
+            .dreads
+            .iter()
+            .find(|d| d.hazard == hazard && d.strength > 0.3)
+        {
+            out = match lang {
+                Lang::En => format!(
+                    "{out} Ever since {}, I can't sleep when it's like this.",
+                    d.year
+                ),
+                Lang::Id => format!(
+                    "{out} Sejak tahun {}, aku tak bisa tidur kalau begini.",
+                    d.year
+                ),
+            };
+        } else if let Some(past) = n.remembered(hazard).filter(|d| d.great(r) && age > 30) {
+            out = match lang {
+                Lang::En => format!("{out} Still, it's nothing next to {}.", past.name(r, lang)),
+                Lang::Id => format!(
+                    "{out} Tapi ini belum seberapa dibanding {}.",
+                    past.name(r, lang)
+                ),
+            };
+        }
+    }
     out
 }
 
