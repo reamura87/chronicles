@@ -1,6 +1,7 @@
 //! A small frame-time readout and a toggle for the information panel.
 //! The panel starts hidden so the world is unobstructed; F6 or the corner
-//! button shows it. Nothing here touches the world, camera or lighting.
+//! button shows it, and `--show-panel` starts with it open. Nothing here
+//! touches the world, camera or lighting.
 use super::*;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 
@@ -25,7 +26,8 @@ impl Plugin for Overlay {
         if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
             app.add_plugins(FrameTimeDiagnosticsPlugin::default());
         }
-        app.init_resource::<Panel>()
+        let shown = std::env::args().any(|arg| arg == "--show-panel");
+        app.insert_resource(Panel { shown })
             .add_systems(Startup, spawn)
             .add_systems(Update, (toggle, readout))
             .add_systems(

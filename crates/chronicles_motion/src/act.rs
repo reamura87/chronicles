@@ -1414,9 +1414,7 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
                     a.bend(0.03);
                     a.shrug(0.02, 0.04);
                     a.head += Vec3::new(0.05, 0.08 * way, 0.);
-                    for i in 0..2 {
-                        a.digits[i] = Digits::fist().lerp(&Digits::loose(), 0.6);
-                    }
+                    a.digits.fill(Digits::fist().lerp(&Digits::loose(), 0.6));
                 }
             }
             (s, Pace::of([0.45, 0.42, 0.9][s as usize]))
@@ -3263,8 +3261,8 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
                     Digits::pinch().lerp(&Digits::loose(), 0.45)
                 };
                 // The fingers open a little on the beat.
-                for f in 1..5 {
-                    a.digits[i].bend[f][1] -= 0.10 * beat;
+                for finger in &mut a.digits[i].bend[1..5] {
+                    finger[1] -= 0.10 * beat;
                 }
             }
             let pace = Pace::of(if n == 0 { 0.62 } else { 0.72 })

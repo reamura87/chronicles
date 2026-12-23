@@ -276,12 +276,12 @@ impl Ledger {
             }
         }
         if let Some(c) = center {
-            for i in 0..COUNT {
+            for (i, ground) in cache.ground.iter().enumerate() {
                 let origin = key(c, i);
                 let page = if let Some(k) = self.center.and_then(|old| slot(old, origin)) {
                     std::mem::take(&mut previous[k])
                 } else {
-                    self.wake(origin, &cache.ground[i], clock)
+                    self.wake(origin, ground, clock)
                 };
                 self.pages.push(page);
             }

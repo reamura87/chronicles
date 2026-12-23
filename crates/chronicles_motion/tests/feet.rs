@@ -171,9 +171,9 @@ fn a_body_turns_right_round_step_by_step() {
             }
             assert!(quickest(&run, |f| f.hips) < 6., "{about}: hips");
             assert!(quickest(&run, |f| f.chest) < 7., "{about}: chest");
-            for k in 0..2 {
+            for foot in &end.feet {
                 assert!(
-                    turn(end.feet[k].1, goal).abs() < 0.5,
+                    turn(foot.1, goal).abs() < 0.5,
                     "{about}: a foot is left behind"
                 );
             }

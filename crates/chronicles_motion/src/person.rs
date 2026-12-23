@@ -629,9 +629,9 @@ impl Person {
         if !walking {
             hipshot(&mut a, size * (1. - 0.45 * old));
         }
-        for side in 0..2 {
-            a.digits[side] = a.digits[side].alive(self.habit.seed, side, self.clock, awake);
-            a.digits[side].limit();
+        for (side, digits) in a.digits.iter_mut().enumerate() {
+            *digits = digits.alive(self.habit.seed, side, self.clock, awake);
+            digits.limit();
         }
         let past = self.past;
         let (new, tended) = (about != self.about, tends != self.tends);

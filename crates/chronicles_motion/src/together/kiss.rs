@@ -232,8 +232,8 @@ fn face_to_face(
         Fit::from(&v[8..14], [false; 2]),
     ];
     for (fit, (me, who)) in fits.iter_mut().zip([(&one, &two), (&two, &one)]) {
-        for k in 0..2 {
-            fit.palms[k] = me.embrace(who, k, Lies::Under, k == 0);
+        for (k, palm) in fit.palms.iter_mut().enumerate() {
+            *palm = me.embrace(who, k, Lies::Under, k == 0);
         }
     }
     Plan {
