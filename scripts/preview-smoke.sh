@@ -41,14 +41,30 @@ capture() {
   kill -0 "$pid"
   import -window "$window" -define png:compression-level=1 "preview-evidence/$1.png"
 }
-expect_hud() {
-  for attempt in $(seq 1 30); do
-    sleep 1
+read_hud() {
     capture "$1"
     convert "preview-evidence/$1.png" -crop 480x700+0+0 +repage -resize 200% -colorspace Gray -negate -depth 8 -define png:compression-level=1 png:- |
       tesseract stdin stdout --psm 6 >"preview-evidence/$1.txt"
+}
+expect_hud() {
+  for attempt in $(seq 1 60); do
+    sleep 1
+    read_hud "$1"
     if grep -Eiq "$2" "preview-evidence/$1.txt"; then
       cat "preview-evidence/$1.txt"
+      return
+    fi
+  done
+  cat "preview-evidence/$1.txt"
+  return 1
+}
+# A software renderer can take seconds for a frame, and keys pressed within
+# one frame count as pressed together. Wait until the last one has shown.
+expect_gone() {
+  for attempt in $(seq 1 60); do
+    sleep 1
+    read_hud "$1"
+    if grep -Eiq 'Playing' "preview-evidence/$1.txt" && ! grep -Eiq "$2" "preview-evidence/$1.txt"; then
       return
     fi
   done
@@ -144,8 +160,9 @@ expect_hud inspect 'Switch disables achievements'
 grep -Eiq 'Playing Aru' preview-evidence/inspect.txt
 grep -Eiq 'Achievements ON' preview-evidence/inspect.txt
 xdotool key Escape
-sleep 1
+expect_gone cancelled 'Switch disables'
 xdotool key Return
+sleep 6
 expect_hud cancelled 'Playing Aru'
 grep -Eiq 'Achievements ON' preview-evidence/cancelled.txt
 # A resident can temporarily be inside scenery on a legacy autonomous route.
@@ -181,7 +198,7 @@ expect_hud westbank 'Playing Aru'
 wait_landscape westbank
 echo 'crossing-start' >>preview-evidence/game.log
 xdotool keydown d
-for attempt in $(seq 1 60); do
+for attempt in $(seq 1 360); do
   sleep 0.5
   if grep -q '^frame 1 0 ' preview-evidence/game.log; then break; fi
 done
