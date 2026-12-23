@@ -20,10 +20,96 @@ const LINE: &str = "Selamat pagi, Sena. Bagaimana kabarmu hari ini?";
 const AGAIN: &str = "Kalau hujan deras begini, apa yang kamu khawatirkan?";
 const FOLDER: &str = "target/talk-preview";
 
+/// Fixed-rate close-up of the actual speech rig, independent of GPU speed.
+#[derive(Resource, Default)]
+pub(crate) struct TonguePreview {
+    frame: usize,
+    frames: Vec<voice::Frame>,
+    pub(super) pose: Option<voice::Frame>,
+}
+
+impl Plugin for TonguePreview {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Self>()
+            .add_systems(PreUpdate, capture_tongue.after(bevy::input::InputSystem));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_tongue(
+    mut commands: Commands,
+    mut shot: ResMut<TonguePreview>,
+    mut editor: ResMut<studio::Editor>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut selection: ResMut<ResidentSelection>,
+    mut wheel: ResMut<bevy::input::mouse::AccumulatedMouseScroll>,
+    mut windows: Query<&mut Window>,
+    folk: Res<folk::Folk>,
+    mut exit: EventWriter<AppExit>,
+) {
+    use KeyCode::*;
+    const DIR: &str = "target/tongue-preview";
+    shot.frame += 1;
+    match shot.frame {
+        12 => {
+            selection.0 = 1;
+            keys.press(F2);
+            keys.press(Insert);
+        }
+        13 => {
+            keys.release(F2);
+            keys.release(Insert);
+        }
+        18 => {
+            let mut window = windows.single_mut().unwrap();
+            // Keep the lips centred and out of the hair during camera warmup.
+            editor.hide_hair = true;
+            let pos = window.resolution.size() * Vec2::new(0.50, 0.735);
+            window.set_cursor_position(Some(pos));
+            wheel.unit = bevy::input::mouse::MouseScrollUnit::Line;
+            wheel.delta.y = 8.;
+            let id = folk.mind(1);
+            let p = folk.society.get(id).unwrap();
+            let speaker = voice::Speaker::new(
+                folk.society.seed,
+                &id.0,
+                p.sex == chronicles_mind::soul::Sex::Male,
+            );
+            let mut line = Entry::said("Lalu, Nina datang. Mari kita pulang.".into());
+            line.shown = 0.;
+            line.npc = true;
+            let (frames, pcm) = voice::preview(&line, &speaker);
+            shot.frames = frames;
+            std::fs::create_dir_all(DIR).expect("tongue preview directory");
+            std::fs::write(format!("{DIR}/speech.s16le"), pcm).expect("save 24 kHz speech");
+        }
+        80.. => {
+            let i = shot.frame - 80;
+            // Select the most recent 10 ms block at each video frame centre.
+            let tick = (i * 100 + 50) / 30;
+            shot.pose = shot.frames.get(tick.saturating_sub(1)).copied();
+            if tick < shot.frames.len() + 15 {
+                commands
+                    .spawn(Screenshot::primary_window())
+                    .observe(save_to_disk(format!("{DIR}/mouth-{i:03}.png")));
+            } else if tick > shot.frames.len() + 70 {
+                exit.write(AppExit::Success);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Place Sena about a metre from the player, wherever the player stands.
 fn stage(engine: &mut SimulationEngine, control: &direct::Control, player: usize) {
     let sena = if player == 1 { 0 } else { 1 };
-    place(engine, control, player, sena, &[(10, 4), (-10, 4), (4, 10), (4, -10), (12, 0), (0, 12)]);
+    place(
+        engine,
+        control,
+        player,
+        sena,
+        &[(10, 4), (-10, 4), (4, 10), (4, -10), (12, 0), (0, 12)],
+    );
 }
 
 /// Place a resident at the first free spot of `offsets` around the player.
@@ -216,7 +302,9 @@ fn plea(
                     _ => None,
                 });
             let line = match child {
-                Some(child) => format!("Tentu, biar aku yang menjaga {child}. Kamu istirahatlah dulu."),
+                Some(child) => {
+                    format!("Tentu, biar aku yang menjaga {child}. Kamu istirahatlah dulu.")
+                }
                 None => "Baik, akan kubantu.".to_owned(),
             };
             for c in line.chars() {
@@ -449,9 +537,21 @@ fn faces(
         0 if t > 9. || (!first && t > 1.5) => {
             if !first {
                 // Sena steps back so that Luma is the one spoken to.
-                place(&mut session.0, &control, me, sena, &[(60, 0), (-60, 0), (0, 60), (0, -60)]);
+                place(
+                    &mut session.0,
+                    &control,
+                    me,
+                    sena,
+                    &[(60, 0), (-60, 0), (0, 60), (0, -60)],
+                );
             }
-            place(&mut session.0, &control, me, partner, &[(10, 4), (-10, 4), (4, 10), (4, -10), (12, 0), (0, 12)]);
+            place(
+                &mut session.0,
+                &control,
+                me,
+                partner,
+                &[(10, 4), (-10, 4), (4, 10), (4, -10), (12, 0), (0, 12)],
+            );
             script.step += 1;
         }
         1 if talk.near == Some(partner) => {
@@ -479,7 +579,11 @@ fn faces(
                 RESIDENTS[partner].name.to_lowercase(),
                 *shown,
                 cue.key(),
-                if showing > 0 { format!("-{showing}") } else { String::new() }
+                if showing > 0 {
+                    format!("-{showing}")
+                } else {
+                    String::new()
+                }
             );
             info!("expression preview: {name}");
             if script.capture {

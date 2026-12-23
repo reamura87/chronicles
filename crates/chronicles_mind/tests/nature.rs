@@ -133,6 +133,10 @@ fn temperament_decides_who_hides_and_who_goes_out() {
         set_facet(&mut s, timid, f, a);
         set_facet(&mut s, bold, f, b);
     }
+    // Only the storm is to frighten them, not a cold in the family.
+    for id in [timid, bold] {
+        s.get_mut(id).unwrap().affect.calm(Emotion::Fear, 0.0);
+    }
     s.weather(Conditions::storm(26.0));
     let doing = |id: &CharacterId| s.get(id).unwrap().doing;
     println!("timid {:?}, bold {:?}", doing(timid), doing(bold));

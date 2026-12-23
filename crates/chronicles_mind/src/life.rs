@@ -9,6 +9,7 @@ use crate::deed::Deed;
 use crate::family::{attraction, may_court};
 use crate::memory::{Episode, Source};
 use crate::person::Activity;
+use crate::personality::Facet;
 use crate::politics::{Faction, OfficeKind, Scheme, SchemeKind};
 use crate::rand::{clamp01, hash_str, index, roll};
 use crate::society::{DayReport, Event, Society, Witnesses, pair_mut};
@@ -30,6 +31,10 @@ impl Society {
             events: Vec::new(),
         };
         self.daily_needs();
+        let health = self.body_marks();
+        let ailing: Vec<usize> = (0..self.people.len())
+            .filter(|&i| self.people[i].alive() && self.people[i].body.need_of_care() > 0.2)
+            .collect();
         let mut worked = vec![0u8; self.people.len()];
         let flags = self.daily_flags();
         self.nature.log = crate::nature::DayLog {
@@ -38,12 +43,23 @@ impl Society {
             rescuers: Vec::new(),
         };
         for slot in 0..SLOTS {
-            let places = self.schedule(slot, &mut worked, &flags);
+            let places = self.schedule(slot, &mut worked, &flags, &ailing);
             self.meet(slot, &places, &mut report);
         }
+        let (raw, out) = self.weathered();
         self.nature_day(&mut report);
+        self.body_day(raw, &out, &mut report);
+        self.body_events(&health, &mut report);
         self.economy(&worked, &mut report);
         self.reflect(&mut report);
+        self.echoes();
+        // Whoever was told something terrible has been to see by now.
+        for i in 0..self.people.len() {
+            if !self.people[i].memory.tidings.is_empty() {
+                let who = self.people[i].id.clone();
+                self.look_into(&who);
+            }
+        }
         self.romance(&mut report);
         self.births(&mut report);
         self.mortality(&mut report);
@@ -72,6 +88,84 @@ impl Society {
             }
         }
         report
+    }
+
+    /// Words go on working after they were said. In a quiet hour one of them
+    /// comes back, moves the heart a little further the way it did then, and
+    /// has a little less power after that.
+    fn echoes(&mut self) {
+        let rules = self.rules.words.clone();
+        let (seed, day) = (self.seed, self.day);
+        for i in 0..self.people.len() {
+            let p = &self.people[i];
+            if !p.alive() || p.is_player || p.memory.said.is_empty() {
+                continue;
+            }
+            let of = |f: Facet, broad: f32| {
+                if p.psyche.formed {
+                    p.psyche.facet(f)
+                } else {
+                    broad
+                }
+            };
+            let anxious = of(Facet::Anxiety, p.traits.emotionality);
+            let tender = of(Facet::Sentimentality, p.traits.emotionality);
+            let forgives = of(Facet::Forgiveness, p.traits.agreeableness);
+            let key = hash_str(&p.id.0);
+            let speakers: Vec<(CharacterId, String)> = p
+                .memory
+                .said
+                .iter()
+                .filter(|(_, said)| said.iter().any(|s| s.live >= rules.echo_from))
+                .map(|(by, _)| (by.clone(), self.name_of(by)))
+                .collect();
+            let p = &mut self.people[i];
+            for (by, name) in speakers {
+                let said = p.memory.said.get_mut(&by).expect("listed above");
+                let Some(s) = said
+                    .iter_mut()
+                    .filter(|s| s.live >= rules.echo_from)
+                    .max_by(|a, b| a.live.total_cmp(&b.live))
+                else {
+                    continue;
+                };
+                let kind = s.felt >= 0.0;
+                let dwells = if kind {
+                    0.35 + 0.6 * tender
+                } else {
+                    0.40 + 0.5 * anxious - 0.25 * forgives
+                };
+                if roll(seed, &[0xEC40, key, hash_str(&by.0), day as u64]) >= dwells {
+                    continue;
+                }
+                let (live, felt, words) = (s.live, s.felt, s.quote());
+                s.live *= rules.echo_keep;
+                let moved = rules.echo * live * felt.signum();
+                let b = p.bond(&by);
+                push(&mut b.affection, moved, -1.0, 1.0);
+                if kind {
+                    p.affect.feel(Emotion::Joy, 0.05 * live);
+                } else {
+                    push(&mut b.resentment, -0.5 * moved, 0.0, 1.0);
+                    p.affect.feel(Emotion::Sadness, 0.08 * live);
+                }
+                if words.is_empty() {
+                    continue;
+                }
+                let (en, id) = if kind {
+                    (
+                        format!("{name} said \"{words}\". It still makes me smile."),
+                        format!("{name} bilang, \"{words}\". Aku masih tersenyum mengingatnya."),
+                    )
+                } else {
+                    (
+                        format!("{name} said \"{words}\". I keep hearing it."),
+                        format!("Kata-kata {name} masih terngiang: \"{words}\"."),
+                    )
+                };
+                p.think(day, en, id);
+            }
+        }
     }
 
     fn daily_needs(&mut self) {
@@ -147,7 +241,13 @@ impl Society {
     }
 
     /// Choose what everyone does in a slot and where. Returns occupants per place.
-    fn schedule(&mut self, slot: u64, worked: &mut [u8], flags: &[u8]) -> Vec<Vec<usize>> {
+    fn schedule(
+        &mut self,
+        slot: u64,
+        worked: &mut [u8],
+        flags: &[u8],
+        ailing: &[usize],
+    ) -> Vec<Vec<usize>> {
         let mut places: Vec<Vec<usize>> = vec![Vec::new(); Place::ALL.len()];
         let rite_day = |every: u32, day: i64| every > 0 && day % every as i64 == 0;
         let offices: Vec<CharacterId> = self
@@ -293,6 +393,21 @@ impl Society {
                     }
                 }
             }
+            // The ill keep to their bed, and those who love them sit with them.
+            let p = &self.people[i];
+            let need = p.body.need_of_care();
+            if need > 0.2 {
+                options.push((Activity::Ail, Place::Home, 0.5 + 2.2 * need + jitter(16)));
+            } else if age >= work_age
+                && let Some((_, want)) = self.ward(i, ailing)
+            {
+                let kind = 0.6 + 0.5 * p.values.benevolence;
+                options.push((
+                    Activity::Nurse,
+                    Place::Home,
+                    0.4 + 1.3 * want * kind + jitter(17),
+                ));
+            }
             crate::nature::weigh(self, i, &sky, &mut options);
             let (activity, place, _) =
                 options
@@ -383,8 +498,24 @@ impl Society {
             pb.needs.add(Need::Belonging, 0.08);
         }
         self.gossip(a, b);
+        self.confide(a, b);
         self.flirt(a, b, report);
         self.recruit(a, b, report);
+    }
+
+    /// `a` tells `b` what somebody said to them, if it will not leave them
+    /// alone: what the two say aloud when the player is there to hear it.
+    fn confide(&mut self, a: usize, b: usize) {
+        use crate::dialogue::among;
+        let seed = self.seed ^ ((a as u64) << 32 | b as u64);
+        let open = 0.25 + 0.5 * self.people[a].traits.extraversion;
+        if roll(seed, &[0xE4, self.day as u64]) > open {
+            return;
+        }
+        let (a, b) = (self.people[a].id.clone(), self.people[b].id.clone());
+        if let Some(saying) = among::burden(self, &a, &b) {
+            among::settles(self, &a, &b, &saying);
+        }
     }
 
     /// `a` tells `b` the most newsworthy story `b` has not heard.
@@ -1256,7 +1387,7 @@ impl Society {
             _ => 1.2,
         };
         let mut dead = Vec::new();
-        for p in self.people.iter().filter(|p| p.alive() && !p.is_player) {
+        for p in self.people.iter().filter(|p| p.alive() && !self.played(p)) {
             let age = p.age(self.date) as f32;
             let hunger = 1.0 - p.needs.get(Need::Hunger);
             let yearly =
@@ -1388,6 +1519,7 @@ fn apply_activity(p: &mut crate::person::Person, activity: Activity) {
             n.add(Need::Rest, -0.15);
         }
         Activity::Watch => n.add(Need::Rest, 0.05),
+        Activity::Ail => n.add(Need::Rest, 0.12),
         _ => {}
     }
 }

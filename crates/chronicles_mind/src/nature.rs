@@ -705,6 +705,55 @@ impl Society {
 
     /// The day's reckoning: wet and dry days, damage to fields, homes and
     /// people, rescues, relief or blame, and disasters that begin or end.
+    /// What a storm or a flood does to somebody it catches outside.
+    fn wounded(&mut self, i: usize, hazard: Hazard, force: f32) {
+        use crate::body::{Cause, Site, Wound};
+        let key = hash_str(&self.people[i].id.0);
+        let draw = |k: u64| roll(self.seed, &[0xA5, key, self.day as u64, k]);
+        let site = Site::ALL[(draw(0) * Site::ALL.len() as f32) as usize % Site::ALL.len()];
+        let cause = match hazard {
+            Hazard::Flood => Cause::Flood,
+            Hazard::Lightning => Cause::Lightning,
+            _ => Cause::Storm,
+        };
+        let depth = (0.15 + 0.6 * draw(1) * draw(2) + 0.25 * (force - 0.6)).clamp(0.1, 0.95);
+        self.wound(
+            i,
+            Wound {
+                site,
+                cause,
+                depth,
+                open: 1.0,
+                day: self.day,
+                by: None,
+            },
+        );
+    }
+
+    /// How wet and cold it was today, `[0, 1]`, and in how many parts of the
+    /// day each one was out in it.
+    pub(crate) fn weathered(&self) -> (f32, Vec<u8>) {
+        let r = &self.rules.nature;
+        if !self.nature.reported {
+            return (0.0, Vec::new());
+        }
+        let peak = self.nature.peak;
+        let sev = severity(&peak, self.nature.dry_days, r);
+        let wet: f32 = match peak.sky {
+            Sky::Storm => 0.8,
+            Sky::Snow => 0.7,
+            Sky::Rain => 0.5,
+            _ => 0.0,
+        };
+        let raw = clamp01(
+            wet.max(0.8 * peak.rain)
+                .max(sev.get(Hazard::Cold))
+                .max(sev.get(Hazard::Flood)),
+        );
+        let out = self.people.iter().map(|p| u8::from(outdoors(p.place)) * 2);
+        (raw, out.collect())
+    }
+
     pub(crate) fn nature_day(&mut self, report: &mut DayReport) {
         if !self.nature.reported {
             return;
@@ -759,6 +808,7 @@ impl Society {
         let today = self.date;
         let year = self.date.year;
         let mut dead = Vec::new();
+        let mut hurt: Vec<(usize, Hazard, f32)> = Vec::new();
         for i in 0..self.people.len() {
             let age = self.people[i].age(today);
             let key = hash_str(&self.people[i].id.0);
@@ -819,9 +869,6 @@ impl Society {
                 if draw < r.exposure_death * x {
                     dead.push(p.id.clone());
                 } else if draw < (r.exposure_death + r.exposure_injury) * x {
-                    p.needs.add(Need::Rest, -0.4);
-                    p.needs.add(Need::Safety, -0.4);
-                    p.affect.feel(Emotion::Fear, 0.5);
                     p.psyche.learn_dread(acute_h, r.dread_gain * 0.6, year);
                     let (en, id) = match acute_h {
                         Hazard::Flood => (
@@ -834,9 +881,14 @@ impl Society {
                         ),
                     };
                     p.think(self.day, en.to_owned(), id.to_owned());
+                    hurt.push((i, acute_h, acute));
                 }
             }
             p.psyche.fade_dreads(r.dread_fade);
+        }
+
+        for (i, hazard, force) in hurt {
+            self.wounded(i, hazard, force);
         }
 
         // Rescues: the brave go from house to house.

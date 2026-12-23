@@ -45,6 +45,10 @@ pub enum Activity {
     FetchWater,
     /// Out watching the storm or the floodwater.
     Watch,
+    /// In bed, ill or hurt.
+    Ail,
+    /// Looking after somebody who is.
+    Nurse,
 }
 
 impl Activity {
@@ -83,6 +87,8 @@ impl Activity {
             Activity::Repair => Bi::new("repairing the house", "memperbaiki rumah"),
             Activity::FetchWater => Bi::new("fetching water", "mengambil air"),
             Activity::Watch => Bi::new("watching the storm", "menonton badai"),
+            Activity::Ail => Bi::new("lying ill", "berbaring sakit"),
+            Activity::Nurse => Bi::new("nursing somebody", "merawat orang sakit"),
         }
     }
 
@@ -95,6 +101,7 @@ impl Activity {
             Activity::Flee | Activity::Rescue => 0.25,
             Activity::Prepare | Activity::Repair | Activity::FetchWater => 0.5,
             Activity::Brood | Activity::Court => 0.35,
+            Activity::Ail | Activity::Nurse => 0.6,
             _ => 0.9,
         }
     }
@@ -159,6 +166,9 @@ pub struct Person {
     /// Facets, coping, attachment, beliefs about fate, dreads and life story.
     #[serde(default)]
     pub psyche: Psyche,
+    /// Weight, strength, wounds and illness.
+    #[serde(default)]
+    pub body: crate::body::Body,
 }
 
 impl Person {

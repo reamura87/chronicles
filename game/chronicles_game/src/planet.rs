@@ -278,6 +278,15 @@ impl direct::Control {
         let x = (p.x - self.origin.x * 10 + EAST).rem_euclid(EAST * 2) - EAST;
         Vec2::new(scene_units(x), scene_units(p.z - self.origin.y * 10))
     }
+    /// The place in the world under a point of the scene: `local` the other
+    /// way round.
+    pub fn point(&self, at: Vec3) -> GroundPoint {
+        let unit = |v: f32, origin: i32| (v * 10.).round() as i32 + origin * 10;
+        GroundPoint {
+            x: (unit(at.x, self.origin.x) + EAST).rem_euclid(EAST * 2) - EAST,
+            z: unit(at.z, self.origin.y),
+        }
+    }
     pub fn global(&self, x: i32, z: i32) -> IVec2 {
         IVec2::new(wrap(x + self.origin.x), z + self.origin.y)
     }

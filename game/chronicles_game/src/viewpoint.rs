@@ -2,6 +2,27 @@
 //! camera zoom, selected identity, or movement into simulation state.
 use super::*;
 use bevy::render::camera::ScalingMode;
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+
+// One framing per studio shot. Zoom around the cursor by shifting the
+// view direction, never pushing the near plane into the character.
+#[derive(Default,Clone,Copy)]
+struct Framing {
+    steps: f32,
+    offset: Vec2,
+}
+
+impl Framing {
+    fn zoom(self) -> f32 { (self.steps * 0.18).exp() }
+
+    fn scroll(&mut self, steps:f32, cursor:Vec2, limit:f32) {
+        let before=self.zoom().max(1.);
+        self.steps=(self.steps+steps).clamp(limit,12.);
+        let after=self.zoom().max(1.);
+        let bound=Vec2::splat((1.-after.recip())*0.64);
+        self.offset=(self.offset+cursor*(before.recip()-after.recip())).clamp(-bound,bound);
+    }
+}
 
 #[derive(Default,Resource)]
 pub struct View {
@@ -9,6 +30,10 @@ pub struct View {
     pitch: f32,
     mode: Mode,
     full_length: bool,
+    hair_panel: bool,
+    eye_detail:bool,
+    framing:[Framing;4],
+    orbiting:bool,
     frame: Option<u8>,
     clock:f32,
     pub blink_preview:bool,
@@ -19,7 +44,10 @@ pub struct View {
 #[derive(Clone,Copy,Default,Eq,PartialEq)]
 enum Mode { #[default] Iso, Shoulder, Portrait }
 
-pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<View>,control:Option<Res<direct::Control>>) {
+#[allow(clippy::too_many_arguments)] // independent Bevy inputs
+pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<View>,control:Option<Res<direct::Control>>,
+    windows:Query<&Window>, mouse:Option<Res<ButtonInput<MouseButton>>>,
+    scroll:Option<Res<AccumulatedMouseScroll>>, motion:Option<Res<AccumulatedMouseMotion>>) {
     let mode=if editor.open { Mode::Portrait } else if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
         else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
         else {Mode::Iso};
@@ -32,6 +60,8 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
     view.overview=mode==Mode::Iso && keys.pressed(KeyCode::F3);
     view.blink_preview=mode==Mode::Portrait && keys.pressed(KeyCode::KeyB);
     view.full_length=mode==Mode::Portrait && (keys.pressed(KeyCode::ShiftLeft) || editor.full);
+    view.hair_panel=editor.hair_panel();
+    view.eye_detail=editor.eye_detail() && !view.full_length;
     if !view.full_length {
         view.frame=None;
         view.clock=0.;
@@ -43,14 +73,35 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
     } else {
         view.clock=0.;
     }
-    if mode!=view.mode {
+    if mode!=view.mode || (editor.open && keys.just_pressed(KeyCode::KeyC)) {
         view.mode=mode;
         view.yaw=0.;
         view.pitch=if mode==Mode::Shoulder {0.19} else {0.045};
     }
+    if !editor.open || keys.just_pressed(KeyCode::KeyC) {
+        view.framing=default();
+        view.orbiting=false;
+    }
     if editor.open {
         let orbit=i32::from(keys.pressed(KeyCode::KeyD))-i32::from(keys.pressed(KeyCode::KeyA));
         view.yaw+=orbit as f32*time.delta_secs()*1.55;
+        let canvas=windows.single().ok().and_then(|w| editor.canvas_position(w).map(|pos|
+            (pos-w.resolution.size()*0.5)*Vec2::new(1.,-1.)/w.height().max(1.)));
+        if let (Some(cursor),Some(wheel))=(canvas,scroll) && wheel.delta.y!=0. {
+            let unit=if wheel.unit==MouseScrollUnit::Line {1.} else {42.};
+            let shot=view.shot();
+            view.framing[shot].scroll(wheel.delta.y/unit,cursor,[-11.,-4.,-8.,-15.][shot]);
+        }
+        if let Some(buttons)=mouse {
+            if buttons.just_pressed(MouseButton::Middle) {
+                view.orbiting=canvas.is_some();
+            }
+            view.orbiting &= buttons.pressed(MouseButton::Middle);
+            if view.orbiting && let Some(motion)=motion {
+                view.yaw -= motion.delta.x * 0.006;
+                view.pitch=(view.pitch+motion.delta.y*0.006).clamp(-1.51,1.51);
+            }
+        }
     } else if mode!=Mode::Iso {
         let axis=|a,b| (i32::from(keys.pressed(a))-i32::from(keys.pressed(b))) as f32;
         view.yaw+=axis(KeyCode::ArrowRight,KeyCode::ArrowLeft)*time.delta_secs()*1.8;
@@ -81,6 +132,9 @@ fn boom(focus: Vec3, ray: Vec3, requested: f32) -> f32 {
 }
 
 impl View {
+    fn shot(&self)->usize {
+        if self.eye_detail {3} else if self.full_length {1} else if self.hair_panel {2} else {0}
+    }
     pub fn landmark(&self)->Option<Vec3> {
         let (x,z)=match self.survey {
             1=>(terrain::LAND.river(relief::FALL),relief::FALL),
@@ -93,10 +147,14 @@ impl View {
         Some(Vec3::new(x,terrain::LAND.height(x,z)+if self.survey==1 {3.7} else {1.8},z))
     }
     pub fn portrait(&self)->bool {self.mode==Mode::Portrait}
+    /// The whole figure is in the picture, and not only the face.
+    pub fn full_length(&self)->bool {self.full_length}
     pub fn study(&self) -> Option<f32> {
         if !self.full_length {return None;}
         self.frame.map(|f|f32::from(f)/24.).or_else(||(self.clock>0.).then_some(self.clock))
     }
+    /// Whether the stride is shown frame by frame.
+    pub fn framed(&self)->bool {self.frame.is_some()}
 }
 
 #[allow(clippy::type_complexity)] // Bevy system parameters
@@ -124,7 +182,7 @@ pub fn sync((control,survey,cut,mut held):(Res<direct::Control>,Option<Res<Water
     if view.mode==Mode::Iso {
         let active=direct::actor(player.index);
         let center=roots.iter().find(|(r,_,_)|r.0==active)
-            .map_or(rig.target,|(_,root,_)|root.translation)+Vec3::Y*0.72;
+            .map_or(rig.target,|(_,root,p)|root.translation+p.slip())+Vec3::Y*0.72;
         let (center,offset)=if let Some(point)=view.landmark() {
             (point,if view.survey==1 {Vec3::new(6.,15.,27.)} else {Vec3::new(10.,23.,24.)})
         } else if survey.is_some() && !view.overview {
@@ -142,16 +200,36 @@ pub fn sync((control,survey,cut,mut held):(Res<direct::Control>,Option<Res<Water
     }
     let portrait=view.mode==Mode::Portrait;
     let id=direct::actor(if portrait {selection.0} else {player.index});
-    let (center,facing,scale)=roots.iter().find(|(r,_,_)|r.0==id)
-        .map_or((rig.target,0.,1.),|(_,root,p)| (root.translation,p.facing,root.scale.y));
+    // Softly after a head that bows or is thrown back.
+    let (center,facing,scale,neck,lean)=roots.iter().find(|(r,_,_)|r.0==id)
+        .map_or((rig.target,0.,1.,0.,Vec3::ZERO),|(_,root,p)|
+            (root.translation+p.slip(),p.facing,root.scale.y,p.neck(),root.rotation*(p.lean()*root.scale)));
     let yaw=facing+view.yaw+if portrait {0.} else {std::f32::consts::PI};
     let rotation=Quat::from_rotation_y(yaw)*Quat::from_rotation_x(-view.pitch);
-    let focus=if view.full_length {center+Vec3::Y*0.89*scale}
-        else if portrait {center+Vec3::Y*1.602*scale}
+    // Keep the short eye shot outside the skull when orbiting past the
+    // temples. Move its pivot back to the head centre for a rear view.
+    let rear=if view.eye_detail {(1.-view.yaw.cos()*view.pitch.cos()).clamp(0.,1.)} else {0.};
+    let focus=if view.eye_detail {
+        roots.iter().find(|(r,_,_)|r.0==id)
+            .map_or(center,|(_,root,p)|root.transform_point(p.eye_center()-Vec3::Z*(0.087*rear)))
+    } else if view.full_length {
+        // Make room for somebody who steps up to the camera.
+        let near=rotation*Vec3::Z;
+        center+Vec3::Y*0.89*scale+near*(0.75*lean.dot(near).max(0.))
+    } else if view.hair_panel {center+(Vec3::Y*(1.494+neck)+rotation*Vec3::NEG_X*0.097)*scale+lean}
+        else if portrait {center+Vec3::Y*(1.602+neck)*scale+lean}
         else {center+Vec3::Y*1.16*scale+rotation*Vec3::X*0.42};
-    let distance=if view.full_length {2.78*scale}
+    let distance=if view.eye_detail {(0.174+0.116*rear)*scale} else if view.full_length {3.05*scale}
+        else if view.hair_panel {0.933*scale}
         else if portrait {0.534*scale} else {3.42};
+    let lens=view.framing[view.shot()];
+    let zoom=lens.zoom();
     let ray=rotation*Vec3::Z;
+    let focus=if portrait && zoom<1. {
+        let amount=((distance/scale/zoom-0.85)/2.2).clamp(0.,1.);
+        focus.lerp(center+Vec3::Y*0.89*scale,amount)
+    } else {focus};
+    let distance=if portrait {distance/zoom.min(1.)} else {distance};
     let reach=if portrait {distance} else {
         let limit=boom(focus,ray,distance);
         let mut reach=limit;
@@ -166,12 +244,18 @@ pub fn sync((control,survey,cut,mut held):(Res<direct::Control>,Option<Res<Water
         reach
     };
     let eye=focus+ray*reach;
-    *t=Transform::from_translation(eye).looking_at(focus,Vec3::Y);
-    if !matches!(&*projection,Projection::Perspective(_)) {
-        *projection=Projection::Perspective(PerspectiveProjection {
-            fov: 41_f32.to_radians(), near:0.035, ..default()
-        });
+    let tangent=20.5_f32.to_radians().tan();
+    let direction=basis_direction(lens.offset,tangent);
+    *t=Transform::from_translation(eye).with_rotation(rotation*direction);
+    let fov=2.*(tangent/zoom.max(1.)).atan();
+    match &mut *projection {
+        Projection::Perspective(p)=>p.fov=fov,
+        other=>*other=Projection::Perspective(PerspectiveProjection {fov,near:0.035,..default()}),
     }
+}
+
+fn basis_direction(offset:Vec2, tangent:f32)->Quat {
+    Quat::from_rotation_arc(Vec3::NEG_Z,(offset*(2.*tangent)).extend(-1.).normalize())
 }
 
 #[derive(Component)]
@@ -213,15 +297,15 @@ pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
 
 pub fn isolate(view:Res<View>, selection:Res<ResidentSelection>,
     mut cameras:Query<&mut RenderLayers,water_view::mirror::MainCamera>,
-    mut roots:Query<(&ResidentVisual,&mut Visibility),With<figure::Pose>>) {
+    mut roots:Query<(&ResidentVisual,&mut Visibility,&figure::Pose)>) {
     // Props remain in the world. Only the inspection lens excludes them.
     let layers=RenderLayers::layer(usize::from(view.mode==Mode::Portrait));
     for mut camera in &mut cameras {
         if *camera!=layers { *camera=layers.clone(); }
     }
     let inspected=direct::actor(selection.0);
-    for (resident,mut visible) in &mut roots {
-        let next=if view.mode==Mode::Portrait && resident.0!=inspected {
+    for (resident,mut visible,pose) in &mut roots {
+        let next=if view.mode==Mode::Portrait && resident.0!=inspected || pose.buried() {
             Visibility::Hidden
         } else { Visibility::Inherited };
         if *visible!=next { *visible=next; }

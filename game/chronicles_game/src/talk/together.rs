@@ -1,0 +1,826 @@
+//! Two people and what they do with each other: hands that meet, an embrace,
+//! a kiss, a walk hand in hand, and one in the arms of the other.
+//!
+//! The mind decides who may touch whom (`chronicles_mind::dialogue::touch`),
+//! and `chronicles_motion::together` knows how two builds do it. This is the
+//! director between the two. It lets them hear each other first, finds the
+//! ground they come together on, starts their common clock when they are
+//! near enough, and sees to it that the world goes along with two who go
+//! together.
+//!
+//! What lasts belongs to the living world and not to a talk: two who agreed
+//! on a walk take hands when the talk is over. The pair goes where the player
+//! goes, whoever leads or carries, until the player lets go of it (`X`, or
+//! the button that says so) or something comes between them. The place the
+//! world has the resident at comes along by steps the simulation allows, and
+//! afterwards they go back to what they were doing.
+//!
+//! Two residents do all of this with each other too (`chat`). Hand in hand
+//! they go to the lake or the river, look at the water for a while, and let
+//! go of each other again.
+//!
+//! Nothing here enters a save.
+use super::*;
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
+use chronicles_core::BiologicalNeedKind;
+use chronicles_mind::dialogue::Speaker;
+use chronicles_mind::dialogue::touch::{Answer, Touch};
+use chronicles_motion::math::turn;
+use chronicles_motion::together::{Common, Deed, Escort, Face, Partner, Plan, face};
+use std::f32::consts::PI;
+
+const COUNT: usize = RESIDENTS.len();
+/// Their numbers begin here, so that nobody takes them for those of gestures.
+const TURNS: u32 = 1 << 30;
+/// Seconds after which two who do not come together let it be.
+const TRIES: f32 = 7.;
+/// Metres from the edge of the valley at which residents turn back.
+const EDGE: f32 = 1.5;
+/// How fast the player walks, as a share of the usual pace: hand in hand, and
+/// with somebody in the arms.
+const STROLL: f64 = 0.64;
+const LADEN: f64 = 0.56;
+/// Seconds two go along before anybody thinks of their own hunger, thirst or
+/// sleep.
+const LONG: f32 = 45.;
+/// The one who is carried is up after so many seconds.
+const UP: f32 = 2.25;
+/// Seconds residents keep what lasts, unless the mind says otherwise.
+const STROLLS: f32 = 50.;
+/// Seconds two stay by the water at least when they have come to it, and how
+/// many metres they go in one.
+const STAYS: f32 = 14.;
+const GOES: f32 = 0.6;
+
+fn deed(touch: Touch) -> Deed {
+    match touch {
+        Touch::Handshake => Deed::Handshake,
+        Touch::Salim => Deed::Salim,
+        Touch::Hug => Deed::Hug,
+        Touch::KissCheek => Deed::KissCheek,
+        Touch::KissBrow => Deed::KissBrow,
+        Touch::KissLips => Deed::KissLips,
+        Touch::HandInHand => Deed::HandInHand,
+        Touch::Carry => Deed::Carry,
+    }
+}
+
+/// How somebody who belongs to a pair gets about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// By themselves: up to the other one, and back.
+    Free,
+    Leads,
+    Led,
+    Bears,
+    Borne,
+}
+
+/// Where two come together: the middle, and the way from the first to the
+/// second.
+#[derive(Clone, Copy, Debug)]
+struct Ground {
+    middle: Vec3,
+    way: f32,
+}
+
+fn ahead(yaw: f32) -> Vec3 {
+    Vec3::new(yaw.sin(), 0., yaw.cos())
+}
+
+fn left(yaw: f32) -> Vec3 {
+    Vec3::Y.cross(ahead(yaw))
+}
+
+impl Ground {
+    /// Where each of them stands and which way they face, `apart` metres
+    /// from each other and `aside` to their own left.
+    fn places(&self, [apart, aside]: [f32; 2], turned: [f32; 2]) -> [(Vec3, f32); 2] {
+        [0, 1].map(|k| {
+            let own = self.way + PI * k as f32;
+            let at = self.middle - ahead(own) * 0.5 * apart + left(own) * aside;
+            (at, own + turned[k])
+        })
+    }
+
+    /// The ground on which the one of the part `k` already stands at `at`.
+    fn from(k: usize, at: Vec3, own: f32, [apart, aside]: [f32; 2]) -> Self {
+        Self {
+            middle: at + ahead(own) * 0.5 * apart - left(own) * aside,
+            way: own - PI * k as f32,
+        }
+    }
+}
+
+/// What two have agreed on, before they set out.
+#[derive(Clone, Copy, Debug)]
+struct Wanted {
+    who: [usize; 2],
+    deed: Deed,
+    warmth: f32,
+    comfort: f32,
+    /// Seconds until each of them sets out.
+    wait: [f32; 2],
+    /// The part that the world's steps belong to.
+    by: usize,
+    /// Who the player was, if one of the two was the player.
+    of: Option<usize>,
+    /// Seconds after which two residents let go of each other.
+    lasting: f32,
+}
+
+/// Two people in the middle of it.
+pub(crate) struct Pair {
+    /// Residents: the one who begins, gives, leads or carries, and the other.
+    who: [usize; 2],
+    pub common: Common,
+    pub plan: Plan,
+    /// How the two builds fit each other is being worked out.
+    task: Option<Task<Plan>>,
+    ready: bool,
+    wait: [f32; 2],
+    tried: f32,
+    begun: bool,
+    ground: Option<Ground>,
+    pub escort: Option<Escort>,
+    /// The part by whose place in the world both go.
+    pub by: usize,
+    of: Option<usize>,
+    lasting: f32,
+    /// How far the one who carries is from there.
+    pub drift: Vec3,
+    /// Hands that were let go of for a talk are taken again after it.
+    again: bool,
+    /// Where two residents go, and the way one looks at the water there.
+    way: Vec<GroundPoint>,
+    goal: Option<(GroundPoint, f32)>,
+    /// The way they turn to once they are there.
+    pub view: Option<f32>,
+}
+
+impl Pair {
+    fn new(w: Wanted, turn: u32) -> Self {
+        Self {
+            who: w.who,
+            common: Common {
+                deed: w.deed,
+                seed: 0,
+                age: 0.,
+                leave: None,
+                warmth: w.warmth,
+                comfort: w.comfort,
+                turn,
+                hand: 0,
+                changed: f32::INFINITY,
+                limp: false,
+            },
+            plan: Plan::default(),
+            task: None,
+            ready: false,
+            wait: w.wait,
+            tried: 0.,
+            begun: false,
+            ground: None,
+            escort: None,
+            by: w.by,
+            of: w.of,
+            lasting: w.lasting,
+            drift: Vec3::ZERO,
+            again: false,
+            way: Vec::new(),
+            goal: None,
+            view: None,
+        }
+    }
+
+    /// The same once more.
+    fn wanted(&self) -> Wanted {
+        Wanted {
+            who: self.who,
+            deed: self.common.deed,
+            warmth: self.common.warmth,
+            comfort: self.common.comfort,
+            wait: [0.2; 2],
+            by: self.by,
+            of: self.of,
+            lasting: self.lasting,
+        }
+    }
+
+    pub fn who(&self) -> [usize; 2] {
+        self.who
+    }
+
+    fn part(&self, i: usize) -> Option<usize> {
+        self.who.iter().position(|w| *w == i)
+    }
+
+    pub fn role(&self, part: usize) -> Role {
+        let pick = |roles: [Role; 2]| roles[part];
+        if self.escort.is_some() {
+            pick([Role::Leads, Role::Led])
+        } else if self.begun && self.common.aloft() {
+            pick([Role::Bears, Role::Borne])
+        } else {
+            Role::Free
+        }
+    }
+
+    /// Whether both bodies are in it.
+    pub fn begun(&self) -> bool {
+        self.begun
+    }
+
+    fn lasts(&self) -> bool {
+        self.common.deed.lasts()
+    }
+
+    /// Lets go, or lets it be.
+    fn part_ways(&mut self) {
+        self.common.leave.get_or_insert(0.);
+    }
+
+    /// Both have gone on by `seconds`, and this is where they are now.
+    pub fn goes(&mut self, at: [Vec3; 2], facing: [f32; 2], seconds: f32) {
+        let was = self.common.aloft();
+        if self.begun {
+            self.common.age += seconds;
+            if let Some(t) = &mut self.common.leave {
+                *t += seconds;
+            }
+            if was && !self.common.aloft() {
+                // Set down: this is where they stand now.
+                self.ground = Some(Ground::from(0, at[0], facing[0], self.stance()));
+            }
+            return;
+        }
+        if !self.ready || self.wait.iter().any(|w| *w > 0.) || self.common.leave.is_some() {
+            return;
+        }
+        let gap = (at[1] - at[0]).with_y(0.).length();
+        let [apart, aside] = self.stance();
+        let begins = self.common.deed.begins();
+        self.begun = if self.escort.is_some() {
+            gap < apart + begins
+        } else {
+            let there = self.ground.is_some_and(|g| {
+                let places = g.places([apart, aside], self.plan.turned(&self.common));
+                (0..2).all(|k| turn(facing[k], places[k].1).abs() < 0.45)
+            });
+            there && gap - apart.hypot(2. * aside) < begins
+        };
+    }
+
+    fn stance(&self) -> [f32; 2] {
+        self.common.stance(&self.plan)
+    }
+}
+
+/// What a pair asks of one of its two.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Share {
+    pub other: usize,
+    /// Where they are to stand and which way they are to face there, while
+    /// they get about by themselves.
+    pub stand: Option<(Vec3, f32)>,
+    /// What their eyes and lips do.
+    pub face: Face,
+    pub begun: bool,
+    pub deed: Deed,
+    /// How glad they are of each other, 0 to 1. Whoever is being comforted
+    /// is not.
+    pub warmth: f32,
+}
+
+/// Everybody who does something with somebody else.
+#[derive(Resource, Default)]
+pub(crate) struct Together {
+    pub pairs: Vec<Pair>,
+    /// What comes next, once those two are free for it.
+    wanted: Vec<Wanted>,
+    turns: u32,
+}
+
+impl Together {
+    /// Two do what they have agreed on in a talk: `other` is the one who was
+    /// spoken to, and `me` the `player` or another resident. `wait` is how
+    /// long each of them takes to set out, `me` first.
+    pub(super) fn begin(
+        &mut self,
+        me: usize,
+        other: usize,
+        player: bool,
+        a: &Answer,
+        wait: [f32; 2],
+    ) {
+        let deed = deed(a.wish.touch);
+        let first = match deed {
+            Deed::Handshake | Deed::Hug => a.by == Speaker::Player,
+            // The one at the keys leads.
+            Deed::HandInHand => true,
+            _ => a.wish.giver == Speaker::Player,
+        };
+        let shy = matches!(a.welcome, chronicles_mind::dialogue::touch::Welcome::Shy);
+        let warmth = a.warmth * if shy { 0.8 } else { 1. };
+        self.want(Wanted {
+            who: if first { [me, other] } else { [other, me] },
+            deed,
+            warmth,
+            comfort: a.comfort,
+            wait: if first { wait } else { [wait[1], wait[0]] },
+            by: usize::from(!first),
+            of: player.then_some(me),
+            lasting: if player { f32::INFINITY } else { STROLLS },
+        });
+    }
+
+    /// Two residents go a little way hand in hand, the first of them ahead.
+    pub(super) fn stroll(&mut self, who: [usize; 2], warmth: f32, seconds: f32) {
+        self.want(Wanted {
+            who,
+            deed: Deed::HandInHand,
+            warmth,
+            comfort: 0.,
+            wait: [0.1, 0.45],
+            by: 0,
+            of: None,
+            lasting: seconds,
+        });
+    }
+
+    fn want(&mut self, w: Wanted) {
+        // Who is in the middle of something finishes it, but soon.
+        for p in &mut self.pairs {
+            if p.who.iter().any(|i| w.who.contains(i)) {
+                p.part_ways();
+            }
+        }
+        self.wanted
+            .retain(|o| !o.who.iter().any(|i| w.who.contains(i)));
+        self.wanted.push(w);
+    }
+
+    /// Somebody wants to be let go of, and to be left alone.
+    pub(super) fn part(&mut self, i: usize) {
+        self.wanted.retain(|w| !w.who.contains(&i));
+        for p in self.pairs.iter_mut().filter(|p| p.who.contains(&i)) {
+            p.part_ways();
+            p.again = false;
+        }
+    }
+
+    /// Whether `i` carries somebody or is carried.
+    pub(super) fn carries(&self, i: usize) -> bool {
+        self.pair(i)
+            .is_some_and(|(p, _)| p.common.deed == Deed::Carry)
+    }
+
+    /// Whether `i` takes another resident along to somewhere.
+    pub(super) fn leads(&self, i: usize) -> bool {
+        self.pair(i)
+            .is_some_and(|(p, k)| k == p.by && p.goal.is_some())
+    }
+
+    /// What `i` does with somebody, if anything.
+    pub fn pair(&self, i: usize) -> Option<(&Pair, usize)> {
+        self.pairs.iter().find_map(|p| Some((p, p.part(i)?)))
+    }
+
+    pub fn role(&self, i: usize) -> Option<Role> {
+        self.pair(i).map(|(p, k)| p.role(k))
+    }
+
+    /// Whether the two are together, or about to be.
+    pub fn with(&self, i: usize, other: usize) -> bool {
+        self.pair(i).is_some_and(|(p, _)| p.who.contains(&other))
+            || self
+                .wanted
+                .iter()
+                .any(|w| w.who.contains(&i) && w.who.contains(&other))
+    }
+
+    /// Whether `i` is taken by somebody, or is about to be.
+    pub fn busy(&self, i: usize) -> bool {
+        self.pair(i).is_some() || self.wanted.iter().any(|w| w.who.contains(&i))
+    }
+
+    /// The body of `i` moves with somebody else's.
+    pub fn joined(&self, i: usize) -> bool {
+        self.pair(i).is_some_and(|(p, _)| p.begun)
+    }
+
+    /// The lips of `i` have something else to do than to speak, or the words
+    /// belong after it.
+    pub(super) fn hush(&self, i: usize) -> bool {
+        let kiss = |d: Deed| d.kiss();
+        self.pair(i).is_some_and(|(p, _)| {
+            let c = &p.common;
+            kiss(c.deed) && c.leave.is_none() && c.parting() < -0.25
+        }) || self
+            .wanted
+            .iter()
+            .any(|w| w.who.contains(&i) && kiss(w.deed))
+    }
+
+    pub(super) fn share(&self, i: usize) -> Option<Share> {
+        let (p, k) = self.pair(i)?;
+        let ground = p
+            .ground
+            .filter(|_| p.wait[k] <= 0. && p.role(k) == Role::Free);
+        Some(Share {
+            other: p.who[1 - k],
+            stand: ground.map(|g| g.places(p.stance(), p.plan.turned(&p.common))[k]),
+            face: if p.begun {
+                face(&p.common, k)
+            } else {
+                Face::default()
+            },
+            begun: p.begun,
+            deed: p.common.deed,
+            warmth: if p.begun {
+                p.common.warmth * (1. - p.common.comfort)
+            } else {
+                0.
+            },
+        })
+    }
+
+    /// Whether `i` and somebody give each other their hands.
+    pub(super) fn hands_meet(&self, i: usize) -> bool {
+        self.pair(i).is_some_and(|(p, _)| {
+            let goes = p.begun || p.ground.is_some();
+            goes && matches!(p.common.deed, Deed::Handshake | Deed::Salim)
+        })
+    }
+
+    /// What the button that ends it says, if the player `me` can end it.
+    pub(super) fn offer(&self, me: usize) -> Option<&'static str> {
+        let (p, k) = self
+            .pair(me)
+            .filter(|(p, _)| p.lasts() && p.common.leave.is_none())?;
+        Some(match (p.common.deed, k) {
+            (Deed::Carry, 0) => "Turunkan",
+            (Deed::Carry, _) => "Minta turun",
+            _ => "Lepas tangan",
+        })
+    }
+
+    /// For the debug panel.
+    pub(super) fn describe(&self) -> Vec<String> {
+        self.pairs
+            .iter()
+            .map(|p| {
+                let c = &p.common;
+                format!(
+                    "together: {:?} {} + {}  begun {}  {:.1} s  leave {:?}  warmth {:.2}  comfort {:.2}  apart {:.2} aside {:+.2}",
+                    c.deed,
+                    RESIDENTS[p.who[0]].name,
+                    RESIDENTS[p.who[1]].name,
+                    p.begun,
+                    c.age,
+                    c.leave,
+                    c.warmth,
+                    c.comfort,
+                    p.plan.apart,
+                    p.plan.aside
+                )
+            })
+            .collect()
+    }
+}
+
+/// Whether the ground is good to stand on.
+pub(crate) fn footing(control: Option<&direct::Control>, to: Vec3) -> bool {
+    control.is_none_or(|c| !c.afloat(to.x, to.z) && c.area.open(c.point(to)))
+}
+
+/// Builds that fit each other are worked out beside the game: it takes up to
+/// sixty milliseconds.
+fn fit(common: Common, a: Partner, b: Partner) -> Result<Task<Plan>, Box<Plan>> {
+    match AsyncComputeTaskPool::try_get().filter(|_| !cfg!(test)) {
+        Some(pool) => Ok(pool.spawn(async move { Plan::new(&common, &a, &b) })),
+        None => Err(Box::new(Plan::new(&common, &a, &b))),
+    }
+}
+
+/// Takes the place the world has a resident at to where they are drawn, by
+/// steps the simulation allows.
+pub(super) fn follow(engine: &mut SimulationEngine, c: &direct::Control, i: usize, at: Vec3) {
+    let id = direct::actor(i);
+    let goal = c.point(at);
+    for _ in 0..8 {
+        let Some(p) = engine.world().spatial_state(&id).map(|s| s.position()) else {
+            return;
+        };
+        let (dx, dz) = (goal.x - p.x, goal.z - p.z);
+        if (dx, dz) == (0, 0) {
+            return;
+        }
+        if dx.abs().max(dz.abs()) > 15 {
+            let _ = engine.relocate_debug(&id, goal, &c.area);
+            return;
+        }
+        let ways = [
+            (dx.signum(), dz.signum()),
+            (dx.signum(), 0),
+            (0, dz.signum()),
+        ];
+        let went = ways.into_iter().filter(|d| *d != (0, 0)).any(|(x, z)| {
+            let step = engine.step_on_map(&id, GroundPoint { x, z }, &c.area, false);
+            matches!(step, Ok(true))
+        });
+        if !went {
+            return;
+        }
+    }
+}
+
+/// The ground two come together on. In a talk both take a step. The one who
+/// is not to move (`rests`) is walked up to.
+fn meets(
+    p: &Pair,
+    at: [Vec3; 2],
+    facing: [f32; 2],
+    rests: Option<usize>,
+    open: &dyn Fn(Vec3) -> bool,
+) -> Option<Ground> {
+    let stance = p.stance();
+    let across = (at[1] - at[0]).with_y(0.);
+    let way = if across.length() > 0.05 {
+        across.x.atan2(across.z)
+    } else {
+        facing[0]
+    };
+    let fits = |g: &Ground| {
+        let places = g.places(stance, [0.; 2]);
+        (0..2).all(|k| rests == Some(k) || open(places[k].0))
+    };
+    let turns = [
+        0., 0.4, -0.4, 0.8, -0.8, 1.3, -1.3, 1.9, -1.9, 2.5, -2.5, PI,
+    ];
+    match rests {
+        Some(k) => turns
+            .into_iter()
+            .map(|by| Ground::from(k, at[k], way + PI * k as f32 + by, stance))
+            .find(fits),
+        None => {
+            let far = 0.5 * across.length();
+            let middle = 0.5 * (at[0] + at[1]);
+            [0., 0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1., -1.]
+                .into_iter()
+                .map(|by| Ground {
+                    middle: middle + ahead(way) * by * far,
+                    way,
+                })
+                .find(fits)
+        }
+    }
+}
+
+/// Sees to all pairs, a frame at a time, before the world goes on.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
+pub(super) fn tend(
+    mut together: ResMut<Together>,
+    mut talk: ResMut<Talk>,
+    mut folk: ResMut<folk::Folk>,
+    mut session: ResMut<SimulationSession>,
+    mut control: ResMut<direct::Control>,
+    (player, editor): (Res<market::Player>, Res<studio::Editor>),
+    (chats, ailing): (Res<chat::Chats>, Res<ailing::Ailing>),
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Query<&Interaction, (Changed<Interaction>, With<look::Release>)>,
+    (time, real): (Res<Time>, Option<Res<Time<Real>>>),
+    cast: Res<figure::Cast>,
+    poses: Query<(&ResidentVisual, &figure::Pose)>,
+) {
+    let engine = &mut session.0;
+    let talking = talk.session.is_some();
+    let partner = talk.session.as_ref().map(|s| s.partner);
+    // The player's time goes on in a talk, everybody else's stands still.
+    let world = time.delta_secs().min(0.1);
+    let own = real
+        .filter(|_| talking)
+        .map_or(world, |r| r.delta_secs().min(0.1));
+    let mut bodies = [None; COUNT];
+    for (resident, pose) in &poses {
+        if let Some(i) = (0..COUNT).find(|&i| resident.0 == direct::actor(i)) {
+            bodies[i] = Some(pose);
+        }
+    }
+    let me = player.index;
+    let pressed = buttons.iter().any(|i| *i == Interaction::Pressed);
+    let enough = !talking && (pressed || keys.just_pressed(KeyCode::KeyX));
+    let walks = control.direction.x != 0 || control.direction.z != 0;
+    control.pace = 1.;
+
+    let Together {
+        pairs,
+        wanted,
+        turns,
+    } = &mut *together;
+    let free = |pairs: &[Pair], w: &Wanted| {
+        !pairs
+            .iter()
+            .any(|p| p.who.iter().any(|i| w.who.contains(i)))
+    };
+    wanted.retain(|w| {
+        if !free(pairs, w) || talking && w.deed.lasts() && w.of.is_some() {
+            return true;
+        }
+        *turns = turns.wrapping_add(1) % TURNS;
+        pairs.push(Pair::new(*w, TURNS + *turns));
+        false
+    });
+
+    let mut again = Vec::new();
+    pairs.retain_mut(|p| {
+        let mine = p.who.contains(&me);
+        let companion = p.who[1 - p.by];
+        let (deed, lasts) = (p.common.deed, p.lasts());
+        // Whoever has fallen lets go of everything.
+        let stands = |i: usize| identity::alive(engine, &direct::actor(i)) && !ailing.lies(i);
+        let alive = p.who.iter().all(|&i| stands(i));
+        let [Some(a), Some(b)] = p.who.map(|i| bodies[i]) else {
+            return false;
+        };
+        // The player has become somebody else, or one of them.
+        let changed = p.of.map_or(mine, |i| i != me);
+        // The player has a word with one of them.
+        let spoken_to = !mine && partner.is_some_and(|i| p.who.contains(&i));
+        let dt = if mine || spoken_to { own } else { world };
+        if !alive || editor.open || changed {
+            return false;
+        }
+        let (at, facing) = ([a.at(), b.at()], [a.facing, b.facing]);
+
+        // What makes them let go.
+        let place = control.point(at[p.by]);
+        let edge = place.x.abs().max(place.z.abs()) as f32 > terrain::LIMIT as f32 - EDGE * 10.;
+        let wet = control.afloat(at[p.by].x, at[p.by].z);
+        let far = (at[1] - at[0]).with_y(0.).length() > 6.;
+        // Nobody goes along for ever: hunger, thirst and sleep call.
+        let long = lasts && p.common.age > LONG && p.common.leave.is_none();
+        let calls = needs::pressing(engine, companion).filter(|_| long);
+        // Two residents have their own day to get on with.
+        let own_way = lasts && (p.common.age > p.lasting || folk.danger());
+        let enough = if mine {
+            talking || enough
+        } else {
+            spoken_to || own_way
+        };
+        if let Some(need) = calls.filter(|_| mine) {
+            let name = RESIDENTS[companion].name;
+            let why = match need {
+                BiologicalNeedKind::Food => "sudah lapar sekali",
+                BiologicalNeedKind::Water => "haus sekali",
+                BiologicalNeedKind::Sleep => "sudah mengantuk sekali",
+            };
+            talk.notice = Some((format!("{name} {why} dan pamit sebentar"), 0.));
+        }
+        let off = lasts && (edge || wet || control.fast > 0 || calls.is_some()) || far;
+        if off && lasts && edge && p.common.leave.is_none() && mine {
+            let name = RESIDENTS[companion].name;
+            talk.notice = Some((format!("{name} tidak mau pergi lebih jauh dari lembah"), 0.));
+        }
+        // Whoever walks away from an embrace has had enough of it.
+        let gone = !lasts && mine && !talking && walks;
+        let over = mine && talk.session.as_ref().is_some_and(|s| s.leaving && !s.ended);
+        if lasts && mine && talking && p.common.leave.is_none() {
+            // They face each other to talk.
+            p.again = deed == Deed::HandInHand;
+        }
+        if off || gone || !lasts && (over || spoken_to) || lasts && enough {
+            p.part_ways();
+        }
+        if p.common.leave.is_some() && !p.begun {
+            again.extend(p.again.then(|| p.wanted()));
+            return false;
+        }
+
+        for w in &mut p.wait {
+            *w -= dt;
+        }
+        if !p.ready {
+            p.ready = match &mut p.task {
+                None => {
+                    let seed =
+                        |i: usize| cast.profiles.get(&direct::actor(i)).map_or(0, |p| p.seed);
+                    let mix = seed(p.who[0]) ^ seed(p.who[1]).rotate_left(23);
+                    p.common.seed = mix ^ hash_str(&format!("{deed:?}"));
+                    match fit(p.common, a.seen(), b.seen()) {
+                        Ok(task) => {
+                            p.task = Some(task);
+                            false
+                        }
+                        Err(plan) => {
+                            p.plan = *plan;
+                            true
+                        }
+                    }
+                }
+                Some(task) => match block_on(poll_once(task)) {
+                    Some(plan) => {
+                        (p.plan, p.task) = (plan, None);
+                        true
+                    }
+                    None => false,
+                },
+            };
+        }
+        let sets_out = p.ready && p.wait.iter().any(|w| *w <= 0.);
+        if sets_out && lasts && !folk.along(companion) {
+            folk.take(engine, companion);
+        }
+        let leader = p.who[p.by];
+        let place = |engine: &SimulationEngine| {
+            let state = engine.world().spatial_state(&direct::actor(leader));
+            state.map(|s| s.position())
+        };
+        if sets_out && deed == Deed::HandInHand {
+            if p.escort.is_none() {
+                let from = place(engine).filter(|_| p.of.is_none());
+                let mut ahead = facing[0];
+                let water = |at| Some((at, alarm::waterside(&control.area, at, p.common.seed)?));
+                if let Some((from, g)) = from.and_then(water) {
+                    let way = |a: GroundPoint, b: GroundPoint| {
+                        let [x, z] = [b.x - a.x, b.z - a.z].map(|v| v as f32);
+                        x.atan2(z)
+                    };
+                    p.goal = Some((g.stand, way(g.stand, g.spot)));
+                    p.way = folk::way_for_two(&control.area, from, g.stand);
+                    // They take hands with the way before them.
+                    ahead = p.way.first().map_or(ahead, |to| way(from, *to));
+                }
+                p.escort = Some(Escort::new(at[1], at[0], ahead));
+            }
+        } else if sets_out && p.ground.is_none() {
+            let open = |to: Vec3| footing(Some(&control), to);
+            let rests = (lasts && !(mine && talking)).then_some(p.by);
+            p.ground = meets(p, at, facing, rests, &open);
+            if p.ground.is_none() {
+                return false;
+            }
+        }
+        if !p.begun && p.wait.iter().all(|w| *w <= 0.) {
+            p.tried += dt;
+            if p.tried > TRIES {
+                return false;
+            }
+        }
+
+        // The world goes along.
+        let role = p.role(1 - p.by);
+        if role != Role::Free {
+            follow(engine, &control, companion, at[1 - p.by]);
+        }
+        if !mine && lasts && p.begun && p.common.leave.is_none() && folk.along(leader) {
+            if let Some(mut at) = place(engine).filter(|_| !p.way.is_empty()) {
+                folk.lead(engine, leader, &p.way);
+                // Long enough to get there and to stay a little.
+                let mut far = 0.;
+                for to in &p.way {
+                    far += hail::metres(at, *to);
+                    at = *to;
+                }
+                p.lasting = p.lasting.max(p.common.age + far / GOES + STAYS);
+                let [a, b] = [leader, companion].map(|i| RESIDENTS[i].name);
+                info!("talk: {a} and {b} go to the water hand in hand");
+            } else {
+                // The one who leads goes the way they always go.
+                folk.release(engine, &control.area, leader);
+            }
+        }
+        p.view = p.goal.filter(|g| place(engine) == Some(g.0)).map(|g| g.1);
+        if lasts && mine {
+            let c = &p.common;
+            control.pace = match deed {
+                Deed::HandInHand if c.leave.is_some() => 1.,
+                Deed::HandInHand => STROLL,
+                // Nobody walks off while somebody is lifted or set down.
+                _ if c.leave.is_some() || c.age < UP => 0.,
+                _ => LADEN,
+            };
+        }
+        if p.begun && a.done(p.common.turn) && b.done(p.common.turn) {
+            again.extend(p.again.then(|| p.wanted()));
+            if deed == Deed::Carry && p.by == 1 {
+                // The player stands where they were set down.
+                follow(engine, &control, me, at[1]);
+            }
+            return false;
+        }
+        true
+    });
+    wanted.extend(again);
+    // Whoever is alone again, or was saved like that, goes back to what they
+    // were doing.
+    for i in 0..COUNT {
+        let alone = !chats.holds(i) && !ailing.busy(i) && !pairs.iter().any(|p| p.who.contains(&i));
+        if folk.along(i) && alone {
+            folk.release(engine, &control.area, i);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

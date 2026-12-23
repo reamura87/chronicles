@@ -17,26 +17,60 @@
 //! Every reply is performed (`chronicles_mind::dialogue::perform`): it is
 //! said with faces that change as it goes, and it stops where the person
 //! thinks, laughs or sighs before going on. Each face is the person's own
-//! (`style`): drawn from the seed of their face, unlike anyone else's.
+//! (`style`): drawn from the seed they have for it (`seeds`), unlike anyone
+//! else's, and changed with that seed in the character studio. The same seed
+//! decides what the whole body does with the feeling (`bearing`), and `stage`
+//! puts it all in front of the camera.
+//!
+//! A line that moves them passes over them before and while they answer
+//! (`chronicles_mind::dialogue::passage`): the smile of a moment ago has not
+//! dropped yet when they start, anger rises, and tears come in the middle of
+//! the words. What was strong stays a while afterwards and ebbs away.
+//!
+//! Two who talk can also touch: `together` lets them shake hands, embrace,
+//! kiss, walk hand in hand or carry each other, when the mind of the one
+//! who is asked lets it happen. It is asked for in words or with Tab.
+//!
+//! Residents talk with each other in the same way while the world goes on
+//! (`chat`), and what the player said to one of them may be what they talk
+//! about.
 use super::*;
 use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use chronicles_mind::dialogue::among;
+use chronicles_mind::dialogue::news::{Tidings, What};
+use chronicles_mind::dialogue::passage::{self, Feeling, Passage};
 use chronicles_mind::dialogue::perform::{self, Cue, Mark, Performance, Performer, Piece};
-use chronicles_mind::dialogue::{Conversation, Outcome, Prepared, Spoken, Stance, brief};
+use chronicles_mind::dialogue::touch::{Answer, Refusal, Touch, Welcome, Wish};
+use chronicles_mind::dialogue::{Conversation, Outcome, Prepared, Speaker, Spoken, Stance, brief};
 use chronicles_mind::lang::Lang;
 use chronicles_mind::rand::hash_str;
 use chronicles_mind::wits;
 use chronicles_voice::{Partial, Ticket, Voice, VoiceError};
-use figure::face::Expression;
+use figure::face::{Expression, Tongue};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+mod ailing;
+mod alarm;
+mod bearing;
+mod chat;
 mod hail;
 mod look;
 mod mood;
 mod preview;
+mod seeds;
+mod stage;
 mod style;
-pub(super) use look::{Cut, Scene};
+mod together;
+pub(crate) mod voice;
+pub(super) use bearing::{Hairdo, habit};
+pub(super) use look::{Cut, FACES, Scene};
 pub(super) use preview::Preview;
+pub(super) use preview::TonguePreview;
+pub(super) use seeds::{Given, SEEDS, Seeds, natural};
+pub(super) use style::{Persona, another, blend, replay};
+pub(super) use together::{Pair, Role, Together, footing};
 
 /// How near, in metres, someone must stand to be spoken to.
 const REACH: f32 = 2.2;
@@ -49,15 +83,95 @@ const PATIENCE: f32 = 75.;
 const LONGEST: usize = 240;
 /// Seconds a finished conversation lingers before the scene lets go.
 const LINGER: f32 = 3.2;
+/// Seconds what is left of a strong feeling shows once it has ebbed.
+const EBBING: f32 = 12.;
 
 /// A key pressed while the conversation has the keyboard.
 #[derive(Clone, Debug, PartialEq)]
 enum Typed {
     Text(String),
-    Back { word: bool },
+    Back {
+        word: bool,
+    },
     Send,
     Leave,
     Debug,
+    /// Shows what can be done without a word, or hides it.
+    Reach,
+    /// One of those things, by its place in the row.
+    Touch(usize),
+    /// The left button of the mouse, wherever the pointer is.
+    Click,
+}
+
+/// What the player can do without a word, as the row that Tab opens has it.
+const TOUCHES: [(&str, Touch); 6] = [
+    ("Jabat tangan", Touch::Handshake),
+    ("Salim", Touch::Salim),
+    ("Peluk", Touch::Hug),
+    ("Cium", Touch::KissCheek),
+    ("Gandeng", Touch::HandInHand),
+    ("Gendong", Touch::Carry),
+];
+
+/// When two who agree on a touch come to it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum When {
+    /// As soon as it has been heard.
+    Heard,
+    /// So many seconds after the reply has begun, or after its last word.
+    Begun(f32),
+    Said(f32),
+}
+
+/// A touch that is settled and waits for its moment.
+#[derive(Clone, Copy, Debug)]
+struct Meant {
+    answer: Answer,
+    when: When,
+    waited: f32,
+    /// The player asked first, and waits for a yes.
+    asks: bool,
+}
+
+impl Meant {
+    fn new(answer: Answer, asks: bool) -> Self {
+        let own = answer.by == Speaker::Npc;
+        let when = match answer.wish.touch {
+            // The words before it are half of it.
+            Touch::KissLips => When::Said(0.25),
+            t if t.lasts() => When::Said(0.8),
+            Touch::KissCheek | Touch::KissBrow if own => When::Said(0.15),
+            _ if own => When::Begun(0.4),
+            _ => When::Heard,
+        };
+        Self {
+            answer,
+            when,
+            waited: 0.,
+            asks,
+        }
+    }
+}
+
+/// How somebody shrinks from a touch they do not want.
+fn recoil(a: &Answer) -> Option<bearing::Gesture> {
+    use bearing::Gesture;
+    let Welcome::Refused(why) = a.welcome else {
+        return None;
+    };
+    let near = !matches!(
+        a.wish.touch,
+        Touch::Handshake | Touch::Salim | Touch::HandInHand
+    );
+    match why {
+        Refusal::Afraid => Some(Gesture::BackAway),
+        Refusal::Later | Refusal::Heavy | Refusal::Enough => None,
+        _ if a.forced() => Some(Gesture::AlmostSlap),
+        Refusal::Sore => Some(Gesture::TurnAway),
+        _ if near => Some(Gesture::WardOff),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +217,58 @@ impl Entry {
         self.text.chars().count() as f32
     }
 
+    /// Blend between neighbouring letter centres. Round slightly ahead
+    /// of the jaw and hold contact on m, b and p. Never anticipate through
+    /// a performance pause or the end of a streamed line.
+    fn articulation(&self, shown: f32) -> (f32, f32) {
+        let at = shown as usize;
+        let second = shown.fract() >= 0.5;
+        let right = at + usize::from(second);
+        let mut chars = self.text.chars().skip(right.saturating_sub(1));
+        let mut a = if right == 0 { None } else { chars.next() };
+        let mut b = chars.next();
+        if self.pause_at(right) > 0. {
+            if second {
+                b = None;
+            } else {
+                a = None;
+            }
+        }
+        let shape = |c: Option<char>| {
+            let Some(c) = c else { return Vec2::ZERO };
+            let round = match c.to_ascii_lowercase() {
+                'u' | 'w' => 1.,
+                'o' => 0.78,
+                'i' | 'y' => -0.85,
+                'e' => -0.5,
+                _ => 0.,
+            };
+            Vec2::new(mood::viseme(c), round)
+        };
+        let t = shown + 0.5 - right as f32;
+        let t = if a.is_none() {
+            (t - 0.5) * 2.
+        } else if b.is_none() {
+            t * 2.
+        } else {
+            t
+        };
+        let (a, b) = (shape(a), shape(b));
+        let ease = |x: f32| {
+            let x = x.clamp(0., 1.);
+            x * x * (3. - 2. * x)
+        };
+        let jaw = if b.x == 0. {
+            ease(t / 0.68)
+        } else if a.x == 0. {
+            ease((t - 0.20) / 0.80)
+        } else {
+            ease(t)
+        };
+        let round = ease(t + 0.52 * t * (1. - t));
+        (a.x + (b.x - a.x) * jaw, a.y + (b.y - a.y) * round)
+    }
+
     pub fn done(&self) -> bool {
         self.shown as usize >= self.text.chars().count()
     }
@@ -110,6 +276,13 @@ impl Entry {
     /// The part already spoken.
     pub fn spoken(&self) -> String {
         self.text.chars().take(self.shown as usize).collect()
+    }
+
+    /// The rest of the word being spoken: a word that will not fit on its
+    /// row begins on the next one, instead of moving there halfway.
+    pub fn coming(&self) -> String {
+        let rest = self.text.chars().skip(self.shown as usize);
+        rest.take_while(|c| !c.is_whitespace()).collect()
     }
 
     /// Seconds of silence before the letter at `at`.
@@ -276,6 +449,8 @@ struct Waiting {
 }
 
 pub(super) struct Session {
+    narration: voice::Playback,
+    speaker: voice::Speaker,
     pub partner: usize,
     pub name: String,
     /// What the listener was doing, as the scene opens.
@@ -319,16 +494,147 @@ pub(super) struct Session {
     /// The face they show now, and real seconds since it began.
     pub act: Act,
     act_age: f32,
-    /// The face before it, fading out, and its own age.
-    before: Option<(Act, f32)>,
+    /// The faces before it that have not quite gone yet, the oldest first,
+    /// and the age of each.
+    before: Vec<(Act, f32)>,
+    /// What the player's last line sets going in them, and the seconds until
+    /// it has reached them.
+    passage: Passage,
+    hear: f32,
     /// The last nod or shake: how strong, real seconds since it began, and
     /// which mark it was.
     nod: Option<(Cue, f32, f32, u64)>,
     /// The voice's reply as it last arrived, tags and all.
     raw: String,
+    /// A touch both agree on that has not begun yet.
+    touch: Option<Meant>,
+    /// What an unwelcome one makes them do, and when it reaches them.
+    recoil: Option<(bearing::Gesture, f32)>,
+    /// The row of touches is open.
+    pub reaching: bool,
+    /// Rows the player has turned a long reply back, all in all.
+    pub turned: f32,
+    /// The player wrote that they do not want to live any more. It may be
+    /// part of a story, and it may not.
+    pub grave: bool,
 }
 
 impl Session {
+    /// The resident `partner` listens to whoever `conversation` is with.
+    fn new(
+        society: &chronicles_mind::Society,
+        partner: usize,
+        conversation: Conversation,
+    ) -> Result<Self, String> {
+        let name = RESIDENTS[partner].name.to_owned();
+        let Some(p) = society.get(&conversation.npc) else {
+            return Err(format!("{name} tidak ada di desa"));
+        };
+        // Before a word is said they listen, as they are.
+        let (npc, other) = (&conversation.npc, &conversation.player);
+        let rest = resting(society, npc, other, Stance::Engaged);
+        let mut intro = format!("{name} sedang {}.", p.doing.name().get(Lang::Id));
+        if let Some((feeling, amount)) = p.affect.dominant()
+            && amount > 0.3
+        {
+            intro += &format!(" Ia tampak {}.", feeling.name().get(Lang::Id));
+        }
+        Ok(Self {
+            narration: default(),
+            speaker: voice::Speaker::new(
+                society.seed,
+                &npc.0,
+                p.sex == chronicles_mind::soul::Sex::Male,
+            ),
+            partner,
+            name,
+            intro,
+            input: String::new(),
+            log: Vec::new(),
+            waiting: None,
+            chips: Vec::new(),
+            stance: None,
+            info: Vec::new(),
+            moment: String::new(),
+            ended: false,
+            leaving: false,
+            age: 0.,
+            quiet: 0.,
+            speaking: 0.,
+            preview: None,
+            show_moment: false,
+            quick: wits::quickness(p, society.date),
+            pause: 0.,
+            pace: wits::pace(p, society.date),
+            live: false,
+            read: false,
+            show: perform::expressiveness(p),
+            rest,
+            act: Act::plain(rest.0, rest.1, 0),
+            act_age: 0.,
+            before: Vec::new(),
+            passage: Passage::default(),
+            hear: 0.,
+            nod: None,
+            raw: String::new(),
+            touch: None,
+            recoil: None,
+            reaching: false,
+            turned: 0.,
+            grave: false,
+            conversation,
+        })
+    }
+
+    /// They say something of their own accord.
+    fn says(&mut self, society: &chronicles_mind::Society, saying: &among::Saying) {
+        self.wear();
+        self.passage = Passage::default();
+        self.stance = Some(saying.stance);
+        let (npc, other) = (&self.conversation.npc, &self.conversation.player);
+        self.rest = resting(society, npc, other, saying.stance);
+        let performance = self.conversation.perform(
+            society,
+            saying.stance,
+            &Passage::default(),
+            &saying.raw,
+            false,
+        );
+        self.log.push(Entry::performed(&performance, String::new()));
+        self.quiet = 0.;
+    }
+
+    /// Goes on with the words, or with the silence after them. Nothing counts
+    /// as silence while they are `busy` with somebody. With a sound to speak
+    /// with, the letters come as they are heard.
+    fn goes(&mut self, sounds: Option<&voice::Channel>, busy: bool, dt: f32) {
+        let pace = self.tempo() * self.pace;
+        let line = self.log.len();
+        let leaving = self.leaving;
+        if let Some(last) = self.log.last_mut().filter(|e| !e.done() && !leaving) {
+            let heard = last.npc
+                && sounds.is_some_and(|bus| {
+                    self.narration
+                        .drive(bus, line, last, &self.speaker, pace, dt)
+                });
+            if !heard {
+                last.advance(pace, dt);
+            }
+            return;
+        }
+        if let Some(bus) = sounds {
+            self.narration.stop(bus);
+        }
+        self.quiet = if busy { 0. } else { self.quiet + dt };
+    }
+
+    /// What comes next meets the face that is worn now.
+    fn wear(&mut self) {
+        if !self.act.cue.passing() {
+            self.conversation.worn = (self.act.cue, self.act.strength);
+        }
+    }
+
     /// Seconds spent thinking, while the reply has not begun.
     pub fn thinking(&self) -> Option<f32> {
         self.waiting
@@ -380,12 +686,66 @@ impl Session {
         1. + 1.6 * self.show
     }
 
+    /// The face of a feeling that passes over them. It is the same showing in
+    /// the silence and in the words, and one they wear already just goes on.
+    fn felt(&self, f: &Feeling) -> Act {
+        if self.act.cue == f.cue {
+            return Act {
+                strength: f.strength,
+                ..self.act
+            };
+        }
+        Act::plain(f.cue, f.strength, self.passing(f.cue))
+    }
+
+    /// Which showing of `cue` the player's last line brings out.
+    fn passing(&self, cue: Cue) -> u64 {
+        let lines = self.log.iter().filter(|e| !e.npc).count() as u64;
+        1 + (lines << 20 | 0x3fff << 6 | cue as u64)
+    }
+
+    /// What passes over them before the first word, `t` seconds after the
+    /// line was said.
+    fn moved(&self, t: f32) -> Option<Act> {
+        let feelings = &self.passage.feelings;
+        let last = self.passage.silent.min(feelings.len().checked_sub(1)?);
+        // The words have not reached them yet.
+        let mut until = self.hear;
+        if t < until {
+            return Some(self.act);
+        }
+        for f in &feelings[..last] {
+            until += f.seconds;
+            if t < until {
+                return Some(self.felt(f));
+            }
+        }
+        // What the reply begins with holds until the words come, if it is
+        // strong. A lighter feeling goes on into a thought.
+        let f = &feelings[last];
+        if t < until + f.seconds || f.strength > 0.45 && passage::dark(f.cue) {
+            return Some(self.felt(f));
+        }
+        Some(Act {
+            cue: Cue::Think,
+            strength: 0.55 + 0.45 * (1. - self.quick),
+            variant: self.passing(Cue::Think),
+            tint: Some((f.cue, f.strength)),
+        })
+    }
+
     /// The face the listener should show now.
     fn want(&self) -> Act {
         let showing = |at: usize, cue: Cue| {
+            if self.passage.has(cue) {
+                return self.passing(cue);
+            }
             1 + ((self.log.len() as u64) << 20 | (at as u64) << 6 | cue as u64)
         };
         if let Some(t) = self.thinking() {
+            if let Some(act) = self.moved(t) {
+                return act;
+            }
             // A moment taking the line in, then the thought, worn with that face.
             let (cue, k) = self
                 .waiting
@@ -414,10 +774,24 @@ impl Session {
                     tint: Some(face.map_or(self.rest, |(_, m)| (m.cue, m.strength))),
                 };
             }
-            if (!e.done() || self.live || self.quiet < self.linger())
-                && let Some((at, m)) = face
-            {
-                return Act::plain(m.cue, m.strength, showing(at, m.cue));
+            if let Some((at, m)) = face {
+                let act = Act::plain(m.cue, m.strength, showing(at, m.cue));
+                let ebb = passage::ebb(m.cue, m.strength);
+                let stays = ebb.map_or(self.linger(), |(stays, ..)| stays);
+                if !e.done() || self.live || self.quiet < stays {
+                    return act;
+                }
+                if let Some((_, into, k)) = ebb
+                    && self.quiet < stays + EBBING
+                {
+                    // The same tears run dry, or something quieter follows.
+                    let variant = if into == m.cue {
+                        act.variant
+                    } else {
+                        showing(at, into)
+                    };
+                    return Act::plain(into, k, variant);
+                }
             }
         }
         Act::plain(self.rest.0, self.rest.1, 0)
@@ -428,13 +802,19 @@ impl Session {
     fn direct(&mut self, dt: f32) {
         let want = self.want();
         if !want.same(&self.act) {
-            self.before = Some((self.act, self.act_age));
+            self.before.push((self.act, self.act_age));
+            if self.before.len() > 3 {
+                self.before.remove(0);
+            }
             self.act_age = 0.;
         }
         self.act = want;
         self.act_age += dt;
-        if let Some((_, age)) = &mut self.before {
+        for (_, age) in &mut self.before {
             *age += dt;
+        }
+        if self.act_age > style::LONGEST_PASSING {
+            self.before.clear();
         }
         let reached = self.log.last().filter(|e| e.npc).and_then(Entry::gesture);
         if let Some((at, m)) = reached {
@@ -448,28 +828,51 @@ impl Session {
         }
     }
 
-    /// The listener's face now, as this person shows it.
-    fn expression(&self, who: style::Persona) -> Expression {
-        let silent = self.lips().is_none();
-        if let Some((cue, variant)) = self.preview {
-            return style::face(who, cue, 1., variant, Some(self.age), silent);
-        }
+    /// The face the listener wears now: the mind's, or the one chosen from
+    /// the debug panel.
+    fn worn(&self) -> Act {
+        self.preview
+            .map_or(self.act, |(cue, variant)| Act::plain(cue, 1., variant))
+    }
+
+    /// Whether what they show is what the player's words have done to them.
+    fn stirred(&self) -> bool {
+        self.preview.is_none() && self.passage.has(self.act.cue)
+    }
+
+    /// The listener's face now, as this person shows it, `silent` while no
+    /// sound comes over their lips. It laughs and weeps with the body.
+    fn expression(
+        &self,
+        who: style::Persona,
+        body: &bearing::Gestures,
+        silent: bool,
+    ) -> Expression {
         let wear = |a: &Act, age: f32| {
-            let e = style::face(who, a.cue, a.strength, a.variant, Some(age), silent);
+            let shown = |cue, k| {
+                let time = (Some(age), body.breath(who, cue));
+                style::face(who, cue, k, a.variant, time, silent)
+            };
+            let e = shown(a.cue, a.strength);
             match a.tint {
-                Some((cue, k)) => {
-                    e.lerp(style::face(who, cue, k, a.variant, Some(age), silent), 0.4)
-                }
+                Some((cue, k)) => e.lerp(shown(cue, k), 0.4),
                 None => e,
             }
         };
-        let mut e = wear(&self.act, self.act_age);
-        let onset = who.onset();
-        if let Some((before, age)) = &self.before
-            && self.act_age < onset
-        {
-            let k = self.act_age / onset;
-            e = wear(before, *age).lerp(e, k * k * (3. - 2. * k));
+        if self.preview.is_some() {
+            return wear(&self.worn(), self.age);
+        }
+        // Each face takes over from the one before, and that one may still be
+        // on its way when the next comes.
+        let now = [(self.act, self.act_age)];
+        let mut from: Option<(Act, Expression)> = None;
+        let mut e = Expression::default();
+        for (act, age) in self.before.iter().chain(&now) {
+            e = wear(act, *age);
+            if let Some((past, face)) = from {
+                e = style::passing(who, past.cue, act.cue).at(face, e, *age);
+            }
+            from = Some((*act, e));
         }
         if let Some((cue, k, age, _)) = self.nod {
             e.head += style::gesture(who, cue, k, age);
@@ -477,23 +880,72 @@ impl Session {
         e
     }
 
+    /// How far the lids are down in a blink that goes with a change of face.
+    fn blink(&self, who: style::Persona) -> f32 {
+        let past = self.before.last().filter(|_| self.preview.is_none());
+        past.and_then(|(past, _)| style::passing(who, past.cue, self.act.cue).blink)
+            .map_or(0., |at| figure::closure(self.act_age - at))
+    }
+
+    /// How the feeling they speak with hurries or drags their words.
+    fn tempo(&self) -> f32 {
+        let (by, k) = match self.act.cue {
+            Cue::Cry => (0.66, self.act.strength),
+            Cue::Sad | Cue::Tired => (0.84, self.act.strength),
+            Cue::Angry | Cue::Afraid => (1.14, self.act.strength),
+            _ => (1., 0.),
+        };
+        let hurry = if self.passage.hurry { 1.2 } else { 1. };
+        hurry * (1. + (by - 1.) * k.min(1.))
+    }
+
+    /// The weight of the word being said, 0 to 1. Long words have it, and
+    /// the last before a pause; the small ones between them hardly ever.
+    fn stress(&self) -> f32 {
+        let Some(entry) = self.speaking_line().filter(|e| e.holding().is_none()) else {
+            return 0.;
+        };
+        let letters: Vec<char> = entry.text.chars().collect();
+        let at = entry.shown as usize;
+        let inside = |c: &char| c.is_alphanumeric();
+        if !letters.get(at).is_some_and(inside) {
+            return 0.;
+        }
+        let start = letters[..at].iter().rposition(|c| !inside(c));
+        let start = start.map_or(0, |i| i + 1);
+        let long = letters[start..].iter().take_while(|c| inside(c)).count();
+        let last = letters
+            .get(start + long)
+            .is_none_or(|c| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'));
+        let word: String = letters[start..start + long].iter().collect();
+        let draw = style::unit(hash_str(&word), start as u64, 81);
+        let chance = match (long >= 5, last) {
+            (true, true) => 0.8,
+            (true, false) | (false, true) => 0.42,
+            (false, false) => 0.04,
+        };
+        if draw > chance {
+            return 0.;
+        }
+        let along = (entry.shown - start as f32) / long as f32;
+        (0.6 + 0.4 * draw / chance) * (along.clamp(0., 1.) * std::f32::consts::PI).sin()
+    }
+
+    /// Aperture and rounding of the player's lips on the way through the line
+    /// they have typed.
+    fn typed_lips(&self) -> (f32, f32) {
+        let Some(line) = self.log.iter().rev().find(|e| !e.npc) else {
+            return (0., 0.);
+        };
+        let at = line.shown - (self.speaking - 0.25) * 26.;
+        line.articulation(at.clamp(0., line.shown))
+    }
+
     /// Aperture and rounding of the letter currently being spoken; none
     /// while the words wait on a pause.
     fn lips(&self) -> Option<(f32, f32)> {
         let entry = self.speaking_line().filter(|e| e.holding().is_none())?;
-        let at = entry.shown as usize;
-        let c = entry.text.chars().nth(at).unwrap_or(' ');
-        // Each letter opens then closes, so a run of vowels still moves.
-        let phase = entry.shown.fract();
-        let round = match c.to_ascii_lowercase() {
-            'u' | 'w' => 1.,
-            'o' => 0.78,
-            'i' | 'y' => -0.85,
-            'e' => -0.5,
-            _ => 0.,
-        };
-        let pulse = 0.55 + 0.45 * (phase * std::f32::consts::PI).sin();
-        Some((mood::viseme(c) * pulse, round))
+        Some(entry.articulation(entry.shown))
     }
 }
 
@@ -686,21 +1138,38 @@ impl Plugin for Conversations {
         app.add_event::<KeyboardInput>()
             .init_resource::<Talk>()
             .init_resource::<Speech>()
+            .init_resource::<Seeds>()
             .init_resource::<hail::Hail>()
-            .add_systems(PreUpdate, capture.after(bevy::input::InputSystem))
+            .init_resource::<chat::Chats>()
+            .init_resource::<Together>()
+            .init_resource::<ailing::Ailing>()
+            .init_resource::<alarm::Alarm>()
+            .add_systems(
+                PreUpdate,
+                capture
+                    .after(bevy::input::InputSystem)
+                    .before(bevy::ui::UiSystem::Focus),
+            )
             .add_systems(
                 Update,
                 (
-                    (approach, converse, hail::call)
+                    (
+                        approach,
+                        converse,
+                        alarm::run,
+                        hail::call,
+                        chat::tend,
+                        together::tend,
+                        ailing::tend,
+                    )
                         .chain()
                         .after(identity::request)
                         .before(advance_simulation)
                         .run_if(resource_exists::<folk::Folk>)
                         .run_if(resource_exists::<direct::Control>),
-                    faces
+                    stage::play
                         .after(advance_simulation)
-                        .before(figure::animate)
-                        .run_if(resource_exists::<folk::Folk>),
+                        .before(figure::animate),
                 ),
             );
     }
@@ -714,31 +1183,60 @@ fn capture(
     mut events: EventReader<KeyboardInput>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mouse: Option<ResMut<ButtonInput<MouseButton>>>,
+    wheel: Option<Res<AccumulatedMouseScroll>>,
 ) {
     if talk.session.is_none() {
         events.clear();
         return;
     }
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let mut turned = wheel.map_or(0., |w| match w.unit {
+        MouseScrollUnit::Line => w.delta.y,
+        MouseScrollUnit::Pixel => w.delta.y / 40.,
+    });
+    let mut open = talk.session.as_ref().is_some_and(|s| s.reaching);
     for e in events.read() {
         if !e.state.is_pressed() {
             continue;
         }
         let typed = match &e.logical_key {
             Key::Enter => Typed::Send,
+            Key::Escape if open => Typed::Reach,
             Key::Escape => Typed::Leave,
             Key::Backspace => Typed::Back { word: ctrl },
             Key::F1 => Typed::Debug,
+            Key::Tab => Typed::Reach,
+            Key::ArrowUp | Key::PageUp => {
+                turned += 1.;
+                continue;
+            }
+            Key::ArrowDown | Key::PageDown => {
+                turned -= 1.;
+                continue;
+            }
             Key::Space => Typed::Text(" ".into()),
             _ => match &e.text {
-                Some(text) if !ctrl => Typed::Text(text.to_string()),
+                Some(text) if !ctrl => {
+                    let digit = text.parse::<usize>().ok().filter(|_| open);
+                    match digit.filter(|n| (1..=TOUCHES.len()).contains(n)) {
+                        Some(n) => Typed::Touch(n - 1),
+                        None => Typed::Text(text.to_string()),
+                    }
+                }
                 _ => continue,
             },
         };
+        open = typed == Typed::Reach && !open;
         talk.typed.push(typed);
     }
     keys.reset_all();
+    if let Some(s) = &mut talk.session {
+        s.turned += turned;
+    }
     if let Some(mut mouse) = mouse {
+        if mouse.just_pressed(MouseButton::Left) {
+            talk.typed.push(Typed::Click);
+        }
         mouse.reset_all();
     }
 }
@@ -782,6 +1280,7 @@ fn approach(
     speech: Res<Speech>,
     mut clock: Option<ResMut<Time<Virtual>>>,
     mut hail: ResMut<hail::Hail>,
+    (together, mut ailing): (Res<Together>, ResMut<ailing::Ailing>),
 ) {
     // The model loads as soon as the world is up, so it is ready by the
     // first conversation instead of keeping the first listener waiting.
@@ -795,6 +1294,8 @@ fn approach(
     if editor.open
         || control.aim.is_some()
         || control.pending.is_some()
+        || together.carries(me)
+        || ailing.lies(me)
         || !identity::alive(engine, &direct::actor(me))
     {
         return;
@@ -804,6 +1305,9 @@ fn approach(
     let caller = talk.caller;
     talk.near = (0..RESIDENTS.len())
         .filter(|&i| i != me && identity::alive(engine, &direct::actor(i)))
+        // Whoever lies there needs a hand and not a word.
+        .filter(|&i| !ailing.lies(i) || ailing.needs(i))
+        .filter(|&i| ailing.tends(i).is_none() && ailing.tends(me).is_none())
         .filter_map(|i| spot(engine, i).map(|p| (i, p.distance(here))))
         .filter(|(_, d)| *d <= REACH)
         .min_by(|a, b| {
@@ -813,6 +1317,13 @@ fn approach(
         })
         .map(|(i, _)| i);
     let Some(partner) = talk.near else { return };
+    if ailing.lies(partner) {
+        if keys.just_pressed(KeyCode::Enter) {
+            ailing.kneel(me, partner);
+            talk.near = None;
+        }
+        return;
+    }
     // Someone is in reach: while the player decides, the voice reads who
     // they are, so the first answer comes quickly.
     if talk.primed != Some(partner)
@@ -842,8 +1353,8 @@ fn approach(
         &talk.weary,
     ) {
         Ok(mut session) => {
-            if let Some(wish) = calling {
-                hail::open(&mut folk, &mut session, wish, &speech);
+            if let Some(errand) = calling {
+                hail::open(&mut folk, &mut session, errand, &speech);
                 hail.answered();
                 talk.caller = None;
             }
@@ -888,50 +1399,7 @@ fn begin(
         "they are dead" => format!("{name} sudah tiada"),
         other => other.to_owned(),
     })?;
-    let p = society.get(&npc).expect("the partner's mind exists");
-    let quick = wits::quickness(p, society.date);
-    let pace = wits::pace(p, society.date);
-    let show = perform::expressiveness(p);
-    // Before a word is said they listen, as they are.
-    let rest = resting(society, &npc, &player, Stance::Engaged);
-    let mut intro = format!("{name} sedang {}.", p.doing.name().get(Lang::Id));
-    if let Some((feeling, amount)) = p.affect.dominant()
-        && amount > 0.3
-    {
-        intro += &format!(" Ia tampak {}.", feeling.name().get(Lang::Id));
-    }
-    Ok(Session {
-        partner,
-        name,
-        intro,
-        conversation,
-        input: String::new(),
-        log: Vec::new(),
-        waiting: None,
-        chips: Vec::new(),
-        stance: None,
-        info: Vec::new(),
-        moment: String::new(),
-        ended: false,
-        leaving: false,
-        age: 0.,
-        quiet: 0.,
-        speaking: 0.,
-        preview: None,
-        show_moment: false,
-        quick,
-        pause: 0.,
-        pace,
-        live: false,
-        read: false,
-        show,
-        rest,
-        act: Act::plain(rest.0, rest.1, 0),
-        act_age: 0.,
-        before: None,
-        nod: None,
-        raw: String::new(),
-    })
+    Session::new(society, partner, conversation)
 }
 
 /// The face someone wears between lines in a stance, held lightly.
@@ -949,6 +1417,7 @@ fn resting(
         bond: p.bonds.get(player),
         today: society.date,
         stance,
+        passage: &Passage::default(),
     };
     let (cue, k) = perform::bearing(&who);
     (
@@ -1083,13 +1552,42 @@ fn describe(
             if outcome.ended { "   ENDS" } else { "" }
         ),
         format!(
-            "timing   thought {:.1} s   first words {}   whole answer {}   spoken at {:.0} letters/s",
+            "timing   thought {:.1} s   first words {}   whole answer {}   text pace {:.0} letters/s",
             session.pause,
             heard.map_or_else(|| "-".to_owned(), |t| format!("{t:.2} s")),
             whole.map_or_else(|| "-".to_owned(), |t| format!("{t:.2} s")),
             session.pace
         ),
     ];
+    if let Some(t) = &outcome.touch {
+        lines.push(format!(
+            "touch    {:?} given by {:?}, wished by {:?}: {:?}   warmth {:.2}  comfort {:.2}{}",
+            t.wish.touch,
+            t.wish.giver,
+            t.by,
+            t.welcome,
+            t.warmth,
+            t.comfort,
+            if t.pressed > 0 { "   after a no" } else { "" }
+        ));
+    }
+    if let Some(r) = &j.recalled {
+        lines.push(format!(
+            "recalls  {:?}: \"{}\"   {} x{}",
+            r.why,
+            plain(&r.words),
+            r.days
+                .map_or_else(|| "just now".to_owned(), |d| format!("{d} days ago")),
+            r.times
+        ));
+    }
+    if !session.passage.is_empty() {
+        lines.push(format!(
+            "feels    {}   {:.1} s before a word",
+            session.passage.describe(),
+            session.hear + session.passage.silence()
+        ));
+    }
     lines.push(format!("face     {}", plain(&outcome.performance.script())));
     if !j.notes.is_empty() {
         lines.push(format!("notes: {}", j.notes.join("; ")));
@@ -1103,6 +1601,7 @@ fn commit(
     waiting: Waiting,
     spoken: Option<Spoken>,
     weary: &mut Vec<(CharacterId, i64)>,
+    together: &mut Together,
 ) {
     let Waiting {
         turn, heard, whole, ..
@@ -1140,6 +1639,14 @@ fn commit(
             f.answer,
             f.urgency
         ));
+    }
+    let runs = outcome.judgement.news.as_ref();
+    let runs = runs.is_some_and(Tidings::leaves);
+    if outcome.stance.is_hostile() || runs {
+        // Nobody holds on to somebody who has just hurt them, or stays when
+        // somebody of theirs is in need.
+        s.touch = None;
+        together.part(s.partner);
     }
     s.stance = Some(outcome.stance);
     s.rest = resting(
@@ -1189,7 +1696,10 @@ fn commit(
     }
     if outcome.ended {
         s.ended = true;
-        weary.push((s.conversation.npc.clone(), folk.society.day));
+        // Whoever runs to see for themselves may well come back to talk.
+        if !runs {
+            weary.push((s.conversation.npc.clone(), folk.society.day));
+        }
     }
 }
 
@@ -1208,7 +1718,9 @@ fn speak_live(
         return;
     }
     s.raw.clone_from(&heard.reply);
-    let performance = s.conversation.perform(society, stance, &heard.reply, true);
+    let performance = s
+        .conversation
+        .perform(society, stance, &s.passage, &heard.reply, true);
     let gesture = if heard.gesture.trim().is_empty() {
         performance.asides.join("; ")
     } else {
@@ -1241,7 +1753,8 @@ fn command(s: &mut Session, folk: &mut folk::Folk, speech: &Speech, line: &str) 
         // What the listener would ask of the player, asked now.
         "minta" | "ask" => {
             use chronicles_mind::favour;
-            let people: Vec<CharacterId> = (0..RESIDENTS.len()).map(|i| folk.mind(i).clone()).collect();
+            let people: Vec<CharacterId> =
+                (0..RESIDENTS.len()).map(|i| folk.mind(i).clone()).collect();
             let reach = favour::Reach {
                 people: &people,
                 market: true,
@@ -1258,23 +1771,22 @@ fn command(s: &mut Session, folk: &mut folk::Folk, speech: &Speech, line: &str) 
                 .get(&s.conversation.npc)
                 .map_or(0., |p| favour::willingness(p, &s.conversation.player));
             s.info = vec![format!("willingness to ask {willing:.2}")];
-            s.info.extend(
-                wishes
-                    .iter()
-                    .map(|(plea, urgency)| format!("  {} - urgency {urgency:.2}", plea.describe(society, Lang::Id))),
-            );
-            let best = wishes
-                .into_iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1));
+            s.info.extend(wishes.iter().map(|(plea, urgency)| {
+                format!(
+                    "  {} - urgency {urgency:.2}",
+                    plea.describe(society, Lang::Id)
+                )
+            }));
+            let best = wishes.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
             match best {
                 Some((plea, urgency)) if s.waiting.is_none() => hail::open(
                     folk,
                     s,
-                    favour::Wish {
+                    hail::Errand::Asks(favour::Wish {
                         plea,
                         urgency,
                         score: urgency * willing,
-                    },
+                    }),
                     speech,
                 ),
                 Some(_) => {}
@@ -1297,7 +1809,10 @@ fn command(s: &mut Session, folk: &mut folk::Folk, speech: &Speech, line: &str) 
                     (Some((cue, _)), Some(v)) => Some((cue, v)),
                     (current, _) => {
                         let next = current.map_or(0, |(cue, _)| {
-                            look::FACES.iter().position(|c| *c == cue).map_or(0, |i| i + 1)
+                            look::FACES
+                                .iter()
+                                .position(|c| *c == cue)
+                                .map_or(0, |i| i + 1)
                         });
                         Some((look::FACES[next % look::FACES.len()], showing.unwrap_or(0)))
                     }
@@ -1310,24 +1825,131 @@ fn command(s: &mut Session, folk: &mut folk::Folk, speech: &Speech, line: &str) 
         }
         "suara" | "voice" => speech.toggle(),
         "prompt" | "brief" => s.show_moment = !s.show_moment,
-        _ => {
-            s.info = vec![
-                "commands: /e [name] [n] or off preview a face   /suara toggle the local voice   /prompt show the voice brief   /minta what they would ask, asked now"
-                    .into(),
-            ]
+        word => {
+            // What happens to a body: theirs, or with "aku" the player's own.
+            let mut words: Vec<&str> = std::iter::once(word).chain(words).collect();
+            let own = matches!(word, "aku" | "me");
+            if own {
+                words.remove(0);
+            }
+            let who = if own {
+                &s.conversation.player
+            } else {
+                &s.conversation.npc
+            }
+            .clone();
+            s.info = match ailing::order(&mut folk.society, &who, &words) {
+                Some(done) => vec![done],
+                None => vec![
+                    "commands: /e [name] [n] or off preview a face   /suara toggle the local voice   /prompt show the voice brief   /minta what they would ask, asked now".into(),
+                    "  /luka [where] [0-100]   /sakit [what] [0-100]   /pingsan   /takut [0-100]   /berat -100..100   /usia 18..100   /sembuh   (/aku ... for yourself)".into(),
+                ],
+            };
         }
     }
+}
+
+/// Somebody has said something or reached out, and the listener begins to
+/// think about it. `long` is how many seconds the words took. Without
+/// `speech` the mind answers alone.
+fn put(
+    s: &mut Session,
+    society: &chronicles_mind::Society,
+    speech: Option<&Speech>,
+    prepared: Prepared,
+    said: Entry,
+    long: f32,
+) {
+    s.moment = prepared.moment.clone();
+    s.passage = prepared.passage.clone();
+    s.speaking = long;
+    s.hear = if long > 0. {
+        (0.5 * long).min(0.9)
+    } else {
+        0.3
+    };
+    // A touch that is welcome does not wait for the words of the reply.
+    let answer = prepared.preview.touch;
+    let asks = said.text.contains('?') || said.text.to_lowercase().contains("boleh");
+    s.touch = answer.filter(Answer::accepted).map(|a| Meant::new(a, asks));
+    let shrinks = answer.as_ref().and_then(recoil);
+    s.recoil = shrinks.map(|act| (act, s.age + s.hear + 0.15));
+    let key = hash_str(&said.text) ^ (s.log.len() as u64 + 1);
+    s.log.push(said);
+    s.chips.clear();
+    let ticket = speech.and_then(|speech| {
+        let dossier = &s.conversation.dossier;
+        let ticket = speech.ask(Conversation::system(), dossier, &prepared.moment);
+        speech.wake();
+        ticket
+    });
+    s.pause = society
+        .get(&s.conversation.npc)
+        .map_or(1.2, |p| wits::pause(p, society.date, key));
+    if s.passage.hurry {
+        s.pause = 0.5;
+    }
+    if !s.passage.is_empty() {
+        s.pause = s.pause.max(s.hear + s.passage.silence());
+    }
+    s.waiting = Some(Waiting {
+        turn: Turn::Reply(Box::new(prepared)),
+        ticket,
+        since: 0.,
+        asked: 0.,
+        answer: None,
+        heard: None,
+        whole: None,
+    });
+}
+
+/// Brings on what the two have agreed to do, when it is time. `me` is the one
+/// they talk with: the player, or another resident.
+fn reach(s: &mut Session, me: usize, player: bool, together: &mut Together, dt: f32) {
+    let Some(mut m) = s.touch.take() else { return };
+    let reply = s
+        .log
+        .last()
+        .filter(|e| e.npc && (s.live || s.waiting.is_none()));
+    let after = match m.when {
+        When::Heard => Some(0.),
+        When::Begun(t) => reply.map(|_| t),
+        When::Said(t) => reply.filter(|e| s.waiting.is_none() && e.done()).map(|_| t),
+    };
+    m.waited = if after.is_some() { m.waited + dt } else { 0. };
+    // Nobody goes before it has happened.
+    s.quiet = 0.;
+    if after.is_none_or(|t| m.waited < t) {
+        s.touch = Some(m);
+        return;
+    }
+    // Who is asked has to hear it first, and takes a moment.
+    let react = 0.22 + 0.35 * (1. - s.quick);
+    let heard = s.hear + react;
+    let wait = match m.when {
+        When::Heard if m.asks => [heard + 0.1, heard],
+        When::Heard => [0.1, heard],
+        _ if m.answer.by == Speaker::Npc => [0.3, 0.],
+        _ => [0., 0.12],
+    };
+    together.begin(me, s.partner, player, &m.answer, wait);
+    // Two who go somewhere together do not stand and talk.
+    s.leaving |= m.answer.wish.touch.lasts();
 }
 
 /// Type, send, wait for the voice, reveal the reply, and let the scene go.
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn converse(
     mut talk: ResMut<Talk>,
+    sound: Option<Res<soundscape::Sound>>,
     mut folk: ResMut<folk::Folk>,
     speech: Res<Speech>,
     time: Res<Time>,
     real: Option<Res<Time<Real>>>,
     mut clock: Option<ResMut<Time<Virtual>>>,
+    mut together: ResMut<Together>,
+    player: Res<market::Player>,
+    buttons: Query<(&Interaction, &look::Reach)>,
 ) {
     let dt = real.map_or(time.delta_secs(), |r| r.delta_secs()).min(0.1);
     speech.poll();
@@ -1363,8 +1985,37 @@ fn converse(
         c.age += dt;
     }
     s.chips.retain(|c| c.age < 4.5);
-    for typed in std::mem::take(&mut talk.typed) {
+    for mut typed in std::mem::take(&mut talk.typed) {
+        if typed == Typed::Click {
+            let over = buttons.iter().find(|(i, _)| **i != Interaction::None);
+            typed = match over {
+                Some((_, look::Reach(None))) => Typed::Reach,
+                Some((_, look::Reach(Some(n)))) if s.reaching => Typed::Touch(*n),
+                _ => continue,
+            };
+        }
+        let still = s.waiting.is_none() && !s.ended;
         match typed {
+            Typed::Click => {}
+            Typed::Reach => s.reaching = !s.reaching && still,
+            Typed::Touch(n) => {
+                s.reaching = false;
+                if let Some(last) = s.log.last_mut().filter(|e| !e.done()) {
+                    last.finish();
+                }
+                let Some((_, touch)) = TOUCHES.get(n).filter(|_| still) else {
+                    continue;
+                };
+                let wish = Wish {
+                    touch: *touch,
+                    giver: Speaker::Player,
+                    open: *touch == Touch::KissCheek,
+                };
+                s.wear();
+                let prepared = s.conversation.prepare_touch(&folk.society, wish);
+                let said = Entry::said(format!("({})", plain(wish.begins(Lang::Id))));
+                put(s, &folk.society, Some(&speech), prepared, said, 0.);
+            }
             Typed::Debug => talk.debug = !talk.debug,
             Typed::Leave => s.leaving = true,
             Typed::Back { word } => {
@@ -1377,6 +2028,7 @@ fn converse(
             }
             // The next line can be typed while the reply is being spoken.
             Typed::Text(text) if (s.waiting.is_none() || s.live) && !s.ended => {
+                s.reaching = false;
                 type_into(&mut s.input, &text)
             }
             Typed::Text(_) => {}
@@ -1392,32 +2044,19 @@ fn converse(
                         command(s, &mut folk, &speech, &line);
                         continue;
                     }
+                    s.wear();
                     let prepared = s.conversation.prepare(&folk.society, &line);
-                    s.moment = prepared.moment.clone();
-                    s.speaking = 0.25 + line.len() as f32 / 26.;
-                    s.log.push(Entry::said(line));
-                    s.chips.clear();
-                    let ticket = speech.ask(
-                        Conversation::system(),
-                        &s.conversation.dossier,
-                        &prepared.moment,
+                    let news = prepared.analysis.news.as_ref();
+                    s.grave |= news.is_some_and(|n| n.what == What::Despair);
+                    let long = 0.25 + line.chars().count() as f32 / 26.;
+                    put(
+                        s,
+                        &folk.society,
+                        Some(&speech),
+                        prepared,
+                        Entry::said(line),
+                        long,
                     );
-                    speech.wake();
-                    let key = hash_str(&s.log.last().map_or_else(String::new, |e| e.text.clone()))
-                        ^ s.log.len() as u64;
-                    s.pause = folk
-                        .society
-                        .get(&s.conversation.npc)
-                        .map_or(1.2, |p| wits::pause(p, folk.society.date, key));
-                    s.waiting = Some(Waiting {
-                        turn: Turn::Reply(Box::new(prepared)),
-                        ticket,
-                        since: 0.,
-                        asked: 0.,
-                        answer: None,
-                        heard: None,
-                        whole: None,
-                    });
                 }
             }
         }
@@ -1469,10 +2108,18 @@ fn converse(
         if heard.is_some() && waiting.heard.is_none() {
             waiting.heard = Some(waiting.since);
         }
-        if waiting.since >= s.pause || s.leaving {
+        // Whoever is being kissed answers afterwards.
+        if waiting.since >= s.pause && !together.hush(s.partner) || s.leaving {
             match (waiting.answer.take(), heard) {
                 (Some(spoken), _) => {
-                    commit(&mut folk, s, waiting, spoken, &mut talk.weary);
+                    commit(
+                        &mut folk,
+                        s,
+                        waiting,
+                        spoken,
+                        &mut talk.weary,
+                        &mut together,
+                    );
                 }
                 (None, Some(heard)) => {
                     speak_live(s, &folk.society, waiting.turn.stance(), &heard);
@@ -1484,15 +2131,12 @@ fn converse(
             s.waiting = Some(waiting);
         }
     }
-    if let Some(last) = s.log.last_mut()
-        && !last.done()
-    {
-        last.advance(s.pace, dt);
-    } else {
-        s.quiet += dt;
-    }
+    let sounds = sound.as_deref().map(soundscape::Sound::speech);
+    s.goes(sounds, together.busy(s.partner), dt);
+    reach(s, player.index, true, &mut together, dt);
     s.direct(dt);
-    if s.ended && s.quiet > LINGER {
+    // Nobody is left in the first moment of their tears.
+    if s.ended && s.quiet > LINGER + 1.8 * f32::from(s.act.cue == Cue::Cry) {
         s.leaving = true;
     }
     if s.leaving && talk.depth <= 0. {
@@ -1505,97 +2149,29 @@ fn converse(
     }
 }
 
-/// Faces: the two speakers turn to each other and keep moving on real time;
-/// the listener wears the face of the moment, in their own way, and moves
-/// its lips with the letters it speaks. Everyone else shows, faintly and in
-/// their own way, what they feel.
-fn faces(
-    talk: Res<Talk>,
-    folk: Res<folk::Folk>,
-    player: Res<market::Player>,
-    cast: Option<Res<figure::Cast>>,
-    mut roots: Query<(&ResidentVisual, &Transform, &mut figure::Pose)>,
-) {
-    let spots: Vec<(CharacterId, Vec3)> = roots
-        .iter()
-        .map(|(r, t, _)| (r.0.clone(), t.translation))
-        .collect();
-    let at = |i: usize| {
-        spots
-            .iter()
-            .find(|(id, _)| *id == direct::actor(i))
-            .map(|(_, p)| *p)
-    };
-    let s = talk.session.as_ref();
-    for (resident, _, mut pose) in &mut roots {
-        let Some(i) = (0..RESIDENTS.len()).find(|&i| resident.0 == direct::actor(i)) else {
-            continue;
-        };
-        let person = folk.society.get(folk.mind(i));
-        let who = style::Persona {
-            seed: cast
-                .as_ref()
-                .and_then(|c| c.profiles.get(&resident.0))
-                .map_or_else(|| hash_str(&resident.0.0), |p| p.seed),
-            quick: person.map_or(0.5, |p| wits::quickness(p, folk.society.date)),
-        };
-        // Held still, so the face is built once and not every frame.
-        let feeling = person
-            .and_then(|p| p.affect.dominant())
-            .map_or_else(default, |(e, amount)| {
-                style::face(who, Cue::of_emotion(e), amount * 0.7, 0, None, false)
-            });
-        let mut d = figure::Direction {
-            mood: feeling,
-            ..default()
-        };
-        if let Some(s) = s {
-            let other = if i == s.partner {
-                Some(player.index)
-            } else if i == player.index {
-                Some(s.partner)
-            } else {
-                None
-            };
-            if let Some(other) = other {
-                d.awake = true;
-                d.toward = at(other);
-                if i == s.partner {
-                    d.mood = s.expression(who);
-                    if let Some((open, round)) = s.lips() {
-                        // A bilabial can close even a surprised mouth, and
-                        // lips pressed or pushed out loosen to speak.
-                        d.mood.open = 0.;
-                        d.mood.press *= 0.35;
-                        d.mood.pout *= 0.5;
-                        d.speech = open;
-                        d.mood.round = round;
-                    }
-                } else if s.speaking > 0. {
-                    d.speech = 0.3 + 0.3 * (s.age * 19.).sin().abs();
-                }
-            }
-        }
-        if pose.direction != d {
-            pose.direction = d;
-        }
+/// A resident as they wear their expressions: as quick as their mind is, and
+/// with the seeds they were born with or given in the studio.
+pub(super) fn persona(
+    index: usize,
+    cast: &figure::Cast,
+    folk: Option<&folk::Folk>,
+    seeds: &Seeds,
+) -> Persona {
+    let id = direct::actor(index);
+    let seed = cast
+        .profiles
+        .get(&id)
+        .map_or_else(|| hash_str(&id.0), |p| p.seed);
+    Persona {
+        seed,
+        quick: folk.map_or(0.5, |f| {
+            f.society
+                .get(f.mind(index))
+                .map_or(0.5, |p| wits::quickness(p, f.society.date))
+        }),
+        seeds: seeds.set(&id, seed),
     }
 }
-
-/// A face as the person with this face seed shows it, `t` seconds in, for
-/// the character studio.
-pub(super) fn studio_face(seed: u64, cue: Cue, t: f32) -> Expression {
-    style::face(
-        style::Persona { seed, quick: 0.5 },
-        cue,
-        1.,
-        0,
-        Some(t),
-        true,
-    )
-}
-
-pub(super) use look::FACES;
 
 #[cfg(test)]
 mod tests {
@@ -1603,7 +2179,7 @@ mod tests {
     use crate::tests::{direct_app, frame};
     use bevy::input::ButtonState;
 
-    fn press(app: &mut App, key: Key, text: Option<&str>) {
+    pub(super) fn press(app: &mut App, key: Key, text: Option<&str>) {
         let window = Entity::PLACEHOLDER;
         app.world_mut().send_event(KeyboardInput {
             key_code: KeyCode::Unidentified(bevy::input::keyboard::NativeKeyCode::Unidentified),
@@ -1615,7 +2191,7 @@ mod tests {
         });
     }
 
-    fn type_line(app: &mut App, line: &str) {
+    pub(super) fn type_line(app: &mut App, line: &str) {
         for c in line.chars() {
             if c == ' ' {
                 press(app, Key::Space, Some(" "));
@@ -1632,7 +2208,7 @@ mod tests {
         frame(app, 16);
     }
 
-    fn village() -> App {
+    pub(super) fn village() -> App {
         let mut app = direct_app();
         let folk = folk::Folk::new(&app.world().resource::<SimulationSession>().0);
         app.insert_resource(folk);
@@ -1683,6 +2259,61 @@ mod tests {
             ],
             asides: Vec::new(),
         }
+    }
+
+    /// Whoever writes that they do not want to live any more is told where
+    /// help is, whatever the listener says to it.
+    #[test]
+    fn despair_brings_up_where_help_is_and_nothing_else_does() {
+        let mut app = village();
+        neighbours(&mut app);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        let grave = |app: &App| {
+            app.world()
+                .resource::<Talk>()
+                .session
+                .as_ref()
+                .map(|s| s.grave)
+        };
+        type_line(&mut app, "Aku sedih sekali hari ini");
+        assert_eq!(grave(&app), Some(false));
+        for _ in 0..900 {
+            frame(&mut app, 33);
+        }
+        type_line(&mut app, "Rasanya aku ingin mati saja");
+        assert_eq!(grave(&app), Some(true));
+        assert!(look::HELP.is_ascii(), "the font has nothing else");
+    }
+
+    #[test]
+    fn neighbouring_vowels_blend_but_stops_and_pauses_close_the_mouth() {
+        let line = Entry::said("aaéiumbpa".into());
+        assert_eq!(line.articulation(1.).0, mood::viseme('a'));
+        assert!(line.articulation(3.5).1 < -0.8);
+        assert!(line.articulation(4.5).1 > 0.9);
+        for centre in [5.5, 6.5, 7.5] {
+            assert_eq!(line.articulation(centre).0, 0.);
+        }
+        for i in 1..18 {
+            let t = i as f32 * 0.5;
+            let (a, b) = line.articulation(t - 0.001);
+            let (c, d) = line.articulation(t + 0.001);
+            assert!((a - c).abs() < 0.01 && (b - d).abs() < 0.01);
+        }
+        let mut split = Entry::said("iu".into());
+        split.marks.push((
+            1,
+            Mark {
+                cue: Cue::Think,
+                strength: 1.,
+                pause: 0.6,
+                voiced: false,
+            },
+        ));
+        assert_eq!(split.articulation(1.), (0., 0.));
+        assert!(split.articulation(0.9).1 <= 0.);
+        assert!(split.articulation(1.1).1 >= 0.);
     }
 
     #[test]
@@ -1793,6 +2424,28 @@ mod tests {
         let mut long = String::new();
         type_into(&mut long, &"a".repeat(LONGEST + 9));
         assert_eq!(long.len(), LONGEST);
+    }
+
+    #[test]
+    fn arrows_and_the_wheel_turn_a_reply_back_and_type_nothing() {
+        let mut app = village();
+        neighbours(&mut app);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        press(&mut app, Key::Character("a".into()), Some("a"));
+        for key in [Key::ArrowUp, Key::PageUp, Key::ArrowDown] {
+            press(&mut app, key, None);
+        }
+        app.insert_resource(AccumulatedMouseScroll {
+            unit: MouseScrollUnit::Pixel,
+            delta: Vec2::Y * 80.,
+        });
+        frame(&mut app, 16);
+        let s = app.world().resource::<Talk>().session.as_ref().unwrap();
+        assert_eq!((s.input.as_str(), s.turned), ("a", 3.));
+        let mut reply = Entry::said("Aku melihatnya kemarin.".into());
+        reply.shown = 6.;
+        assert_eq!(reply.spoken() + "|" + &reply.coming(), "Aku me|lihatnya");
     }
 
     #[test]
@@ -1946,6 +2599,70 @@ mod tests {
     }
 
     #[test]
+    fn a_seed_given_in_the_studio_is_the_face_they_show_in_life() {
+        use chronicles_mind::soul::Emotion;
+        let mut app = village();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>();
+        neighbours(&mut app);
+        let mood = |app: &mut App| {
+            let world = app.world_mut();
+            let mut q = world.query::<(&ResidentVisual, &figure::Pose)>();
+            q.iter(world)
+                .find(|(r, _)| r.0 == direct::actor(1))
+                .map(|(_, p)| p.direction.mood)
+                .unwrap()
+        };
+        let give = |app: &mut App, cue, seed| {
+            let id = direct::actor(1);
+            let person = app.world().resource::<figure::Cast>().profiles[&id].seed;
+            app.world_mut()
+                .resource_mut::<Seeds>()
+                .give(&id, person, cue, seed);
+            frame(app, 0);
+        };
+        // Going about the village, glad of something.
+        frame(&mut app, 16);
+        let mind = direct_mind(&app, 1);
+        app.world_mut()
+            .resource_mut::<folk::Folk>()
+            .society
+            .get_mut(&mind)
+            .unwrap()
+            .affect
+            .feel(Emotion::Joy, 0.9);
+        frame(&mut app, 0);
+        let glad = mood(&mut app);
+        assert!(glad.smile > 0., "{glad:?}");
+        give(&mut app, Cue::Angry, 77);
+        assert_eq!(mood(&mut app), glad, "only the anger was changed");
+        give(&mut app, Cue::Smile, 482_913);
+        assert_ne!(mood(&mut app), glad);
+        // And talking: the smile the reply opens with is the one given.
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        {
+            let mut talk = app.world_mut().resource_mut::<Talk>();
+            let s = talk.session.as_mut().unwrap();
+            s.log.push(Entry::performed(&performance(), String::new()));
+            s.quiet = 0.;
+        }
+        // Before the quickest tongue is through with the first sentence.
+        for _ in 0..12 {
+            frame(&mut app, 20);
+        }
+        assert_eq!(session(&app).act.cue, Cue::Smile);
+        let smiling = mood(&mut app);
+        give(&mut app, Cue::Angry, 78);
+        assert_eq!(mood(&mut app), smiling);
+        give(&mut app, Cue::Smile, 11);
+        let other = mood(&mut app);
+        assert_ne!(other, smiling);
+        give(&mut app, Cue::Smile, 482_913);
+        assert_eq!(mood(&mut app), smiling, "and it stays theirs");
+    }
+
+    #[test]
     fn the_listener_thinks_for_their_own_pause_then_speaks_at_their_own_pace() {
         let mut app = village();
         neighbours(&mut app);
@@ -1986,6 +2703,104 @@ mod tests {
             "{} letters, not {expected}",
             reply.shown
         );
+    }
+
+    /// Shapes the mind of resident `i` for a test: how quick to anger they
+    /// are, how soft, and how dear the player is to them.
+    fn shape(app: &mut App, i: usize, [fire, soft, love]: [f32; 3]) {
+        let (them, me) = (direct_mind(app, i), direct_mind(app, 0));
+        let mut folk = app.world_mut().resource_mut::<folk::Folk>();
+        let p = folk.society.get_mut(&them).unwrap();
+        p.traits.agreeableness = 1. - fire;
+        p.traits.emotionality = soft;
+        p.traits.extraversion = 0.6;
+        p.psyche.formed = false;
+        p.dispositions.clear();
+        p.affect = Default::default();
+        let b = p.bond(&me);
+        b.affection = love;
+        b.familiarity = 0.8;
+    }
+
+    #[test]
+    fn a_sentence_that_hurts_goes_from_a_smile_through_shock_and_anger_to_tears() {
+        let mut app = village();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>();
+        neighbours(&mut app);
+        shape(&mut app, 1, [0.8, 0.9, 0.8]);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        app.world_mut()
+            .resource_mut::<Talk>()
+            .session
+            .as_mut()
+            .unwrap()
+            .rest = (Cue::Smile, 0.6);
+        for _ in 0..60 {
+            frame(&mut app, 16);
+        }
+        assert_eq!(session(&app).act.cue, Cue::Smile);
+        type_line(&mut app, "Aku benci kamu, dasar bodoh!");
+        let mut order: Vec<Cue> = Vec::new();
+        let (mut silent, mut tears) = (Vec::new(), 0_f32);
+        let mut faces: Vec<Expression> = Vec::new();
+        for _ in 0..1700 {
+            frame(&mut app, 20);
+            let s = session(&app);
+            if order.last() != Some(&s.act.cue) {
+                order.push(s.act.cue);
+            }
+            if s.thinking().is_some() && silent.last() != Some(&s.act.cue) {
+                silent.push(s.act.cue);
+            }
+            let world = app.world_mut();
+            let mut q = world.query::<(&ResidentVisual, &figure::Pose)>();
+            let d = q
+                .iter(world)
+                .find(|(r, _)| r.0 == direct::actor(1))
+                .map(|(_, p)| p.direction)
+                .unwrap();
+            tears = tears.max(d.tears);
+            faces.push(d.mood);
+        }
+        // The smile has not dropped yet, then they start, and what rises
+        // comes before the first word.
+        assert_eq!(order[..2], [Cue::Smile, Cue::Surprised], "{order:?}");
+        let at = |cue| order.iter().position(|c| *c == cue);
+        assert!(
+            at(Cue::Angry) < at(Cue::Cry) && at(Cue::Angry).is_some(),
+            "{order:?}"
+        );
+        assert!(
+            silent.contains(&Cue::Angry) && !silent.contains(&Cue::Cry),
+            "{silent:?}"
+        );
+        // The tears run, and long after the words something of them is left.
+        assert!(tears > 0.6, "{tears}");
+        assert!(at(Cue::Cry) < at(Cue::Sad), "{order:?}");
+        // The face never jumps from one frame to the next.
+        let jump = faces
+            .windows(2)
+            .map(|w| {
+                (w[0].brow - w[1].brow)
+                    .abs()
+                    .max((w[0].smile - w[1].smile).abs())
+            })
+            .fold(0., f32::max);
+        assert!(jump < 0.35, "{jump}");
+    }
+
+    #[test]
+    fn plain_talk_leaves_them_as_they_are() {
+        let mut app = village();
+        neighbours(&mut app);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        type_line(&mut app, "Apa kabar?");
+        assert!(session(&app).passage.is_empty());
+        assert!(session(&app).pause <= wits::SLOW_PAUSE);
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //! Nothing here is saved. The game turns each [`Cue`] into this person's own
 //! face.
 use super::Stance;
+use super::passage::{Feeling, Passage, bright, dark};
 use crate::bond::Bond;
 use crate::lang::{Bi, tokenize};
 use crate::person::Person;
@@ -22,9 +23,10 @@ use crate::rand::roll;
 use crate::soul::Emotion;
 use crate::wits::{self, Wit};
 use chronicles_time::GameDate;
+use serde::{Deserialize, Serialize};
 
 /// A face a person can show, or a movement of the head.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Cue {
     Calm,
     Smile,
@@ -53,8 +55,12 @@ pub enum Cue {
     Tired,
     Cold,
     Determined,
+    /// Something hurts, in the body.
+    Pain,
     Nod,
     Shake,
+    /// A cough that breaks into the words.
+    Cough,
 }
 
 /// Words that name a cue in a tag or a stage direction, in English and
@@ -330,6 +336,34 @@ const WORDS: &[(Cue, &[&str])] = &[
             "cemburu",
             "iri",
             "dengki",
+        ],
+    ),
+    (
+        Cue::Pain,
+        &[
+            "pain",
+            "pained",
+            "painfully",
+            "wince",
+            "winces",
+            "wincing",
+            "groan",
+            "groans",
+            "groaning",
+            "moan",
+            "moans",
+            "meringis",
+            "mengerang",
+            "merintih",
+            "kesakitan",
+            "menahan sakit",
+            "nyeri",
+        ],
+    ),
+    (
+        Cue::Cough,
+        &[
+            "cough", "coughs", "coughing", "coughed", "batuk", "terbatuk", "uhuk",
         ],
     ),
     (
@@ -669,6 +703,10 @@ const SPOKEN: &[(Cue, &[&str])] = &[
         ],
     ),
     (
+        Cue::Pain,
+        &["aduh", "perih", "nyeri", "ouch", "it hurts", "aches"],
+    ),
+    (
         Cue::Afraid,
         &["takut", "ngeri", "bahaya", "afraid", "scared", "danger"],
     ),
@@ -758,6 +796,7 @@ const MOST_PAUSE_SLOW: f32 = 3.6;
 const LEAK: u64 = 0x7e1a;
 const HESITATE: u64 = 0x7e1b;
 const LENGTH: u64 = 0x7e1c;
+const BREAKS: u64 = 0x7e1d;
 
 fn padded(text: &str) -> String {
     format!(" {} ", tokenize(text).join(" "))
@@ -768,7 +807,7 @@ fn has(padded: &str, phrase: &str) -> bool {
 }
 
 impl Cue {
-    pub const ALL: [Cue; 29] = [
+    pub const ALL: [Cue; 31] = [
         Cue::Calm,
         Cue::Smile,
         Cue::Laugh,
@@ -796,8 +835,10 @@ impl Cue {
         Cue::Tired,
         Cue::Cold,
         Cue::Determined,
+        Cue::Pain,
         Cue::Nod,
         Cue::Shake,
+        Cue::Cough,
     ];
 
     /// The tag the voice writes: the English name, whatever the language.
@@ -834,20 +875,23 @@ impl Cue {
             Cue::Tired => Bi::new("tired", "lelah"),
             Cue::Cold => Bi::new("cold", "dingin"),
             Cue::Determined => Bi::new("determined", "tegas"),
+            Cue::Pain => Bi::new("pain", "kesakitan"),
             Cue::Nod => Bi::new("nod", "mengangguk"),
             Cue::Shake => Bi::new("shake", "menggeleng"),
+            Cue::Cough => Bi::new("cough", "batuk"),
         }
     }
 
-    /// A nod or a shake: the head moves and the face stays as it was.
+    /// A nod, a shake or a cough: the body moves and the face goes back to
+    /// what it was.
     pub fn gesture(self) -> bool {
-        matches!(self, Cue::Nod | Cue::Shake)
+        matches!(self, Cue::Nod | Cue::Shake | Cue::Cough)
     }
 
-    /// Shown only while it is held: after a moment's thought, a nod or a
-    /// shake, the face from before comes back.
+    /// Shown only while it is held: after a moment's thought, a nod, a shake
+    /// or a cough, the face from before comes back.
     pub fn passing(self) -> bool {
-        matches!(self, Cue::Think | Cue::Nod | Cue::Shake)
+        matches!(self, Cue::Think | Cue::Nod | Cue::Shake | Cue::Cough)
     }
 
     /// The face of a feeling.
@@ -913,6 +957,10 @@ impl Cue {
             Stance::Angry => (Cue::Angry, 0.95),
             Stance::Afraid => (Cue::Afraid, 0.85),
             Stance::Leaving => (Cue::Calm, 0.5),
+            Stance::Hurt => (Cue::Sad, 0.85),
+            Stance::Shaken => (Cue::Afraid, 0.9),
+            Stance::Grieving => (Cue::Sad, 0.9),
+            Stance::Caring => (Cue::Worried, 0.75),
         }
     }
 
@@ -995,6 +1043,14 @@ impl Performance {
             Piece::Mark(m) => Some(m),
             Piece::Words(_) => None,
         })
+    }
+
+    /// The face the reply ends with, and how strongly.
+    pub fn last_face(&self) -> Option<(Cue, f32)> {
+        self.marks()
+            .filter(|m| !m.cue.passing())
+            .last()
+            .map(|m| (m.cue, m.strength))
     }
 
     /// Seconds of silence held inside the reply.
@@ -1234,6 +1290,15 @@ impl Draft {
             .map(|(_, m)| m.cue)
     }
 
+    /// The face the words before `at` are said with.
+    fn face_before(&self, at: usize) -> Option<Mark> {
+        self.marks
+            .iter()
+            .filter(|(pos, m)| *pos < at && !m.cue.passing())
+            .max_by_key(|(pos, _)| *pos)
+            .map(|(_, m)| *m)
+    }
+
     fn insert(&mut self, at: usize, mark: Mark) {
         let k = self.marks.partition_point(|(pos, _)| *pos <= at);
         self.marks.insert(k, (at, mark));
@@ -1266,9 +1331,12 @@ pub struct Performer<'a> {
     pub today: GameDate,
     /// How they take the moment, from the mind's judgement.
     pub stance: Stance,
+    /// The feelings that go through them, in their order. The reply is said
+    /// with those that have not passed before it.
+    pub passage: &'a Passage,
 }
 
-fn facet_or(p: &Person, facet: Facet, broad: f32) -> f32 {
+pub(super) fn facet_or(p: &Person, facet: Facet, broad: f32) -> f32 {
     if p.psyche.formed {
         p.psyche.facet(facet)
     } else {
@@ -1308,7 +1376,7 @@ pub fn thinking(p: &Person, today: GameDate, draw: f32) -> f32 {
 
 /// How strongly a face shows on this person: how openly they show what they
 /// feel, and how much of the feeling they have.
-fn gain(p: &Person, show: f32, cue: Cue, base: f32) -> f32 {
+pub(super) fn gain(p: &Person, show: f32, cue: Cue, base: f32) -> f32 {
     let felt = cue.emotion().map_or(1.0, |e| 0.8 + 0.4 * p.affect.get(e));
     (base * (0.6 + 0.5 * show) * felt).clamp(0.15, 1.0)
 }
@@ -1318,7 +1386,11 @@ fn gain(p: &Person, show: f32, cue: Cue, base: f32) -> f32 {
 /// may), and the mildly cross look cross, not furious. Also how much of it
 /// fits.
 fn temper(who: &Performer, cue: Cue) -> (Cue, f32) {
+    if who.passage.spoken().iter().any(|f| f.cue == cue) {
+        return (cue, 1.0);
+    }
     let a = &who.person.affect;
+    let body = &who.person.body;
     let low = a.get(Emotion::Grief).max(a.get(Emotion::Sadness));
     let hostile = who.stance.is_hostile();
     let close = who.bond.is_some_and(|b| {
@@ -1337,7 +1409,10 @@ fn temper(who: &Performer, cue: Cue) -> (Cue, f32) {
         Cue::Afraid if a.get(Emotion::Fear) < 0.15 && who.stance != Stance::Afraid => {
             (Cue::Worried, 0.85)
         }
-        Cue::Cry if low < 0.35 => (Cue::Sad, 0.85),
+        Cue::Cry if low < 0.35 && body.pain().max(body.shock) < 0.3 => (Cue::Sad, 0.85),
+        // Whoever is not hurt says "ouch" out of worry.
+        Cue::Pain if body.pain() < 0.06 && body.ill() < 0.3 => (Cue::Worried, 0.85),
+        Cue::Laugh | Cue::Smile if body.pain() > 0.55 => (Cue::Smile, 0.45),
         _ => (cue, 1.0),
     }
 }
@@ -1347,6 +1422,13 @@ fn temper(who: &Performer, cue: Cue) -> (Cue, f32) {
 /// shows through it.
 pub fn bearing(who: &Performer) -> (Cue, f32) {
     let (cue, strength) = Cue::of_stance(who.stance);
+    // What hurts shows through a face that has nothing else to say.
+    if matches!(cue, Cue::Calm | Cue::Curious | Cue::Smile)
+        && let Some((ails, k)) = crate::body::shows(who.person, 0.5)
+        && k > 0.42
+    {
+        return (ails, k);
+    }
     if matches!(cue, Cue::Calm | Cue::Curious)
         && let Some((e, level)) = who.person.affect.dominant()
         && level >= 0.45
@@ -1359,7 +1441,10 @@ pub fn bearing(who: &Performer) -> (Cue, f32) {
 /// The face a reply opens with when its first words name no feeling,
 /// fitted to the person: what the voice is told they begin with.
 pub fn first_face(who: &Performer) -> Cue {
-    temper(who, bearing(who).0).0
+    match who.passage.spoken().first() {
+        Some(f) => f.cue,
+        None => temper(who, bearing(who).0).0,
+    }
 }
 
 /// An Indonesian word without its clitic, the commonest endings and the
@@ -1389,6 +1474,138 @@ fn spoken(sentence: &str) -> Option<Cue> {
         .iter()
         .find(|(_, said)| said.iter().any(|w| has(&padded, w) || has(&stems, w)))
         .map(|(cue, _)| *cue)
+}
+
+/// Lay the feelings that go through somebody on the words they say. The first
+/// opens the reply; each of the others comes where the voice put it, or else
+/// with the next sentence, or where the breath is drawn in a long one, or, in
+/// a short reply, when the words are out. Faces of the voice that would go
+/// against them are left out.
+fn lead(d: &mut Draft, feelings: &[Feeling], starts: &[usize], open: bool) {
+    let sad = feelings.iter().any(|f| dark(f.cue));
+    let glad = feelings.iter().any(|f| bright(f.cue));
+    let has = |cue: Cue| feelings.iter().any(|f| f.cue == cue);
+    d.marks.retain(|(at, m)| {
+        let against = sad && !glad && bright(m.cue) || glad && !sad && dark(m.cue);
+        m.cue.passing()
+            || !against && !(*at == 0 && m.cue != feelings[0].cue)
+            || has(m.cue) && *at > 0
+    });
+    let len = d.text.len();
+    let clauses = d.clauses();
+    let mut from = 0;
+    for (i, f) in feelings.iter().enumerate() {
+        let mark = |at: usize| {
+            (
+                at,
+                Mark {
+                    cue: f.cue,
+                    strength: f.strength,
+                    pause: 0.0,
+                    voiced: true,
+                },
+            )
+        };
+        if i == 0 {
+            if len > 0 && d.face_at(0).is_none() {
+                let (at, m) = mark(0);
+                d.insert(at, m);
+            }
+            continue;
+        }
+        if let Some((at, _)) = d.marks.iter().find(|(at, m)| m.cue == f.cue && *at > from) {
+            from = *at;
+            continue;
+        }
+        let sentence = starts.iter().copied().find(|&s| s > from && s < len);
+        let place = match sentence {
+            Some(s) => s,
+            // More of it is still to come.
+            None if open => break,
+            None => clauses
+                .iter()
+                .copied()
+                .find(|&c| c > from && c * 5 > len * 2 && c + 4 < len)
+                .unwrap_or(len),
+        };
+        // A sentence the voice has painted itself keeps its face until the
+        // feeling breaks through at its end.
+        let (at, m) = mark(place);
+        d.marks.retain(|(pos, x)| *pos != at || x.cue.passing());
+        d.insert(at, m);
+        from = place;
+    }
+}
+
+/// The body breaks into the words: a cough that will not wait, a stab of
+/// pain that stops the breath for a moment.
+fn breaks_in(p: &Person, d: &mut Draft, starts: &[usize], seed: u64) {
+    let len = d.text.len();
+    let cough = p.body.illness.as_ref().map_or(0.0, |x| {
+        if x.kind == crate::body::Ailment::WoundFever {
+            0.3 * x.level
+        } else {
+            x.level
+        }
+    });
+    let pain = p.body.pain();
+    // A cough the voice wrote needs its time too.
+    for (at, m) in &mut d.marks {
+        if m.cue == Cue::Cough && *at < len {
+            m.pause = 0.9 + 0.7 * cough;
+            m.strength = (0.4 + 0.7 * cough).min(1.0);
+        }
+    }
+    if cough < 0.08 && pain < 0.2 || len < 6 {
+        return;
+    }
+    let written = d.marks.iter().filter(|(_, m)| m.cue == Cue::Cough).count();
+    let (mut coughs, mut winces) = (written, 0);
+    // Between sentences, and in the middle of a long one.
+    let mut places: Vec<usize> = starts.iter().copied().chain(d.clauses()).collect();
+    places.sort_unstable();
+    places.dedup();
+    for at in places {
+        if at >= len || at > 0 && at < 8 {
+            continue;
+        }
+        let first = if at == 0 { 0.6 } else { 1.0 };
+        let draw = |k: u64| roll(seed, &[BREAKS, at as u64, k]);
+        if coughs < 2 && draw(0) < (0.12 + 0.75 * cough) * first && cough > 0.08 {
+            coughs += 1;
+            d.insert(
+                at,
+                Mark {
+                    cue: Cue::Cough,
+                    strength: (0.4 + 0.7 * cough).min(1.0),
+                    pause: 0.9 + 0.7 * cough + 0.4 * draw(1),
+                    voiced: false,
+                },
+            );
+        } else if winces < 2 && at > 0 && draw(2) < 0.15 + 0.6 * pain && pain > 0.2 {
+            winces += 1;
+            let back = d.face_before(at);
+            let k = pain * (1.15 - 0.45 * p.stoic());
+            d.insert(
+                at,
+                Mark {
+                    cue: Cue::Pain,
+                    strength: (0.35 + 0.7 * k).min(1.0),
+                    pause: 0.35 + 0.45 * pain,
+                    voiced: false,
+                },
+            );
+            // It passes, and what they were saying goes on.
+            if let Some(m) = back
+                && !d
+                    .marks
+                    .iter()
+                    .any(|(pos, m)| *pos == at && m.cue != Cue::Pain && !m.cue.passing())
+            {
+                d.insert(at, Mark { pause: 0.0, ..m });
+            }
+        }
+    }
 }
 
 /// Plan how a person says a reply: the faces it is said with, where they
@@ -1445,7 +1662,20 @@ pub fn plan(who: &Performer, raw: &str, seed: u64, open: bool) -> Performance {
             },
         ));
     }
+    // Nobody coughs in a reply whose chest is clear, and whoever has to run
+    // does not stop to think.
+    let ails = p.body.illness.is_some();
+    let hurry = who.passage.hurry;
+    kept.retain(|(_, m)| match m.cue {
+        Cue::Cough => ails,
+        Cue::Think => !hurry,
+        _ => true,
+    });
     d.marks = kept;
+    let feelings = who.passage.spoken();
+    if !feelings.is_empty() {
+        lead(&mut d, feelings, &starts, open);
+    }
 
     // The face they begin with.
     if !d.text.is_empty() && d.face_at(0).is_none() {
@@ -1475,7 +1705,8 @@ pub fn plan(who: &Performer, raw: &str, seed: u64, open: bool) -> Performance {
         .filter(|(_, m)| m.voiced && !m.cue.passing())
         .count();
     let free = voiced_faces <= 1;
-    {
+    // Where feelings go through them one after another, the faces are theirs.
+    if feelings.len() < 2 && !feelings.iter().any(|f| dark(f.cue)) {
         let mut leaked = false;
         for (i, &start) in starts.iter().enumerate().skip(1) {
             let end = starts.get(i + 1).copied().unwrap_or(usize::MAX);
@@ -1502,6 +1733,10 @@ pub fn plan(who: &Performer, raw: &str, seed: u64, open: bool) -> Performance {
                 && next.is_none()
                 && sentence.trim_end().ends_with('?')
                 && !who.stance.is_hostile()
+                && !matches!(
+                    who.stance,
+                    Stance::Shaken | Stance::Grieving | Stance::Caring
+                )
             {
                 next = Some((Cue::Curious, 0.5));
             }
@@ -1552,14 +1787,14 @@ pub fn plan(who: &Performer, raw: &str, seed: u64, open: bool) -> Performance {
         let head: String = d.text[begun..at].iter().collect();
         let filler = tokenize(&head).len() == 1 && FILLERS.contains(&d.word_at(begun).as_str());
         let dots = d.text[..at - 1].ends_with(&['.', '.', '.']) || d.text[at - 2] == '\u{2026}';
-        if !(dots || filler) {
+        if !(dots || filler) || hurry {
             continue;
         }
         let draw = roll(seed, &[LENGTH, at as u64]);
         d.insert(at, think(draw, if filler { 0.8 } else { 0.6 }));
         thought = true;
     }
-    if !thought && !who.stance.is_hostile() {
+    if !thought && !hurry && !who.stance.is_hostile() {
         let fear = a.get(Emotion::Fear).max(a.get(Emotion::Shame));
         let chance = (0.08 + 0.55 * (1.0 - quick).powi(2) + 0.3 * fear + 0.15 * a.stress
             - 0.35 * a.get(Emotion::Anger))
@@ -1657,6 +1892,7 @@ pub fn plan(who: &Performer, raw: &str, seed: u64, open: bool) -> Performance {
             m.pause *= most / total;
         }
     }
+    breaks_in(p, &mut d, &starts, seed);
     Performance {
         pieces: d.pieces(),
         asides,
@@ -1687,6 +1923,7 @@ mod tests {
             bond: None,
             today,
             stance,
+            passage: &Passage::default(),
         };
         plan(&who, raw, 7, false)
     }
@@ -1981,6 +2218,7 @@ mod tests {
             bond: None,
             today: s.date,
             stance: Stance::Warm,
+            passage: &Passage::default(),
         };
         let whole =
             "[smile] Ah, kamu. [laugh] Lucu sekali! [think] Tapi... [worried] hujan belum reda.";

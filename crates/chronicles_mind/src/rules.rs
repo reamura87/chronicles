@@ -7,7 +7,7 @@
 //! ruleset is versioned and stored inside every society save.
 use serde::{Deserialize, Serialize};
 
-pub const SOUL_RULES_VERSION: u32 = 2;
+pub const SOUL_RULES_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoulRules {
@@ -69,6 +69,263 @@ pub struct SoulRules {
     /// Added in v2: facets, coping and the life story.
     #[serde(default)]
     pub personality: PersonalityRules,
+    /// Added in v3: every word is remembered and goes on working.
+    #[serde(default)]
+    pub words: WordRules,
+    /// Added in v3: villagers talk to each other, also about the player.
+    #[serde(default)]
+    pub among: AmongRules,
+    /// Added in v3: terrible news, and lies about it.
+    #[serde(default)]
+    pub news: NewsRules,
+    /// Added in v3: wounds, illness, weight, strength and old age.
+    #[serde(default)]
+    pub body: BodyRules,
+}
+
+/// What happens to a body in a day. All proposals. Strength, weight and
+/// illness are shares of a whole; a toll is the share of the strength that
+/// is lost when it is at its worst.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BodyRules {
+    /// Strength below which the legs give way.
+    pub faint: f32,
+    /// Strength below which somebody may die, and how likely in a day.
+    pub deadly: f32,
+    pub dies: f32,
+    /// The least strength the player is always left with.
+    pub spared: f32,
+    pub wound_toll: f32,
+    pub illness_toll: f32,
+    pub hunger_toll: f32,
+    pub wasted_toll: f32,
+    pub age_toll: f32,
+    /// Strength that is gone at once, and fright that stays, for a wound as
+    /// deep as can be.
+    pub blow: f32,
+    pub shock: f32,
+    /// Share of that fright left after a day, for the most tender person.
+    pub shock_keep: f32,
+    /// How much strength can go and come back in a day.
+    pub falls: f32,
+    pub rises: f32,
+    /// How much of a wound closes in a day, and how likely it goes bad.
+    pub close: f32,
+    pub fester: f32,
+    /// Wounds that are kept count of.
+    pub wounds: usize,
+    /// How much sooner somebody mends who is looked after.
+    pub care: f32,
+    /// How much an illness eases in a day once it has turned.
+    pub recover: f32,
+    /// Chance in a day to fall ill for no reason that shows, from being out
+    /// in bad weather, from each ill person in the house, and from those
+    /// outside it.
+    pub chill: f32,
+    pub soaked: f32,
+    pub house: f32,
+    pub about: f32,
+    /// Share of illnesses that stay for months.
+    pub wasting: f32,
+    /// Chance in a day that a cold goes to the chest of somebody weak.
+    pub settles: f32,
+    /// Days after an illness for which another one hardly catches.
+    pub immune: f32,
+    /// How much good food puts on, and how much weight can change in a day.
+    pub plenty: f32,
+    pub thinner: f32,
+    pub fatter: f32,
+    /// Weight an illness at its worst, and starving, take in a day.
+    pub waste: f32,
+    pub starve: f32,
+}
+
+impl Default for BodyRules {
+    fn default() -> Self {
+        Self {
+            faint: 0.25,
+            deadly: 0.16,
+            dies: 0.15,
+            spared: 0.16,
+            wound_toll: 0.9,
+            illness_toll: 1.0,
+            hunger_toll: 0.5,
+            wasted_toll: 0.35,
+            age_toll: 0.35,
+            blow: 0.6,
+            shock: 0.8,
+            shock_keep: 0.95,
+            falls: 0.3,
+            rises: 0.12,
+            close: 0.055,
+            fester: 0.05,
+            wounds: 6,
+            care: 0.6,
+            recover: 0.11,
+            chill: 0.0025,
+            soaked: 0.03,
+            house: 0.06,
+            about: 0.05,
+            wasting: 0.012,
+            settles: 0.06,
+            immune: 45.0,
+            plenty: 0.5,
+            thinner: 0.02,
+            fatter: 0.015,
+            waste: 0.06,
+            starve: 0.04,
+        }
+    }
+}
+
+/// How remembered words work on a bond. All proposals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WordRules {
+    /// Days after which words that hardly touched count a third.
+    pub tone_days: f32,
+    /// The same for words that went as deep as words can.
+    pub tone_deep_days: f32,
+    /// How soon the sum of all words fills the scale.
+    pub tone_gain: f32,
+    /// What the tone of all words before does to how sincere new ones sound.
+    pub tone_trust: f32,
+    /// Affection a line moves each day it comes to mind, at full depth.
+    pub echo: f32,
+    /// Share of a line that still works after it came to mind.
+    pub echo_keep: f32,
+    /// Depth at which a line comes to mind by itself.
+    pub echo_from: f32,
+    /// How much deeper words cut that break kind ones said before.
+    pub broken: f32,
+    /// How much less kind words do while cruel ones are still fresh.
+    pub doubted: f32,
+    /// Familiarity gained by being talked to, for each line.
+    pub familiar: f32,
+}
+
+impl Default for WordRules {
+    fn default() -> Self {
+        Self {
+            tone_days: 40.0,
+            tone_deep_days: 700.0,
+            tone_gain: 0.45,
+            tone_trust: 0.18,
+            echo: 0.012,
+            echo_keep: 0.8,
+            echo_from: 0.15,
+            broken: 0.45,
+            doubted: 0.7,
+            familiar: 0.0015,
+        }
+    }
+}
+
+/// What terrible news does to people, and what lies about it cost. All
+/// proposals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewsRules {
+    /// Trust it takes to be believed when somebody dear is said to have died.
+    pub believe: f32,
+    /// Trust that every lie they know of takes off that.
+    pub lied: f32,
+    /// Grief and fear at the full blow.
+    pub grief: f32,
+    pub fear: f32,
+    /// Share of them that is left once they know that nothing happened.
+    pub relief: f32,
+    /// What a lie about somebody dear costs, on top of its being a lie.
+    pub lie_affection: f32,
+    pub lie_resentment: f32,
+    /// Trust gained by whoever brought news that was true.
+    pub proved: f32,
+    /// Affection for whoever shares their own trouble with them.
+    pub shared: f32,
+}
+
+impl Default for NewsRules {
+    fn default() -> Self {
+        Self {
+            believe: 0.3,
+            lied: 0.2,
+            grief: 0.75,
+            fear: 0.65,
+            relief: 0.2,
+            lie_affection: 0.15,
+            lie_resentment: 0.25,
+            proved: 0.6,
+            shared: 0.02,
+        }
+    }
+}
+
+/// What villagers talk about with each other. All proposals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AmongRules {
+    /// How much small talk presses, against what is on somebody's mind.
+    pub weather: f32,
+    pub work: f32,
+    /// How much two who love each other want to say so.
+    pub love: f32,
+    /// Distress in the other one that is noticed.
+    pub care_from: f32,
+    /// Resentment that is not kept silent.
+    pub grudge_from: f32,
+    /// How much what somebody did, and what somebody said, wants telling.
+    pub news: f32,
+    pub tell: f32,
+    /// How deep words must have gone to be told on, and for how many days.
+    pub tell_from: f32,
+    /// The same for kind words, which are told sooner than a wound is shown.
+    pub tell_kind: f32,
+    /// How much it weighs to tell somebody that the one they love has said
+    /// sweet words to another.
+    pub tell_love: f32,
+    pub tell_days: i64,
+    /// Trust and nearness it takes to be told.
+    pub trust_to_tell: f32,
+    pub near_to_tell: f32,
+    /// Share of the hurt that is left when somebody has listened.
+    pub relief: f32,
+    /// What words said to a friend do to the bond with whoever said them.
+    pub hearsay: f32,
+    /// Days for which they still want to ask about what they were told.
+    pub ask_days: i64,
+    /// Lines of each other that villagers keep. The player's are all kept.
+    pub keep_lines: usize,
+    /// How likely two who love each other are to go a little way hand in
+    /// hand after a talk, and for how many seconds of play.
+    pub stroll: f32,
+    pub stroll_seconds: f32,
+}
+
+impl Default for AmongRules {
+    fn default() -> Self {
+        Self {
+            weather: 0.22,
+            work: 0.2,
+            love: 0.75,
+            care_from: 0.4,
+            grudge_from: 0.3,
+            news: 0.7,
+            tell: 1.7,
+            tell_from: 0.12,
+            tell_kind: 0.03,
+            tell_love: 0.5,
+            tell_days: 20,
+            trust_to_tell: 0.42,
+            near_to_tell: 0.18,
+            relief: 0.7,
+            hearsay: 0.16,
+            ask_days: 12,
+            keep_lines: 24,
+            stroll: 0.75,
+            stroll_seconds: 60.0,
+        }
+    }
 }
 
 /// How weather and disasters reach people. The thresholds marked as
@@ -227,6 +484,10 @@ impl Default for SoulRules {
             scheme_leak: 0.03,
             nature: NatureRules::default(),
             personality: PersonalityRules::default(),
+            words: WordRules::default(),
+            among: AmongRules::default(),
+            news: NewsRules::default(),
+            body: BodyRules::default(),
         }
     }
 }

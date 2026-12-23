@@ -5,7 +5,9 @@
 //! at the owner's request and recorded in `docs/PROJECT_CONTEXT.md`.
 use super::analyze::{Analysis, Claim};
 use super::lexicon::Topic;
+use super::news::{self, Take, Tidings, What};
 use super::situation::{Reason, objection};
+use super::touch;
 use super::{Reading, Stance};
 use crate::act::Act;
 use crate::bond::{Bond, Romance};
@@ -13,6 +15,7 @@ use crate::culture::{TabooWhen, culture};
 use crate::deed::Deed;
 use crate::era::Era;
 use crate::family::attraction;
+use crate::memory::Hearsay;
 use crate::person::{Activity, Person};
 use crate::rand::clamp01;
 use crate::society::Society;
@@ -57,6 +60,30 @@ pub struct Proposal {
     pub objection: Option<Reason>,
 }
 
+/// Why something said earlier comes to mind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Recall {
+    /// The player asks whether they remember.
+    Asked,
+    /// Kind words they have said before, and say again.
+    Kept,
+    /// Cruel words after kind ones.
+    Broken,
+    /// Kind words while the cruel ones are still fresh.
+    Doubted,
+}
+
+/// Something the player said on another day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recalled {
+    pub why: Recall,
+    /// Empty when they were never told what the player asks about.
+    pub words: String,
+    /// How many days ago; nothing when it was in this very conversation.
+    pub days: Option<i64>,
+    pub times: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Judgement {
     pub acts: Vec<Act>,
@@ -83,6 +110,28 @@ pub struct Judgement {
     /// The player asks what they are doing or why; they should explain.
     #[serde(default)]
     pub explains: bool,
+    /// One of the two reaches out to the other, and what comes of it.
+    #[serde(default)]
+    pub touch: Option<touch::Answer>,
+    /// What the player said earlier that this brings back.
+    #[serde(default)]
+    pub recalled: Option<Recalled>,
+    /// What others say the player said, which they ask about now.
+    #[serde(default)]
+    pub asks: Option<Hearsay>,
+    /// Terrible news, or what follows on it.
+    #[serde(default)]
+    pub news: Option<Tidings>,
+}
+
+impl Judgement {
+    /// How the line felt, `[-1, 1]`: what is remembered of it.
+    pub fn felt(&self) -> f32 {
+        (9.0 * self.affection + 0.3 * self.trust.clamp(-1.0, 1.0) + 3.0 * self.attraction
+            - 4.0 * self.resentment
+            - 2.0 * self.fear)
+            .tanh()
+    }
 }
 
 /// Conversation facts the judge needs besides the society.
@@ -92,6 +141,12 @@ pub struct Scene<'a> {
     pub recent: &'a [std::collections::BTreeSet<String>],
     pub ingratiating_recent: usize,
     pub turn: usize,
+    /// For the choices made about this line.
+    pub seed: u64,
+    /// What was said in this conversation so far.
+    pub lines: &'a [super::Line],
+    /// The terrible news of the line before.
+    pub news: Option<&'a Tidings>,
 }
 
 /// Acts that butter someone up.
@@ -167,9 +222,11 @@ pub fn expected_register(
     let intimacy = bond.familiarity * bond.affection.max(0.0);
     let age_gap = npc.age(society.date) as f32 - player.age(society.date) as f32;
     let elder = if age_gap >= 20.0 { 0.08 } else { 0.0 };
+    // Among friends rank is not forgotten, but it is not waited for.
+    let friends = clamp01(1.6 * intimacy);
     clamp01(
         c.base_register * 0.7
-            + 0.45 * gap.max(0.0)
+            + 0.45 * gap.max(0.0) * (1.0 - 0.7 * friends)
             + 0.15 * gap.min(0.0)
             + 0.2 * (0.5 - intimacy)
             + 0.1 * (audience - 0.5)
@@ -222,6 +279,29 @@ pub fn judge(
         argument = r.argument;
         voice_sincerity = Some(r.sincerity);
     }
+    // Whoever wants to hold somebody asks for nothing else with it.
+    let mut touch = a
+        .touch
+        .map(|wish| touch::answer(society, npc, player, wish, scene.audience));
+    if touch.is_some() {
+        acts.retain(|x| {
+            !matches!(
+                x,
+                Act::Flirt
+                    | Act::Request
+                    | Act::Command
+                    | Act::Entreat
+                    | Act::Invite
+                    | Act::Ask
+                    | Act::Persuade
+                    | Act::Tell
+                    | Act::SmallTalk
+            )
+        });
+        if acts.is_empty() {
+            acts.push(Act::Offer);
+        }
+    }
     if acts.is_empty() {
         acts.push(Act::SmallTalk);
     }
@@ -244,6 +324,48 @@ pub fn judge(
         * c.deference
         * (0.8 + c.honor * 0.4)
         * proud;
+    // A friendly word in plain language is a slip at most, and no insult.
+    // Between equals it is hardly even that.
+    let friendly = register > -0.25
+        && hostility < 0.2
+        && a.wound == 0.0
+        && acts.iter().all(|x| {
+            matches!(
+                x,
+                Act::Greet
+                    | Act::Farewell
+                    | Act::SmallTalk
+                    | Act::Compliment
+                    | Act::Thank
+                    | Act::Joke
+                    | Act::Confide
+                    | Act::Ask
+                    | Act::Tell
+                    | Act::Warn
+                    | Act::Offer
+                    | Act::Invite
+                    | Act::Promise
+                    | Act::Apologize
+                    | Act::Forgive
+                    | Act::Comfort
+                    | Act::Accept
+            )
+        });
+    if friendly {
+        face_threat *= if gap < 0.3 { 0.4 } else { 0.6 };
+        // From somebody dear it is none at all, and nobody weighs the form
+        // of words that are kind.
+        face_threat *= 1.0 - clamp01(1.5 * touch::nearness(&bond));
+        let kind = |x: &Act| {
+            matches!(
+                x,
+                Act::Compliment | Act::Thank | Act::Apologize | Act::Comfort | Act::Forgive
+            )
+        };
+        if a.tender > 0.0 || acts.iter().any(kind) {
+            face_threat *= 0.3;
+        }
+    }
     let elder = npc.age(society.date) as i32 - player.age(society.date) as i32 >= 20;
     for taboo in c.taboos {
         let hit = match taboo.when {
@@ -330,7 +452,13 @@ pub fn judge(
         + if specific { 0.15 } else { 0.0 }
         - if flattery { 0.25 } else { 0.0 }
         - if recent_harm { 0.3 } else { 0.0 }
-        + (ledger.clamp(-1.0, 1.0) * 0.1);
+        + (ledger.clamp(-1.0, 1.0) * 0.1)
+        // Everything they ever said speaks for them, or against them. A
+        // wrong still fresh has been counted already.
+        + match npc.memory.tone(&player.id, day, &rules.words) {
+            t if t < 0.0 && recent_harm => 0.0,
+            t => t * rules.words.tone_trust,
+        };
     if let Some(v) = voice_sincerity {
         sincerity = sincerity * 0.4 + v * 0.6;
     }
@@ -723,6 +851,178 @@ pub fn judge(
         }
     }
 
+    // Words that wound, or warm, go as deep as the speaker is dear.
+    let near = clamp01(
+        bond.affection.max(0.0)
+            + if bond.kin.is_some() { 0.3 } else { 0.0 }
+            + if bond.romance.is_none() { 0.0 } else { 0.3 },
+    );
+    // Words of another day, or from before this conversation.
+    let just_now = |s: &crate::memory::Said| {
+        s.day == day
+            && scene.lines.iter().any(|l| {
+                l.speaker == super::Speaker::Player && crate::memory::same_words(&l.text, &s.words)
+            })
+    };
+    let told = |s: &&crate::memory::Said| !s.words.is_empty();
+    let said = npc.memory.said_by(&player.id);
+    let recall = |why: Recall, s: &crate::memory::Said| Recalled {
+        why,
+        words: s.quote(),
+        days: (!just_now(s)).then_some(day - s.day),
+        times: s.times,
+    };
+    let mut recalled = None;
+    let kind_now = a.tender > 0.0
+        || acts
+            .iter()
+            .any(|x| matches!(x, Act::Compliment | Act::Flirt | Act::Confess));
+    // What was said in anger is not gone because of one kind word.
+    let fresh = said
+        .iter()
+        .filter(told)
+        .filter(|s| s.felt < -0.30 && s.live > 0.10)
+        .max_by(|x, y| x.live.total_cmp(&y.live));
+    let doubt = match fresh {
+        Some(s) if kind_now => {
+            if s.live > 0.30 {
+                recalled = Some(recall(Recall::Doubted, s));
+            }
+            rules.words.doubted * s.live
+        }
+        _ => 0.0,
+    };
+    if a.tender > 0.0 && !alarm && !flattery && open_grievance.is_none() {
+        let deep = a.tender * (0.2 + 0.8 * near) * sincerity.max(0.5) * (1.0 - doubt);
+        let g = gain(0.05 * deep, Act::Comfort, &mut bond);
+        aff += g;
+        if g > 0.0 {
+            trust += 0.4 * deep;
+            effects.push(Effect::Memorable);
+            patience_cost -= 0.5;
+            if stance.is_none_or(|s| matches!(s, Stance::Pleased | Stance::Engaged)) {
+                stance = Some(if recalled.is_some() {
+                    Stance::Softening
+                } else if deep > 0.3 {
+                    notes.push("it goes to the heart, coming from the player".into());
+                    Stance::Moved
+                } else {
+                    Stance::Pleased
+                });
+            }
+        }
+    }
+    if a.wound > 0.0 && !alarm {
+        // It cuts deepest where kind words stood before.
+        let kind = said
+            .iter()
+            .filter(told)
+            .filter(|s| s.felt > 0.16)
+            .max_by(|x, y| x.felt.total_cmp(&y.felt));
+        if let Some(s) = kind.filter(|_| near > 0.15) {
+            recalled = Some(recall(Recall::Broken, s));
+        }
+        let broken = 1.0 + rules.words.broken * kind.map_or(0.0, |s| s.felt);
+        let deep = a.wound * (0.35 + 0.65 * near) * (1.0 + 0.3 * scene.audience) * broken;
+        aff -= 0.08 * deep;
+        resentment += 0.05 * deep;
+        trust -= 0.3 * deep;
+        effects.push(Effect::Memorable);
+        patience_cost += 0.8 * a.wound;
+        if near > 0.25 {
+            notes.push("it hurts, coming from the player".into());
+        }
+        let struck = acts
+            .iter()
+            .any(|x| matches!(x, Act::Insult | Act::Mock | Act::Threaten | Act::Challenge));
+        if !struck {
+            stance = Some(if near > 0.2 || npc.traits.emotionality > 0.55 {
+                Stance::Hurt
+            } else {
+                Stance::Offended
+            });
+        }
+    }
+
+    if a.remembers {
+        // What they were asked about, or, when no more was said than "do
+        // you remember what I said", what went deepest.
+        let about: Vec<String> = a
+            .tokens
+            .iter()
+            .filter(|t| !crate::lang::is_function_word(t))
+            .filter(|t| {
+                let asks = super::analyze::ASKS_MEMORY;
+                !asks.contains(&t.as_str()) && !asks.contains(&crate::lang::stem_id(t))
+            })
+            .cloned()
+            .collect();
+        let found = if about.is_empty() {
+            npc.memory.deepest(&player.id, day, 6)
+        } else {
+            npc.memory.recall(&player.id, &about, day, 6)
+        };
+        // Nobody is told of their own questions.
+        let best = found.into_iter().find(|s| !s.words.ends_with('?'));
+        recalled = Some(match best {
+            Some(s) => {
+                aff += gain(0.012, Act::Ask, &mut bond);
+                recall(Recall::Asked, s)
+            }
+            None => Recalled {
+                why: Recall::Asked,
+                words: String::new(),
+                days: None,
+                times: 0,
+            },
+        });
+        stance.get_or_insert(if regard > 0.3 {
+            Stance::Warm
+        } else {
+            Stance::Engaged
+        });
+    } else if recalled.is_none() && kind_now && aff > 0.0 {
+        // The same kind words, on another day.
+        let again = said
+            .iter()
+            .filter(|s| told(s) && !just_now(s) && s.felt > 0.05)
+            .find(|s| {
+                let old = crate::lang::shingles(&crate::lang::tokenize(&s.words));
+                crate::lang::similarity(&old, &shingles) > 0.6
+            });
+        recalled = again.map(|s| recall(Recall::Kept, s));
+    }
+
+    if let Some(t) = &touch {
+        let [da, dt, dr, df] = touch::weigh(npc, player, t);
+        aff += if da > 0.0 { da * mood } else { da };
+        trust += dt;
+        resentment += dr;
+        fear += df;
+        stance = Some(touch::stance(npc, t));
+        if t.accepted() {
+            patience_cost -= 0.6;
+            if t.comfort > 0.25 {
+                effects.push(Effect::Comforted);
+            }
+            effects.push(Effect::Memorable);
+            // Whoever kisses back has made up their mind.
+            if t.wish.touch == touch::Touch::KissLips && bond.romance == Romance::Interested {
+                effects.push(Effect::Romance(Romance::Courting));
+            }
+        } else if t.forced() {
+            notes.push("was told no, and does not let them be".into());
+            effects.push(Effect::Wronged(if t.pressed > 1 {
+                Deed::Humiliation
+            } else {
+                Deed::Insult
+            }));
+            effects.push(Effect::Memorable);
+        } else if da < -0.02 {
+            effects.push(Effect::Memorable);
+        }
+    }
+
     // Asked or told to do something: weigh it against what they are doing.
     let directive = acts.iter().any(|x| {
         matches!(
@@ -799,7 +1099,7 @@ pub fn judge(
             objection: held,
         });
     }
-    let explains = proposal.is_none()
+    let mut explains = proposal.is_none()
         && acts.contains(&Act::Ask)
         && (a.why || a.asks_doing || a.target().is_some());
     if explains {
@@ -875,11 +1175,68 @@ pub fn judge(
     if acts.contains(&Act::Farewell) {
         stance = Stance::Leaving;
     }
-    let patience_cost = patience_cost.max(0.2);
-    let ends = stance == Stance::Leaving || scene.patience - patience_cost <= 0.0;
+    let mut patience_cost = patience_cost.max(0.2);
+    let mut ends = stance == Stance::Leaving || scene.patience - patience_cost <= 0.0;
     if ends && stance != Stance::Leaving {
         notes.push("has had enough of this conversation".into());
         stance = Stance::Leaving;
+    }
+    // Terrible news leaves no room for anything else.
+    let news = news::takes(society, npc, player, a, scene.news);
+    if let Some(t) = &news {
+        stance = news::stance(npc, t);
+        ends = t.leaves();
+        [aff, trust, resentment, fear] = news::weigh(&rules.news, t);
+        // Nobody runs out of patience with somebody in need.
+        (respect, attract, face_threat, patience_cost) = (0.0, 0.0, 0.0, 0.0);
+        (recalled, proposal, explains) = (None, None, false);
+        effects.retain(|e| matches!(e, Effect::Claim(_)));
+        if t.again == 0 {
+            effects.push(Effect::Memorable);
+        }
+        if t.take == Take::Fooled && t.again == 1 {
+            effects.push(Effect::Wronged(Deed::Lie));
+        }
+        notes.clear();
+        if touch.is_none()
+            && t.take == Take::Caring
+            && matches!(t.news.what, What::Died | What::Despair)
+        {
+            touch = touch::consoles(society, npc, player, scene);
+        }
+    } else if touch.is_none() && !flattery && !repeated {
+        touch = touch::moved_to(society, npc, player, &acts, stance, scene);
+        if let Some(t) = &touch {
+            aff += 0.5 * touch::weigh(npc, player, t)[0];
+        }
+    }
+    // What they have been told the player said is on their mind as soon as
+    // there is nothing else to answer.
+    let free = touch.is_none()
+        && news.is_none()
+        && recalled.is_none()
+        && proposal.is_none()
+        && !explains
+        && !ends
+        && matches!(
+            stance,
+            Stance::Warm | Stance::Polite | Stance::Cold | Stance::Engaged | Stance::Pleased
+        );
+    // Sweet words from somebody who gives them to others as well bring it up
+    // at once.
+    let bitter = touch.is_none()
+        && news.is_none()
+        && recalled.is_none()
+        && proposal.is_none()
+        && !ends
+        && !stance.is_hostile();
+    // A lie about the ones they love cannot wait either.
+    let lie = |h: &Hearsay| h.from == npc.id;
+    let asks = super::among::wonders(society, npc, &player.id)
+        .filter(|h| scene.turn <= 2 && (free || (h.sweet || lie(h)) && bitter))
+        .cloned();
+    if let Some(h) = &asks {
+        stance = super::among::attitude(npc, h);
     }
     Judgement {
         acts,
@@ -902,5 +1259,9 @@ pub fn judge(
         effects,
         proposal,
         explains,
+        touch,
+        recalled,
+        asks,
+        news,
     }
 }

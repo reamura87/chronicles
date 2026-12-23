@@ -63,6 +63,14 @@ pub enum Reason {
     },
     /// The weather is a sight to see.
     Spectacle(Hazard),
+    /// They are ill, and with what.
+    Ill(crate::body::Ailment),
+    /// They are hurt, and where.
+    Hurt(crate::body::Site),
+    /// They have no strength left.
+    Spent,
+    /// Somebody of theirs needs them at the bedside.
+    Nursing(String),
 }
 
 impl Reason {
@@ -80,6 +88,8 @@ impl Reason {
             Reason::Drought { .. } => 0.35,
             Reason::Damaged => 0.3,
             Reason::FoodShort | Reason::MoneyShort => 0.25,
+            Reason::Ill(_) | Reason::Hurt(_) | Reason::Spent => 0.85,
+            Reason::Nursing(_) => 0.75,
             _ => 0.15,
         }
     }
@@ -223,6 +233,27 @@ impl Reason {
                 "The wells are drying up. Every hand is needed to carry water.",
                 "Sumur-sumur mulai kering. Semua tangan dibutuhkan untuk mengangkut air.",
             ),
+            Reason::Ill(kind) => match lang {
+                Lang::En => format!("I'm ill. It's {}.", kind.name().en),
+                Lang::Id => format!("Aku sedang sakit, kena {}.", kind.name().id),
+            },
+            Reason::Hurt(site) => match lang {
+                Lang::En => format!("My {} still hurts. I can hardly move.", site.name().en),
+                Lang::Id => {
+                    format!(
+                        "Luka di {}ku masih sakit. Bergerak saja susah.",
+                        site.name().id
+                    )
+                }
+            },
+            Reason::Spent => s(
+                "I can hardly stand up.",
+                "Berdiri saja aku hampir tidak kuat.",
+            ),
+            Reason::Nursing(name) => match lang {
+                Lang::En => format!("{name} is ill. I can't leave them alone."),
+                Lang::Id => format!("{name} sedang sakit. Aku tidak bisa meninggalkannya."),
+            },
             Reason::Spectacle(Hazard::Flood) => s(
                 "I've never seen the river this high!",
                 "Belum pernah kulihat sungai setinggi ini!",
@@ -282,6 +313,30 @@ fn drought(society: &Society) -> Reason {
     }
 }
 
+/// What keeps them in bed, if anything does.
+fn ails(p: &Person) -> Option<Reason> {
+    let b = &p.body;
+    if b.need_of_care() < 0.35 {
+        return None;
+    }
+    let (ill, pain) = (b.ill(), b.pain());
+    Some(match (&b.illness, b.worst()) {
+        (Some(x), _) if ill >= pain => Reason::Ill(x.kind),
+        (_, Some(w)) if pain > 0.2 => Reason::Hurt(w.site),
+        _ => Reason::Spent,
+    })
+}
+
+/// Who they are looking after.
+fn nurses(society: &Society, p: &Person) -> Option<Reason> {
+    let i = society.idx(&p.id)?;
+    let ailing: Vec<usize> = (0..society.people.len())
+        .filter(|&k| society.people[k].body.need_of_care() > 0.2)
+        .collect();
+    let (k, _) = society.ward(i, &ailing)?;
+    Some(Reason::Nursing(society.people[k].name.clone()))
+}
+
 /// Why they are doing what they are doing now.
 pub fn why_doing(society: &Society, p: &Person) -> Reason {
     let (food_short, money_short) = larder(society, p);
@@ -306,6 +361,8 @@ pub fn why_doing(society: &Society, p: &Person) -> Reason {
         Activity::Repair => Reason::Damaged,
         Activity::FetchWater => drought(society),
         Activity::Watch => Reason::Spectacle(hazard()),
+        Activity::Ail => ails(p).unwrap_or(Reason::Tired),
+        Activity::Nurse => nurses(society, p).unwrap_or(Reason::Household),
         Activity::Family if kids > 0 => Reason::Children(kids),
         Activity::Family | Activity::Shop if food_short => Reason::FoodShort,
         Activity::Family | Activity::Shop => Reason::Household,
@@ -347,6 +404,14 @@ pub fn objection(
     }
     if target == p.doing {
         return None;
+    }
+    // Whoever is ill or hurt does nothing but rest.
+    let rest = matches!(
+        target,
+        Activity::Leisure | Activity::Sleep | Activity::Eat | Activity::Ail
+    );
+    if let Some(r) = ails(p).filter(|_| !rest) {
+        return Some(r);
     }
     // In a storm or flood nobody goes out for ordinary business.
     let safe = matches!(
@@ -442,6 +507,8 @@ pub fn verb(p: &Person, activity: Activity, lang: Lang) -> String {
         Activity::Repair => ("mend the house", "memperbaiki rumah"),
         Activity::FetchWater => ("fetch water", "mengambil air"),
         Activity::Watch => ("watch the storm", "menonton badai"),
+        Activity::Ail => ("lie down", "berbaring"),
+        Activity::Nurse => ("look after the sick", "merawat yang sakit"),
     };
     lang.pick(en, id).to_owned()
 }
@@ -457,6 +524,8 @@ pub fn place_for(p: &Person, activity: Activity) -> Option<crate::work::Place> {
         | Activity::Family
         | Activity::Sleep
         | Activity::Rescue
+        | Activity::Ail
+        | Activity::Nurse
         | Activity::Leisure => Some(Place::Home),
         Activity::Flee | Activity::Worship | Activity::Mourn => Some(Place::Shrine),
         Activity::FetchWater | Activity::Watch => Some(Place::Water),

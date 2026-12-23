@@ -22,6 +22,9 @@ pub fn wrap(x:i32)->i32 {(x+HALF).rem_euclid(2*HALF)-HALF}
 pub fn longitude(x:f32)->f32 {(x+HALF as f32).rem_euclid((2*HALF) as f32)-HALF as f32}
 pub fn tile((x,z):(i32,i32))->(i32,i32) {((x+CHUNKS).rem_euclid(2*CHUNKS)-CHUNKS,z)}
 
+/// The middle of the lake west of the homes.
+pub const LAKE:Vec2=Vec2::new(-19.,-7.);
+
 #[derive(Clone,Copy)]
 pub struct Region(pub u64);
 
@@ -82,7 +85,7 @@ impl Region {
 
     fn shore(self,x:f32,z:f32)->f32 {
         let stream=(x-self.river(z)).abs()-1.68;
-        let lake=(x+19.).hypot((z+7.)*0.82)-4.6-self.noise(x,z,4.,7);
+        let lake=(x-LAKE.x).hypot((z-LAKE.y)*0.82)-4.6-self.noise(x,z,4.,7);
         stream.min(lake)
     }
 
@@ -273,7 +276,7 @@ mod tests {
                 assert!(area.open(p),"blocked {p:?}");
                 assert_eq!(engine.world().spatial_state(&direct::actor(i+1)).unwrap().position(),p);
             }
-            needs::plan(&mut engine,0,true,&[]);
+            needs::plan(&mut engine,0,true,&needs::Kept::default());
             engine.drain_events();
         }
     }

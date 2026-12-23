@@ -20,7 +20,7 @@ The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust 
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 35 — Faces that change with the words.
+Stage 36 — Bodies that feel, touch, fall ill and grow old.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -701,6 +701,42 @@ Tests:
 - `cargo test --workspace` passes. `cargo clippy --workspace --all-targets -- -D warnings` reports only `manual_range_contains` in `hydro/lod.rs:37`, which predates this stage.
 - In the game (`--capture-talk`, RTX 3050 laptop, Qwen3-4B), Sena began both replies in 0.8–1.0 s after a 1.07 s pause. The first reply went calm, grateful, curious, a 0.6 s thought, then on.
 
+## Stage 36 — Bodies that feel, touch, fall ill and grow old
+
+Owner request: a rigged body with natural, connected motion for every feeling, breath under everything, tears, several feelings in one reply, every sentence remembered, the same between residents, hair that is tied and let down, touch between two people, wounds, illness, fainting, weight and age from 18 to 100. See PROJECT_CONTEXT.md, Stage 36, and BODY.md.
+
+- `crates/chronicles_motion` (new): rig, skin weights, breath, walking and running, 58 gestures, touch between two bodies, pain, fainting, cloth of the skirt. The leg solver and the contact plane of `game/chronicles_game/src/gait.rs` moved here and that file is gone; what it promised is tested in `tests/feet.rs`.
+- `tools/bind_body.py` and `body/weights.rs` (new): the weights of the whole skin.
+- `body_motion.rs`, `stride.rs`, `body/build.rs`, `growth.rs`, `tears.rs`, `hair_motion/shape.rs` (new): the living body in the game, two who move as one, weight and years, tears, ways to wear hair.
+- `talk/{bearing,stage,together,chat,ailing,alarm}.rs`, `studio/life.rs` (new): what a feeling does with the body, everybody's part in a scene, touch, residents' own talks, wounds and illness, running to see whether terrible news is true, the Life page.
+- `chronicles_mind`: `body.rs`, `dialogue/{touch,passage,among,news}.rs` (new); `memory.rs` keeps every line with its tone; `rules.rs` is version 3.
+- `save.rs`: the optional `hair` field (who wears it tied). Weight, years, wounds, illness, words and bonds are part of the village's own save.
+- Fixed on the way: a new mesh appeared one frame before its clothes did (`figure::announce`); someone who had stopped went on turning; lines round the neck where head and body meet.
+- The figure now gathers pace and slows down, and steps round people, also round those who lie on the ground. For a moment it is drawn up to half a metre behind its committed place, a runner up to 0.9 m.
+- `folk.rs`: whoever is on the way to somebody does not turn aside to bed or well, and runs from the first step on, also round an obstacle.
+
+Tests: 785 pass and none fails: 345 of the game, 440 of the other crates, 45 of them for the new motion crate. Four that only measure or print are ignored. Clippy with CI's settings finds nothing. An older finding in `hydro/lod.rs` and one in `talk/voice/synth.rs` were put right on the way. Gestures, touches, falls and bodies of different years and weight were drawn in a test renderer or filmed in the running game, and judged by eye. Three conversations were held in the game with the local language model.
+
+## Stage 35.1 — Expression generator in the character studio
+
+Owner request: an expression generator in the character studio, where every expression has its own seed that marks the character, and that seed can be changed to decide what expression the character holds.
+
+- `game/chronicles_game/src/talk/seeds.rs` (new): `Seeds`, a number from 0 to 999999 for each of the 27 faces of each resident; `natural`, the one they are born with.
+- `talk/style.rs`: every trait of an expression is drawn from its own seed. A seed takes two of the expression's kinds, now bolder, and two of 21 habits that suit it. `blend` names them, `another` draws a seed that is seen to differ, `replay` says when a laugh starts over.
+- `face/features.rs`: a lowered brow follows the ridge it lies on, so no skin comes through it.
+- `studio/generator.rs` (new): the panel beside the Face section, its keys and mouse, and the history behind **Back**.
+- `talk.rs`: `faces` now also shows the studio's chosen face, and `persona` gives everyone their seeds. `figure.rs` no longer has a preview path of its own.
+- `save.rs`: the optional `expressions` field.
+- `main.rs`: the panel's systems and `--capture-generator`.
+
+Tests:
+
+- `chronicles_game`: 221 pass. New for the seeds: everyone is born with their own for every face; a given one stays with its owner and its face until taken back; they are saved by the name of the face, damaged ones are refused and older saves leave everyone with their own; a seed given in the studio is the face they show in life.
+- New for the expressions: a seed takes two kinds of a face and two habits; the seed alone tells the expression, and another is seen to differ; two seeds are told apart at a glance; no seed makes another feeling of a face, over 500 seeds of each of the 27; a brow drawn down stays in front of the skin.
+- New for the panel: a seed is typed, stepped, drawn and taken back; it belongs to one resident and one face; the panel takes no keys while hidden; it shows every seed and marks the changed ones; everything fits the window and every button answers for itself.
+- `--capture-generator` was run on an RTX 3050 laptop at 1280 × 720 and 960 × 540. The panel stays clear of the face in both. All 81 faces the three residents are born with, and a sheet of random seeds for every expression, were looked at side by side.
+- The depth lookup under a brow fell from 0.50 to 0.20 ms in the test build. It reads twice as many points, but skips the skin that the brow does not cover.
+- `cargo test --workspace` passes: 560 tests. `cargo clippy --workspace --all-targets` reports nothing in the code of this stage. It reports `manual_range_contains` in `hydro/lod.rs:37` as before, and five argument-count and type-complexity lints in the uncommitted body and studio work (`studio.rs`, `studio/panel.rs` and `figure::populate`).
 ## Water simulation LOD
 
 The direct control mode activates litre-based flow on remote continents and coasts. Use `cargo run -p chronicles_game -- --seed 42 --river-preview`, then F6 to inspect surface litres, soil litres and the update interval at the player. F12 cycles accelerated weather. Shift+F12 restores automatic weather. The simulation pauses with the game and during conversations.

@@ -39,6 +39,12 @@ pub(super) fn advance(engine: &mut SimulationEngine,area:Option<&chronicles_core
     }
 }
 
+/// What somebody cannot put off any longer, if there is anything.
+pub(super) fn pressing(engine: &SimulationEngine, index: usize) -> Option<BiologicalNeedKind> {
+    let levels = engine.world().biological_needs(&CharacterId::from(RESIDENTS[index].id)).ok()?;
+    [Water, Food, Sleep].into_iter().find(|kind| levels.level(*kind) <= threshold(*kind) / 4)
+}
+
 pub(super) fn status(engine: &SimulationEngine, index: usize) -> String {
     if !super::market::enabled(engine) { return String::new(); }
     let id = CharacterId::from(RESIDENTS[index].id);
@@ -131,12 +137,25 @@ pub fn start(engine: &mut SimulationEngine, market_day: bool) {
     for (resident, kind) in RESIDENTS.iter().zip(if market_day { [Food, Food, Sleep] } else { [Food, Water, Sleep] }) {
         set_deficit(engine, CharacterId::from(resident.id), kind);
     }
-    plan(engine, 0, false, &[]);
+    plan(engine, 0, false, &Kept::default());
 }
 
-/// `held` residents are waiting out the weather. They use their bag and
-/// their own bed but make no trip to the well or the stall.
-pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool, held: &[usize]) {
+/// Steps of the world a tick that residents walk who are well.
+pub const PACE: u32 = 3;
+
+/// What keeps residents from the trips their needs call for.
+#[derive(Default)]
+pub struct Kept {
+    /// They are waiting out the weather: they use their bag and their own
+    /// bed but make no trip to the well or the stall.
+    pub held: Vec<usize>,
+    /// They are with somebody, or off their feet, and go nowhere at all.
+    pub along: Vec<usize>,
+    /// How fast each of them walks; [`PACE`] for whom it does not say.
+    pub pace: Vec<u32>,
+}
+
+pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool, kept: &Kept) {
     let market = super::market::enabled(engine);
     for (index, resident) in RESIDENTS.iter().enumerate() {
         if manual && index == player { continue; }
@@ -163,11 +182,12 @@ pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool, held: &[
             Some(ProvisionPlan::UseBag { kind, target_level }) => {
                 order(engine, ResourceAction::Consume { character, kind, target_level });
             }
-            Some(ProvisionPlan::Visit(goal)) if !held.contains(&index) || goal.kind == Sleep => {
+            Some(ProvisionPlan::Visit(goal)) if !kept.along.contains(&index)
+                && (!kept.held.contains(&index) || goal.kind == Sleep) => {
                 engine.execute(SimulationCommand::SeekNeeds {
                     character,
                     known_sites: vec![goal],
-                    units_per_tick: 3,
+                    units_per_tick: kept.pace.get(index).copied().unwrap_or(PACE),
                 }).expect("valid preview sites and resident");
             }
             Some(ProvisionPlan::Visit(_)) | None => {}

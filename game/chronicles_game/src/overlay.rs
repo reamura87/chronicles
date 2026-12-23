@@ -138,7 +138,7 @@ fn readout(
             let mode=if at.is_some() {"Sun locked  [ ]  End: live"} else {"Ins: noon"};
             let level=if sound.muted {"Off".to_owned()} else {format!("{}%",sound.percent)};
             let sky=weather.as_deref().map_or_else(String::new,weather::Weather::label);
-            text.0=format!("{:02}:{:02}  {mode}   {sky}   Sound {level}  N  −/+     {}",minutes/60,minutes%60,text.0);
+            text.0=format!("{:02}:{:02}  {mode}   {sky}   Sound {level}  N  -/+     {}",minutes/60,minutes%60,text.0);
         }
     }
 }

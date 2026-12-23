@@ -1,0 +1,296 @@
+//! What people do with a feeling, one thing after another.
+use chronicles_motion::{
+    act::Act,
+    bone,
+    breath::{Beat, Sob},
+    gait::Way,
+    marks::{Marks, Plain, Skin},
+    math::unit,
+    person::{Ask, Doing, Person},
+    pose::Joints,
+    rig::Skeleton,
+};
+use glam::Vec3;
+
+const DT: f32 = 1. / 60.;
+/// The eyes of somebody in front of them.
+const OTHER: Vec3 = Vec3::new(0., 1.60, 1.25);
+
+fn level(_: f32, _: f32) -> f32 {
+    0.
+}
+
+fn way() -> Way<'static> {
+    Way {
+        dt: DT,
+        root: Vec3::ZERO,
+        facing: 0.,
+        scale: 1.,
+        ground: &level,
+    }
+}
+
+fn person(broad: bool, seed: u64) -> Person {
+    let skeleton = Skeleton::plain(broad);
+    let marks = Marks::measure(&skeleton, &Plain { broad });
+    Person::new(skeleton, marks, seed, &way())
+}
+
+/// The skin of somebody with `belly` metres more in front of them.
+struct Heavy {
+    plain: Plain,
+    belly: f32,
+}
+
+impl Heavy {
+    fn more(&self, y: f32) -> f32 {
+        self.belly * (-((y - 1.08) / 0.16).powi(2)).exp()
+    }
+}
+
+impl Skin for Heavy {
+    fn front(&self, x: f32, y: f32) -> Option<f32> {
+        Some(self.plain.front(x, y)? + self.more(y))
+    }
+    fn back(&self, x: f32, y: f32) -> Option<f32> {
+        Some(self.plain.back(x, y)? - 0.15 * self.more(y))
+    }
+    fn side(&self, y: f32, z: f32) -> Option<f32> {
+        Some(self.plain.side(y, z)? + 0.5 * self.more(y))
+    }
+}
+
+/// The same person after they have grown so fat and so old.
+fn grown(broad: bool, seed: u64, weight: f32, old: f32) -> Person {
+    let limbs = [0.30, 0.17, 0.27, 0.16].map(|k| 1. + k * weight);
+    let skeleton = Skeleton::plain(broad).lived(weight, old, limbs);
+    let skin = Heavy {
+        plain: Plain { broad },
+        belly: 0.12 * weight,
+    };
+    let marks = Marks::measure(&skeleton, &skin);
+    Person::new(skeleton, marks, seed, &way())
+}
+
+fn weeping(d: &Doing) -> Option<Beat> {
+    let tears = [
+        Act::WipeTears,
+        Act::HideFace,
+        Act::HideEyes,
+        Act::CrouchCrying,
+    ];
+    tears
+        .contains(&d.act)
+        .then(|| Sob::new(d.own, d.strength, 0.6).at(d.age))
+}
+
+/// Has somebody stand for a second, then do one thing after another, each
+/// from the moment given with it.
+fn play(broad: bool, me: u64, acts: &[(Act, u64, f32)], seconds: f32) -> Vec<Joints> {
+    film(person(broad, me), me, acts, seconds)
+}
+
+fn film(mut p: Person, me: u64, acts: &[(Act, u64, f32)], seconds: f32) -> Vec<Joints> {
+    (0..((seconds + 1.) / DT) as usize)
+        .map(|i| {
+            let t = i as f32 * DT - 1.;
+            let now = acts.iter().rposition(|a| a.2 <= t);
+            let doing = now.map(|k| {
+                let (act, seed, from) = acts[k];
+                Doing {
+                    act,
+                    own: me,
+                    seed,
+                    strength: 0.9,
+                    age: t - from,
+                    turn: k as u32 + 1,
+                }
+            });
+            p.step(
+                way(),
+                &Ask {
+                    act: doing,
+                    look: Some(OTHER),
+                    weeping: doing.and_then(|d| weeping(&d)),
+                    ..Ask::default()
+                },
+            );
+            p.joints().clone()
+        })
+        .collect()
+}
+
+/// Runs `f` for every number up to `n` on a few threads.
+fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let f = &f;
+    std::thread::scope(|s| {
+        let runs: Vec<_> = (0..threads)
+            .map(|k| s.spawn(move || (k..n).step_by(threads).map(f).collect::<Vec<_>>()))
+            .collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    })
+}
+
+/// The hardest a joint is thrown about from frame `from` on, in m/s².
+fn jolt(run: &[Joints], b: usize, from: usize) -> f32 {
+    run[from..]
+        .windows(3)
+        .map(|w| (w[2].all[b].at - 2. * w[1].all[b].at + w[0].all[b].at).length() / (DT * DT))
+        .fold(0., f32::max)
+}
+
+#[test]
+fn any_gesture_gives_way_to_any_other_without_a_jolt() {
+    let pairs = each(480, |i| {
+        let u = |k: u64| unit(i as u64 * 977 + 11, k);
+        let pick = |k: u64| Act::ALL[(u(k) * Act::ALL.len() as f32) as usize % Act::ALL.len()];
+        let (a, b) = (pick(1), pick(2));
+        let cut = 0.15 + 4.5 * u(3) * u(3);
+        let seed = |k: u64| (u(k) * 1e6) as u64;
+        let acts = [(a, seed(4), 0.), (b, seed(5), cut)];
+        let run = play(i % 3 == 0, 40 + i as u64 % 7, &acts, cut + 1.6);
+        let from = ((cut + 1.) / DT) as usize - 3;
+        let hands = [0, 1].map(|k| jolt(&run, bone::of(k, bone::HAND), from));
+        let body = [bone::PELVIS, bone::HEAD].map(|b| jolt(&run, b, from));
+        for j in run.iter().flat_map(|r| &r.all) {
+            assert!(j.at.is_finite() && j.turn.is_finite(), "{a:?} -> {b:?}");
+        }
+        ((i, a, b, cut), body, hands[0].max(hands[1]))
+    });
+    // A blow and a fright are sudden by nature. Everything else goes over
+    // from wherever the last thing left the body.
+    let calm = |a: Act| !matches!(a, Act::AlmostSlap | Act::Start | Act::Freeze);
+    for ((i, a, b, cut), [pelvis, head], hands) in pairs {
+        if calm(a) && calm(b) {
+            let what = format!("{i}: {a:?} -> {b:?} after {cut:.2} s");
+            assert!(pelvis < 30., "{what}: the hips jump, {pelvis:.0} m/s²");
+            assert!(head < 50., "{what}: the head jumps, {head:.0} m/s²");
+            assert!(hands < 125., "{what}: a hand jumps, {hands:.0} m/s²");
+        }
+    }
+}
+
+#[test]
+fn old_and_heavy_bodies_do_it_all_and_nothing_jumps() {
+    const BUILDS: [(f32, f32); 3] = [(1., 0.), (0., 1.), (1., 1.)];
+    let n = Act::ALL.len();
+    let runs = each(2 * BUILDS.len() * n, |i| {
+        let (act, broad) = (Act::ALL[i % n], i / n % 2 == 0);
+        let (weight, old) = BUILDS[i / n / 2];
+        let me = 40 + i as u64 % 7;
+        let run = film(
+            grown(broad, me, weight, old),
+            me,
+            &[(act, 3 + i as u64, 0.)],
+            5.,
+        );
+        for j in run.iter().flat_map(|r| &r.all) {
+            assert!(
+                j.at.is_finite() && j.turn.is_finite(),
+                "{act:?} {weight} {old}"
+            );
+        }
+        let hands = [0, 1].map(|k| jolt(&run, bone::of(k, bone::HAND), 50));
+        let body = [bone::PELVIS, bone::HEAD].map(|b| jolt(&run, b, 50));
+        ((act, broad, weight, old), body, hands[0].max(hands[1]))
+    });
+    for (what, [pelvis, head], hands) in runs {
+        if !matches!(what.0, Act::AlmostSlap | Act::Start | Act::Freeze) {
+            assert!(pelvis < 30., "{what:?}: the hips jump, {pelvis:.0} m/s²");
+            assert!(head < 50., "{what:?}: the head jumps, {head:.0} m/s²");
+            assert!(hands < 125., "{what:?}: a hand jumps, {hands:.0} m/s²");
+        }
+    }
+}
+
+#[test]
+fn years_bend_the_back_and_a_belly_keeps_the_arms_away() {
+    for broad in [true, false] {
+        let stands = |weight, old| {
+            film(grown(broad, 7, weight, old), 7, &[], 1.5)
+                .pop()
+                .unwrap()
+        };
+        let (plain, heavy, old) = (stands(0., 0.), stands(1., 0.), stands(0., 1.));
+        let ahead = |j: &Joints| j.all[bone::HEAD].at.z - j.all[bone::PELVIS].at.z;
+        assert!(
+            ahead(&old) > ahead(&plain) + 0.06,
+            "{} {}",
+            ahead(&old),
+            ahead(&plain)
+        );
+        assert!(old.all[bone::HEAD].at.y < plain.all[bone::HEAD].at.y - 0.02);
+        // A belly is held against with the back.
+        assert!(ahead(&heavy) < ahead(&plain) + 0.01);
+        let apart =
+            |j: &Joints, part| j.all[bone::of(1, part)].at.x - j.all[bone::of(0, part)].at.x;
+        assert!(apart(&heavy, bone::HAND) > apart(&plain, bone::HAND) + 0.03);
+        assert!(apart(&heavy, bone::FOOT) > apart(&plain, bone::FOOT) + 0.03);
+        // The eyes still look where they looked.
+        let looks = |j: &Joints| (j.all[bone::HEAD].turn * Vec3::Z).y;
+        assert!(
+            (looks(&old) - looks(&plain)).abs() < 0.16,
+            "{} {}",
+            looks(&old),
+            looks(&plain)
+        );
+    }
+}
+
+#[test]
+fn the_old_take_shorter_steps() {
+    let steps = |weight, old| {
+        let mut p = grown(true, 7, weight, old);
+        let mut at = Vec3::ZERO;
+        for _ in 0..(5. / DT) as usize {
+            at.z += 0.9 * DT;
+            p.step(Way { root: at, ..way() }, &Ask::default());
+        }
+        let g = p.body.walker.gait(true);
+        assert!(g.walking && g.amount > 0.9);
+        g.period
+    };
+    let (plain, old, heavy) = (steps(0., 0.), steps(0., 1.), steps(1., 0.));
+    assert!(
+        old < 0.90 * plain && heavy < plain && old < heavy,
+        "{plain} {old} {heavy}"
+    );
+}
+
+#[test]
+fn nobody_stops_breathing_whatever_they_do() {
+    let runs = each(Act::ALL.len() * 2, |i| {
+        let (act, broad) = (Act::ALL[i / 2], i % 2 == 0);
+        let run = play(broad, 7, &[(act, 3, 0.)], 9.);
+        // How far the breastbone stands out from the spine, and how high the
+        // shoulders ride on the chest.
+        let s = Skeleton::plain(broad);
+        let bone = s.rest[bone::CHEST] + Vec3::new(0., 0.02, 0.13);
+        let out = |j: &Joints| {
+            let c = &j.all[bone::CHEST];
+            (c.place(s.rest[bone::CHEST], bone) - c.at).dot(c.turn * Vec3::Z)
+        };
+        // Everybody takes at least two breaths in nine seconds, and at no
+        // time goes longer than five without one.
+        let least = run
+            .windows((5. / DT) as usize)
+            .step_by(20)
+            .map(|w| {
+                let (lo, hi) = w
+                    .iter()
+                    .map(out)
+                    .fold((f32::MAX, f32::MIN), |(l, h), x| (l.min(x), h.max(x)));
+                hi - lo
+            })
+            .fold(f32::MAX, f32::min);
+        (act, broad, least)
+    });
+    for (act, broad, moved) in runs {
+        assert!(
+            (0.0030..0.020).contains(&moved),
+            "{act:?}, broad {broad}: the breast moves {:.1} mm",
+            1000. * moved
+        );
+    }
+}

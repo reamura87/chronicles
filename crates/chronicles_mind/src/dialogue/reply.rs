@@ -2,14 +2,16 @@
 //! filled with the right form of address for the era and the social gap.
 use super::Stance;
 use super::analyze::Analysis;
-use super::judge::{Effect, Judgement, Proposal, status};
+use super::judge::{Effect, Judgement, Proposal, Recall, Recalled, status};
 use super::lexicon::Topic;
 use super::situation::{Reason, tools, verb, why_doing};
+use super::touch;
 use crate::act::Act;
+use crate::bond::Romance;
 use crate::era::Era;
 use crate::lang::Lang;
 use crate::person::{Activity, Person};
-use crate::rand::index;
+use crate::rand::{index, roll};
 use crate::society::Society;
 use crate::soul::Emotion;
 use crate::soul::{Rank, Sex};
@@ -269,6 +271,31 @@ fn templates(stance: Stance) -> &'static [Pair] {
             ),
             ("I-I'll do as you say.", "A-aku akan menurut."),
         ],
+        Stance::Hurt => &[
+            (
+                "Why would you say that? I thought you were different, {a}.",
+                "Kenapa kau berkata begitu? Kukira kau berbeda, {a}.",
+            ),
+            (
+                "So that is what you think of me. All this time...",
+                "Jadi begitu kau memandangku. Selama ini...",
+            ),
+            (
+                "That hurts, {a}. More than you know.",
+                "Itu menyakitkan, {a}. Lebih dari yang kau tahu.",
+            ),
+            (
+                "You did not have to say it. You really did not.",
+                "Kau tidak perlu mengatakannya. Sungguh tidak perlu.",
+            ),
+        ],
+        // Terrible news brings its own words.
+        Stance::Shaken => &[("No... no, that can't be.", "Tidak... tidak mungkin.")],
+        Stance::Grieving => &[("Not now, {a}. Please.", "Jangan sekarang, {a}. Kumohon.")],
+        Stance::Caring => &[(
+            "I'm here, if you need me.",
+            "Aku di sini, kalau kau butuh aku.",
+        )],
         Stance::Leaving => &[
             ("I must go.", "Aku harus pergi."),
             ("That's enough for today.", "Cukup untuk hari ini."),
@@ -277,8 +304,40 @@ fn templates(stance: Stance) -> &'static [Pair] {
     }
 }
 
+/// What they say to somebody who simply tells them something: that they
+/// listen, and want to hear the rest.
+fn told(cold: bool) -> &'static [Pair] {
+    if cold {
+        &[
+            ("Hm.", "Hm."),
+            ("And?", "Lalu?"),
+            ("Is that so.", "Begitu."),
+        ]
+    } else {
+        &[
+            ("Is that so? And then?", "Oh, begitu? Lalu?"),
+            ("Really? Go on, {a}.", "Sungguh? Teruskan, {a}."),
+            ("Hm. That's the first I hear of it.", "Hm. Aku baru dengar."),
+            ("I see. And you?", "Begitu, ya. Kau sendiri bagaimana?"),
+        ]
+    }
+}
+
+/// What they say when it is the player who takes their leave.
+fn parting(cold: bool) -> &'static [Pair] {
+    if cold {
+        &[("Go, then.", "Ya, pergilah."), ("Hm.", "Hm.")]
+    } else {
+        &[
+            ("Take care on the way, {a}.", "Hati-hati di jalan, {a}."),
+            ("Until next time, {a}.", "Sampai bertemu lagi, {a}."),
+            ("Yes. Look after yourself.", "Ya. Jaga dirimu."),
+        ]
+    }
+}
+
 /// Replies to particular acts when the listener is not moved either way.
-fn act_templates(acts: &[Act], stance: Stance) -> Option<&'static [Pair]> {
+fn act_templates(a: &Analysis, acts: &[Act], stance: Stance) -> Option<&'static [Pair]> {
     let calm = matches!(
         stance,
         Stance::Polite | Stance::Warm | Stance::Cold | Stance::Engaged | Stance::Pleased
@@ -288,6 +347,7 @@ fn act_templates(acts: &[Act], stance: Stance) -> Option<&'static [Pair]> {
     }
     let cold = stance == Stance::Cold;
     let has = |x: Act| acts.contains(&x);
+    let plain = !a.question && acts.iter().all(|x| matches!(x, Act::Tell | Act::SmallTalk));
     Some(if has(Act::Greet) {
         if cold {
             &[("{a}.", "{a}."), ("Hm. You again.", "Hm. Kau lagi.")]
@@ -307,6 +367,20 @@ fn act_templates(acts: &[Act], stance: Stance) -> Option<&'static [Pair]> {
             ("You're welcome, {a}.", "Sama-sama, {a}."),
             ("Think nothing of it.", "Tak usah dipikirkan."),
         ]
+    } else if has(Act::Confide) && !cold && !a.question {
+        &[
+            (
+                "Go on. It stays between the two of us.",
+                "Teruskan. Ini cuma di antara kita berdua.",
+            ),
+            (
+                "Thank you for telling me that, {a}.",
+                "Terima kasih sudah cerita padaku, {a}.",
+            ),
+            ("Hm. That can't be easy.", "Hm. Pasti tidak mudah."),
+        ]
+    } else if plain && a.tokens.len() > 2 {
+        told(cold)
     } else if has(Act::SmallTalk) {
         &[
             (
@@ -357,7 +431,13 @@ pub fn fallback(
     avoid: Option<&str>,
 ) -> (String, String) {
     let addr = address(society, npc, player, lang);
-    let list = act_templates(&j.acts, j.stance).unwrap_or_else(|| templates(j.stance));
+    let parts = j.stance == Stance::Leaving && j.acts.contains(&Act::Farewell);
+    let sour = npc.bonds.get(&player.id).is_some_and(|b| b.regard() < -0.1);
+    let list = if parts {
+        parting(sour)
+    } else {
+        act_templates(a, &j.acts, j.stance).unwrap_or_else(|| templates(j.stance))
+    };
     let start = index(seed, &[0xF0, society.day as u64], list.len());
     let mut text = String::new();
     for k in 0..list.len() {
@@ -411,7 +491,33 @@ pub fn fallback(
             };
         }
     }
-    for effect in &j.effects {
+    let choose = |list: &[Pair]| {
+        let start = index(seed, &[0xF1, society.day as u64], list.len());
+        (0..list.len())
+            .map(|k| {
+                let (en, id) = list[(start + k) % list.len()];
+                lang.pick(en, id).replace("{a}", &addr)
+            })
+            .find(|t| Some(t.as_str()) != avoid)
+            .unwrap_or_else(|| text.clone())
+    };
+    if let Some(h) = &j.asks {
+        text = super::among::asks(h, npc, &society.name_of(&h.from), &addr, lang, seed);
+    } else if let Some(t) = &j.news {
+        text = super::news::words(society, (npc, player), (t, a), (&addr, lang), seed, avoid);
+    } else if let Some(t) = &j.touch {
+        text = choose(touch::words(t));
+    } else if let Some(r) = &j.recalled {
+        // Kind words said again are not always remarked upon.
+        if r.why != Recall::Kept || roll(seed, &[0xF2]) < 0.6 {
+            let when = ago(r.days, lang);
+            text = choose(remembered(r))
+                .replace("{When}", &capital(&when))
+                .replace("{when}", &when)
+                .replace("{w}", &r.words);
+        }
+    }
+    for effect in j.effects.iter().filter(|_| j.news.is_none()) {
         if let Effect::Claim(c) = effect {
             let name = society.name_of(&c.about);
             text = match (j.stance, lang) {
@@ -428,7 +534,9 @@ pub fn fallback(
         j.stance,
         Stance::Polite | Stance::Warm | Stance::Cold | Stance::Engaged | Stance::Pleased
     );
-    if let Some(p) = &j.proposal {
+    if j.touch.is_some() || j.recalled.is_some() || j.asks.is_some() || j.news.is_some() {
+        // Said above.
+    } else if let Some(p) = &j.proposal {
         if calm
             || matches!(
                 j.stance,
@@ -437,6 +545,8 @@ pub fn fallback(
         {
             text = answer_proposal(npc, p, j.stance, &addr, lang);
         }
+    } else if let Some(told) = ails(society, npc, player, a, j, lang, (seed, avoid)) {
+        text = told;
     } else if j.explains && calm {
         text = explain(society, npc, a, &addr, lang);
     } else if calm
@@ -462,8 +572,16 @@ pub fn fallback(
             }
         }
     }
-    // Speaking up to a superior in Indonesian: "hamba" in the old eras, "saya" later.
-    if lang == Lang::Id && status(society, player) - status(society, npc) > 0.25 {
+    // Speaking up to a superior in Indonesian: "hamba" in the old eras, "saya"
+    // later. Nobody humbles themselves before their own family or love.
+    let own = npc.bonds.get(&player.id).is_some_and(|b| {
+        b.kin.is_some()
+            || matches!(
+                b.romance,
+                Romance::Courting | Romance::Betrothed | Romance::Married
+            )
+    });
+    if lang == Lang::Id && !own && status(society, player) - status(society, npc) > 0.25 {
         let me = if society.era < Era::Industrial {
             "hamba"
         } else {
@@ -479,6 +597,34 @@ pub fn fallback(
         (Stance::Polite | Stance::Warm | Stance::Engaged | Stance::Cold, Lang::Id) if afraid => {
             "melirik langit dengan cemas"
         }
+        (Stance::Hurt, Lang::En) => "swallows and looks away",
+        (Stance::Hurt, Lang::Id) => "menelan ludah dan membuang muka",
+        (Stance::Shaken, Lang::En) => "goes white",
+        (Stance::Shaken, Lang::Id) => "wajahnya memucat",
+        (Stance::Grieving, Lang::En) => "looks down, eyes wet",
+        (Stance::Grieving, Lang::Id) => "menunduk, matanya basah",
+        (Stance::Caring, _) => {
+            let first = j.news.as_ref().is_none_or(|t| t.again == 0);
+            let urgent = j.news.as_ref().is_some_and(super::news::Tidings::urgent);
+            let list: &[Pair] = if first {
+                &[("comes a step closer", "mendekat selangkah")]
+            } else if urgent {
+                &[
+                    ("is already moving", "sudah bergegas"),
+                    ("rolls up both sleeves", "menggulung lengan baju"),
+                ]
+            } else {
+                &[
+                    ("nods slowly", "mengangguk pelan"),
+                    ("listens without a word", "diam mendengarkan"),
+                    ("looks at you gently", "menatapmu lembut"),
+                    ("", ""),
+                ]
+            };
+            let (en, id) = list[index(seed, &[0xF7, society.day as u64], list.len())];
+            lang.pick(en, id)
+        }
+        (Stance::Leaving, _) if parts => lang.pick("lifts a hand", "melambaikan tangan"),
         (Stance::Offended | Stance::Angry, Lang::En) => "frowns",
         (Stance::Offended | Stance::Angry, Lang::Id) => "mengernyit",
         (Stance::Moved, Lang::En) => "looks away, eyes wet",
@@ -497,10 +643,165 @@ pub fn fallback(
         (Stance::Defiant, Lang::Id) => "melipat tangan",
         _ => "",
     };
+    let gesture = j.touch.map_or(gesture, |t| touch::gesture(&t, lang));
     (text, gesture.to_owned())
 }
 
-fn capital(text: &str) -> String {
+/// What somebody answers whose body gives them no peace, when they are asked
+/// how they are, or greeted while it is bad. Whoever hurt them hears it.
+fn ails(
+    society: &Society,
+    npc: &Person,
+    player: &Person,
+    a: &Analysis,
+    j: &Judgement,
+    lang: Lang,
+    (seed, avoid): (u64, Option<&str>),
+) -> Option<String> {
+    let has = |x: Act| j.acts.contains(&x);
+    let health = a.topics.contains(&Topic::Health);
+    let asked =
+        a.question && (health || a.topics.contains(&Topic::Feelings) || has(Act::SmallTalk));
+    let need = npc.body.need_of_care();
+    let volunteers = has(Act::Greet) && need > 0.4 && roll(seed, &[0xF3]) < 0.65;
+    if !asked && !volunteers {
+        return None;
+    }
+    let by_you = npc
+        .body
+        .worst()
+        .filter(|w| w.pain() > 0.06 && w.by.as_ref() == Some(&player.id));
+    if let Some(w) = by_you {
+        let site = w.site.name();
+        let list: [Pair; 3] = [
+            (
+                "You ask me that? You did this to me.",
+                "Kau masih bertanya? Kau sendiri yang melakukannya.",
+            ),
+            (
+                "It hurts. You of all people should know why.",
+                "Sakit. Kau yang paling tahu kenapa.",
+            ),
+            (
+                "Please... don't come any closer.",
+                "Tolong... jangan mendekat.",
+            ),
+        ];
+        let (en, id) = list[index(seed, &[0xF4], list.len())];
+        let text = match lang {
+            Lang::En => format!("[pain] My {} still hurts. {en}", site.en),
+            Lang::Id => format!("[pain] {}ku masih sakit. {id}", capital(site.id)),
+        };
+        return Some(text);
+    }
+    if j.stance.is_hostile() {
+        return None;
+    }
+    let first = index(seed, &[0xF5, society.day as u64], 6);
+    let told = (first..first + 3)
+        .filter_map(|turn| crate::body::complaint(society, npc, lang, turn))
+        .find(|t| avoid.is_none_or(|last| !last.contains(t.as_str())));
+    if told.is_none() && health && asked {
+        return Some(
+            lang.pick(
+                "I'm well, thank heaven. Why do you ask?",
+                "Aku sehat, syukurlah. Kenapa?",
+            )
+            .to_owned(),
+        );
+    }
+    let told = told?;
+    Some(if volunteers && !asked {
+        match lang {
+            Lang::En => format!("Forgive me, I'm not at my best. {told}"),
+            Lang::Id => format!("Maaf, aku sedang tidak enak badan. {told}"),
+        }
+    } else {
+        told
+    })
+}
+
+/// When something was said, as people say it.
+pub(super) fn ago(days: Option<i64>, lang: Lang) -> String {
+    let (en, id) = match days {
+        None => ("just now", "barusan"),
+        Some(..=0) => ("earlier today", "tadi"),
+        Some(1) => ("yesterday", "kemarin"),
+        Some(n @ 2..=6) => {
+            return match lang {
+                Lang::En => format!("{n} days ago"),
+                Lang::Id => format!("{n} hari lalu"),
+            };
+        }
+        Some(7..=13) => ("last week", "minggu lalu"),
+        Some(14..=59) => ("some weeks ago", "beberapa minggu lalu"),
+        Some(60..=364) => ("months ago", "berbulan-bulan lalu"),
+        Some(_) => ("years ago", "bertahun-tahun lalu"),
+    };
+    lang.pick(en, id).to_owned()
+}
+
+/// What the player said earlier, held up to them.
+fn remembered(r: &Recalled) -> &'static [Pair] {
+    match r.why {
+        Recall::Asked if r.words.is_empty() => &[
+            (
+                "Remember what? You never told me that.",
+                "Ingat apa? Kau belum pernah bilang itu padaku.",
+            ),
+            (
+                "I would remember it, {a}. You have not told me.",
+                "Kalau pernah, pasti kuingat, {a}. Kau belum pernah cerita.",
+            ),
+        ],
+        Recall::Asked => &[
+            (
+                "Of course I remember. {When} you said, \"{w}\".",
+                "Tentu aku ingat. {When} kau bilang, \"{w}\".",
+            ),
+            (
+                "\"{w}\". That is what you said {when}. How could I forget?",
+                "\"{w}\". Itu katamu {when}. Mana mungkin aku lupa?",
+            ),
+        ],
+        Recall::Kept => &[
+            (
+                "You said that {when} too. I have kept it.",
+                "{When} kau juga bilang begitu. Masih kusimpan.",
+            ),
+            (
+                "Again? I never tire of hearing it.",
+                "Lagi? Aku tak pernah bosan mendengarnya.",
+            ),
+        ],
+        Recall::Broken => &[
+            (
+                "{When} you told me \"{w}\". And now this?",
+                "{When} kau bilang, \"{w}\". Sekarang begini?",
+            ),
+            (
+                "\"{w}\"... those were your words. Was that a lie?",
+                "\"{w}\"... itu kata-katamu sendiri. Jadi itu bohong?",
+            ),
+            (
+                "And I believed you when you said \"{w}\".",
+                "Padahal aku percaya waktu kau bilang, \"{w}\".",
+            ),
+        ],
+        Recall::Doubted => &[
+            (
+                "Kind words. But {when} you said \"{w}\". I have not forgotten.",
+                "Manis sekali. Tapi {when} kau bilang, \"{w}\". Aku belum lupa.",
+            ),
+            (
+                "I want to believe you. But \"{w}\"... it still hurts.",
+                "Aku ingin percaya. Tapi \"{w}\"... itu masih terasa sakit.",
+            ),
+        ],
+    }
+}
+
+pub(super) fn capital(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map_or_else(String::new, |c| {
         c.to_uppercase().collect::<String>() + chars.as_str()
@@ -726,7 +1027,7 @@ pub fn humble(text: &str, me: &str) -> String {
 }
 
 /// What they say about the weather, from where they stand.
-fn about_weather(society: &Society, npc: &Person, lang: Lang) -> String {
+pub(super) fn about_weather(society: &Society, npc: &Person, lang: Lang) -> String {
     use crate::nature::{Hazard, Sky, describe};
     use crate::personality::{Blame, Facet, divine};
     let r = &society.rules.nature;

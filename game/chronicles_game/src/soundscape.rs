@@ -1,5 +1,5 @@
-//! One streaming stereo source. The game thread only publishes target gains
-//! and heel contacts. The audio thread never reads ECS or waits for a lock.
+//! One streaming stereo source. The audio thread reads gains, heel contacts
+//! and short blocks of speech without waiting for a lock or reading ECS.
 use super::*;
 use bevy::audio::{AddAudioSource, Decodable, Source};
 use biome::Zone::*;
@@ -151,9 +151,16 @@ fn environment(c: &direct::Control, p: Vec2, d: daylight::Day, time: f32) -> Lev
 struct Bus {
     targets: [AtomicU32; CHANNELS],
     contact: AtomicU32,
+    speech: talk::voice::Channel,
+    speech_gain: AtomicU32,
 }
 #[derive(Resource, Asset, TypePath, Clone, Default)]
-struct Sound(Arc<Bus>);
+pub(super) struct Sound(Arc<Bus>);
+impl Sound {
+    pub(super) fn speech(&self) -> &talk::voice::Channel {
+        &self.0.speech
+    }
+}
 fn start(mut commands: Commands, mut sounds: ResMut<Assets<Sound>>) {
     let sound = Sound::default();
     commands.spawn((
@@ -201,6 +208,10 @@ fn listen(
     levels[BIRDS] *= 1. - 0.91 * weather.rain().max(weather.snow());
     levels[INSECTS] *= 1. - weather.rain().max(weather.snow());
     let playing = !volume.muted && !view.portrait() && !session.0.is_paused();
+    // Only the scenery is hushed during dialogue. A muted stream still
+    // advances so captions and lips stay in step on unmute.
+    let gain = if volume.muted { 0. } else { volume.percent as f32 / 100. };
+    sound.0.speech_gain.store(gain.to_bits(), Relaxed);
     // A conversation holds time still: the world falls nearly silent.
     let hush = 1. - 0.72 * talk.map_or(0., |t| t.depth);
     levels[MASTER] = if playing {
@@ -218,8 +229,9 @@ fn listen(
     }
 }
 
-struct Stream {
+pub(super) struct Stream {
     bus: Arc<Bus>,
+    voice: talk::voice::Reader,
     mixer: Mixer,
     right: Option<f32>,
     block: u8,
@@ -230,6 +242,7 @@ impl Decodable for Sound {
     fn decoder(&self) -> Stream {
         Stream {
             bus: self.0.clone(),
+            voice: Default::default(),
             mixer: Mixer::new(),
             right: None,
             block: 0,
@@ -248,8 +261,9 @@ impl Iterator for Stream {
         }
         self.block = self.block.wrapping_add(1);
         let [l, r] = self.mixer.frame();
-        self.right = Some(r);
-        Some(l)
+        let voice = self.voice.sample(&self.bus.speech, &self.bus.speech_gain);
+        self.right = Some((r + voice).clamp(-1., 1.));
+        Some((l + voice).clamp(-1., 1.))
     }
 }
 impl Source for Stream {

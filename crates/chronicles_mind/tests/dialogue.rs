@@ -129,6 +129,31 @@ fn a_peasant_speaking_crudely_to_a_noble_pays_for_it() {
 }
 
 #[test]
+fn a_plain_greeting_between_neighbours_offends_nobody() {
+    let (s, player) = world(Era::Medieval, Rank::Commoner);
+    let equals: Vec<CharacterId> = s
+        .living()
+        .filter(|p| p.id != player && p.rank == Rank::Commoner && p.age(s.date) > 17)
+        .map(|p| p.id.clone())
+        .take(25)
+        .collect();
+    assert!(equals.len() > 15);
+    for npc in &equals {
+        for line in ["Halo", "Apa kabar?", "Lagi apa?", "Hujan deras ya."] {
+            let mut s = s.clone();
+            let mut conv = Conversation::begin(&mut s, npc, 0.4).unwrap();
+            let out = talk(&mut s, &mut conv, line);
+            assert!(
+                !matches!(out.stance, Stance::Offended | Stance::Angry | Stance::Hurt),
+                "{line}: {:?} {:?}",
+                out.stance,
+                out.judgement.notes
+            );
+        }
+    }
+}
+
+#[test]
 fn a_king_may_speak_plainly_to_a_farmer() {
     let (mut s, _player) = world(Era::Medieval, Rank::Sovereign);
     let farmer = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);

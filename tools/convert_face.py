@@ -1,4 +1,4 @@
-"""Bake the CC0 MakeHuman HM08 head and corneal section into Rust.
+"""Bake the CC0 MakeHuman HM08 head, body and corneal section into Rust.
 
 Usage: python tools/convert_face.py PATH/TO/makehuman/data
 See docs/FACE.md for versions. No third party Python modules required.
@@ -177,3 +177,7 @@ with OUT.open("w", encoding="utf-8", newline="\n") as out:
     print(f"pub(super) const CORNEA: [i16; {len(profile)}] = {profile};", file=out)
     print(f"pub(super) const LID: [u16; {len(lids)}] = {[index[i] for i in lids]};", file=out)
 print(f"{len(ids)} vertices, {len(faces)} quads, cornea {profile}")
+
+sys.dont_write_bytecode = True
+from convert_body import bake
+bake(ROOT, rows, base, index, table)

@@ -11,10 +11,12 @@
 //!   right after a conversation;
 //! - each person asks at most once a game day, and asks nothing new while a
 //!   promise to them is still open;
-//! - nobody comes in dangerous weather, or while the player is busy.
+//! - nobody comes in dangerous weather, or while the player is busy or has
+//!   somebody by the hand.
 //!
 //! It also notices promises kept outside a conversation: food bought at the
-//! stall, and a while spent at the asker's home.
+//! stall, and a while spent at the asker's home. And whoever ran home over a
+//! lie comes back this way to ask about it (`alarm`).
 use super::*;
 use chronicles_mind::favour::{self, Deed, Plea, Reach, Wish};
 
@@ -41,10 +43,19 @@ const STAY: f32 = 25.;
 /// Seconds a favour's note stays up, beyond the usual notice.
 const NOTE: f32 = 2.5;
 
+/// What brings a resident to the player.
+#[derive(Clone)]
+pub(super) enum Errand {
+    /// They want to ask for something.
+    Asks(Wish),
+    /// They were lied to, and want to know why.
+    Accuses,
+}
+
 /// A resident on their way to the player, or waiting beside them.
 pub(super) struct Caller {
     pub index: usize,
-    wish: Wish,
+    errand: Errand,
     /// Real seconds since they set out.
     walked: f32,
     /// Real seconds spent waiting beside the player.
@@ -86,12 +97,36 @@ impl Default for Hail {
 }
 
 impl Hail {
-    /// The wish of the resident who came over, if `partner` is them.
-    pub fn calling(&self, partner: usize) -> Option<&Wish> {
+    /// What brought the resident who came over, if `partner` is them.
+    pub fn calling(&self, partner: usize) -> Option<&Errand> {
         self.caller
             .as_ref()
             .filter(|c| c.index == partner)
-            .map(|c| &c.wish)
+            .map(|c| &c.errand)
+    }
+
+    /// Somebody who is out looking for the truth turns back to the player,
+    /// who is at `here`. Returns false when that is too far, or somebody else
+    /// is on the way already.
+    pub fn comes_back(
+        &mut self,
+        folk: &mut folk::Folk,
+        engine: &mut SimulationEngine,
+        area: &chronicles_core::WalkArea,
+        i: usize,
+        here: GroundPoint,
+    ) -> bool {
+        let at = engine.world().spatial_state(&direct::actor(i)).map(|s| s.position());
+        let Some(at) = at.filter(|at| self.caller.is_none() && metres(*at, here) <= FAR) else {
+            return false;
+        };
+        let target = beside(area, here, at);
+        let comes = folk.seek(engine, area, i, target);
+        if comes {
+            folk.march(i);
+            self.caller = Some(Caller::new(i, Errand::Accuses, target));
+        }
+        comes
     }
 
     /// Let the next look come at once, as if the quiet minutes had passed.
@@ -108,8 +143,21 @@ impl Hail {
     }
 }
 
+impl Caller {
+    fn new(index: usize, errand: Errand, target: GroundPoint) -> Self {
+        Self {
+            index,
+            errand,
+            walked: 0.,
+            waited: 0.,
+            arrived: false,
+            target,
+        }
+    }
+}
+
 /// A note for the player, kept up a little longer than a refusal.
-fn note(talk: &mut Talk, text: String) {
+pub(super) fn note(talk: &mut Talk, text: String) {
     talk.notice = Some((text, -NOTE));
 }
 
@@ -123,7 +171,7 @@ fn resident(folk: &folk::Folk, mind: &CharacterId) -> Option<usize> {
 }
 
 /// Where a caller stops: beside the player, on the side they come from.
-fn beside(area: &chronicles_core::WalkArea, player: GroundPoint, from: GroundPoint) -> GroundPoint {
+pub(super) fn beside(area: &chronicles_core::WalkArea, player: GroundPoint, from: GroundPoint) -> GroundPoint {
     let d = Vec2::new((from.x - player.x) as f32, (from.z - player.z) as f32);
     let d = if d.length() < 1. { Vec2::X } else { d.normalize() };
     [0f32, 0.8, -0.8, 1.6, -1.6]
@@ -140,25 +188,28 @@ fn beside(area: &chronicles_core::WalkArea, player: GroundPoint, from: GroundPoi
 }
 
 /// Metres between two ground points.
-fn metres(a: GroundPoint, b: GroundPoint) -> f32 {
+pub(super) fn metres(a: GroundPoint, b: GroundPoint) -> f32 {
     Vec2::new(scene_units(a.x - b.x), scene_units(a.z - b.z)).length()
 }
 
 /// The resident comes over to ask: open the conversation with their words.
-pub(super) fn open(folk: &mut folk::Folk, s: &mut Session, wish: Wish, speech: &Speech) {
+pub(super) fn open(folk: &mut folk::Folk, s: &mut Session, errand: Errand, speech: &Speech) {
     let society = &mut folk.society;
     let npc = s.conversation.npc.clone();
     let player = s.conversation.player.clone();
-    let id = favour::raise(society, &npc, &player, wish.plea, wish.urgency);
-    s.conversation.ask_for(id);
-    let kin = society
-        .get(&npc)
-        .and_then(|p| p.bonds.get(&player))
-        .is_some_and(|b| b.kin.is_some() || b.romance == chronicles_mind::bond::Romance::Married);
-    let stance = favour::get(society, id).map_or(Stance::Polite, |f| f.plea.stance(kin));
+    let (about, comes) = match errand {
+        Errand::Asks(wish) => {
+            let id = favour::raise(society, &npc, &player, wish.plea, wish.urgency);
+            s.conversation.ask_for(id);
+            let plea = favour::get(society, id).map(|f| f.plea.describe(society, Lang::En));
+            (plea.unwrap_or_default(), "menghampirimu")
+        }
+        Errand::Accuses => ("why they were lied to".to_owned(), "kembali padamu"),
+    };
+    let stance = s.conversation.opens(society);
     let moment = s.conversation.opening(society);
     s.moment = moment.clone();
-    s.intro = format!("{} menghampirimu.", s.name);
+    s.intro = format!("{} {comes}.", s.name);
     let ticket = speech.ask(Conversation::system(), &s.conversation.dossier, &moment);
     speech.wake();
     // They came over knowing what to say; a shy one still hesitates.
@@ -166,6 +217,7 @@ pub(super) fn open(folk: &mut folk::Folk, s: &mut Session, wish: Wish, speech: &
         .get(&npc)
         .map_or(1., |p| wits::pause(p, society.date, hash_str(&moment)).min(1.6));
     s.read = true;
+    s.passage = Passage::default();
     s.waiting = Some(Waiting {
         turn: Turn::Opening { moment, stance },
         ticket,
@@ -175,7 +227,7 @@ pub(super) fn open(folk: &mut folk::Folk, s: &mut Session, wish: Wish, speech: &
         heard: None,
         whole: None,
     });
-    info!("talk: {} comes over to ask: {}", s.name, favour::get(society, id).map_or_else(String::new, |f| f.plea.describe(society, Lang::En)));
+    info!("talk: {} comes over to ask: {about}", s.name);
 }
 
 /// What a resident's request is about, in a few words.
@@ -193,7 +245,7 @@ pub(super) fn call(
     mut session: ResMut<SimulationSession>,
     control: Res<direct::Control>,
     player: Res<market::Player>,
-    editor: Res<studio::Editor>,
+    (editor, together): (Res<studio::Editor>, Res<Together>),
     time: Res<Time>,
     real: Option<Res<Time<Real>>>,
     clock: Option<Res<Time<Virtual>>>,
@@ -256,8 +308,10 @@ pub(super) fn call(
         }
         let walked_on = c.arrived && d > REACH * 3.;
         if c.walked > WALK || c.waited > WAIT || walked_on {
-            let (asker, player) = (folk.mind(i).clone(), folk.mind(me).clone());
-            favour::put_off(&mut folk.society, &asker, &player, c.wish.plea.clone(), c.wish.urgency);
+            if let Errand::Asks(wish) = c.errand {
+                let (asker, player) = (folk.mind(i).clone(), folk.mind(me).clone());
+                favour::put_off(&mut folk.society, &asker, &player, wish.plea, wish.urgency);
+            }
             folk.release(engine, &control.area, i);
             info!("talk: {} did not get to ask ({})", name(i), if walked_on { "the player walked on" } else { "no answer" });
             talk.caller = None;
@@ -279,6 +333,7 @@ pub(super) fn call(
         || control.aim.is_some()
         || control.pending.is_some()
         || folk.danger()
+        || together.busy(me)
         || !identity::alive(engine, &direct::actor(me))
     {
         return;
@@ -299,14 +354,7 @@ pub(super) fn call(
             wish.urgency,
             wish.score
         );
-        hail.caller = Some(Caller {
-            index: i,
-            wish,
-            walked: 0.,
-            waited: 0.,
-            arrived: false,
-            target,
-        });
+        hail.caller = Some(Caller::new(i, Errand::Asks(wish), target));
         talk.caller = Some(i);
     }
 }

@@ -8,6 +8,7 @@ members = [
     "crates/chronicles_time",
     "crates/chronicles_sim",
     "crates/chronicles_mind",
+    "crates/chronicles_motion",
     "crates/chronicles_voice"
 ]
 
@@ -51,6 +52,10 @@ opt-level = 3
 
 # NPC minds tick a whole village each game day.
 [profile.dev.package.chronicles_mind]
+opt-level = 3
+
+# Every joint, contact and fold of cloth is solved again each frame.
+[profile.dev.package.chronicles_motion]
 opt-level = 3
 
 [profile.release]

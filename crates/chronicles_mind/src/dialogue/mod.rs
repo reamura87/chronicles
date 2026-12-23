@@ -14,13 +14,17 @@
 //! ([`crate::favour`]): [`Conversation::ask_for`], then
 //! [`Conversation::opening`] for the voice's brief and
 //! [`Conversation::open`] for their first line.
+pub mod among;
 pub mod analyze;
 pub mod brief;
 pub mod judge;
 pub mod lexicon;
+pub mod news;
+pub mod passage;
 pub mod perform;
 pub mod reply;
 pub mod situation;
+pub mod touch;
 
 use crate::act::Act;
 use crate::bond::{Romance, push};
@@ -28,13 +32,15 @@ use crate::conscience::apology;
 use crate::culture::faith;
 use crate::deed::Deed;
 use crate::lang::{Lang, shingles};
-use crate::memory::{Episode, Promise, Source};
+use crate::memory::{Episode, Hearsay, Promise, Said, Source};
+use crate::person::Person;
 use crate::rand::{clamp01, hash_str};
 use crate::society::{Society, Witnesses};
 use crate::soul::{Emotion, Need};
 use analyze::{Analysis, Claim, analyze};
 use chronicles_ids::CharacterId;
 use judge::{Effect, Judgement, Scene, judge};
+use passage::Passage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -66,6 +72,10 @@ pub enum Stance {
     Angry,
     Afraid,
     Leaving,
+    Hurt,
+    Shaken,
+    Grieving,
+    Caring,
 }
 
 impl Stance {
@@ -112,6 +122,10 @@ impl Stance {
             Stance::Angry => "angry",
             Stance::Afraid => "afraid of the player",
             Stance::Leaving => "ending the conversation",
+            Stance::Hurt => "wounded by what the player said; it went deep and it shows",
+            Stance::Shaken => "shaken to the core by the news; can hardly take it in",
+            Stance::Grieving => "grieving; an old wound has been touched",
+            Stance::Caring => "worried and full of sympathy; wants to help",
         }
     }
 }
@@ -196,6 +210,8 @@ pub struct Spoken {
 pub struct Prepared {
     pub analysis: Analysis,
     pub preview: Judgement,
+    /// The feelings that pass over them as they take it in and answer.
+    pub passage: Passage,
     /// Volatile part of the brief for the voice.
     pub moment: String,
 }
@@ -224,6 +240,8 @@ pub struct Outcome {
     pub favours: Vec<(u64, crate::favour::Answer)>,
     /// How the reply is said: its faces and its pauses.
     pub performance: perform::Performance,
+    /// One of the two reaches out to the other, and what comes of it.
+    pub touch: Option<touch::Answer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,12 +260,22 @@ pub struct Conversation {
     /// The favour the listener asked of the player, still open, if any.
     #[serde(default)]
     pub favour: Option<u64>,
+    /// The face they wear between lines, and how strongly.
+    #[serde(default = "plain_face")]
+    pub worn: (perform::Cue, f32),
+    /// Terrible news the player has just told them.
+    #[serde(default)]
+    pub news: Option<news::Tidings>,
     turn: usize,
     recent: Vec<BTreeSet<String>>,
     ingratiating: Vec<bool>,
 }
 
 const MAX_LINE: usize = 600;
+
+fn plain_face() -> (perform::Cue, f32) {
+    (perform::Cue::Calm, 0.4)
+}
 
 fn clip(text: &str, max: usize) -> String {
     let t = text.trim();
@@ -266,10 +294,21 @@ impl Conversation {
         audience: f32,
     ) -> Result<Conversation, &'static str> {
         let player = society.player.clone().ok_or("there is no player")?;
+        if society.idx(&player).is_none() {
+            return Err("the player is not in the society");
+        }
+        Self::with(society, npc, player, audience)
+    }
+
+    /// The same with anybody in the player's place.
+    fn with(
+        society: &mut Society,
+        npc: &CharacterId,
+        player: CharacterId,
+        audience: f32,
+    ) -> Result<Conversation, &'static str> {
         let i = society.idx(npc).ok_or("no such person")?;
-        let pi = society
-            .idx(&player)
-            .ok_or("the player is not in the society")?;
+        let pi = society.idx(&player).ok_or("no such person")?;
         if i == pi {
             return Err("cannot talk to yourself");
         }
@@ -283,6 +322,7 @@ impl Conversation {
         let bond = p.bond(&player);
         bond.contact(day, &rules);
         let regard = bond.regard();
+        p.memory.adopt_sayings(&player);
         let patience = (rules.patience * (0.6 + p.traits.extraversion * 0.6) * (0.5 + open * 0.5)
             + regard * 3.0)
             .max(2.0);
@@ -295,6 +335,14 @@ impl Conversation {
             .rev()
             .find(|f| f.asker == *npc && f.player == player && f.open())
             .map(|f| f.id);
+        let p = &society.people[i];
+        let worn = perform::bearing(&perform::Performer {
+            person: p,
+            bond: p.bonds.get(&player),
+            today: society.date,
+            stance: Stance::Engaged,
+            passage: &Passage::default(),
+        });
         Ok(Conversation {
             npc: npc.clone(),
             player,
@@ -306,6 +354,8 @@ impl Conversation {
             ended: false,
             dossier,
             favour,
+            worn,
+            news: None,
             turn: 0,
             recent: Vec::new(),
             ingratiating: Vec::new(),
@@ -317,8 +367,11 @@ impl Conversation {
         brief::system()
     }
 
-    fn scene(&self) -> Scene<'_> {
+    fn scene(&self, society: &Society) -> Scene<'_> {
         Scene {
+            seed: self.line_seed(society),
+            lines: &self.lines,
+            news: self.news.as_ref(),
             audience: self.audience,
             patience: self.patience,
             recent: &self.recent,
@@ -345,11 +398,42 @@ impl Conversation {
             .map(|p| (p.name.to_lowercase(), p.id.clone()))
             .collect();
         let analysis = analyze(&text, society.era, self.lang, &npc.name, &names);
-        let preview = judge(society, npc, player, &analysis, None, &self.scene());
-        let moment = brief::moment(society, self, npc, player, &analysis, &preview);
+        self.weigh_up(society, npc, player, analysis)
+    }
+
+    /// The player reaches out without a word.
+    pub fn prepare_touch(&self, society: &Society, wish: touch::Wish) -> Prepared {
+        let npc = society.get(&self.npc).expect("conversation partner exists");
+        let player = society.get(&self.player).expect("player exists");
+        let analysis = Analysis {
+            touch: Some(wish),
+            gesture: wish.begins(self.lang).to_owned(),
+            ..analyze("", society.era, self.lang, &npc.name, &[])
+        };
+        self.weigh_up(society, npc, player, analysis)
+    }
+
+    fn weigh_up(
+        &self,
+        society: &Society,
+        npc: &Person,
+        player: &Person,
+        analysis: Analysis,
+    ) -> Prepared {
+        let preview = judge(society, npc, player, &analysis, None, &self.scene(society));
+        let who = perform::Performer {
+            person: npc,
+            bond: npc.bonds.get(&self.player),
+            today: society.date,
+            stance: preview.stance,
+            passage: &Passage::default(),
+        };
+        let passage = passage::passage(&who, self.worn, &preview, self.line_seed(society));
+        let moment = brief::moment(society, self, npc, player, &analysis, &preview, &passage);
         Prepared {
             analysis,
             preview,
+            passage,
             moment,
         }
     }
@@ -362,14 +446,29 @@ impl Conversation {
         spoken: Option<Spoken>,
     ) -> Outcome {
         let Prepared {
-            analysis, preview, ..
+            analysis,
+            preview,
+            passage,
+            ..
         } = prepared;
         let reading = spoken.as_ref().and_then(|s| s.reading.clone());
         let judgement = match &reading {
             Some(r) => {
                 let npc = society.get(&self.npc).expect("conversation partner exists");
                 let player = society.get(&self.player).expect("player exists");
-                judge(society, npc, player, &analysis, Some(r), &self.scene())
+                let mut again = judge(
+                    society,
+                    npc,
+                    player,
+                    &analysis,
+                    Some(r),
+                    &self.scene(society),
+                );
+                // What the voice was told they do as they speak, they do.
+                if !again.stance.is_hostile() {
+                    again.touch = preview.touch;
+                }
+                again
             }
             None => preview,
         };
@@ -383,7 +482,7 @@ impl Conversation {
             .map(|s| {
                 let raw = clip(&s.reply, MAX_LINE);
                 (
-                    self.perform(society, stance, &raw, false),
+                    self.perform(society, stance, &passage, &raw, false),
                     clip(&s.gesture, 160),
                 )
             })
@@ -424,7 +523,10 @@ impl Conversation {
                         )
                     }
                 };
-                (self.perform(society, stance, &text, false), gesture)
+                (
+                    self.perform(society, stance, &passage, &text, false),
+                    gesture,
+                )
             }
         };
         let reply = performance.text();
@@ -435,7 +537,7 @@ impl Conversation {
         self.lines.push(Line {
             speaker: Speaker::Player,
             text: analysis.text.clone(),
-            gesture: String::new(),
+            gesture: analysis.gesture.clone(),
             day,
         });
         self.lines.push(Line {
@@ -455,11 +557,22 @@ impl Conversation {
         }
         self.patience -= judgement.patience_cost;
         self.turn += 1;
+        // The feeling that stays is the one the next line finds.
+        self.worn = passage
+            .last()
+            .map(|f| (f.cue, f.strength))
+            .or_else(|| performance.last_face())
+            .unwrap_or(self.worn);
         self.ended = judgement.ends;
+        // Held without a word they are still where the news left them.
+        if judgement.news.is_some() || !analysis.text.is_empty() {
+            self.news = judgement.news.clone();
+        }
         Outcome {
             reply,
             gesture,
             stance: judgement.stance,
+            touch: judgement.touch,
             ended: judgement.ends,
             judgement,
             changes,
@@ -477,11 +590,13 @@ impl Conversation {
 
     /// How the listener says `raw`, a reply that may still be arriving from
     /// the voice (`open`): its words, the faces in them and where they stop.
+    /// `passage` are the feelings it is said with.
     /// What has arrived is planned the same way when the rest comes.
     pub fn perform(
         &self,
         society: &Society,
         stance: Stance,
+        passage: &Passage,
         raw: &str,
         open: bool,
     ) -> perform::Performance {
@@ -496,6 +611,7 @@ impl Conversation {
             bond: npc.bonds.get(&self.player),
             today: society.date,
             stance,
+            passage,
         };
         perform::plan(&who, raw, self.line_seed(society) ^ 0x5CE4_E5EE, open)
     }
@@ -543,26 +659,48 @@ impl Conversation {
         brief::opening(society, self, npc, player)
     }
 
-    /// The listener speaks first, to ask for the favour: the voice's words,
-    /// or the mind's own when the voice is silent.
+    /// What the player is said to have said, or lied about, that they have
+    /// come to ask them about, when it is not a favour that brings them.
+    fn accuses<'a>(&self, society: &'a Society) -> Option<&'a Hearsay> {
+        let npc = society.get(&self.npc).filter(|_| self.favour.is_none())?;
+        among::wonders(society, npc, &self.player)
+    }
+
+    /// The attitude they speak first with.
+    pub fn opens(&self, society: &Society) -> Stance {
+        let Some(npc) = society.get(&self.npc) else {
+            return Stance::Polite;
+        };
+        if let Some(h) = self.accuses(society) {
+            return among::attitude(npc, h);
+        }
+        let kin = npc
+            .bonds
+            .get(&self.player)
+            .is_some_and(|b| b.kin.is_some() || b.romance == Romance::Married);
+        self.favour
+            .and_then(|id| crate::favour::get(society, id))
+            .map_or(Stance::Polite, |f| f.plea.stance(kin))
+    }
+
+    /// The listener speaks first, to ask for the favour or about what they
+    /// have heard: the voice's words, or the mind's own when the voice is
+    /// silent.
     pub fn open(&mut self, society: &mut Society, spoken: Option<Spoken>) -> Outcome {
         let plea = self
             .favour
             .and_then(|id| crate::favour::get(society, id))
             .map(|f| f.plea.clone());
+        let asks = self.accuses(society).cloned();
         let npc = society.get(&self.npc).expect("conversation partner exists");
         let player = society.get(&self.player).expect("player exists");
-        let kin = npc
-            .bonds
-            .get(&self.player)
-            .is_some_and(|b| b.kin.is_some() || b.romance == Romance::Married);
-        let stance = plea.as_ref().map_or(Stance::Polite, |p| p.stance(kin));
+        let stance = self.opens(society);
         let said = spoken
             .as_ref()
             .map(|s| {
                 let raw = clip(&s.reply, MAX_LINE);
                 (
-                    self.perform(society, stance, &raw, false),
+                    self.perform(society, stance, &Passage::default(), &raw, false),
                     clip(&s.gesture, 160),
                 )
             })
@@ -575,12 +713,23 @@ impl Conversation {
                     Some(plea) => {
                         crate::favour::opening_line(society, npc, player, plea, self.lang)
                     }
-                    None => (
-                        reply::address(society, npc, player, self.lang),
-                        String::new(),
-                    ),
+                    None => {
+                        let addr = reply::address(society, npc, player, self.lang);
+                        let seed = self.line_seed(society);
+                        let text = asks.as_ref().map_or_else(
+                            || addr.clone(),
+                            |h| {
+                                let from = society.name_of(&h.from);
+                                among::asks(h, npc, &from, &addr, self.lang, seed)
+                            },
+                        );
+                        (text, String::new())
+                    }
                 };
-                (self.perform(society, stance, &text, false), gesture)
+                (
+                    self.perform(society, stance, &Passage::default(), &text, false),
+                    gesture,
+                )
             }
         };
         let reply = performance.text();
@@ -593,12 +742,18 @@ impl Conversation {
             gesture: gesture.clone(),
             day: society.day,
         });
+        if let (Some(h), Some(npc)) = (&asks, society.get_mut(&self.npc)) {
+            npc.memory.asked(h);
+        }
         Outcome {
             reply,
             gesture,
             stance,
             judgement: Judgement {
-                acts: vec![Act::Greet, Act::Request],
+                acts: match &asks {
+                    Some(_) => vec![Act::Ask],
+                    None => vec![Act::Greet, Act::Request],
+                },
                 register: 0.0,
                 expected: 0.0,
                 face_threat: 0.0,
@@ -618,12 +773,17 @@ impl Conversation {
                 effects: Vec::new(),
                 proposal: None,
                 explains: false,
+                touch: None,
+                recalled: None,
+                asks,
+                news: None,
             },
             changes: Changes::default(),
             ended: false,
             voiced,
             favours: Vec::new(),
             performance,
+            touch: None,
         }
     }
 
@@ -675,6 +835,10 @@ impl Conversation {
             match j.stance {
                 Stance::Angry => p.affect.feel(Emotion::Anger, 0.2),
                 Stance::Offended | Stance::Defiant => p.affect.feel(Emotion::Anger, 0.08),
+                Stance::Hurt => {
+                    p.affect.feel(Emotion::Sadness, 0.12 + 0.25 * a.wound);
+                    p.affect.feel(Emotion::Anger, 0.05);
+                }
                 Stance::Afraid => p.affect.feel(Emotion::Fear, 0.25),
                 Stance::Moved => p.affect.feel(Emotion::Gratitude, 0.2),
                 Stance::Pleased | Stance::Warm | Stance::Engaged => {
@@ -690,6 +854,20 @@ impl Conversation {
                 p.needs.add(Need::Esteem, 0.04);
             }
         }
+        if let Some(t) = &j.touch {
+            touch::felt(&mut society.people[i], t);
+        }
+        if let Some(h) = &j.asks {
+            society.people[i].memory.asked(h);
+        }
+        let words = if a.text.is_empty() {
+            &a.gesture
+        } else {
+            &a.text
+        };
+        if let Some(t) = &j.news {
+            news::felt(society, i, &player, &clip(words, 160), t);
+        }
         for effect in &j.effects {
             match effect {
                 Effect::Wronged(deed) => {
@@ -703,7 +881,7 @@ impl Conversation {
                         *deed,
                         Some(&self.npc),
                         witnesses,
-                        &clip(&a.text, 120),
+                        &clip(words, 120),
                     );
                 }
                 Effect::Apology { sincerity } => {
@@ -763,13 +941,8 @@ impl Conversation {
                         }
                     }
                 }
-                Effect::Memorable => {
-                    let p = &mut society.people[i];
-                    p.memory.sayings.push((day, clip(&a.text, 200)));
-                    if p.memory.sayings.len() > 24 {
-                        p.memory.sayings.remove(0);
-                    }
-                }
+                // Everything is remembered below; this goes deeper.
+                Effect::Memorable => {}
                 Effect::Doing(activity) => {
                     let p = &mut society.people[i];
                     p.doing = *activity;
@@ -780,6 +953,7 @@ impl Conversation {
                 Effect::Complied | Effect::Refused | Effect::Persuaded => {}
             }
         }
+        self.remember(society, i, a, j);
         let after = society.people[i]
             .bonds
             .get(&player)
@@ -791,6 +965,65 @@ impl Conversation {
             trust: after.trust() - before.trust(),
             fear: after.fear - before.fear,
             resentment: after.resentment - before.resentment,
+        }
+    }
+
+    /// Every line stays with the one it was said to.
+    fn remember(&self, society: &mut Society, i: usize, a: &Analysis, j: &Judgement) {
+        let day = society.day;
+        let rules = society.rules.words.clone();
+        let felt = j.felt();
+        let mut live = if felt.abs() >= rules.echo_from {
+            felt.abs()
+        } else {
+            0.0
+        };
+        if j.effects.contains(&Effect::Memorable) {
+            live = live.max(0.2);
+        }
+        let own = society.player.as_ref() == Some(&self.player);
+        let budget = society.rules.among.keep_lines;
+        let p = &mut society.people[i];
+        let touch = j.touch.map(|t| t.wish.touch);
+        let denied = j.touch.is_some_and(|t| !t.accepted());
+        // Somebody who is believed again takes the edge off what they said.
+        if matches!(j.stance, Stance::Softening | Stance::Moved)
+            && let Some(said) = p.memory.said.get_mut(&self.player)
+        {
+            for s in said.iter_mut().filter(|s| s.felt < 0.0) {
+                s.live *= 0.6;
+            }
+        }
+        let today = p
+            .memory
+            .said_by(&self.player)
+            .iter()
+            .rev()
+            .take_while(|s| s.day == day)
+            .count();
+        let times = p.memory.hear(
+            &self.player,
+            Said {
+                day,
+                first: None,
+                times: 1,
+                words: a.text.clone(),
+                act: j.acts.first().copied().unwrap_or(Act::SmallTalk),
+                stance: j.stance,
+                felt,
+                live,
+                touch,
+                denied,
+                told: Vec::new(),
+            },
+        );
+        // Only the player is remembered word for word for good.
+        if !own {
+            p.memory.keep_lines(&self.player, budget);
+        }
+        if times == 1 && today < 12 {
+            let b = p.bond(&self.player);
+            push(&mut b.familiarity, rules.familiar, 0.0, 1.0);
         }
     }
 

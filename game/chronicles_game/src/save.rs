@@ -54,6 +54,12 @@ struct Session<E, V> {
     history: Option<identity::History>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     looks: Option<studio::Edits>,
+    /// The expression seeds given in the studio. Everyone else has their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expressions: Option<talk::Seeds>,
+    /// Who has tied up their hair, or let it down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hair: Option<figure::Hairdos>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     water: Option<hydro::Water>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +106,10 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         history: world.get_resource::<direct::Control>().map(|c| c.history),
         looks: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<studio::Edits>())
             .filter(|e|!e.0.is_empty()).cloned(),
+        expressions: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<talk::Seeds>())
+            .filter(|s|!s.is_empty()).cloned(),
+        hair: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<figure::Hairdos>())
+            .filter(|h|!h.0.is_empty()).cloned(),
         water:world.get_resource::<direct::Control>().map(|c|c.water.clone()),
         earth:world.get_resource::<direct::Control>().map(|c|&c.earth)
             .filter(|v|!v.empty()).cloned(),
@@ -201,6 +211,14 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         && (envelope.format!=DIRECT || edits.0.iter().any(|(id,v)|index(id).is_err() || v.iter().any(|&x|x>100))) {
         return Err("Invalid appearance");
     }
+    if let Some(seeds)=&data.expressions
+        && (envelope.format!=DIRECT || seeds.who().any(|id|index(id).is_err())) {
+        return Err("Invalid expressions");
+    }
+    if let Some(hair)=&data.hair
+        && (envelope.format!=DIRECT || hair.0.iter().any(|id|index(id).is_err())) {
+        return Err("Invalid hair");
+    }
     if let Some(layer)=&data.paving
         && (envelope.format!=DIRECT || !layer.valid()) {return Err("Invalid paving");}
     let history = match (envelope.format.as_str(), data.history) {
@@ -283,6 +301,8 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         control.fraction = fraction;
     }
     world.insert_resource(data.looks.unwrap_or_default());
+    world.insert_resource(data.expressions.unwrap_or_default());
+    world.insert_resource(data.hair.unwrap_or_default());
     if let Some(village) = village {
         world.insert_resource(village);
     }
@@ -386,6 +406,59 @@ mod tests {
         assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()),
             Err("Invalid player history"));
         assert_eq!(encode(app.world()).unwrap(), before);
+    }
+
+    #[test]
+    fn expression_seeds_are_saved_and_older_saves_leave_everyone_with_their_own() {
+        use chronicles_mind::dialogue::perform::Cue;
+        let mut app = crate::tests::direct_app();
+        let older = encode(app.world()).unwrap();
+        assert!(!String::from_utf8_lossy(&older).contains("expressions"));
+        let mut seeds = talk::Seeds::default();
+        seeds.give(&direct::actor(1), 7, Cue::Smile, 482_913);
+        app.insert_resource(seeds.clone());
+        let saved = encode(app.world()).unwrap();
+        restore(app.world_mut(), &older).unwrap();
+        assert!(app.world().resource::<talk::Seeds>().is_empty());
+        restore(app.world_mut(), &saved).unwrap();
+        assert_eq!(*app.world().resource::<talk::Seeds>(), seeds);
+        // Damaged ones are refused, and what is open stays as it was.
+        let mut envelope: Envelope = serde_json::from_slice(&saved).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
+        let sena = RESIDENTS[1].id;
+        for (bad, why) in [
+            (serde_json::json!({"chr_stranger":{"smile":1}}), "Invalid expressions"),
+            (serde_json::json!({sena:{"smile":1_000_000}}), "Invalid session"),
+            (serde_json::json!({sena:{"gloating":1}}), "Invalid session"),
+        ] {
+            let mut damaged = data.clone();
+            damaged["expressions"] = bad;
+            envelope.payload = serde_json::to_string(&damaged).unwrap();
+            envelope.checksum = checksum(envelope.payload.as_bytes());
+            assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()), Err(why));
+            assert_eq!(*app.world().resource::<talk::Seeds>(), seeds);
+        }
+    }
+
+    #[test]
+    fn who_has_tied_up_their_hair_is_saved_and_strangers_are_refused() {
+        let mut app = crate::tests::direct_app();
+        let older = encode(app.world()).unwrap();
+        assert!(!String::from_utf8_lossy(&older).contains("hair"));
+        let tied = figure::Hairdos([direct::actor(2)].into());
+        app.insert_resource(tied.clone());
+        let saved = encode(app.world()).unwrap();
+        restore(app.world_mut(), &older).unwrap();
+        assert!(app.world().resource::<figure::Hairdos>().0.is_empty());
+        restore(app.world_mut(), &saved).unwrap();
+        assert_eq!(*app.world().resource::<figure::Hairdos>(), tied);
+        let mut envelope: Envelope = serde_json::from_slice(&saved).unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
+        data["hair"] = serde_json::json!(["chr_stranger"]);
+        envelope.payload = serde_json::to_string(&data).unwrap();
+        envelope.checksum = checksum(envelope.payload.as_bytes());
+        assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()), Err("Invalid hair"));
+        assert_eq!(*app.world().resource::<figure::Hairdos>(), tied);
     }
 
     #[test]

@@ -34,8 +34,12 @@ const SETTLED: f32 = 0.99;
 type Speakers<'w, 's> = Query<
     'w,
     's,
-    (&'static ResidentVisual, &'static Transform),
-    (With<figure::Pose>, Without<Camera3d>),
+    (
+        &'static ResidentVisual,
+        &'static Transform,
+        &'static figure::Pose,
+    ),
+    Without<Camera3d>,
 >;
 type Lens<'a> = (
     Entity,
@@ -50,9 +54,29 @@ type Piece<'a> = (
     Option<&'a mut BackgroundColor>,
     Option<&'a mut BorderColor>,
     Option<&'a mut ImageNode>,
+    Option<&'a Interaction>,
 );
+/// Rows of a reply that are seen at a time, and the height of one. The rest of
+/// the picture belongs to whoever speaks, down to their hands.
+const ROWS: f32 = 3.;
+const ROW: f32 = 18. * 1.2;
 /// Each chip lasts this long, fading over its last second.
 const CHIP: f32 = 4.5;
+
+/// Shown under the reply to a player who writes that they do not want to live
+/// any more: the line of the Ministry of Health, and a list for other countries.
+pub(super) const HELP: &str = "Kalau kamu sendiri sedang merasa begini, jangan ditanggung sendirian. \
+    Hubungi 119 ext 8 (gratis, 24 jam) atau healing119.id. Di luar Indonesia: findahelpline.com";
+/// Words over somebody's head: the size of the letters, the longest line in
+/// letters, and the room around them in pixels.
+const CAPTION: f32 = 13.;
+const LINE: usize = 34;
+const CAPTION_ROOM: Vec2 = Vec2::new(9., 5.);
+/// Metres from the player within which they are easy to read, and from which
+/// they cannot be read.
+const READS: [f32; 2] = [5., 9.];
+/// The status line has the top of the screen, down to here.
+const TOP: f32 = 28.;
 
 /// The camera shot of a conversation, worked out before the view syncs so
 /// the reflections and the rain see the same camera.
@@ -69,10 +93,24 @@ pub(crate) struct Cut {
     iso: f32,
     /// The far plane: nothing past the fog's end is drawn.
     pub far: f32,
+    /// Which side of the player the camera has taken, 1 for the right.
+    side: Option<f32>,
+    /// How much it is about hands that meet, `[0, 1]`.
+    hands: f32,
+    /// How much of the sun is behind the listener, `[0, 1]`.
+    shade: f32,
     graded: bool,
     /// The sun's shadow cascades from before the shot settled.
     shadows: Option<CascadeShadowConfig>,
 }
+
+/// A button of the row of touches: one of them, or the one that opens it.
+#[derive(Component)]
+pub(super) struct Reach(pub Option<usize>);
+
+/// The button that ends what goes on until somebody has had enough of it.
+#[derive(Component)]
+pub(super) struct Release;
 
 /// Every piece of the overlay, so one query can drive them all.
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,9 +127,17 @@ enum Bit {
     Chip(usize),
     ChipText(usize),
     Earlier,
+    /// The rows of the reply that are seen, and the mark beside them that
+    /// tells where they are when there are more.
+    Page,
+    Slide,
     Said,
     Gesture,
     Reply,
+    /// The rest of the word being spoken, not seen.
+    Coming,
+    /// Where a player who does not want to live any more finds help.
+    Help,
     Rule,
     Entry,
     Typed,
@@ -105,6 +151,21 @@ enum Bit {
     PromptKey,
     PromptKeyText,
     PromptText,
+    Touches,
+    TouchButton,
+    TouchText(usize),
+    ReachButton,
+    ReachText,
+    Release,
+    ReleasePill,
+    ReleaseText,
+    ReleaseNote,
+    Caption(usize),
+    CaptionText(usize),
+    /// The sight closing in on whoever is about to faint, and then the dark.
+    Closing,
+    Dark,
+    DarkText,
 }
 
 pub(crate) struct Scene;
@@ -112,6 +173,7 @@ pub(crate) struct Scene;
 impl Plugin for Scene {
     fn build(&self, app: &mut App) {
         app.init_resource::<Cut>()
+            .init_resource::<Leaf>()
             .add_systems(Startup, spawn)
             .add_systems(
                 Update,
@@ -121,7 +183,7 @@ impl Plugin for Scene {
                         .before(viewpoint::isolate)
                         .after(super::converse),
                     grade.after(viewpoint::lighting).after(daylight::illuminate),
-                    (show, inspect, throttle).after(super::converse),
+                    (show, turn, inspect, throttle).after(super::converse),
                 ),
             );
     }
@@ -191,6 +253,36 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         let glow = 1. - ((r - 0.86) / 0.3).abs();
         edge.max(0.).powi(2) * 0.9 + glow.max(0.) * 0.25
     }));
+    // Under everything that is written on the screen.
+    let closing = ImageNode::new(vignette.clone()).with_color(Color::NONE);
+    commands.spawn((
+        Bit::Closing,
+        closing,
+        full(),
+        ZIndex(21),
+        Visibility::Hidden,
+    ));
+    let middle = Node {
+        justify_content: JustifyContent::Center,
+        align_items: AlignItems::Center,
+        ..full()
+    };
+    commands
+        .spawn((
+            Bit::Dark,
+            middle,
+            BackgroundColor(Color::NONE),
+            ZIndex(22),
+            Visibility::Hidden,
+        ))
+        .with_children(|dark| {
+            dark.spawn((
+                Bit::DarkText,
+                Text::new("Kamu pingsan"),
+                font(20.),
+                TextColor(Color::NONE),
+            ));
+        });
     commands
         .spawn((Bit::Veil, full(), ZIndex(25), Visibility::Hidden))
         .with_children(|root| {
@@ -283,6 +375,7 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                                 chip.spawn((
                                     Bit::ChipText(k),
                                     Text::new(""),
+                                    TextLayout::new_with_no_wrap(),
                                     font(12.),
                                     TextColor(Color::NONE),
                                 ));
@@ -296,21 +389,62 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                     TextColor(Color::NONE),
                 ));
                 panel
-                    .spawn((Bit::Said, Text::new(""), font(18.), TextColor(Color::NONE)))
-                    .with_children(|said| {
-                        said.spawn((
-                            Bit::Gesture,
-                            TextSpan::new(""),
-                            font(15.),
-                            TextColor(Color::NONE),
-                        ));
-                        said.spawn((
-                            Bit::Reply,
-                            TextSpan::new(""),
+                    .spawn((
+                        Bit::Page,
+                        Node {
+                            flex_direction: FlexDirection::Column,
+                            max_height: Val::Px(ROWS * ROW),
+                            padding: UiRect::right(Val::Px(12.)),
+                            overflow: Overflow::clip_y(),
+                            ..default()
+                        },
+                    ))
+                    .with_children(|page| {
+                        page.spawn((
+                            Bit::Said,
+                            Text::new(""),
                             font(18.),
                             TextColor(Color::NONE),
+                            Node {
+                                flex_shrink: 0.,
+                                ..default()
+                            },
+                        ))
+                        .with_children(|said| {
+                            for (bit, size) in
+                                [(Bit::Gesture, 15.), (Bit::Reply, 18.), (Bit::Coming, 18.)]
+                            {
+                                said.spawn((
+                                    bit,
+                                    TextSpan::new(""),
+                                    font(size),
+                                    TextColor(Color::NONE),
+                                ));
+                            }
+                        });
+                        page.spawn((
+                            Bit::Slide,
+                            Node {
+                                right: Val::Px(0.),
+                                width: Val::Px(2.),
+                                display: Display::None,
+                                ..absolute()
+                            },
+                            BackgroundColor(Color::NONE),
+                            BorderRadius::all(Val::Px(1.)),
                         ));
                     });
+                panel.spawn((
+                    Bit::Help,
+                    Text::new(HELP),
+                    font(13.),
+                    TextColor(Color::NONE),
+                    Node {
+                        margin: UiRect::top(Val::Px(4.)),
+                        display: Display::None,
+                        ..default()
+                    },
+                ));
                 panel.spawn((
                     Bit::Rule,
                     Node {
@@ -343,13 +477,64 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         ));
                     });
                 panel
+                    .spawn((
+                        Bit::Touches,
+                        Node {
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: Val::Px(7.),
+                            row_gap: Val::Px(5.),
+                            display: Display::None,
+                            ..default()
+                        },
+                    ))
+                    .with_children(|row| {
+                        for n in 0..TOUCHES.len() {
+                            row.spawn((
+                                Bit::TouchButton,
+                                Reach(Some(n)),
+                                Button,
+                                Node {
+                                    padding: UiRect::axes(Val::Px(9.), Val::Px(3.)),
+                                    border: UiRect::all(Val::Px(1.)),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::NONE),
+                                BorderColor(Color::NONE),
+                                BorderRadius::all(Val::Px(9.)),
+                            ))
+                            .with_children(|b| {
+                                b.spawn((
+                                    Bit::TouchText(n),
+                                    Text::new(""),
+                                    font(13.),
+                                    TextColor(Color::NONE),
+                                ));
+                            });
+                        }
+                    });
+                panel
                     .spawn(Node {
                         flex_direction: FlexDirection::Row,
-                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(16.),
                         ..default()
                     })
                     .with_children(|foot| {
                         foot.spawn((Bit::Keys, Text::new(""), font(11.), TextColor(Color::NONE)));
+                        foot.spawn((Bit::ReachButton, Reach(None), Button, Node::default()))
+                            .with_children(|b| {
+                                b.spawn((
+                                    Bit::ReachText,
+                                    Text::new(""),
+                                    font(11.),
+                                    TextColor(Color::NONE),
+                                ));
+                            });
+                        foot.spawn(Node {
+                            flex_grow: 1.,
+                            ..default()
+                        });
                         foot.spawn((
                             Bit::VoiceNote,
                             Text::new(""),
@@ -427,15 +612,83 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                     pill.spawn((Bit::PromptText, Text::new(""), font(13.), TextColor(PAPER)));
                 });
         });
+    for k in 0..2 {
+        let place = Node {
+            padding: UiRect::axes(Val::Px(CAPTION_ROOM.x), Val::Px(CAPTION_ROOM.y)),
+            ..absolute()
+        };
+        commands
+            .spawn((
+                Bit::Caption(k),
+                place,
+                BackgroundColor(Color::NONE),
+                BorderRadius::all(Val::Px(9.)),
+                ZIndex(23),
+                Visibility::Hidden,
+            ))
+            .with_children(|c| {
+                c.spawn((
+                    Bit::CaptionText(k),
+                    Text::new(""),
+                    font(CAPTION),
+                    TextColor(Color::NONE),
+                    TextLayout::new_with_linebreak(LineBreak::NoWrap),
+                ));
+            });
+    }
+    commands
+        .spawn((
+            Bit::Release,
+            Node {
+                width: Val::Percent(100.),
+                bottom: Val::Percent(6.),
+                justify_content: JustifyContent::Center,
+                ..absolute()
+            },
+            ZIndex(24),
+            Visibility::Hidden,
+        ))
+        .with_children(|line| {
+            line.spawn((
+                Bit::ReleasePill,
+                Release,
+                Button,
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(8.),
+                    padding: UiRect::axes(Val::Px(12.), Val::Px(6.)),
+                    ..default()
+                },
+                BackgroundColor(INK),
+                BorderRadius::all(Val::Px(15.)),
+            ))
+            .with_children(|pill| {
+                pill.spawn((
+                    Node {
+                        padding: UiRect::axes(Val::Px(6.), Val::Px(1.)),
+                        border: UiRect::all(Val::Px(1.)),
+                        ..default()
+                    },
+                    BorderColor(GOLD),
+                    BorderRadius::all(Val::Px(4.)),
+                ))
+                .with_children(|key| {
+                    key.spawn((Text::new("X"), font(11.), TextColor(GOLD)));
+                });
+                pill.spawn((Bit::ReleaseText, Text::new(""), font(13.), TextColor(PAPER)));
+                pill.spawn((Bit::ReleaseNote, Text::new(""), font(11.), TextColor(DIM)));
+            });
+        });
 }
 
-/// Faces the debug panel and the studio can show: every cue but the
-/// head's nod and shake.
-pub(crate) const FACES: [Cue; 27] = {
-    let mut out = [Cue::Calm; 27];
+/// Faces the debug panel and the studio can show: every cue but a nod, a
+/// shake of the head and a cough.
+pub(crate) const FACES: [Cue; 28] = {
+    let mut out = [Cue::Calm; 28];
     let (mut i, mut k) = (0, 0);
     while i < Cue::ALL.len() {
-        if !matches!(Cue::ALL[i], Cue::Nod | Cue::Shake) {
+        if !matches!(Cue::ALL[i], Cue::Nod | Cue::Shake | Cue::Cough) {
             out[k] = Cue::ALL[i];
             k += 1;
         }
@@ -481,7 +734,133 @@ pub(super) fn face_named(name: &str) -> Option<Cue> {
         })
 }
 
-/// Choose the shot: over the player's right shoulder onto the listener's
+/// One of the two who talk, as the camera sees them.
+#[derive(Clone, Copy, Debug)]
+struct Subject {
+    at: Vec3,
+    scale: f32,
+    /// How far the head is from where it rests: followed slowly, followed
+    /// quickly and as it is this very moment.
+    head: [Vec3; 3],
+    /// The hand they gesture with, 0 the right one.
+    hand: usize,
+}
+
+/// Where the camera stands, what it looks at and the face it keeps sharp:
+/// over the player's shoulder on `side`, 1 for the right one.
+fn shot(
+    me: &Subject,
+    them: &Subject,
+    (side, hands): (f32, f32),
+    age: f32,
+    floor: &dyn Fn(Vec3) -> f32,
+) -> [Vec3; 3] {
+    let (forward, right, _) = between(me, them);
+    // The shot goes with the two of them, softly: down with somebody who
+    // sinks to the ground, back with a flinch. It is turned after them
+    // quicker than it is carried.
+    let ([mine, ..], [carried, turned, now]) = (me.head, them.head);
+    let face = them.at + Vec3::Y * 1.5 * them.scale + turned * 0.85;
+    let mut eye = shoulder(me, them, side) + mine * 0.5 + Vec3::Y * (carried.y * 0.30).min(0.);
+    // Somebody down on the ground is looked at from beside the player, not
+    // past their back.
+    let low = ease(((-carried.y - 0.34) / 0.34).clamp(0., 1.));
+    let beside = me.at - forward * 0.40 + right * side * 1.20 + Vec3::Y * 1.12 * me.scale;
+    eye = eye.lerp(beside, low);
+    // Two faces a hand apart are seen from the side: from behind the player
+    // there would be nothing left of the other.
+    let mine = me.at + Vec3::Y * 1.5 * me.scale + mine * 0.85;
+    let heads = (face - mine).xz().length();
+    let hands = ease(hands);
+    let close = ease(((0.66 - heads) / 0.22).clamp(0., 1.)) * (1. - hands);
+    let middle = mine.lerp(face, 0.5);
+    let aside = middle + right * side * 1.40 - forward * 0.24 + Vec3::Y * 0.10;
+    eye = eye.lerp(aside, close);
+    let face = face.lerp(middle, close);
+    // Hands are given lower down, where the panel would cover them: for that
+    // it stands back and sees both of them whole.
+    let ground = 0.5 * (me.at.y + them.at.y);
+    let waist = middle.with_y(ground + 1.21 * 0.5 * (me.scale + them.scale));
+    let back = waist + right * side * 2.20 - forward * 0.55 + Vec3::Y * 0.26;
+    eye = eye.lerp(back, hands);
+    let face = face.lerp(waist, hands);
+    let close = close.max(hands);
+    // A slow push toward the listener keeps the frozen frame alive.
+    eye += (face - eye).normalize_or_zero() * (age * 0.03).min(0.22);
+    eye.y = eye.y.max(floor(eye) + 0.45);
+    // Their face a little off the middle, away from the player's back, and
+    // in the upper third: the hands are to be seen above the panel.
+    let sight = face - eye;
+    let beside = sight.cross(Vec3::Y).normalize_or_zero() * side;
+    let down = (0.090 - 0.045 * close + 0.06 * low) * (1. - hands);
+    let look = face - (beside * 0.114 * (1. - close) + Vec3::Y * down) * sight.length();
+    // Whoever jumps up quicker than the camera follows stays in the picture.
+    let rest = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+    let head = them.at + Vec3::Y * 1.56 * them.scale + now;
+    let more = keep(rest.rotation.inverse() * (head - eye)) * (1. - close);
+    let (yaw, pitch, _) = rest.rotation.to_euler(EulerRot::YXZ);
+    let turn = Quat::from_euler(EulerRot::YXZ, yaw - more.x, pitch + more.y, 0.);
+    [eye, eye + turn * Vec3::NEG_Z * eye.distance(look), face]
+}
+
+/// The way from the player to the other, to the right of it, and how far
+/// apart they stand as far as the camera cares.
+fn between(me: &Subject, them: &Subject) -> (Vec3, Vec3, f32) {
+    let across = (them.at - me.at).with_y(0.);
+    let forward = if across.length() > 0.05 {
+        across.normalize()
+    } else {
+        Vec3::Z
+    };
+    let right = forward.cross(Vec3::Y).normalize_or_zero();
+    (forward, right, across.length().clamp(0.6, 2.6))
+}
+
+/// Behind one shoulder of the player.
+fn shoulder(me: &Subject, them: &Subject, side: f32) -> Vec3 {
+    let (forward, right, gap) = between(me, them);
+    me.at - forward * (0.85 + 0.10 * gap) + right * side * 0.95 + Vec3::Y * 1.69 * me.scale
+}
+
+/// The shoulder that leaves the hand they gesture with in the open, unless
+/// something stands in the way there and not on the other side.
+fn choose_side(me: &Subject, them: &Subject, hidden: &dyn Fn(Vec3, Vec3) -> bool) -> f32 {
+    let side = if them.hand == 0 { -1. } else { 1. };
+    let blocked = |side: f32| hidden(shoulder(me, them, side), them.at);
+    if blocked(side) && !blocked(-side) {
+        -side
+    } else {
+        side
+    }
+}
+
+/// Whether a trunk, a boulder or the landmark stands on the line between two
+/// places. Stalls, wells and beds are lower than the camera looks.
+fn hidden(control: &direct::Control, from: Vec3, to: Vec3) -> bool {
+    use chronicles_core::harvest::Source;
+    let (from, to) = (from.xz(), to.xz());
+    let way = to - from;
+    let on = |p: Vec2, r: f32| {
+        let t = ((p - from).dot(way) / way.length_squared().max(1e-4)).clamp(0., 1.);
+        (from + way * t).distance(p) < r
+    };
+    let landmark = control.local(chronicles_core::GroundPoint { x: 0, z: -30 });
+    on(landmark, 0.95)
+        || control
+            .sites
+            .iter()
+            .filter(|id| !control.removed.contains(id))
+            .any(|id| {
+                let r = if id.source == Source::Tree {
+                    0.28
+                } else {
+                    0.70
+                };
+                on(control.local(id.position()), r)
+            })
+}
+
+/// Choose the shot: over the player's shoulder onto the listener's
 /// face, reached by a swoop from the isometric camera that starts as a far
 /// telephoto lens matching the orthographic view, so the cut is seamless.
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
@@ -491,23 +870,38 @@ fn frame(
     control: Res<direct::Control>,
     roots: Speakers,
     camera: Query<(&Transform, &Projection), MainCamera>,
+    mut ring: Query<&mut Visibility, With<travel::Destination>>,
+    (together, time, real): (Res<Together>, Res<Time>, Option<Res<Time<Real>>>),
+    sun: Query<&Transform, With<daylight::KeyLight>>,
     mut cut: ResMut<Cut>,
 ) {
     let (Some(s), true) = (talk.session.as_ref(), talk.depth > 0.) else {
         cut.from = None;
         cut.shot = None;
+        cut.side = None;
+        cut.hands = 0.;
         return;
     };
     let at = |i: usize| {
         roots
             .iter()
-            .find(|(r, _)| r.0 == direct::actor(i))
-            .map(|(_, t)| (t.translation, t.scale.y))
+            .find(|(r, ..)| r.0 == direct::actor(i))
+            .map(|(_, t, pose)| Subject {
+                at: t.translation,
+                scale: t.scale.y,
+                head: [pose.lean(), pose.track(), pose.away()].map(|l| t.rotation * (l * t.scale)),
+                hand: pose.handed(),
+            })
     };
-    let (Some((me, my_scale)), Some((them, their_scale))) = (at(player.index), at(s.partner))
-    else {
+    let (Some(me), Some(them)) = (at(player.index), at(s.partner)) else {
         return;
     };
+    // The ring round the player's feet belongs to the view from above.
+    if talk.depth > 0.25 {
+        for mut seen in &mut ring {
+            *seen = Visibility::Hidden;
+        }
+    }
     if cut.from.is_none() {
         let Ok((t, lens)) = camera.single() else {
             return;
@@ -522,24 +916,24 @@ fn frame(
     let Some((from, height)) = cut.from else {
         return;
     };
+    // It keeps to one side for as long as they talk.
+    let side = *cut
+        .side
+        .get_or_insert_with(|| choose_side(&me, &them, &|a, b| hidden(&control, a, b)));
+    // It goes back for hands as they reach out, and in again after it.
+    let dt = real.map_or(time.delta_secs(), |r| r.delta_secs()).min(0.1);
+    let meet = f32::from(together.hands_meet(player.index));
+    cut.hands += (meet - cut.hands).clamp(-0.9 * dt, 1.3 * dt);
     // The shot at rest.
-    let across = (them - me).xz();
-    let ahead = if across.length() > 0.05 {
-        across.normalize()
-    } else {
-        Vec2::Y
-    };
-    let forward = Vec3::new(ahead.x, 0., ahead.y);
-    let right = forward.cross(Vec3::Y).normalize_or_zero();
-    let face = them + Vec3::Y * 1.5 * their_scale;
-    let gap = across.length().clamp(0.6, 2.6);
-    let mut eye = me - forward * (1.0 + 0.18 * gap) + right * 0.78 + Vec3::Y * 1.78 * my_scale;
-    // A slow push toward the listener keeps the frozen frame alive.
-    eye += (face - eye).normalize_or_zero() * (s.age * 0.03).min(0.22);
-    eye.y = eye.y.max(control.floor(eye.x, eye.z, true) + 0.45);
-    let look = face.lerp(me + Vec3::Y * 1.55 * my_scale, 0.1) - Vec3::Y * 0.04;
-    let rest = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+    let floor = |p: Vec3| control.floor(p.x, p.z, true);
+    let [eye, look, face] = shot(&me, &them, (side, cut.hands), s.age, &floor);
+    if let Ok(sun) = sun.single() {
+        let back = sun.forward().dot((eye - face).normalize_or_zero());
+        cut.shade = ease((0.35 + back).clamp(0., 1.));
+    }
     let near = eye.distance(look);
+    let rest = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+    let (yaw1, pitch1, _) = rest.rotation.to_euler(EulerRot::YXZ);
     // The isometric camera, seen as a telephoto lens from far behind.
     let back = *from.forward();
     let depth_of_view = (look - from.translation).dot(back).max(1.);
@@ -547,7 +941,6 @@ fn frame(
     let start = from.translation + back * depth_of_view;
     let k = ease(talk.depth);
     let (yaw0, pitch0, _) = from.rotation.to_euler(EulerRot::YXZ);
-    let (yaw1, pitch1, _) = rest.rotation.to_euler(EulerRot::YXZ);
     let turn = (yaw1 - yaw0).sin().atan2((yaw1 - yaw0).cos());
     let rotation = Quat::from_euler(
         EulerRot::YXZ,
@@ -574,6 +967,21 @@ fn frame(
     } else {
         FAR
     };
+}
+
+/// How far the camera has to turn, to the right and up, for a head it sees at
+/// `p` to stay well inside the picture: room for the hair above it, and below
+/// it the panel with the words.
+fn keep(p: Vec3) -> Vec2 {
+    let hold = |a: f32, least: f32, most: f32| {
+        let over = a - a.clamp(least, most);
+        over * over.abs() / (over.abs() + 0.03)
+    };
+    let half = FOV * 0.5;
+    Vec2::new(
+        hold(p.x.atan2(-p.z), -half, half),
+        hold(p.y.atan2(-p.z), -0.30 * half, 0.40 * half),
+    )
 }
 
 /// Fog, focus, colour and a soft key light for the conversation shot.
@@ -689,7 +1097,8 @@ fn grade(
     if let Ok(id) = fill.single()
         && let Ok((mut light, mut transform)) = lights.get_mut(id)
     {
-        light.illuminance = 2400. * k;
+        // Whoever has the sun behind them is not left in the dark.
+        light.illuminance = (2400. + 2100. * cut.shade) * k;
         transform.rotation =
             view.rotation * Quat::from_rotation_y(0.42) * Quat::from_rotation_x(0.12);
     }
@@ -701,13 +1110,16 @@ fn grade(
 fn throttle(talk: Res<Talk>, settings: Option<ResMut<WinitSettings>>) {
     let Some(mut settings) = settings else { return };
     let working = talk.session.as_ref().is_some_and(|s| s.working());
-    let mode = if working {
-        UpdateMode::reactive_low_power(std::time::Duration::from_millis(42))
+    let (focused, unfocused) = if working {
+        let slow = UpdateMode::reactive_low_power(std::time::Duration::from_millis(42));
+        (slow, slow)
     } else {
-        UpdateMode::Continuous
+        let game = WinitSettings::game();
+        (game.focused_mode, game.unfocused_mode)
     };
-    if settings.focused_mode != mode {
-        settings.focused_mode = mode;
+    if (settings.focused_mode, settings.unfocused_mode) != (focused, unfocused) {
+        settings.focused_mode = focused;
+        settings.unfocused_mode = unfocused;
     }
 }
 
@@ -729,6 +1141,98 @@ fn kind(label: &str, up: bool) -> bool {
     matches!(label, "takut" | "kesal") != up
 }
 
+/// Words over somebody's head: where they stand on the screen, and how much
+/// of them there is to see.
+struct Over {
+    at: Vec2,
+    size: Vec2,
+    text: String,
+    fade: f32,
+}
+
+/// The text in lines of about the same length. No letter is lost or added, so
+/// it can be shown as far as it has been said without a word that jumps from
+/// one line to the next.
+fn lines(text: &str) -> String {
+    let mut out: Vec<char> = text.chars().collect();
+    let rows = out.len().div_ceil(LINE).max(1);
+    let wide = (out.len().div_ceil(rows) + 3).min(LINE);
+    let (mut start, mut space) = (0, None);
+    for i in 0..out.len() {
+        if out[i] == ' ' {
+            space = Some(i);
+        }
+        if i - start >= wide
+            && let Some(at) = space.take()
+        {
+            out[at] = '\n';
+            start = at + 1;
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Puts what two people say over their heads, the newest line first. `head`
+/// is where a head is on the screen, `far` how far off in metres, and
+/// `prompt` whoever has the prompt over their head already.
+fn over(
+    captions: &[chat::Caption],
+    head: &dyn Fn(usize) -> Option<Vec2>,
+    far: &dyn Fn(usize) -> f32,
+    prompt: Option<usize>,
+    width: f32,
+) -> Vec<Over> {
+    let mut out: Vec<Over> = Vec::new();
+    for c in captions {
+        let near = 1. - ease((far(c.who) - READS[0]) / (READS[1] - READS[0]));
+        let Some(at) = head(c.who).filter(|_| near > 0.) else {
+            continue;
+        };
+        let text = lines(&c.entry.text);
+        let wide = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        let rows = text.lines().count();
+        let size = Vec2::new(
+            (wide as f32 * 0.6 * CAPTION).ceil() + 2.,
+            rows as f32 * 1.2 * CAPTION,
+        ) + 2. * CAPTION_ROOM;
+        let up = if prompt == Some(c.who) { 42. } else { 8. };
+        let mut at = at - Vec2::new(0.5 * size.x, size.y + up);
+        at.x = at.x.clamp(8., (width - size.x - 8.).max(8.));
+        let mut fade = c.shows * near;
+        if let Some(newer) = out.first() {
+            // What was said before makes room.
+            if meet((at, size), (newer.at, newer.size)) {
+                at.y = newer.at.y - size.y - 5.;
+            }
+            fade *= 0.6;
+        }
+        let text = text.chars().take(c.entry.shown as usize).collect();
+        out.push(Over {
+            at,
+            size,
+            text,
+            fade,
+        });
+    }
+    // Under the top of the screen the older line keeps its place.
+    for o in &mut out {
+        o.at.y = o.at.y.max(TOP);
+    }
+    if let [newer, older] = &mut out[..]
+        && meet((newer.at, newer.size), (older.at, older.size))
+    {
+        newer.at.y = older.at.y + older.size.y + 5.;
+    }
+    out
+}
+
+/// Whether two boxes on the screen come nearer than a few pixels.
+fn meet(a: (Vec2, Vec2), b: (Vec2, Vec2)) -> bool {
+    let apart = (a.0 + 0.5 * a.1 - b.0 - 0.5 * b.1).abs();
+    let room = 0.5 * (a.1 + b.1) + 4.9;
+    apart.x < room.x && apart.y < room.y
+}
+
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn show(
     talk: Res<Talk>,
@@ -737,7 +1241,9 @@ fn show(
     real: Option<Res<Time<Real>>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), MainCamera>,
-    roots: Query<(&ResidentVisual, &Transform), With<figure::Pose>>,
+    roots: Query<(&ResidentVisual, &Transform, &figure::Pose)>,
+    (together, player, ailing): (Res<Together>, Res<market::Player>, Res<ailing::Ailing>),
+    (chats, editor, leaf): (Res<chat::Chats>, Res<studio::Editor>, Res<Leaf>),
     mut nodes: Query<Piece>,
     mut texts: Query<(&Bit, &mut Text, &mut TextColor)>,
     mut spans: Query<(&Bit, &mut TextSpan, &mut TextColor), Without<Text>>,
@@ -750,9 +1256,18 @@ fn show(
     let s = talk.session.as_ref();
     let head = |i: usize| {
         let (c, g) = camera.single().ok()?;
-        let (_, t) = roots.iter().find(|(r, _)| r.0 == direct::actor(i))?;
-        c.world_to_viewport(g, t.translation + Vec3::Y * 2.0 * t.scale.y)
-            .ok()
+        let (_, t, pose) = roots.iter().find(|(r, _, _)| r.0 == direct::actor(i))?;
+        let over = if ailing.lies(i) {
+            pose.joint(chronicles_motion::bone::CHEST) + Vec3::Y * 0.5
+        } else {
+            t.translation + Vec3::Y * 2.0 * t.scale.y
+        };
+        c.world_to_viewport(g, over).ok()
+    };
+    let dark = if editor.open {
+        0.
+    } else {
+        ailing.dark(player.index)
     };
     let tint = mood::tint(s.and_then(|s| s.mood()));
     let age = s.map_or(9., |s| s.age);
@@ -763,9 +1278,25 @@ fn show(
     let near_at = talk
         .near
         .or(talk.caller)
-        .filter(|_| s.is_none())
+        .filter(|i| s.is_none() && !together.with(player.index, *i))
         .and_then(head);
-    for (bit, mut node, visibility, background, border, image) in &mut nodes {
+    let offer = together.offer(player.index).filter(|_| s.is_none());
+    let captions = if s.is_none() && !editor.open {
+        let at = |i: usize| {
+            let (_, t, _) = roots.iter().find(|(r, _, _)| r.0 == direct::actor(i))?;
+            Some(t.translation)
+        };
+        let far = |i: usize| {
+            let both = at(i).zip(at(player.index));
+            both.map_or(f32::INFINITY, |(a, b)| a.distance(b))
+        };
+        let prompt = talk.near.or(talk.caller);
+        over(&chats.captions(), &head, &far, prompt, width)
+    } else {
+        Vec::new()
+    };
+    for (bit, mut node, visibility, background, border, image, hover) in &mut nodes {
+        let over = hover.is_some_and(|i| *i != Interaction::None);
         let show = |v: Option<Mut<Visibility>>, on: bool| {
             if let Some(mut v) = v {
                 v.set_if_neq(if on {
@@ -776,6 +1307,18 @@ fn show(
             }
         };
         match bit {
+            Bit::Closing => {
+                show(visibility, dark > 0.);
+                if let Some(mut image) = image {
+                    image.color = Color::BLACK.with_alpha(ease(1.7 * dark));
+                }
+            }
+            Bit::Dark => {
+                show(visibility, dark > 0.);
+                if let Some(mut bg) = background {
+                    bg.0 = Color::BLACK.with_alpha(ease((dark - 0.3) / 0.7));
+                }
+            }
             Bit::Veil => show(visibility, k > 0.),
             Bit::Vignette => {
                 if let Some(mut image) = image {
@@ -855,14 +1398,81 @@ fn show(
                     Display::None
                 }
             }
+            Bit::Help => {
+                node.display = if s.is_some_and(|s| s.grave) {
+                    Display::Flex
+                } else {
+                    Display::None
+                }
+            }
+            Bit::Touches => {
+                node.display = if s.is_some_and(|s| s.reaching) {
+                    Display::Flex
+                } else {
+                    Display::None
+                }
+            }
+            Bit::TouchButton => {
+                if let Some(mut bg) = background {
+                    bg.0 = GOLD.with_alpha(k * if over { 0.24 } else { 0.07 });
+                }
+                if let Some(mut b) = border {
+                    b.0 = GOLD.with_alpha(k * if over { 0.7 } else { 0.25 });
+                }
+            }
+            Bit::Caption(n) => {
+                let words = captions.get(*n);
+                show(visibility, words.is_some());
+                if let (Some(c), Some(mut bg)) = (words, background) {
+                    (node.left, node.top) = (Val::Px(c.at.x), Val::Px(c.at.y));
+                    (node.width, node.height) = (Val::Px(c.size.x), Val::Px(c.size.y));
+                    bg.0 = INK.with_alpha(0.62 * c.fade);
+                }
+            }
+            Bit::Release => show(visibility, offer.is_some()),
+            Bit::ReleasePill => {
+                if let Some(mut bg) = background {
+                    bg.0 = if over {
+                        Color::srgba(0.10, 0.085, 0.05, 0.92)
+                    } else {
+                        INK
+                    };
+                }
+            }
             _ => {}
         }
     }
     let Some(s) = s else {
-        for (bit, mut text, _) in &mut texts {
+        for (bit, mut text, mut color) in &mut texts {
+            if let Bit::CaptionText(n) = bit
+                && let Some(c) = captions.get(*n)
+            {
+                if text.0 != c.text {
+                    text.0.clone_from(&c.text);
+                }
+                color.set_if_neq(TextColor(PAPER.with_alpha(c.fade)));
+            }
+            if *bit == Bit::DarkText {
+                let tone = DIM.with_alpha(ease(3. * dark - 2.));
+                color.set_if_neq(TextColor(tone));
+            }
+            if matches!(bit, Bit::ReleaseText | Bit::ReleaseNote) {
+                // Who has somebody in the arms does not begin a talk.
+                let line = match (bit, offer) {
+                    (Bit::ReleaseText, Some(line)) => line,
+                    (_, Some("Lepas tangan")) => "Enter bicara",
+                    _ => "",
+                };
+                if text.0 != line {
+                    text.0 = line.to_owned();
+                }
+            }
             if *bit == Bit::PromptText {
                 let line = match (&talk.notice, talk.near, talk.caller) {
                     (Some((note, _)), _, _) => note.clone(),
+                    (None, Some(i), _) if ailing.lies(i) => {
+                        format!("Tolong {}", RESIDENTS[i].name)
+                    }
                     (None, Some(i), Some(c)) if i == c => {
                         format!("{} ingin bicara denganmu", RESIDENTS[i].name)
                     }
@@ -890,6 +1500,14 @@ fn show(
         None => Some(s.intro.clone()),
     }
     .unwrap_or_default();
+    // Two rows of what the player said are enough to know which line it was.
+    let room = 2 * ((width * 0.64 - 46.) / (13. * 0.6)).max(20.) as usize;
+    let earlier = if earlier.chars().count() > room {
+        let kept: String = earlier.chars().take(room - 3).collect();
+        format!("{}...", kept.trim_end())
+    } else {
+        earlier
+    };
     let thinking = s.thinking();
     let placeholder = if thinking.is_some() {
         format!("{} sedang menjawab", s.name)
@@ -905,6 +1523,8 @@ fn show(
     };
     let keys = if reply.is_some_and(|e| !e.done()) {
         "Enter lewati    Esc selesai    F1 debug"
+    } else if reply.is_some() && leaf.more() {
+        "Enter kirim    Esc selesai    F1 debug    Scroll baca ulang"
     } else {
         "Enter kirim    Esc selesai    F1 debug"
     };
@@ -914,6 +1534,7 @@ fn show(
             Bit::MoodTag => (mood_word.clone(), DIM),
             Bit::Earlier => (earlier.clone(), DIM.with_alpha(0.85)),
             Bit::Said => (String::new(), PAPER),
+            Bit::Help => (HELP.to_owned(), GOLD),
             Bit::Entry => ("> ".to_owned(), GOLD),
             Bit::Keys => (keys.to_owned(), DIM.with_alpha(0.8)),
             Bit::VoiceNote => (voice_note(&speech.state()).to_owned(), DIM.with_alpha(0.8)),
@@ -933,6 +1554,16 @@ fn show(
                 None => (String::new(), Color::NONE),
             },
             Bit::PromptText => (String::new(), PAPER),
+            Bit::TouchText(n) => (format!("{}  {}", n + 1, TOUCHES[*n].0), PAPER),
+            Bit::ReachText if s.waiting.is_none() && !s.ended => {
+                let tone = if s.reaching {
+                    GOLD
+                } else {
+                    DIM.with_alpha(0.8)
+                };
+                ("Tab sentuhan".to_owned(), tone)
+            }
+            Bit::ReachText => (String::new(), DIM),
             _ => continue,
         };
         if text.0 != line {
@@ -952,6 +1583,10 @@ fn show(
                 (Some(e), None) => (e.spoken(), PAPER),
                 (None, None) => (String::new(), PAPER),
             },
+            Bit::Coming => match (reply, thinking) {
+                (Some(e), None) => (e.coming(), Color::NONE),
+                _ => (String::new(), Color::NONE),
+            },
             Bit::Typed if s.input.is_empty() => (placeholder.clone(), DIM.with_alpha(0.7)),
             Bit::Typed => (s.input.clone(), PAPER),
             Bit::Caret => ("_".to_owned(), if caret_on { GOLD } else { Color::NONE }),
@@ -964,6 +1599,95 @@ fn show(
     }
 }
 
+/// Where a long reply stands in its few rows. The newest are seen, as with
+/// subtitles; the wheel or the arrow keys turn back to the others.
+#[derive(Resource, Default)]
+struct Leaf {
+    /// How many lines the talk had when this one began, and how far the
+    /// player has turned since they began to talk.
+    of: usize,
+    turned: f32,
+    /// How much of it is above what is seen, in pixels, and how much the
+    /// player wants to be, once they have turned back.
+    up: f32,
+    held: Option<f32>,
+    /// The height of all of it.
+    tall: f32,
+}
+
+impl Leaf {
+    fn turn(&mut self, of: usize, turned: f32, tall: f32, dt: f32) {
+        if of != self.of {
+            // The height is still that of the line before.
+            *self = Self {
+                of,
+                turned,
+                ..default()
+            };
+            return;
+        }
+        self.tall = tall;
+        let most = if self.more() { tall - ROWS * ROW } else { 0. };
+        let by = (turned - self.turned) * ROW;
+        self.turned = turned;
+        if by != 0. {
+            let to = (self.held.unwrap_or(most) - by).clamp(0., most);
+            self.held = (to < most - 1.).then_some(to);
+        }
+        let aim = self.held.unwrap_or(most).min(most);
+        self.up = aim + (self.up - aim) * (-13. * dt).exp();
+        if (self.up - aim).abs() < 0.4 {
+            self.up = aim;
+        }
+    }
+
+    /// Whether there is more of it than can be seen.
+    fn more(&self) -> bool {
+        self.tall > ROWS * ROW + 2.
+    }
+}
+
+/// Moves a long reply up row by row, from the heights of the frame before.
+fn turn(
+    talk: Res<Talk>,
+    time: Res<Time>,
+    real: Option<Res<Time<Real>>>,
+    mut leaf: ResMut<Leaf>,
+    mut parts: Query<(&Bit, &mut Node, &ComputedNode, Option<&mut BackgroundColor>)>,
+) {
+    let Some(s) = &talk.session else { return };
+    let said = parts.iter().find(|p| *p.0 == Bit::Said);
+    let tall = said.map_or(0., |p| p.2.size().y * p.2.inverse_scale_factor());
+    let dt = real.map_or(time.delta_secs(), |r| r.delta_secs());
+    leaf.turn(s.log.len(), s.turned, tall, dt);
+    for (bit, mut node, _, background) in &mut parts {
+        match bit {
+            Bit::Said => {
+                // Not as a margin: the layout takes one below zero wrongly.
+                let up = Val::Px(-leaf.up);
+                if node.top != up {
+                    node.top = up;
+                }
+            }
+            Bit::Slide => {
+                let seen = ROWS * ROW;
+                let share = seen / leaf.tall.max(seen);
+                node.display = if leaf.more() {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+                node.top = Val::Px(leaf.up * share);
+                node.height = Val::Px(seen * share);
+                if let Some(mut bg) = background {
+                    bg.0 = GOLD.with_alpha(0.4 * ease(talk.depth));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The debug panel: what the mind made of the last line, the listener's
 /// feelings and regard for the player, the live face and the voice.
 fn inspect(
@@ -971,6 +1695,7 @@ fn inspect(
     speech: Res<Speech>,
     folk: Res<folk::Folk>,
     player: Res<market::Player>,
+    (together, chats, ailing): (Res<Together>, Res<chat::Chats>, Res<ailing::Ailing>),
     poses: Query<(&ResidentVisual, &figure::Pose)>,
     mut texts: Query<(&Bit, &mut Text)>,
 ) {
@@ -982,11 +1707,20 @@ fn inspect(
     let me = folk.mind(player.index);
     let mut out = vec!["CONVERSATION DEBUG   F1 hides".to_owned()];
     out.push(match speech.state() {
-        VoiceState::Idle => "voice    not started".to_owned(),
-        VoiceState::Starting => "voice    loading the local model".to_owned(),
-        VoiceState::Ready(at) => format!("voice    ready  {at}"),
-        VoiceState::Off(why) => format!("voice    off: {}", plain(&why)),
+        VoiceState::Idle => "LLM      not started".to_owned(),
+        VoiceState::Starting => "LLM      loading the local model".to_owned(),
+        VoiceState::Ready(at) => format!("LLM      ready  {at}"),
+        VoiceState::Off(why) => format!("LLM      off   {}", plain(&why)),
     });
+    out.push(format!(
+        "voice    seed {:016X}   base {:.0} Hz",
+        s.speaker.seed, s.speaker.base
+    ));
+    if let Some(frame) = s.narration.current() {
+        out.push(frame.debug());
+    } else if s.narration.fallback() {
+        out.push("audio    no playback detected   text timing".to_owned());
+    }
     if let Some(p) = society.get(npc) {
         out.push(format!(
             "listener {}  age {}  {}  at {}",
@@ -1023,6 +1757,9 @@ fn inspect(
             f.smile, f.open, f.brow, f.inner, f.lids, f.squint, f.skew, f.gaze.x, f.gaze.y
         ));
     }
+    out.extend(together.describe());
+    out.extend(chats.describe());
+    out.extend(ailing.describe());
     let wit = match wits::Wit::of(s.quick) {
         wits::Wit::Slow => "slow",
         wits::Wit::Ordinary => "ordinary",
@@ -1030,7 +1767,7 @@ fn inspect(
     };
     let arrived = |t: Option<f32>| t.map_or_else(|| "-".to_owned(), |t| format!("{t:.2} s"));
     out.push(format!(
-        "mind     quickness {:.2} ({wit})   thinks {:.1} s   speaks {:.0} letters/s{}",
+        "mind     quickness {:.2} ({wit})   thinks {:.1} s   text pace {:.0} letters/s{}",
         s.quick,
         s.pause,
         s.pace,
@@ -1084,6 +1821,74 @@ fn inspect(
 mod tests {
     use super::*;
 
+    #[test]
+    fn words_over_heads_make_room_for_each_other() {
+        let long =
+            "Kemarin sungai hampir meluap sampai ke ladang, untung semua orang mau membantu.";
+        let broken = lines(long);
+        assert_eq!(broken.replace('\n', " "), long);
+        let rows: Vec<usize> = broken.lines().map(|l| l.chars().count()).collect();
+        assert_eq!(rows.len(), 3, "{broken}");
+        assert!(rows.iter().all(|n| (16..=LINE).contains(n)), "{broken}");
+        assert_eq!(lines("Halo."), "Halo.");
+
+        let mut told = [
+            Entry::said(long.into()),
+            Entry::said("Syukurlah kalau begitu.".into()),
+        ];
+        told[1].shown = 9.;
+        let captions = [(1, &told[1]), (0, &told[0])].map(|(who, entry)| chat::Caption {
+            who,
+            entry,
+            shows: 1.,
+        });
+        let head = |i: usize| Some(Vec2::new(600. + 70. * i as f32, 300.));
+        let seen = over(&captions, &head, &|_| 2., None, 1280.);
+        let [new, old] = &seen[..] else { panic!() };
+        assert_eq!(new.text, "Syukurlah");
+        assert_eq!(new.fade, 1.);
+        assert!(old.fade < 0.7);
+        assert!(
+            old.at.y + old.size.y < new.at.y,
+            "the older line stands above"
+        );
+        assert!(new.at.y + new.size.y < 300.);
+        // Heads at the top of the screen push both down.
+        let head = |i: usize| Some(Vec2::new(600. + 70. * i as f32, 20.));
+        let seen = over(&captions, &head, &|_| 2., None, 1280.);
+        assert_eq!(seen[1].at.y, TOP);
+        assert!(seen[0].at.y > TOP + seen[1].size.y);
+        // From afar nobody can read it.
+        assert!(over(&captions, &head, &|_| 9.5, None, 1280.).is_empty());
+        let half = over(&captions, &head, &|_| 7., None, 1280.);
+        assert!((0.3..0.7).contains(&half[0].fade));
+    }
+
+    #[test]
+    fn a_long_reply_moves_up_row_by_row_and_can_be_read_again() {
+        let mut leaf = Leaf::default();
+        let after = |leaf: &mut Leaf, turned: f32, rows: f32| {
+            for _ in 0..60 {
+                leaf.turn(2, turned, rows * ROW, 1. / 60.);
+            }
+            (leaf.up / ROW * 100.).round() / 100.
+        };
+        assert_eq!(after(&mut leaf, 0., 3.), 0.);
+        assert!(!leaf.more());
+        assert_eq!(after(&mut leaf, 0., 5.), 2., "the newest rows are seen");
+        assert!(leaf.more());
+        // Turned back it stays where they read, also while more is said.
+        assert_eq!(after(&mut leaf, 1., 5.), 1.);
+        assert_eq!(after(&mut leaf, 1., 7.), 1.);
+        assert_eq!(after(&mut leaf, 9., 7.), 0.);
+        // Down at the end again it goes along.
+        assert_eq!(after(&mut leaf, 2., 7.), 4.);
+        assert_eq!(after(&mut leaf, 2., 8.), 5.);
+        // The next line begins at its top.
+        leaf.turn(3, 2., 8. * ROW, 1. / 60.);
+        assert_eq!((leaf.up, leaf.more()), (0., false));
+    }
+
     /// The render systems do not run in the other tests; at least check
     /// that Bevy accepts their queries side by side.
     #[test]
@@ -1094,10 +1899,149 @@ mod tests {
             Box::new(IntoSystem::into_system(grade)),
             Box::new(IntoSystem::into_system(throttle)),
             Box::new(IntoSystem::into_system(show)),
+            Box::new(IntoSystem::into_system(turn)),
             Box::new(IntoSystem::into_system(inspect)),
         ];
         for system in &mut systems {
             system.initialize(&mut world);
+        }
+    }
+
+    /// Two who stand `gap` apart, with the head of the other `head` away from
+    /// where it rests.
+    fn pair(gap: f32, head: Vec3, hand: usize) -> [Subject; 2] {
+        [(Vec3::ZERO, Vec3::ZERO, 0), (Vec3::X * gap, head, hand)].map(|(at, head, hand)| Subject {
+            at,
+            scale: 1.,
+            head: [head; 3],
+            hand,
+        })
+    }
+
+    /// Where the camera sees a place: how far right and up in the picture,
+    /// from -1 to 1, 16 by 9.
+    fn seen([eye, look, _]: [Vec3; 3], p: Vec3) -> Vec2 {
+        let view = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+        let p = view.rotation.inverse() * (p - eye);
+        assert!(p.z < 0., "behind the camera");
+        Vec2::new(p.x / -p.z / (16. / 9.), p.y / -p.z) / (FOV * 0.5).tan()
+    }
+
+    #[test]
+    fn the_shot_leaves_the_hand_they_gesture_with_in_the_open() {
+        for hand in [0, 1] {
+            let [me, them] = pair(1.5, Vec3::ZERO, hand);
+            let side = choose_side(&me, &them, &|_, _| false);
+            let view = shot(&me, &them, (side, 0.), 0., &|_| 0.);
+            // They face the player, so their right hand is toward -Z.
+            let at = |k: usize| {
+                seen(
+                    view,
+                    them.at + Vec3::new(-0.2, 1.1, if k == 0 { -0.3 } else { 0.3 }),
+                )
+            };
+            let back = seen(view, Vec3::Y * 1.4);
+            assert!((at(hand) - back).length() > (at(1 - hand) - back).length() + 0.1);
+            let face = seen(view, them.at + Vec3::Y * 1.56);
+            assert!(
+                face.x.abs() < 0.35 && (0.0..0.6).contains(&face.y),
+                "{face}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tree_in_the_way_sends_the_camera_to_the_other_shoulder() {
+        let [me, them] = pair(1.5, Vec3::ZERO, 0);
+        let free = choose_side(&me, &them, &|_, _| false);
+        let tree = shoulder(&me, &them, free).lerp(them.at, 0.4).xz();
+        let near = |a: Vec3, b: Vec3| {
+            (0..=20).any(|i| a.lerp(b, i as f32 / 20.).xz().distance(tree) < 0.25)
+        };
+        assert_eq!(choose_side(&me, &them, &near), -free);
+        assert_eq!(
+            choose_side(&me, &them, &|_, _| true),
+            free,
+            "no better place"
+        );
+        // The same with a real wood round them.
+        let control = direct::Control::default();
+        let trunk = control
+            .sites
+            .iter()
+            .find(|id| id.source == chronicles_core::harvest::Source::Tree)
+            .unwrap();
+        let p = control.local(trunk.position());
+        let by = |x: f32| Vec3::new(p.x + x, 1.6, p.y);
+        assert!(hidden(&control, by(-1.), by(1.)));
+        assert!(!hidden(&control, by(-0.9), by(-0.5)));
+    }
+
+    #[test]
+    fn a_head_stays_in_the_picture_wherever_it_goes() {
+        // Standing, squatting, leaning in, and springing up while the camera
+        // still looks at the ground.
+        for (gap, slow, now) in [
+            (1.5, Vec3::ZERO, Vec3::ZERO),
+            (1.5, Vec3::new(-0.1, -0.75, 0.), Vec3::new(-0.1, -0.75, 0.)),
+            (
+                1.1,
+                Vec3::new(-0.45, -0.12, 0.),
+                Vec3::new(-0.45, -0.12, 0.),
+            ),
+            (1.5, Vec3::new(0., -0.75, 0.), Vec3::ZERO),
+            (2.4, Vec3::ZERO, Vec3::new(0.2, -0.75, 0.4)),
+        ] {
+            for hand in [0, 1] {
+                let [me, mut them] = pair(gap, slow, hand);
+                them.head[2] = now;
+                let side = choose_side(&me, &them, &|_, _| false);
+                let view = shot(&me, &them, (side, 0.), 0., &|_| 0.);
+                let head = seen(view, them.at + Vec3::Y * 1.56 + now);
+                assert!(head.x.abs() < 0.75, "{gap} {slow} {now}: {head}");
+                assert!(
+                    (-0.55..0.80).contains(&head.y),
+                    "{gap} {slow} {now}: {head}"
+                );
+                assert!(view[0].y >= 0.45);
+            }
+        }
+        // Nothing is turned while the head is where it should be.
+        assert_eq!(keep(Vec3::new(0., 0.05, -1.)), Vec2::ZERO);
+        assert!(keep(Vec3::new(0., 0.5, -1.)).y > 0.2);
+    }
+
+    #[test]
+    fn two_faces_close_together_are_seen_from_the_side() {
+        let [me, them] = pair(0.75, Vec3::new(-0.42, -0.1, 0.), 0);
+        let view = shot(&me, &them, (-1., 0.), 0., &|_| 0.);
+        let sight = (view[1] - view[0]).normalize();
+        assert!(sight.dot(Vec3::X).abs() < 0.45, "{sight}");
+        let [mine, theirs] = [Vec3::Y * 1.56, them.at + Vec3::Y * 1.56 + them.head[2]];
+        let [a, b] = [mine, theirs].map(|p| seen(view, p));
+        assert!(
+            a.x * b.x < 0.02 && a.x.abs().max(b.x.abs()) < 0.7,
+            "{a} {b}"
+        );
+    }
+
+    #[test]
+    fn hands_that_meet_are_seen_above_the_words() {
+        for gap in [0.70, 0.95] {
+            for (side, bow) in [(1., 0.), (-1., 0.), (1., 0.35)] {
+                let [me, them] = pair(gap, Vec3::new(-0.6 * bow, -bow, 0.), 0);
+                let view = shot(&me, &them, (side, 1.), 0., &|_| 0.);
+                let hands = seen(view, Vec3::new(0.5 * gap, 1.0, 0.));
+                // The panel takes the lowest quarter and a little more.
+                assert!(
+                    (-0.42..0.).contains(&hands.y) && hands.x.abs() < 0.2,
+                    "{gap}: {hands}"
+                );
+                for (who, bow) in [(&me, 0.), (&them, bow)] {
+                    let crown = seen(view, who.at + Vec3::new(-0.6 * bow, 1.76 - bow, 0.));
+                    assert!(crown.y < 0.90 && crown.x.abs() < 0.6, "{gap}: {crown}");
+                }
+            }
         }
     }
 

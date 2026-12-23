@@ -1005,6 +1005,77 @@ The faces also move:
 
 **Not saved.** The performance and the faces are presentation only; nothing about them is saved.
 
+### Stage 35.1 — Expression generator in the character studio
+
+Owner request: an expression generator in the character studio, where every expression (sad, happy, angry and the others) has its own seed that marks the character, and that seed can be changed to decide what expression the character holds.
+
+**A seed for every expression** (`game/chronicles_game/src/talk/seeds.rs`). Each of the 27 faces of each resident has a number from 0 to 999999. The one they are born with comes from the seed of their face and the name of the expression. Its last two bits are the person's own, so all their lopsided looks still fall to one side and their head leans one way. `Seeds` holds only the numbers given in the studio; giving someone the number they were born with removes it again.
+
+**The number alone tells the expression** (`talk/style.rs`). Everything Stage 35 drew from the face's seed now comes from the expression's: its kinds, the slant on each control, the side, the lean, how it flushes and trembles, its strength and its rhythm. So the same number gives the same expression to anyone, on their own face, and changing one leaves the other 26 as they were. There are two exceptions. A thinking face still follows how quick the mind is, and how fast faces change belongs to the person. Every showing still varies a little around the person's form.
+
+**Seeds that can be told apart.** In Stage 35 every face was a blend of all its kinds. Side by side, sixteen seeds gave sixteen nearly equal smiles, because the blend always came out near the average. Now:
+
+- the kinds are bolder and use most of the rig's range. The main expressions have three or four;
+- a seed takes two kinds, and the first makes up at least 55% of the face;
+- it adds two of 21 habits, such as crooked, narrow eyes, high brows, tight lips, a wrinkled nose, a tilted head or chin up;
+- a habit that would make another feeling of the face is left out. Each habit lists the expressions it does not suit, and none may work against a control the face is made of. Anger keeps its lowered brows and sadness its raised ones, whatever the seed.
+
+Brows can only be drawn down so far. Past that the skin between them folds in the mesh, so `expression` eases both controls there. `Face::brows` now lays every row of a brow on the skin, not only its two edges. Before, the ridge came through a broad brow as it was lowered, which showed as holes in Aru's.
+
+The faces the three residents were born with therefore differ from those of Stage 35.
+
+**The panel** (`studio/generator.rs`, documented in `docs/FACE.md`). It stands on the right of the F2 studio while the Face section is open. It lists all 27 expressions with their seeds, and the resident wears the chosen one. A seed can be drawn at random, typed, stepped and taken back, for one expression or for all of them. The panel also names the kinds and the habits that the seed gives.
+
+**One path for every face** (`talk.rs`). `faces` decides what every resident shows, in the world, in a conversation and in the studio, and `persona` gives it their seeds and their quickness. The studio therefore shows what the game will show. It also counts the time from the moment an expression or a seed is chosen. Before, a laugh had always quieted into a smile by the time it was looked at.
+
+**Saved.** Player saves gain an optional `expressions` field: the given seeds by resident and by the name of the expression. It is left out when nobody was given one, and older saves load as before. An unknown resident, an unknown expression or a number out of range is refused before anything is changed.
+
+### Stage 36 — Bodies that feel, touch, fall ill and grow old
+
+Owner request, in short: a fully rigged body animated as if by motion capture, with laughter, tears, anger, shyness and breath that go through the whole person; tears; one signature gesture for every expression of every character; several feelings in one reply; every sentence of the player remembered and felt in the relationship; the same between residents; hair that is tied, let down and played with; handshake, hug, kiss, carrying and walking hand in hand; wounds, illness and fainting for residents and player; fat and thin bodies; age from 18 to 100. Reuse the inverse kinematics the game already has. Performance stays first. The rig, the shape and the studio page are described in [BODY.md](BODY.md).
+
+**A new crate, `chronicles_motion`.** Geometry without Bevy, so it is tested by itself. The two-link solver of Stage 31.1 and the contact plane of Stage 32 moved there from the game's `gait.rs` and now serve hands as well as feet. A person is stepped with their own `Ask` (mood, gesture, breath, what hurts, whom they look at) and answers with 67 joints. Nothing is played back from a clip: a gesture is a few targets, and the body gets there by springs whose speed and reach are limited like a person's. That is what lets anything break off at any time and flow into anything else.
+
+**From feeling to body** (`talk/bearing.rs`, `talk/stage.rs`). `faces` still decides the face. `bearing` takes the same cue, strength and seed and gives it a stance, a mood of the muscles and now and then one of 58 gestures. Each expression seed has a signature among them. `follows` keeps two feelings connected: what comes after a gesture is chosen for what it follows. The two in a conversation live on real time while the world stands still. Everybody else lives on world time. Two cues are new: Pain, a face with seeds of its own like the other 27, and Cough, which passes like a nod.
+
+**Several feelings in one reply** (`dialogue/passage.rs`, `dialogue/perform.rs`). A line that hurts in the middle of a happy talk is met by a passage: the smile stops, a fright, then anger or tears, by that person's nature. The listener's face changes while the player's words are still being taken in. The voice may still write its own tags.
+
+**Every sentence counts** (`memory.rs`, `Said`; `WordRules`). Whatever the player says is kept with how it was meant and how deep it went. It comes back by itself (`echoes`), moves affection a little each time, colours how sincere the next words sound, and is quoted when it matters. Residents keep only the last 24 lines of each other and all of the player's. A cruel line hurts more after kind ones, and kind ones do less while a cruel one is fresh.
+
+**Terrible news, and a player who needs somebody** (`dialogue/news.rs`, `talk/alarm.rs`; `NewsRules`). What the player says of a death, a danger, a wound, a burnt house, or of their own grief, fear and loneliness is read together with whom it is about: the player, the listener's own kin, or somebody by name. How it is taken depends on what the listener knows. A mother who hears that her child went under drops everything and runs, to the river, the lake, the well, the market, the woods or the house that was named, else to the one it is about, or home. There she looks about. Whoever was not told where asks for it first. A stranger's need sends people running as well once they know the place. She doubts somebody she does not trust, but goes when they insist. Nobody goes to bed or to the well on the way to somebody. Whoever has lied to her once does not make her run a second time. She sees for herself. If it was true, she knows whom to rely on. If not, she comes back to the player, speaks first and asks why, and later tells others of the lie. When it is the player who has lost somebody, the listener stays with that for up to six lines without losing patience, asks about the dead and may tell of a loss of their own. Whoever writes that they want to die is taken seriously by everybody, also by those who resent them. The panel then shows the help line of the Indonesian Ministry of Health until the talk ends, because it may not be part of the game.
+
+**Residents with each other** (`dialogue/among.rs`, `talk/chat.rs`). Now and then one walks up to another and they talk: weather and work, worries, a grudge, love, or what the player said to one of them. The words are captions over their heads, readable from nearby. Both keep what was said, and the bond changes. One pair talks at a time. Two who love each other may then walk hand in hand to the lake or the river, look at the water side by side and go back to their day.
+
+**Touch** (`dialogue/touch.rs`, `talk/together.rs`). Either side can ask. The mind answers from the bond, custom, onlookers, mood and nature: gladly, willingly, shyly, not now, or no, and a forced touch costs far more than a refused one. Under eighteen there is only a handshake and a *salim*. Kin do not kiss on the lips unless they are married.
+
+**Bodies in the mind** (`chronicles_mind::body`; `BodyRules`). Wounds with a place and a cause, four ailments, vigour, shock and weight. The weather wounds for real, wet and hungry people fall ill, one infects the house, the old are frailer. Somebody who falls below the threshold faints. Care by a relative shortens an illness. The player's own body follows the same rules but never falls to where people die. Residents can die of it, and the engine records the death. The game tells the engine's `HealthCondition` records about each wound and illness.
+
+**Its director in the game** (`talk/ailing.rs`). Coughs, stabs of pain, the faint, who runs to help, what the player sees and hears of it. Whoever faints falls to a side where there is room, not into a bed or a wall. A helper runs right to their side without stepping over them, and drops to their knees. Everybody else walks round whoever lies there (`pass::skirt`). The condition enters every face: pallor, tired lids, and fear, tears or a blank look by turns.
+
+**Weight and years** (`body/build.rs`, `growth.rs`, `Profile::lived`). `Profile` carries weight and years beside the sliders. They are never part of the slider array or of saved looks: the mind owns them. The anatomical study in the studio always shows the plain body.
+
+**The panel and the picture** (`talk/look.rs`). A long reply is seen three rows at a time and slides on as it is spoken, like a subtitle, so the body behind it stays in view. The wheel and the arrow keys turn it back. While the voice writes, the game draws 24 frames a second whether its window is in front or not. In ten live replies (RTX 3050 laptop, Qwen3-4B Q4_K_M) the first words took 0.8–1.9 s and were there by the end of the listener's own pause every time, give or take 0.03 s.
+
+**Order in a frame.** `approach → converse → alarm::run → hail::call → chat::tend → together::tend → ailing::tend → advance_simulation → stage::play → render_residents → animate → joints → drape → weep → blink → fasten`. `figure::populate` and `figure::grow` run right after the world step. Somebody nobody sees is not drawn: no cloth, no hair, no tears.
+
+**Calibration, all of it proposed.** `SOUL_RULES_VERSION` is 3. It adds `WordRules`, `AmongRules`, `NewsRules` and `BodyRules` with their defaults in `rules.rs`; older saves load with those defaults. Some numbers still live beside the code that uses them and are proposals as well:
+
+| Where | What |
+|---|---|
+| `dialogue/touch.rs`, `Touch::{asks, warms, offends}` | nearness a touch asks for (handshake 0, hug 0.36, kiss on the cheek 0.46, lips 0.52), affection it brings, how much it offends |
+| `dialogue/among.rs`, `matters`, `hear`, `settles`, `strolls` | what presses to be said, how it is taken, when a grudge is settled |
+| `dialogue/news.rs`, `DEAR`, `FRESH`, `STAYS` | closeness from which news strikes home (0.35), days for which word of a death means the one they already mourn (40), lines they stay with somebody's trouble (6) |
+| `talk/alarm.rs` | a run lasts 45 s at most, a look about 5.2 s, somebody they came for is seen from 5 m |
+| `dialogue/judge.rs` | plain and friendly words threaten nobody's face: closeness takes away up to all of the threat, tender words 70% |
+| `body.rs`, `Condition`, `tend`, `shows` | how wounds and illness add up to pallor, weakness and pain, and which face they put on |
+| `folk.rs`, `RUNS`, `BRISK`, `pace` | steps a tick: 3 on a stroll, 8 at a brisk walk, 16 or 14 at a run by years and weight, the ill 1 or 2 and twice that in haste |
+| `run.rs`, `FROM` | a run begins above 2.5 m/s and ends below 2.25 |
+| `talk/ailing.rs` | lying 15–38 s after a faint (the player 9–12 s), at least 100 s on one's feet before the next one |
+
+In six villages over six years: 49–55 people living, about one illness each a year (a tenth of them lung fever), ill for 2% of the days, too weak to stand for 0.04%, one to three deaths of it.
+
+**Not there yet.** Ages 0–17, which the owner has set aside for their own session. A sound for the cough, and a voice for residents who talk with each other. Lying in the beds of the hamlet, and lifting somebody who has fainted. Hands do not push hair aside in a hug.
+
 ## 6. Migration stage map
 
 The project has progressed through these foundations:
@@ -1056,6 +1127,8 @@ The project has progressed through these foundations:
 | 34.1 | Streamed replies, a per-person thinking pause and speaking pace, the far world hidden in the conversation shot | Local implementation |
 | 34.2 | Residents who come to the player to ask for help, and promises kept or broken | Local implementation |
 | 35 | Faces planned with every line, each person's own expressions from their seed, face changes and thinking pauses mid-reply | Local implementation |
+| 35.1 | Expression generator in the character studio: a seed for every expression of every resident, saved and used everywhere | Local implementation |
+| 36 | Bodies that feel, touch, fall ill and grow old: full rig, motion for every feeling, tears, touch between two, every sentence remembered, wounds, illness, weight and age | Local implementation |
 | 33.9 | Global drainage, regional climate, persistent erosion and forest recruitment | Local implementation |
 | 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
 | 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |

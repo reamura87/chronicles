@@ -34,10 +34,14 @@ pub(super) fn label(s: Stance) -> &'static str {
         Angry => "marah",
         Afraid => "takut",
         Leaving => "pamit",
+        Hurt => "terluka hati",
+        Shaken => "terguncang",
+        Grieving => "berkabung",
+        Caring => "iba",
     }
 }
 
-pub(super) const STANCES: [Stance; 25] = {
+pub(super) const STANCES: [Stance; 29] = {
     use Stance::*;
     [
         Warm,
@@ -65,6 +69,10 @@ pub(super) const STANCES: [Stance; 25] = {
         Angry,
         Afraid,
         Leaving,
+        Hurt,
+        Shaken,
+        Grieving,
+        Caring,
     ]
 };
 
@@ -73,12 +81,12 @@ pub(super) const STANCES: [Stance; 25] = {
 pub(super) fn tint(s: Option<Stance>) -> Color {
     use Stance::*;
     match s {
-        Some(Warm | Pleased | Moved | Agreeable | Flustered | Softening | Engaged) => {
+        Some(Warm | Pleased | Moved | Agreeable | Flustered | Softening | Engaged | Caring) => {
             Color::srgb(0.36, 0.2, 0.07)
         }
         Some(Irritated | Offended | Defiant | Confronting | Angry) => Color::srgb(0.36, 0.03, 0.04),
-        Some(Afraid) => Color::srgb(0.15, 0.05, 0.24),
-        Some(Cold | Suspicious | Uncomfortable | Refusing) => Color::srgb(0.04, 0.08, 0.12),
+        Some(Afraid | Shaken) => Color::srgb(0.15, 0.05, 0.24),
+        Some(Cold | Suspicious | Uncomfortable | Refusing | Hurt) => Color::srgb(0.04, 0.08, 0.12),
         _ => Color::srgb(0.03, 0.06, 0.1),
     }
 }

@@ -8,6 +8,7 @@ struct WaterSurvey;
 mod terrain;
 mod relief;
 mod breeze;
+mod portrait;
 mod daylight;
 mod weather;
 mod climate;
@@ -25,7 +26,6 @@ mod foliage;
 mod overlay;
 mod studio;
 mod surface;
-mod gait;
 mod profile;
 mod figure;
 mod viewpoint;
@@ -143,6 +143,10 @@ fn preview_engine(market_day: bool) -> SimulationEngine {
 }
 
 fn main() {
+    if std::env::args().any(|a|a=="--profile-portrait") {
+        figure::portrait_cost();
+        return;
+    }
     if std::env::args().any(|a|a=="--profile-watershed") {
         hydro::world::profile();
         return;
@@ -198,11 +202,25 @@ fn main() {
             app.add_plugins(talk::Preview{capture:std::env::args().any(|arg|arg=="--capture-talk"||arg=="--capture-plea"||arg=="--capture-expressions"),plea,faces});
             app.insert_resource(save::Slot{directory:"saves/talk-preview".into(),..default()});
         }
-        if std::env::args().any(|arg|arg=="--capture-hair") {
+        if std::env::args().any(|arg|matches!(arg.as_str(),"--capture-hair"|"--capture-body"|"--capture-studio"|"--capture-portrait"|"--capture-tongue")) {
             app.insert_resource(save::Slot{directory:"saves/hair-preview".into(),..default()});
             app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                 std::time::Duration::from_secs_f64(1./30.)));
-            app.add_systems(PreUpdate,studio::capture_hair.after(bevy::input::InputSystem));
+            if std::env::args().any(|arg|arg=="--capture-tongue"){
+                app.add_plugins(talk::TonguePreview::default());
+            }else if std::env::args().any(|arg|arg=="--capture-portrait"){
+                app.add_systems(PreUpdate,studio::capture_portrait.after(bevy::input::InputSystem));
+            }else if std::env::args().any(|arg|arg=="--capture-studio"){
+                app.add_systems(PreUpdate,studio::capture_studio.after(bevy::input::InputSystem));
+            }else {
+                app.add_systems(PreUpdate,studio::capture_hair.after(bevy::input::InputSystem));
+            }
+        }
+        if std::env::args().any(|arg|arg=="--capture-generator") {
+            app.insert_resource(save::Slot{directory:"saves/hair-preview".into(),..default()});
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f64(1./30.)));
+            app.add_systems(PreUpdate,studio::capture_generator.after(bevy::input::InputSystem));
         }
         if std::env::args().any(|arg|arg=="--desert") {
             control.water.desert=true;
@@ -249,7 +267,12 @@ fn main() {
     if !legacy && !patrol {
         app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature,silhouette::PlayerOutline,talk::Scene));
     }
+    app.add_systems(PostUpdate,figure::announce.after(bevy::asset::AssetEvents));
     app.add_plugins(MaterialPlugin::<breeze::Foliage>::default())
+        // The depth-only pass uses the coarse atlas mask. Write character
+        // depth with the procedural strand edges in the colour pass instead.
+        .add_plugins(MaterialPlugin::<portrait::Portrait>{prepass_enabled:false,..default()})
+        .add_systems(Startup,portrait::setup)
         .add_plugins(MaterialPlugin::<water_view::light::Water>::default())
         .add_systems(Startup,water_view::light::setup)
         .add_systems(Startup,breeze::setup)
@@ -264,7 +287,7 @@ fn main() {
             distance: if legacy || patrol || std::env::args().any(|arg|arg=="--water-preview") {13.} else {19.},
         })
         .init_resource::<PreviewVision>()
-        .add_systems(Startup, (setup_scene, studio::spawn, vision::spawn_screen, needs::spawn_sites))
+        .add_systems(Startup, (setup_scene, studio::spawn, studio::spawn_generator, vision::spawn_screen, needs::spawn_sites))
         .add_plugins(PreviewControls)
         .add_plugins(overlay::Overlay)
         .run();
@@ -278,12 +301,13 @@ fn legacy_controls(mode: Option<Res<direct::Control>>) -> bool { mode.is_none() 
 impl Plugin for PreviewControls {
     fn build(&self, app: &mut App) {
         app.add_plugins(talk::Conversations);
-        app.init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>()
+        app.init_resource::<Assets<bevy::render::mesh::skinning::SkinnedMeshInverseBindposes>>()
+            .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Generator>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<Assets<portrait::Portrait>>()
             .init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
             Update,
             (
                 save::handle,
-                (studio::input,gathering::cancel_on_overlay).chain().run_if(resource_exists::<direct::Control>),
+                (studio::input,studio::generate,gathering::cancel_on_overlay).chain().run_if(resource_exists::<direct::Control>),
                 (
                     toggle_pause,
                     change_speed,
@@ -298,17 +322,17 @@ impl Plugin for PreviewControls {
                 sync_camera.run_if(legacy_controls),
                 vision::sync_screen,
                 travel::marker.run_if(legacy_controls),
-                figure::populate.run_if(resource_exists::<Assets<Mesh>>),
+                (figure::populate,figure::grow).chain().run_if(resource_exists::<Assets<Mesh>>),
                 (render_residents,direct::interpolate.run_if(resource_exists::<direct::Control>)).chain(),
                 viewpoint::look.run_if(resource_exists::<direct::Control>),
                 (figure::animate,direct::follow.run_if(resource_exists::<direct::Control>)).chain(),
-                (figure::fit_hem,figure::blink).chain().run_if(resource_exists::<Assets<Mesh>>),
+                (figure::joints,figure::drape,figure::weep,figure::blink,figure::fasten).chain().run_if(resource_exists::<Assets<Mesh>>),
                 (viewpoint::isolate,viewpoint::sync,viewpoint::lighting).chain().run_if(resource_exists::<direct::Control>),
                 figure::move_hair.after(weather::update).run_if(resource_exists::<Assets<Mesh>>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
-                (viewpoint::hint,studio::draw).chain().run_if(resource_exists::<direct::Control>),
+                (viewpoint::hint,studio::draw,studio::draw_generator).chain().run_if(resource_exists::<direct::Control>),
             )
                 .chain(),
         );
@@ -527,8 +551,8 @@ fn advance_simulation(
             }
             needs::pack_spares(&mut session.0);
             travel::arrive(&mut session.0, &mut player);
-            let held = folk.as_deref().map(folk::Folk::held).unwrap_or_default();
-            needs::plan(&mut session.0, player.index, player.trip != travel::Trip::Auto, &held);
+            let kept = folk.as_deref().map(folk::Folk::kept).unwrap_or_default();
+            needs::plan(&mut session.0, player.index, player.trip != travel::Trip::Auto, &kept);
             vision.sample_tick(&mut session.0);
         }
         // Arrival events have been handled. The HUD reads committed balances.
@@ -1509,13 +1533,13 @@ mod tests {
         let world=app.world_mut();
         assert_eq!(world.resource::<Assets<Image>>().len(),3);
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),45); // fifteen parts each
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),18); // six meshes per resident, including the welded skin
         keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
         let world=app.world_mut();
         let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),45); // fifteen parts each
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),18); // six meshes per resident, including the welded skin
         let visible=|app:&mut App| {
             let world=app.world_mut();
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
@@ -1554,15 +1578,18 @@ mod tests {
             let mut a=direct_app();
             a.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
             keys(&mut a,&[],0);
-            let mut prev=0.;
-            for i in 0..(800/dt) {
+            // A figure gathers pace and then goes evenly, whatever the frames.
+            let (mut prev,mut last)=(0.,0.);
+            for i in 0..(1800/dt) {
                 keys(&mut a,&[KeyCode::KeyD],dt);
                 let world=a.world_mut();
                 let center=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap().translation-Vec3::splat(19.)-Vec3::Y*0.72;
                 let root=world.query::<(&ResidentVisual,&Transform)>().iter(world).find(|(r,_)|r.0==direct::actor(0)).unwrap().1;
                 assert!(center.distance(root.translation)<0.0001);
-                if i*dt>350 {assert!((center.x-prev-0.002*dt as f32).abs()<0.002);}
-                prev=center.x;
+                let by=center.x-prev;
+                if i*dt>1200 {assert!((by-0.002*dt as f32).abs()<0.002);}
+                else {assert!(i<2 || (-0.001..0.0026*dt as f32+0.002).contains(&by) && by>last-0.004);}
+                (prev,last)=(center.x,by);
             }
         }
     }
@@ -1585,6 +1612,29 @@ mod tests {
     }
 
     #[test]
+    fn anatomy_is_local_to_one_studio_session() {
+        let mut app=direct_app();
+        let folk=folk::Folk::new(&app.world().resource::<SimulationSession>().0);
+        app.insert_resource(folk);
+        app.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
+        keys(&mut app,&[KeyCode::F2],0);
+        let saved=save::encode(app.world()).unwrap();
+        let count=|app:&mut App|{
+            let world=app.world_mut();
+            world.query::<&figure::Part>().iter(world).filter(|p|matches!(p,figure::Part::Waist)).count()
+        };
+        assert_eq!(count(&mut app),3);
+        for selected in [0,1,2] {
+            keys(&mut app,&[KeyCode::KeyU],0);
+            assert_eq!(app.world().resource::<studio::Editor>().study(selected),Some(direct::actor(selected)));
+            assert_eq!(count(&mut app),2);
+            if selected==0 {assert_eq!(saved,save::encode(app.world()).unwrap());}
+            keys(&mut app,&[if selected==2 {KeyCode::F2}else{KeyCode::Tab}],0);
+            assert_eq!(count(&mut app),3);
+        }
+    }
+
+    #[test]
     fn studio_can_isolate_the_face_and_preview_emotions_without_editing_a_save() {
         let mut app=direct_app();
         app.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
@@ -1599,11 +1649,15 @@ mod tests {
         };
         keys(&mut app,&[KeyCode::KeyV,KeyCode::KeyE],100);
         assert_eq!(hair(&mut app),6);
-        assert_ne!(app.world().resource::<studio::Editor>().preview(1,0.5),figure::face::Expression::default());
+        let mood=|app:&mut App|{
+            let world=app.world_mut();
+            world.query::<&figure::Pose>().iter(world).next().unwrap().direction.mood
+        };
+        assert_ne!(mood(&mut app),figure::face::Expression::default());
         assert_eq!(before,save::encode(app.world()).unwrap());
         keys(&mut app,&[KeyCode::F2],100);
         assert_eq!(hair(&mut app),0);
-        assert_eq!(app.world().resource::<studio::Editor>().preview(1,0.5),figure::face::Expression::default());
+        assert_eq!(mood(&mut app),figure::face::Expression::default());
     }
 
     #[test]

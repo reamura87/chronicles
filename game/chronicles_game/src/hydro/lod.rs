@@ -34,8 +34,7 @@ fn decode(code: i64) -> Key {
 fn valid_key((x, z): Key) -> bool {
     x % 16 == 0
         && z % 16 == 0
-        && x >= -planet::WIDTH / 2
-        && x < planet::WIDTH / 2
+        && (-planet::WIDTH / 2..planet::WIDTH / 2).contains(&x)
         && z.unsigned_abs() <= planet::POLE as u32 / 10 + R as u32 * S as u32
 }
 fn tile(p: GroundPoint) -> Key {

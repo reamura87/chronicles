@@ -6,35 +6,38 @@ fn gauss(x:f32,y:f32)->f32 {(-x*x-y*y).exp()}
 pub(super) fn ramp(x:f32)->f32 {let t=x.clamp(0.,1.);t*t*(3.-2.*t)}
 fn blend(a:f32,b:f32,t:f32)->f32 {a+(b-a)*t}
 
-// A shared lattice keeps both position and shading continuous across quads.
+// Keep one vertex per lattice sample, including at the two edges of a seam.
+// Neighbouring triangles share shading and the same animation weights.
 pub(super) fn patch(m:&mut Paint,s:Surface,nx:usize,ny:usize,sample:impl Fn(f32,f32)->(Vec3,Vec3)) {
-    let mut points=Vec::with_capacity((nx+1)*(ny+1));
+    let first=m.xyz.len();
+    let width=nx+1;
+    let n=width*(ny+1);
+    m.xyz.reserve(n);
+    m.colors.reserve(n);
+    m.uv.reserve(n);
+    m.normals.reserve(n);
+    m.indices.reserve(nx*ny*6);
     for j in 0..=ny {
         for i in 0..=nx {
             let u=i as f32/nx as f32;
             let v=j as f32/ny as f32;
             let (p,c)=sample(u,v);
-            points.push((p,c,s.uv(u,v)));
+            m.xyz.push(p.to_array());
+            m.colors.push(c.extend(1.).to_array());
+            m.uv.push(s.uv(u,v));
         }
     }
-    let width=nx+1;
-    let mut normals=Vec::with_capacity(points.len());
-    for (k,(p,_,_)) in points.iter().enumerate() {
-        let i=k%width;
-        let j=k/width;
-        let dx=points[j*width+(i+1).min(nx)].0-points[j*width+i.saturating_sub(1)].0;
-        let dy=points[(j+1).min(ny)*width+i].0-points[j.saturating_sub(1)*width+i].0;
-        normals.push(dx.cross(dy).try_normalize().unwrap_or_else(||p.normalize_or_zero()));
-    }
-    for j in 0..ny {
-        for i in 0..nx {
-            let a=i+j*width;
-            for k in [a,a+1,a+width,a+width,a+1,a+width+1] {
-                let (p,c,uv)=points[k];
-                m.xyz.push(p.to_array());
-                m.colors.push(c.extend(1.).to_array());
-                m.uv.push(uv);
-                m.normals.push(normals[k].to_array());
+    let at=|i:usize,j:usize|Vec3::from(m.xyz[first+j*width+i]);
+    for j in 0..=ny {
+        for i in 0..=nx {
+            let dx=at((i+1).min(nx),j)-at(i.saturating_sub(1),j);
+            let dy=at(i,(j+1).min(ny))-at(i,j.saturating_sub(1));
+            let normal=dx.cross(dy).try_normalize().unwrap_or(Vec3::Z);
+            m.normals.push(normal.to_array());
+            if i<nx && j<ny {
+                let a=(first+j*width+i) as u32;
+                let b=a+width as u32;
+                m.indices.extend([a,a+1,b,b,a+1,b+1]);
             }
         }
     }
@@ -77,6 +80,11 @@ pub(crate) struct Expression {
     /// Head pose, -1 to 1 on each axis: x lowers the chin, y turns the face
     /// to its own left, z tilts it toward its right shoulder.
     pub head:Vec3,
+    /// Water standing on the lower lids, 0 to 1. It is the body that weeps
+    /// (`figure::tears`); no feeling sets it.
+    pub wet:f32,
+    /// Eyes reddened by tears, 0 to 1, likewise.
+    pub sore:f32,
 }
 
 impl Expression {
@@ -88,19 +96,22 @@ impl Expression {
             inner:s(self.inner),lids:s(self.lids),squint:u(self.squint),
             skew:s(self.skew),gaze:Vec2::new(s(self.gaze.x),s(self.gaze.y)),
             sneer:u(self.sneer),press:u(self.press),pout:u(self.pout),stretch:u(self.stretch),blush:u(self.blush),
-            head:Vec3::new(s(self.head.x),s(self.head.y),s(self.head.z)) }
+            head:Vec3::new(s(self.head.x),s(self.head.y),s(self.head.z)),
+            wet:u(self.wet),sore:u(self.sore) }
     }
 
     /// Skin and inserts must use the same pose within each cache interval,
     /// even when a speech frame only rebuilds the lower half of the rig.
-    pub(super) fn sampled(self)->Self {
+    pub(super) fn sampled(self,detailed:bool)->Self {
         let q=|x:f32| (x*16.).round()/16.;
+        let mouth=|x:f32| if detailed {(x*96.).round()/96.} else {q(x)};
         let e=self.clamped();
-        Self {smile:q(e.smile),open:q(e.open),round:q(e.round),brow:q(e.brow),
+        Self {smile:mouth(e.smile),open:mouth(e.open),round:mouth(e.round),brow:q(e.brow),
             inner:q(e.inner),lids:q(e.lids),squint:q(e.squint),skew:q(e.skew),
             gaze:Vec2::new(q(e.gaze.x),q(e.gaze.y)),
             sneer:q(e.sneer),press:q(e.press),pout:q(e.pout),stretch:q(e.stretch),blush:q(e.blush),
-            head:Vec3::new(q(e.head.x),q(e.head.y),q(e.head.z))}
+            head:Vec3::new(q(e.head.x),q(e.head.y),q(e.head.z)),
+            wet:q(e.wet),sore:q(e.sore)}
     }
 
     pub(crate) fn lerp(self,to:Self,t:f32)->Self {
@@ -109,14 +120,20 @@ impl Expression {
             inner:l(self.inner,to.inner),lids:l(self.lids,to.lids),squint:l(self.squint,to.squint),
             skew:l(self.skew,to.skew),gaze:self.gaze.lerp(to.gaze,t),
             sneer:l(self.sneer,to.sneer),press:l(self.press,to.press),pout:l(self.pout,to.pout),
-            stretch:l(self.stretch,to.stretch),blush:l(self.blush,to.blush),head:self.head.lerp(to.head,t) }
+            stretch:l(self.stretch,to.stretch),blush:l(self.blush,to.blush),head:self.head.lerp(to.head,t),
+            wet:l(self.wet,to.wet),sore:l(self.sore,to.sore) }
     }
 
-    /// The turn of the head this expression asks for, about the neck.
-    pub(crate) fn tilt(self)->Quat {
-        let h=self.clamped().head;
-        Quat::from_rotation_y(h.y*0.42)*Quat::from_rotation_x(h.x*0.3)*Quat::from_rotation_z(h.z*0.24)
+    /// On the way to another face, part by part: how far the brows and eyes
+    /// have come, the mouth and cheeks, and the head.
+    pub(crate) fn pass(self,to:Self,eyes:f32,mouth:f32,head:f32)->Self {
+        let (e,m)=(self.lerp(to,eyes),self.lerp(to,mouth));
+        Self {brow:e.brow,inner:e.inner,lids:e.lids,squint:e.squint,gaze:e.gaze,head:self.head.lerp(to.head,head),..m}
     }
+
+    /// The turn of the head this expression asks for, in radians: chin
+    /// down, face to its own left, tilt. The neck and back share it out.
+    pub(crate) fn nod(self)->Vec3 {self.clamped().head*Vec3::new(0.3,0.42,0.24)}
 }
 
 #[path = "face/anatomy.rs"]
@@ -125,8 +142,13 @@ mod anatomy;
 mod rig;
 #[path = "face/skin.rs"]
 mod skin;
+pub(super) use skin::update_head;
 #[path = "face/features.rs"]
 mod features;
+#[path = "face/tongue.rs"]
+mod tongue;
+pub(crate) use tongue::Tongue;
+pub(crate) use tongue::MouthBuffer;
 #[cfg(test)]
 #[path = "face/tests.rs"]
 mod tests;
@@ -134,9 +156,17 @@ mod tests;
 pub(super) use rig::Face;
 
 pub(super) fn shape(m:&mut Paint,p:Profile) {
-    for v in &mut m.xyz { v[1]=1.505+(v[1]-1.505)*(1.+p.value(5)*0.075); }
+    let attached=m.blend.is_empty();
+    for v in &mut m.xyz {
+        v[1]=if attached {raised(v[1],p)} else {height(v[1],p)};
+    }
 }
+fn crown(y:f32,p:Profile)->f32 {(y-1.505)*p.value(5)*0.075*ramp((y-1.48)/0.025)}
+/// How high the sliders put what sits on the head.
+pub(super) fn raised(y:f32,p:Profile)->f32 {y+p.neck()+crown(y,p)}
+/// How high the sliders put a point of the neck or head.
+pub(super) fn height(y:f32,p:Profile)->f32 {y+p.neck()*ramp((y-1.414)/0.086)+crown(y,p)}
 
 #[path = "face/hair.rs"]
 pub(super) mod hair;
-pub(super) use hair::groom as hair;
+pub(super) use hair::{Way, groom, scalp};

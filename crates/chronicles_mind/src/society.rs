@@ -99,6 +99,15 @@ pub enum Event {
     Unrest {
         level: f32,
     },
+    /// Somebody fell ill, or got over it.
+    Sickness {
+        who: CharacterId,
+        began: bool,
+    },
+    /// Somebody's strength gave out.
+    Collapsed {
+        who: CharacterId,
+    },
     /// A storm, flood or drought began or ended.
     Disaster {
         hazard: crate::nature::Hazard,
@@ -147,6 +156,9 @@ pub struct Society {
     /// What people asked the player, and what became of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favours: Vec<crate::favour::Favour>,
+    /// What the host has reported of meals and sleep since the last dawn.
+    #[serde(skip)]
+    pub(crate) fed: BTreeMap<CharacterId, (f32, f32)>,
     #[serde(skip)]
     index: BTreeMap<CharacterId, usize>,
 }
@@ -219,6 +231,7 @@ impl Society {
             next_person: 1,
             nature: Default::default(),
             favours: Vec::new(),
+            fed: BTreeMap::new(),
             index: BTreeMap::new(),
         };
         let faiths = faith_weights(c, era);
@@ -522,6 +535,7 @@ impl Society {
             dispositions: Vec::new(),
             is_player: false,
             psyche: Default::default(),
+            body: crate::body::Body::of(crate::body::build(self.seed, key)),
         };
         person.refresh_dispositions();
         person.psyche =
@@ -772,6 +786,12 @@ impl Society {
 
     pub fn is_player(&self, id: &CharacterId) -> bool {
         self.player.as_ref() == Some(id)
+    }
+
+    /// Whether this is the body the player lives in, be it one of their own
+    /// or a villager's they have taken over.
+    pub(crate) fn played(&self, p: &Person) -> bool {
+        p.is_player || self.is_player(&p.id)
     }
 
     /// Tell the society where someone is, so witnesses can be found.

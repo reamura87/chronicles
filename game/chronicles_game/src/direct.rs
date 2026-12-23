@@ -30,6 +30,11 @@ pub(super) struct Control {
     pub direction: GroundPoint,
     pub fraction: f64,
     pub trail: Option<GroundPoint>,
+    /// The share of the usual pace at which the player walks: less with
+    /// somebody by the hand or in the arms.
+    pub pace: f64,
+    /// The player lies on the ground: nothing they press does anything.
+    pub lies: bool,
 }
 
 pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
@@ -79,6 +84,8 @@ impl Default for Control {
             direction: GroundPoint { x: 0, z: 0 },
             fraction: 0.0,
             trail: None,
+            pace: 1.,
+            lies: false,
         }
     }
 }
@@ -158,9 +165,10 @@ pub(super) fn input(
     }
     let zoom = held(KeyCode::KeyZ) - held(KeyCode::KeyQ);
     rig.distance = (rig.distance + zoom as f32 * time.delta_secs() * 8.0).clamp(5.0, 28.0);
-    if !keys.pressed(KeyCode::KeyE) || session.0.is_paused() || control.pending.is_some()
+    if !keys.pressed(KeyCode::KeyE) || session.0.is_paused() || control.pending.is_some() || control.lies
         || !identity::alive(&session.0,&actor(player.index)) {control.action=default();}
-    if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() {return;}
+    // Who lies senseless on the ground does nothing at all.
+    if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() || control.lies {return;}
     if keys.just_pressed(KeyCode::PageUp) {control.fast=(control.fast+1).min(planet::SPEED.len()-1);}
     if keys.just_pressed(KeyCode::PageDown) {control.fast=control.fast.saturating_sub(1);}
     if keys.just_pressed(KeyCode::Home) {
@@ -283,7 +291,7 @@ impl Control {
         let diagonal = d.x != 0 && d.z != 0;
         let factor = if diagonal { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
         let boost=planet::SPEED[self.fast];
-        self.fraction += f64::from(seconds) * STEPS_PER_SECOND * factor * f64::from(boost);
+        self.fraction += f64::from(seconds) * STEPS_PER_SECOND * factor * f64::from(boost) * self.pace;
         let count = (self.fraction + 0.000001).floor() as i64;
         self.fraction = (self.fraction - count as f64).max(0.0);
         let id = actor(index);
