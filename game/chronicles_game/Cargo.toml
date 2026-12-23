@@ -7,8 +7,12 @@ license.workspace = true
 
 [dependencies]
 bevy.workspace = true
+crossbeam-queue = { version = "0.3", default-features = false, features = ["alloc"] }
 chronicles_core = { path = "../../crates/chronicles_core" }
 chronicles_ids = { path = "../../crates/chronicles_ids" }
+chronicles_mind = { path = "../../crates/chronicles_mind" }
+chronicles_motion = { path = "../../crates/chronicles_motion" }
+chronicles_voice = { path = "../../crates/chronicles_voice" }
 chronicles_sim = { path = "../../crates/chronicles_sim" }
 chronicles_time = { path = "../../crates/chronicles_time" }
 serde.workspace = true

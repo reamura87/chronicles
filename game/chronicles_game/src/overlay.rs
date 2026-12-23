@@ -1,6 +1,7 @@
 //! A small frame-time readout and a toggle for the information panel.
 //! The panel starts hidden so the world is unobstructed; F6 or the corner
-//! button shows it. Nothing here touches the world, camera or lighting.
+//! button shows it, and `--show-panel` starts with it open. Nothing here
+//! touches the world, camera or lighting.
 use super::*;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 
@@ -25,7 +26,8 @@ impl Plugin for Overlay {
         if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
             app.add_plugins(FrameTimeDiagnosticsPlugin::default());
         }
-        app.init_resource::<Panel>()
+        let shown = std::env::args().any(|arg| arg == "--show-panel");
+        app.insert_resource(Panel { shown })
             .add_systems(Startup, spawn)
             .add_systems(Update, (toggle, readout))
             .add_systems(
@@ -106,9 +108,11 @@ fn toggle(
 
 // Refresh four times a second so the readout itself costs no layout per frame.
 // The worst frame of each window exposes hitches that an average hides.
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn readout(
     store: Res<DiagnosticsStore>,
     day: Option<Res<daylight::Day>>,
+    preview: Option<Res<daylight::SunPreview>>,
     weather: Option<Res<weather::Weather>>,
     volume: Option<Res<soundscape::Volume>>,
     time: Res<Time<Real>>,
@@ -131,10 +135,12 @@ fn readout(
     if let (Some(fps), Some(ms), Ok(mut text)) = (fps, ms, text.single_mut()) {
         text.0 = format!("{fps:.0} FPS   {ms:.1} ms   max {worst:.0} ms");
         if let (Some(day),Some(sound))=(day,volume) {
-            let minutes=(day.hour*60.) as u32;
+            let at=preview.as_deref().and_then(daylight::SunPreview::hour);
+            let minutes=at.map_or_else(||(day.hour*60.) as u32, |h|u32::from(h)*60);
+            let mode=if at.is_some() {"Sun locked  [ ]  End: live"} else {"Ins: noon"};
             let level=if sound.muted {"Off".to_owned()} else {format!("{}%",sound.percent)};
             let sky=weather.as_deref().map_or_else(String::new,weather::Weather::label);
-            text.0=format!("{:02}:{:02}   {sky}   Sound {level}  N  −/+     {}",minutes/60,minutes%60,text.0);
+            text.0=format!("{:02}:{:02}  {mode}   {sky}   Sound {level}  N  -/+     {}",minutes/60,minutes%60,text.0);
         }
     }
 }

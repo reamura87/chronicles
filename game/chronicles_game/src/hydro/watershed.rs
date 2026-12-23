@@ -11,6 +11,8 @@ struct Site {
     sea: bool,
     channel: bool,
     retention: u8,
+    // Additional drying opportunities per 16 ticks in descending air.
+    foehn: u64,
     phase: u64,
 }
 static SITES: LazyLock<Vec<Site>> = LazyLock::new(|| {
@@ -21,7 +23,8 @@ static SITES: LazyLock<Vec<Site>> = LazyLock::new(|| {
             let climate = biome::climate(u, v);
             Site {
                 climate,
-                sea: LAND.coast(u, v) <= 0.,
+                foehn: (biome::exposure(u, v, climate.elevation).1 * 5.).round() as u64,
+                sea: LAND.ocean(u, v) <= 0.,
                 channel: (u - LAND.river(v)).abs() < LAND.width(v) + 0.6,
                 retention: (9. + 18. * climate.moisture + 10. * LAND.hash(x, z, 6302)) as u8,
                 phase: (LAND.hash(x, z, 6303) * 256.) as u64,
@@ -36,13 +39,14 @@ impl Water {
         let mut loss = 0u32;
         let mut catchment = 0;
         for (i, site) in SITES.iter().enumerate() {
-            if site.sea {
+            if site.sea || i % N == N - 1 {
                 continue;
             }
             let (x, z) = point(i);
-            let c = site.climate;
-            let phase = self.clock.wrapping_add(site.phase);
-            let sky = front.kind(Vec2::new(x as f32, z as f32), c, c.zone());
+            let p = Vec2::new(x as f32, z as f32);
+            let c = front.ocean.local(p, site.climate);
+            let phase = front.pulse().wrapping_add(site.phase);
+            let sky = front.kind(p, site.climate, site.climate.zone());
             let rate = match sky {
                 Kind::Storm => {
                     if front.pattern == Pattern::Auto {
@@ -71,15 +75,16 @@ impl Water {
                 .min(u32::from(site.retention.saturating_sub(*soil)));
             *soil += soak as u8;
             *water -= soak;
-            if rain == 0 && (drought || phase % 7 == 0) && *soil > 0 {
+            let dry_wind = rain == 0 && (phase.wrapping_mul(5) % 16) < site.foehn;
+            if rain == 0 && (drought || phase % 7 == 0 || dry_wind) && *soil > 0 {
                 *soil -= 1;
                 loss += 1;
             }
             // A hot dry spell also lowers the groundwater table. Thin films
             // drain quickly. Deeper, saturated catchments retain water longer.
             let evap = if drought {
-                5 + (c.temp.max(0.) * 0.12) as u32
-            } else if rain == 0 && phase % 8 == 0 {
+                5 + (c.temp.max(0.) * 0.12) as u32 + u32::from(dry_wind)
+            } else if rain == 0 && (phase % 8 == 0 || dry_wind) {
                 1
             } else {
                 0
@@ -114,7 +119,7 @@ impl Water {
 
     pub(super) fn boundaries(&mut self, front: Front, m: &mut Motion) {
         for (i, site) in SITES.iter().enumerate() {
-            if site.sea {
+            if site.sea && i % N != N - 1 {
                 let level = ((WATER * 1000.).round() as i32 - m.heads[i]).max(0) as u32;
                 self.exchange += i64::from(level) - i64::from(self.litres[i]);
                 self.litres[i] = level;
@@ -153,14 +158,14 @@ impl Water {
     }
 
     pub(super) fn erode(&self, earth: &mut Earth, m: &Motion, front: Front) -> bool {
-        if self.clock % 12 != 0 {
+        if front.pulse() % 12 != 0 {
             return false;
         }
         // Pick the strongest shear in a rotating subset. This bounds both
         // mesh churn and the amount of rock transported per simulation day.
         let mut best = 0;
         let mut source = None;
-        for i in ((self.clock / 12 % 7) as usize..COUNT).step_by(7) {
+        for i in ((front.pulse() / 12 % 7) as usize..COUNT).step_by(7) {
             if SITES[i].sea || self.litres[i] < 12 {
                 continue;
             }
@@ -207,7 +212,7 @@ impl Water {
         }
         // Wave attack is concentrated around the waterline. Onshore winds
         // cut deeper into the exposed face than sheltered offshore winds.
-        let x = (LAND.hash((self.clock / 12) as i32, 0, 9101) * 248.) as i32 - 124;
+        let x = (LAND.hash((front.pulse() / 12) as i32, 0, 9101) * 248.) as i32 - 124;
         for u in x..=x + 3 {
             let Some(z) = (83..126).find(|&z| LAND.coast(u as f32, z as f32) <= 0.) else {
                 continue;
@@ -228,6 +233,57 @@ impl Water {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descending_wind_accelerates_soil_drying_on_the_lee_side() {
+        let mut w = Water::default();
+        let mut m = Motion::default();
+        let sample = |strength| {
+            SITES
+                .iter()
+                .enumerate()
+                .find_map(|(i, site)| {
+                    let (x, z) = point(i);
+                    (x < -35
+                        && z.abs() < 42
+                        && site.foehn == strength
+                        && site.retention >= 10
+                        && w.litres[i] == 0)
+                        .then_some(i)
+                })
+                .unwrap()
+        };
+        let sheltered = sample(0);
+        let lee = sample(5);
+        let (x, z) = point(lee);
+        assert!(biome::wind_gain(Vec2::new(x as f32, z as f32)) > 1.6);
+        // Hold precipitation and initial stores equal across the two sites.
+        w.soil[sheltered] = 9;
+        w.soil[lee] = 9;
+        let mut dry = (0..12)
+            .map(|slot| {
+                w.clock = slot * 180;
+                weather::Front::new(&w)
+            })
+            .find(|f| {
+                [lee, sheltered].into_iter().all(|i| {
+                    let (x, z) = point(i);
+                    let c = SITES[i].climate;
+                    !matches!(
+                        f.kind(Vec2::new(x as f32, z as f32), c, c.zone()),
+                        Kind::Rain | Kind::Storm
+                    )
+                })
+            })
+            .unwrap();
+        for _ in 0..16 {
+            w.clock += 60;
+            dry.tick = w.clock;
+            w.rainfall(dry, &mut m);
+        }
+        assert!(w.soil[lee] < w.soil[sheltered]);
+    }
+
     #[test]
     fn storm_runoff_overflows_and_drought_exposes_bed() {
         let mut w = Water {

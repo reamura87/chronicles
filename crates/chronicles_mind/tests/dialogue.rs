@@ -129,6 +129,31 @@ fn a_peasant_speaking_crudely_to_a_noble_pays_for_it() {
 }
 
 #[test]
+fn a_plain_greeting_between_neighbours_offends_nobody() {
+    let (s, player) = world(Era::Medieval, Rank::Commoner);
+    let equals: Vec<CharacterId> = s
+        .living()
+        .filter(|p| p.id != player && p.rank == Rank::Commoner && p.age(s.date) > 17)
+        .map(|p| p.id.clone())
+        .take(25)
+        .collect();
+    assert!(equals.len() > 15);
+    for npc in &equals {
+        for line in ["Halo", "Apa kabar?", "Lagi apa?", "Hujan deras ya."] {
+            let mut s = s.clone();
+            let mut conv = Conversation::begin(&mut s, npc, 0.4).unwrap();
+            let out = talk(&mut s, &mut conv, line);
+            assert!(
+                !matches!(out.stance, Stance::Offended | Stance::Angry | Stance::Hurt),
+                "{line}: {:?} {:?}",
+                out.stance,
+                out.judgement.notes
+            );
+        }
+    }
+}
+
+#[test]
 fn a_king_may_speak_plainly_to_a_farmer() {
     let (mut s, _player) = world(Era::Medieval, Rank::Sovereign);
     let farmer = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);
@@ -330,6 +355,41 @@ fn a_voice_reading_is_validated_and_merged() {
         "sarcastic praise is not praise"
     );
     assert!(out.changes.affection < 0.0);
+}
+
+#[test]
+fn the_voice_paints_faces_into_its_reply_and_the_mind_keeps_only_the_words() {
+    use chronicles_mind::dialogue::perform::Cue;
+    let (mut s, _player) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| p.age(s.date) > 20);
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    let out = conv.say(
+        &mut s,
+        "Selamat pagi, bagaimana kabarmu?",
+        |system, _, _| {
+            assert!(system.contains("[smile]") && system.contains("[think]"));
+            assert!(!system.contains("{CUES}"));
+            Some(Spoken {
+                reading: None,
+                reply: "[smile] Pagi, Kisanak. [think] Kabarku... [worried] ladangku tergenang. *menatap sawah*"
+                    .into(),
+                gesture: String::new(),
+            })
+        },
+    );
+    assert!(out.voiced);
+    assert_eq!(out.reply, "Pagi, Kisanak. Kabarku... ladangku tergenang.");
+    let cues: Vec<Cue> = out.performance.marks().map(|m| m.cue).collect();
+    assert_eq!(cues.first(), Some(&Cue::Smile));
+    assert!(cues.contains(&Cue::Think) && cues.contains(&Cue::Worried));
+    assert_eq!(out.gesture, "menatap sawah");
+    // What is remembered of the line is the words alone.
+    assert_eq!(conv.lines.last().unwrap().text, out.reply);
+    // The mind's own reply has its faces too.
+    let plain = conv.say(&mut s, "Semoga lekas surut.", |_, _, _| None);
+    assert!(!plain.voiced);
+    assert!(plain.performance.marks().next().is_some());
+    assert_eq!(plain.performance.text(), plain.reply);
 }
 
 #[test]

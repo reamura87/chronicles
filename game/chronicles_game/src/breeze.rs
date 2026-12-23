@@ -30,12 +30,18 @@ impl MaterialExtension for Breeze {
 }
 
 pub fn velocity(p: Vec2, t: f32) -> Vec2 {
+    advect(p, t, super::climate::wind_at(p) * super::biome::wind_gain(p))
+}
+
+/// Use the same fronts and gusts against the prevailing circulation of
+/// a streamed region, whose latitude is independent of the local origin.
+pub fn advect(p: Vec2, t: f32, prevailing: Vec2) -> Vec2 {
     let front = p.dot(Vec2::new(0.61, 0.27)) - 1.55 * t;
     let veer = 0.41 + 0.44 * (0.19 * t).sin() + 0.19 * (front * 0.32).sin();
     let gust = 0.92
         + 0.52 * (front * 0.4 + (0.23 * p.y - 0.58 * t).sin()).sin()
         + 0.25 * (front + 0.42 * (t * 1.7).sin()).sin();
-    Vec2::from_angle(veer) * gust
+    Vec2::from_angle(veer-0.41).rotate(prevailing) * gust
 }
 
 pub fn setup(mut shaders: ResMut<Assets<Shader>>) {
@@ -115,18 +121,28 @@ const SOURCE: &str = r#"
 #import bevy_pbr::forward_io::{Vertex,VertexOutput}
 #endif
 
+@group(2) @binding(100) var<uniform> surface_conditions:vec4<f32>;
 @group(2) @binding(101) var<uniform> storm:vec4<f32>;
 fn velocity(p:vec2<f32>,t:f32)->vec2<f32> {
     let front=dot(p,vec2<f32>(0.61,0.27))-1.55*t;
     let veer=0.41+0.44*sin(0.19*t)+0.19*sin(front*0.32);
     let gust=0.92+0.52*sin(front*0.4+sin(0.23*p.y-0.58*t))
         +0.25*sin(front+0.42*sin(t*1.7));
-    var air=vec2<f32>(cos(veer),sin(veer))*gust;
+    var lat=23.-67.*p.y/128.;
+    if p.y>0. {lat=23.*(1.-p.y/78.);}
+    if p.y>78. {lat=-(p.y-78.)*0.60;}
+    if p.y>112. {lat=-20.4-(p.y-112.)*4.35;}
+    if abs(surface_conditions.w)<=90. {lat=surface_conditions.w;}
+    let east=2.*smoothstep(26.,34.,abs(lat))*(1.-smoothstep(56.,64.,abs(lat)))-1.;
+    let horse=1.-smoothstep(0.,7.,abs(abs(lat)-30.));
+    let flow=vec2<f32>(east,-sign(lat)*east*0.36);
+    var air=(cos(veer-0.41)*flow+sin(veer-0.41)*vec2<f32>(-flow.y,flow.x))*gust*(1.-0.62*horse);
     if storm.z>0.0 {
-        let radial=p-storm.xy;
+        let dx=p.x-storm.x;
+        let radial=vec2<f32>(dx-256.*floor(dx/256.+0.5),p.y-storm.y);
         let r=max(length(radial),0.01);
-        let ratio=min(r/storm.w,storm.w/r);
-        let vortex=(vec2<f32>(-radial.y,radial.x)-radial*0.23)*(storm.z*ratio/r);
+        let ratio=min(r/abs(storm.w),abs(storm.w)/r);
+        let vortex=(sign(storm.w)*vec2<f32>(radial.y,-radial.x)-radial*0.23)*(storm.z*ratio/r);
         air=air*0.65+vortex*(0.148+0.014*sin(front*0.78-2.5*t));
     }
     return air;

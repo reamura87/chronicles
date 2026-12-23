@@ -10,24 +10,41 @@
 //! default, Qwen3-4B-Instruct-2507, is released under Apache-2.0.
 //!
 //! Requests run on one background thread, so a game loop can [`Voice::ask`]
-//! and later [`Voice::try_take`] without blocking a frame. If no server
-//! answers, callers commit the line without a voice and the mind's own
-//! replies are used.
+//! and later [`Voice::try_take`] without blocking a frame. Answers are read
+//! as the model writes them: the gesture and the reply come first, and
+//! [`Voice::heard`] shows what has arrived while the reading of the line is
+//! still being written. If no server answers, callers commit the line
+//! without a voice and the mind's own replies are used.
+//!
+//! When no server is running, the voice starts the llama.cpp server that
+//! `tools/llm/setup.ps1` installs inside the project folder, and stops it
+//! again when the voice is dropped (see [`launch`]).
 //!
 //! Requests keep the stable part first (instructions, then the person's
 //! dossier) and the moment last, so local servers can reuse their prompt
-//! cache across the turns of one conversation.
+//! cache across the turns of one conversation. [`Voice::prime`] reads the
+//! stable part before the first line is even typed.
 use chronicles_mind::act::Act;
 use chronicles_mind::dialogue::{Reading, Spoken};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+pub mod launch;
+pub use launch::Install;
 
 /// The Ollama model used when none is configured: small enough for a 6 GB
 /// graphics card, good in English and Indonesian, Apache-2.0 licensed.
 pub const DEFAULT_MODEL: &str = "qwen3:4b-instruct-2507-q4_K_M";
+
+/// The same model as a file for llama.cpp, as `tools/llm/setup.ps1` installs it.
+pub const DEFAULT_GGUF: &str = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 
 /// How long Ollama keeps the model loaded between lines.
 const KEEP_ALIVE: &str = "30m";
@@ -61,7 +78,8 @@ impl Api {
 /// Where local servers listen by default, tried in this order.
 pub const LOCAL_SERVERS: &[(&str, Api)] = &[
     ("http://127.0.0.1:11434", Api::Ollama),
-    // llama.cpp llama-server
+    // llama.cpp llama-server: its own default, then the older one
+    ("http://127.0.0.1:9931", Api::OpenAi),
     ("http://127.0.0.1:8080", Api::OpenAi),
     // LM Studio
     ("http://127.0.0.1:1234", Api::OpenAi),
@@ -80,6 +98,11 @@ pub const LOCAL_SERVERS: &[(&str, Api)] = &[
 /// | `CHRONICLES_LLM_TEMPERATURE` | Sampling temperature |
 /// | `CHRONICLES_LLM_CONTEXT` | Context window requested from Ollama, in tokens |
 /// | `CHRONICLES_LLM_MAX_TOKENS` | Longest answer, in tokens |
+/// | `CHRONICLES_LLM_LAUNCH` | `0` never starts the bundled llama.cpp server |
+/// | `CHRONICLES_LLM_HOME` | The llama.cpp install; unset finds `tools/llm` |
+/// | `CHRONICLES_LLM_GGUF` | Model file in `tools/llm/models`, or a full path |
+/// | `CHRONICLES_LLM_DEVICE` | Device for llama.cpp, such as `Vulkan1`; unset picks the graphics card |
+/// | `CHRONICLES_LLM_GPU_LAYERS` | Layers on the graphics card; `0` runs on the processor |
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub url: Option<String>,
@@ -89,6 +112,12 @@ pub struct Settings {
     pub temperature: f32,
     pub context: u32,
     pub max_tokens: u32,
+    /// Start the bundled llama.cpp server when none is running.
+    pub launch: bool,
+    pub home: Option<PathBuf>,
+    pub gguf: Option<String>,
+    pub device: Option<String>,
+    pub gpu_layers: u32,
 }
 
 impl Default for Settings {
@@ -102,6 +131,11 @@ impl Default for Settings {
             temperature: 0.7,
             context: 8192,
             max_tokens: 400,
+            launch: true,
+            home: None,
+            gguf: None,
+            device: None,
+            gpu_layers: 99,
         }
     }
 }
@@ -133,6 +167,15 @@ impl Settings {
         }
         if let Some(n) = var("CHRONICLES_LLM_MAX_TOKENS").and_then(|v| v.parse::<u32>().ok()) {
             s.max_tokens = n.clamp(64, 4096);
+        }
+        if let Some(v) = var("CHRONICLES_LLM_LAUNCH") {
+            s.launch = !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off");
+        }
+        s.home = var("CHRONICLES_LLM_HOME").map(PathBuf::from);
+        s.gguf = var("CHRONICLES_LLM_GGUF");
+        s.device = var("CHRONICLES_LLM_DEVICE");
+        if let Some(n) = var("CHRONICLES_LLM_GPU_LAYERS").and_then(|v| v.parse::<u32>().ok()) {
+            s.gpu_layers = n.min(999);
         }
         s
     }
@@ -170,6 +213,8 @@ pub enum VoiceError {
     Failed(String),
     /// The background worker has stopped.
     Closed,
+    /// The caller no longer wanted the answer.
+    Cancelled,
 }
 
 impl VoiceError {
@@ -177,7 +222,10 @@ impl VoiceError {
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            VoiceError::CutOff | VoiceError::Timeout | VoiceError::BadAnswer(_)
+            VoiceError::CutOff
+                | VoiceError::Timeout
+                | VoiceError::BadAnswer(_)
+                | VoiceError::Cancelled
         )
     }
 }
@@ -187,7 +235,7 @@ impl std::fmt::Display for VoiceError {
         match self {
             VoiceError::NoServer(tried) => write!(
                 f,
-                "no local model server answered (tried {tried}); start Ollama or llama-server, or set CHRONICLES_LLM_URL"
+                "no local model server answered (tried {tried}) and none is installed in tools/llm; run tools/llm/setup.ps1, start Ollama or llama-server, or set CHRONICLES_LLM_URL"
             ),
             VoiceError::NoModel { model, installed } => {
                 write!(f, "the model {model} is not installed")?;
@@ -201,6 +249,7 @@ impl std::fmt::Display for VoiceError {
             VoiceError::BadAnswer(why) => write!(f, "could not read the model's answer: {why}"),
             VoiceError::Failed(why) => write!(f, "request failed: {why}"),
             VoiceError::Closed => write!(f, "the voice has stopped"),
+            VoiceError::Cancelled => write!(f, "the answer was no longer wanted"),
         }
     }
 }
@@ -249,39 +298,218 @@ impl VoiceTurn {
         Spoken {
             reading,
             reply: self.reply.trim().to_owned(),
-            gesture: self
-                .gesture
-                .trim()
-                .trim_matches(|c| c == '(' || c == ')' || c == '*' || c == '[' || c == ']')
-                .trim()
-                .to_owned(),
+            gesture: tidy_gesture(&self.gesture),
         }
     }
 }
 
-/// The JSON schema local servers use to constrain the answer.
-pub fn schema() -> Value {
-    let acts: Vec<&str> = Act::ALL.iter().map(|a| a.key()).collect();
-    json!({
-        "type": "object",
-        "properties": {
-            "acts": {"type": "array", "items": {"type": "string", "enum": acts}, "maxItems": 4},
-            "register": {"type": "number"},
-            "sincerity": {"type": "number"},
-            "hostility": {"type": "number"},
-            "argument": {"type": "number"},
-            "sarcasm": {"type": "boolean"},
-            "denies": {"type": "boolean"},
-            "reply": {"type": "string"},
-            "gesture": {"type": "string"}
+fn tidy_gesture(text: &str) -> String {
+    text.trim()
+        .trim_matches(|c| c == '(' || c == ')' || c == '*' || c == '[' || c == ']')
+        .trim()
+        .to_owned()
+}
+
+/// What has arrived of an answer the model is still writing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Partial {
+    pub gesture: String,
+    /// The reply so far, tidied as the finished reply will be.
+    pub reply: String,
+    /// The reply is complete; the reading of the line may still be coming.
+    pub said: bool,
+}
+
+/// The gesture and the reply out of an answer that may still be arriving.
+pub fn partial(text: &str) -> Partial {
+    let text = strip_reasoning(text);
+    let gesture = string_field(&text, "gesture").map(|(g, _)| tidy_gesture(&g));
+    let (reply, said) = string_field(&text, "reply").unwrap_or_default();
+    Partial {
+        gesture: gesture.unwrap_or_default(),
+        reply: if said {
+            clean_reply(&reply)
+        } else {
+            open_reply(&reply)
         },
-        "required": ["acts", "register", "sincerity", "hostility", "argument", "sarcasm", "denies", "reply", "gesture"],
-        "additionalProperties": false
+        said,
+    }
+}
+
+/// A reply still arriving. Held back while its first words could yet turn
+/// out to be a "Name:" prefix, which the finished reply drops.
+fn open_reply(text: &str) -> String {
+    let t = text.trim_start();
+    let name_like = |head: &str| {
+        (1..=2).contains(&head.split_whitespace().count())
+            && head.len() <= 24
+            && head.chars().next().is_some_and(char::is_uppercase)
+            && head
+                .chars()
+                .all(|c| c.is_alphabetic() || c == ' ' || c == '\'')
+    };
+    let t = match t.split_once(':') {
+        Some((head, rest)) if name_like(head) => rest,
+        Some(_) => t,
+        None if name_like(t) || t.is_empty() => return String::new(),
+        None => t,
+    };
+    t.trim_start()
+        .trim_start_matches(['"', '\u{201C}', '\''])
+        .to_owned()
+}
+
+/// A JSON string from `chars[at..]`, just after its opening quote: the text,
+/// whether it closed, and where it ended.
+fn read_string(chars: &[char], mut at: usize) -> (String, bool, usize) {
+    let mut out = String::new();
+    while let Some(&c) = chars.get(at) {
+        match c {
+            '"' => return (out, true, at + 1),
+            '\\' => {
+                let Some(&e) = chars.get(at + 1) else {
+                    return (out, false, chars.len());
+                };
+                if e == 'u' {
+                    let Some(hex) = chars.get(at + 2..at + 6) else {
+                        return (out, false, chars.len());
+                    };
+                    let hex: String = hex.iter().collect();
+                    if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        out.push(c);
+                    }
+                    at += 6;
+                    continue;
+                }
+                match e {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' | 'b' | 'f' => {}
+                    other => out.push(other),
+                }
+                at += 2;
+            }
+            c => {
+                out.push(c);
+                at += 1;
+            }
+        }
+    }
+    (out, false, at)
+}
+
+/// The string value of `key` in JSON that may be cut off: the text so far
+/// and whether it is complete.
+fn string_field(text: &str, key: &str) -> Option<(String, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    let skip = |mut at: usize| {
+        while chars.get(at).is_some_and(|c| c.is_whitespace()) {
+            at += 1;
+        }
+        at
+    };
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at] != '"' {
+            at += 1;
+            continue;
+        }
+        let (word, closed, after) = read_string(&chars, at + 1);
+        if !closed {
+            return None;
+        }
+        let colon = skip(after);
+        if chars.get(colon) != Some(&':') {
+            // A string value, not a key.
+            at = after;
+            continue;
+        }
+        let value = skip(colon + 1);
+        let quoted = chars.get(value) == Some(&'"');
+        if word == key {
+            return quoted.then(|| {
+                let (text, closed, _) = read_string(&chars, value + 1);
+                (text, closed)
+            });
+        }
+        at = if quoted {
+            let (_, closed, after) = read_string(&chars, value + 1);
+            if !closed {
+                return None;
+            }
+            after
+        } else {
+            value
+        };
+    }
+    None
+}
+
+/// The keys of an answer, in the order the model writes them. The gesture
+/// and the reply come first so they can be shown while the reading of the
+/// line is still being written.
+pub const ANSWER_KEYS: [&str; 9] = [
+    "gesture",
+    "reply",
+    "acts",
+    "register",
+    "sincerity",
+    "hostility",
+    "argument",
+    "sarcasm",
+    "denies",
+];
+
+/// The JSON schema local servers use to constrain the answer, as text, so
+/// the keys keep [`ANSWER_KEYS`] order: llama.cpp writes them in the order
+/// the schema lists them, and `serde_json` would sort them.
+pub fn schema_text() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let acts: Vec<&str> = Act::ALL.iter().map(|a| a.key()).collect();
+        let acts = serde_json::to_string(&acts).unwrap_or_else(|_| "[]".into());
+        let kinds = [
+            r#"{"type":"string","maxLength":90}"#.to_owned(),
+            r#"{"type":"string"}"#.to_owned(),
+            format!(r#"{{"type":"array","items":{{"type":"string","enum":{acts}}},"maxItems":4}}"#),
+            r#"{"type":"number"}"#.to_owned(),
+            r#"{"type":"number"}"#.to_owned(),
+            r#"{"type":"number"}"#.to_owned(),
+            r#"{"type":"number"}"#.to_owned(),
+            r#"{"type":"boolean"}"#.to_owned(),
+            r#"{"type":"boolean"}"#.to_owned(),
+        ];
+        let properties: Vec<String> = ANSWER_KEYS
+            .iter()
+            .zip(kinds)
+            .map(|(key, kind)| format!(r#""{key}":{kind}"#))
+            .collect();
+        let required: Vec<String> = ANSWER_KEYS.iter().map(|k| format!(r#""{k}""#)).collect();
+        format!(
+            r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false}}"#,
+            properties.join(","),
+            required.join(",")
+        )
     })
 }
 
-const ANSWER_FORMAT: &str = "Answer with one JSON object only, with the keys acts, register, \
-sincerity, hostility, argument, sarcasm, denies, reply and gesture.";
+/// The schema as a value. Its keys are sorted when written out again; send
+/// [`schema_text`] where their order matters.
+pub fn schema() -> Value {
+    serde_json::from_str(schema_text()).unwrap_or(Value::Null)
+}
+
+/// Stands in a request body for the schema until [`encode`] writes it out.
+const SCHEMA_SLOT: &str = "@voice-turn-schema@";
+
+/// The request body as text, with the schema in its own key order.
+pub fn encode(body: &Value) -> String {
+    body.to_string()
+        .replace(&format!("\"{SCHEMA_SLOT}\""), schema_text())
+}
+
+const ANSWER_FORMAT: &str = "Answer with one JSON object only, with the keys gesture, reply, acts, \
+register, sincerity, hostility, argument, sarcasm and denies, in that order.";
 
 /// Read a model's answer. Tolerates reasoning blocks, code fences, text
 /// around the JSON and a plain-text reply.
@@ -479,7 +707,7 @@ fn post(agent: &ureq::Agent, url: &str, body: &Value) -> Result<(u16, String), V
     let mut response = agent
         .post(url)
         .header("Content-Type", "application/json")
-        .send(body.to_string())
+        .send(encode(body))
         .map_err(|e| transport(e, url))?;
     let status = response.status().as_u16();
     let body = response
@@ -487,6 +715,28 @@ fn post(agent: &ureq::Agent, url: &str, body: &Value) -> Result<(u16, String), V
         .read_to_string()
         .map_err(|e| transport(e, url))?;
     Ok((status, body))
+}
+
+/// A broken read of an answer that was arriving.
+fn read_error(error: std::io::Error, url: &str) -> VoiceError {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        return VoiceError::Timeout;
+    }
+    match error
+        .into_inner()
+        .and_then(|inner| inner.downcast::<ureq::Error>().ok())
+    {
+        Some(e) => transport(*e, url),
+        None => VoiceError::Failed("the answer stopped arriving".into()),
+    }
+}
+
+/// How a streamed request went.
+enum Streamed {
+    /// The whole answer, and whether it was cut off by the token limit.
+    Answer { content: String, cut: bool },
+    /// The server refused the request before writing anything.
+    Refused { status: u16, text: String },
 }
 
 /// The error text a server put in its body, or the body itself.
@@ -644,13 +894,31 @@ impl Client {
 
     /// Load the model before the first line, so the player waits less.
     pub fn warm_up(&self) {
-        if self.endpoint.api == Api::Ollama {
-            let url = format!("{}/api/generate", self.endpoint.base);
-            let _ = post(
-                &self.agent,
-                &url,
-                &json!({"model": self.endpoint.model, "keep_alive": KEEP_ALIVE}),
-            );
+        match self.endpoint.api {
+            Api::Ollama => {
+                let url = format!("{}/api/generate", self.endpoint.base);
+                let _ = post(
+                    &self.agent,
+                    &url,
+                    &json!({"model": self.endpoint.model, "keep_alive": KEEP_ALIVE}),
+                );
+            }
+            // A long prompt and a few tokens, so the graphics driver compiles
+            // its kernels for both now and not on the player's first line.
+            Api::OpenAi => {
+                let url = format!("{}/v1/chat/completions", self.endpoint.base);
+                let filler = "The river runs past the village and the fields. ".repeat(80);
+                let _ = post(
+                    &agent(Duration::from_secs(600)),
+                    &url,
+                    &json!({
+                        "model": self.endpoint.model,
+                        "messages": [{"role": "user", "content": filler}],
+                        "max_tokens": 4,
+                        "stream": false,
+                    }),
+                );
+            }
         }
     }
 
@@ -672,7 +940,7 @@ impl Client {
                     "model": e.model,
                     "messages": messages,
                     "stream": false,
-                    "format": schema(),
+                    "format": SCHEMA_SLOT,
                     "keep_alive": KEEP_ALIVE,
                     "options": {
                         "temperature": s.temperature,
@@ -698,7 +966,7 @@ impl Client {
                     0 => {
                         body["response_format"] = json!({
                             "type": "json_schema",
-                            "json_schema": {"name": "voice_turn", "strict": true, "schema": schema()},
+                            "json_schema": {"name": "voice_turn", "strict": true, "schema": SCHEMA_SLOT},
                         });
                         body["chat_template_kwargs"] = json!({"enable_thinking": false});
                     }
@@ -710,14 +978,46 @@ impl Client {
         }
     }
 
+    /// Read the instructions and a person's dossier into the server's prompt
+    /// cache, so the first line of a conversation with them only has the
+    /// moment left to read.
+    pub fn prime(&self, system: &str, dossier: &str) {
+        let (url, mut body) = self.request(system, dossier, "...");
+        match self.endpoint.api {
+            Api::Ollama => body["options"]["num_predict"] = json!(1),
+            Api::OpenAi => body["max_tokens"] = json!(1),
+        }
+        let _ = post(&self.agent, &url, &body);
+    }
+
     /// Ask the model for one line. Blocks until it answers.
     pub fn ask(&mut self, system: &str, dossier: &str, moment: &str) -> Result<Spoken, VoiceError> {
+        self.ask_streaming(system, dossier, moment, &mut |_| true)
+    }
+
+    /// Ask the model for one line and read the answer as it is written.
+    /// `heard` sees the gesture and reply so far after every piece, and
+    /// returns `false` to stop the model.
+    pub fn ask_streaming(
+        &mut self,
+        system: &str,
+        dossier: &str,
+        moment: &str,
+        heard: &mut dyn FnMut(&Partial) -> bool,
+    ) -> Result<Spoken, VoiceError> {
         for _ in 0..3 {
-            let (url, body) = self.request(system, dossier, moment);
-            let (status, text) = post(&self.agent, &url, &body)?;
-            if status == 200 {
-                return self.answer(&text);
-            }
+            let (url, mut body) = self.request(system, dossier, moment);
+            body["stream"] = json!(true);
+            let (status, text) = match self.stream(&url, &body, heard)? {
+                Streamed::Answer { content, cut } => {
+                    return match parse_answer(&content) {
+                        Ok(turn) => Ok(turn.into_spoken()),
+                        Err(_) if cut => Err(VoiceError::CutOff),
+                        Err(e) => Err(e),
+                    };
+                }
+                Streamed::Refused { status, text } => (status, text),
+            };
             let message = error_message(&text);
             match self.endpoint.api {
                 Api::Ollama if status == 404 => {
@@ -740,26 +1040,85 @@ impl Client {
         ))
     }
 
-    fn answer(&self, body: &str) -> Result<Spoken, VoiceError> {
-        let value: Value = serde_json::from_str(body)
-            .map_err(|_| VoiceError::BadAnswer("the server did not return JSON".into()))?;
-        let (content, cut) = match self.endpoint.api {
-            Api::Ollama => (
-                value["message"]["content"].as_str().unwrap_or(""),
-                value["done_reason"] == "length",
-            ),
-            Api::OpenAi => (
-                value["choices"][0]["message"]["content"]
-                    .as_str()
-                    .unwrap_or(""),
-                value["choices"][0]["finish_reason"] == "length",
-            ),
-        };
-        match parse_answer(content) {
-            Ok(turn) => Ok(turn.into_spoken()),
-            Err(_) if cut => Err(VoiceError::CutOff),
-            Err(e) => Err(e),
+    /// Send a streamed request and gather the answer piece by piece.
+    fn stream(
+        &self,
+        url: &str,
+        body: &Value,
+        heard: &mut dyn FnMut(&Partial) -> bool,
+    ) -> Result<Streamed, VoiceError> {
+        let mut response = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/json")
+            .send(encode(body))
+            .map_err(|e| transport(e, url))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let text = response
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| transport(e, url))?;
+            return Ok(Streamed::Refused { status, text });
         }
+        let mut reader = BufReader::new(response.into_body().into_reader());
+        let mut content = String::new();
+        let mut cut = false;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader
+                .read_line(&mut line)
+                .map_err(|e| read_error(e, url))?
+                == 0
+            {
+                break;
+            }
+            // Server-sent events for the OpenAI form, one object a line for Ollama.
+            let data = line.trim();
+            let data = data.strip_prefix("data:").map_or(data, str::trim);
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(error) = value.get("error") {
+                let text = error.to_string();
+                return Ok(Streamed::Refused {
+                    status: 500,
+                    text: error_message(&format!(r#"{{"error":{text}}}"#)),
+                });
+            }
+            let (piece, finish) = match self.endpoint.api {
+                // A server that ignores `stream` sends the whole message at once.
+                Api::OpenAi => (
+                    value["choices"][0]["delta"]["content"]
+                        .as_str()
+                        .or(value["choices"][0]["message"]["content"].as_str()),
+                    value["choices"][0]["finish_reason"].as_str(),
+                ),
+                Api::Ollama => (
+                    value["message"]["content"].as_str(),
+                    (value["done"] == true)
+                        .then(|| value["done_reason"].as_str().unwrap_or("stop")),
+                ),
+            };
+            if let Some(piece) = piece.filter(|p| !p.is_empty()) {
+                content.push_str(piece);
+                if !heard(&partial(&content)) {
+                    // Dropping the connection stops the model.
+                    return Err(VoiceError::Cancelled);
+                }
+            }
+            if let Some(finish) = finish {
+                cut = finish == "length";
+                if self.endpoint.api == Api::Ollama {
+                    break;
+                }
+            }
+        }
+        Ok(Streamed::Answer { content, cut })
     }
 }
 
@@ -774,37 +1133,139 @@ struct Job {
     moment: String,
 }
 
+enum Work {
+    Line(Job),
+    Prime { system: String, dossier: String },
+}
+
+enum Note {
+    /// The model is loaded and warm, or the reason it never will be.
+    Up(Result<(), VoiceError>),
+    Heard(u64, Partial),
+    Done(u64, Result<Spoken, VoiceError>),
+}
+
 /// A voice running on a background thread.
 pub struct Voice {
-    jobs: Option<Sender<Job>>,
-    done: Receiver<(u64, Result<Spoken, VoiceError>)>,
+    jobs: Option<Sender<Work>>,
+    done: Receiver<Note>,
     ready: BTreeMap<u64, Result<Spoken, VoiceError>>,
+    heard: BTreeMap<u64, Partial>,
+    /// Whether the model came up; `None` while it loads.
+    up: Option<Result<(), VoiceError>>,
+    /// Lines with a lower id are no longer wanted.
+    cancelled: Arc<AtomicU64>,
     next: u64,
     worker: Option<JoinHandle<()>>,
+    /// The llama.cpp server this voice started, stopped when it is dropped.
+    server: Option<launch::Server>,
     pub endpoint: Endpoint,
     pub settings: Settings,
+    /// The install it started, if it started one.
+    pub launched: Option<Install>,
 }
 
 impl Voice {
-    /// Find a local server using [`Settings::from_env`] and start.
+    /// Find a local server using [`Settings::from_env`] and start. With no
+    /// server running, start the one installed in `tools/llm`.
     pub fn from_env() -> Result<Voice, VoiceError> {
-        let settings = Settings::from_env();
-        let endpoint = discover(&settings)?;
-        Ok(Voice::start(endpoint, settings))
+        Voice::find(Settings::from_env())
+    }
+
+    pub fn find(settings: Settings) -> Result<Voice, VoiceError> {
+        match discover(&settings) {
+            Ok(endpoint) => Ok(Voice::start(endpoint, settings)),
+            Err(VoiceError::NoServer(tried)) if settings.launch && settings.url.is_none() => {
+                match launch::find_install(&settings) {
+                    Some(install) => Voice::launch(install, settings),
+                    None => Err(VoiceError::NoServer(tried)),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Start the llama.cpp server of `install` and a voice on it. Returns at
+    /// once; the model loads on the worker and the first answer waits for it.
+    pub fn launch(install: Install, settings: Settings) -> Result<Voice, VoiceError> {
+        let port = launch::port()?;
+        let endpoint = Endpoint {
+            base: format!("http://127.0.0.1:{port}"),
+            api: Api::OpenAi,
+            model: install.alias(),
+        };
+        let server = launch::Server::default();
+        let mut voice = Voice::spawn(
+            endpoint,
+            settings,
+            Some((install.clone(), port, server.clone())),
+        );
+        voice.server = Some(server);
+        voice.launched = Some(install);
+        Ok(voice)
     }
 
     /// Start a worker for this endpoint. It loads the model at once.
     pub fn start(endpoint: Endpoint, settings: Settings) -> Voice {
-        let (jobs, inbox) = mpsc::channel::<Job>();
-        let (outbox, done) = mpsc::channel();
+        Voice::spawn(endpoint, settings, None)
+    }
+
+    fn spawn(
+        endpoint: Endpoint,
+        settings: Settings,
+        launching: Option<(Install, u16, launch::Server)>,
+    ) -> Voice {
+        let (jobs, inbox) = mpsc::channel::<Work>();
+        let (outbox, done) = mpsc::channel::<Note>();
+        let cancelled = Arc::new(AtomicU64::new(0));
+        let dropped = cancelled.clone();
         let mut client = Client::new(endpoint.clone(), settings.clone());
         let worker = std::thread::Builder::new()
             .name("chronicles-voice".into())
             .spawn(move || {
+                if let Some((install, port, server)) = launching {
+                    if let Err(e) = server.run(&install, port, &client.settings) {
+                        let _ = outbox.send(Note::Up(Err(e.clone())));
+                        // Every line asked of a server that never came up gets the reason.
+                        while let Ok(work) = inbox.recv() {
+                            if let Work::Line(job) = work {
+                                if outbox.send(Note::Done(job.id, Err(e.clone()))).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
                 client.warm_up();
-                while let Ok(job) = inbox.recv() {
-                    let result = client.ask(&job.system, &job.dossier, &job.moment);
-                    if outbox.send((job.id, result)).is_err() {
+                let _ = outbox.send(Note::Up(Ok(())));
+                let mut queued = std::collections::VecDeque::new();
+                while let Some(work) = queued.pop_front().or_else(|| inbox.recv().ok()) {
+                    queued.extend(inbox.try_iter());
+                    let job = match work {
+                        // Reading ahead is only worth it while nothing else
+                        // waits: a later person or a line supersedes it.
+                        Work::Prime { .. } if !queued.is_empty() => continue,
+                        Work::Prime { system, dossier } => {
+                            client.prime(&system, &dossier);
+                            continue;
+                        }
+                        Work::Line(job) => job,
+                    };
+                    let wanted = || job.id >= dropped.load(Ordering::SeqCst);
+                    let result = if wanted() {
+                        let mut last = Partial::default();
+                        client.ask_streaming(&job.system, &job.dossier, &job.moment, &mut |p| {
+                            if *p != last {
+                                last = p.clone();
+                                let _ = outbox.send(Note::Heard(job.id, last.clone()));
+                            }
+                            wanted()
+                        })
+                    } else {
+                        Err(VoiceError::Cancelled)
+                    };
+                    if outbox.send(Note::Done(job.id, result)).is_err() {
                         break;
                     }
                 }
@@ -814,10 +1275,15 @@ impl Voice {
             jobs: Some(jobs),
             done,
             ready: BTreeMap::new(),
+            heard: BTreeMap::new(),
+            up: None,
+            cancelled,
             next: 0,
             worker,
+            server: None,
             endpoint,
             settings,
+            launched: None,
         }
     }
 
@@ -831,22 +1297,75 @@ impl Voice {
             dossier: dossier.to_owned(),
             moment: moment.to_owned(),
         };
-        if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
+        if self
+            .jobs
+            .as_ref()
+            .is_none_or(|tx| tx.send(Work::Line(job)).is_err())
+        {
             self.ready.insert(id, Err(VoiceError::Closed));
         }
         Ticket(id)
     }
 
-    fn drain(&mut self) {
-        while let Ok((id, result)) = self.done.try_recv() {
-            self.ready.insert(id, result);
+    /// Read the instructions and a dossier into the model's prompt cache
+    /// ahead of a conversation. Returns at once.
+    pub fn prime(&mut self, system: &str, dossier: &str) {
+        if let Some(tx) = &self.jobs {
+            let _ = tx.send(Work::Prime {
+                system: system.to_owned(),
+                dossier: dossier.to_owned(),
+            });
         }
+    }
+
+    /// Stop writing this answer, or skip it if it has not begun.
+    pub fn cancel(&mut self, ticket: Ticket) {
+        self.cancelled.fetch_max(ticket.0 + 1, Ordering::SeqCst);
+        self.heard.remove(&ticket.0);
+    }
+
+    fn note(&mut self, note: Note) {
+        match note {
+            Note::Up(up) => self.up = Some(up),
+            Note::Heard(id, partial) => {
+                if !self.ready.contains_key(&id) {
+                    self.heard.insert(id, partial);
+                }
+            }
+            Note::Done(id, result) => {
+                self.ready.insert(id, result);
+            }
+        }
+    }
+
+    fn drain(&mut self) {
+        while let Ok(note) = self.done.try_recv() {
+            self.note(note);
+        }
+    }
+
+    /// Whether the model is loaded and warm: `None` while it loads, then
+    /// `Some(Ok(()))`, or the reason it never came up. Lines asked before
+    /// then wait for it. Never blocks.
+    pub fn up(&mut self) -> Option<Result<(), VoiceError>> {
+        self.drain();
+        self.up.clone()
+    }
+
+    /// What has arrived so far of an answer still being written. Never blocks.
+    pub fn heard(&mut self, ticket: Ticket) -> Option<&Partial> {
+        self.drain();
+        self.heard.get(&ticket.0)
     }
 
     /// The answer, if it has arrived. Never blocks.
     pub fn try_take(&mut self, ticket: Ticket) -> Option<Result<Spoken, VoiceError>> {
         self.drain();
-        self.ready.remove(&ticket.0)
+        let result = self.ready.remove(&ticket.0);
+        if result.is_some() {
+            self.heard.remove(&ticket.0);
+        }
+        result
     }
 
     /// Wait up to `timeout` for the answer.
@@ -858,9 +1377,7 @@ impl Voice {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             match self.done.recv_timeout(left) {
-                Ok((id, result)) => {
-                    self.ready.insert(id, result);
-                }
+                Ok(note) => self.note(note),
                 Err(RecvTimeoutError::Timeout) => return Err(VoiceError::Timeout),
                 Err(RecvTimeoutError::Disconnected) => {
                     return self.try_take(ticket).unwrap_or(Err(VoiceError::Closed));
@@ -889,6 +1406,9 @@ impl Drop for Voice {
         // not joined, so quitting never waits on the model.
         self.jobs.take();
         self.worker.take();
+        if let Some(server) = self.server.take() {
+            server.stop();
+        }
     }
 }
 
@@ -917,6 +1437,57 @@ mod tests {
         assert_eq!(nested.acts, vec!["greet"]);
         assert!(parse_answer("{\"reply\": \"\"}").is_err());
         assert!(parse_answer("").is_err());
+    }
+
+    #[test]
+    fn the_schema_asks_for_the_gesture_and_reply_first() {
+        let body = json!({"response_format": {"schema": SCHEMA_SLOT}, "x": 1});
+        let text = encode(&body);
+        let at = |key: &str| text.find(&format!("\"{key}\":{{")).unwrap();
+        assert!(at("gesture") < at("reply") && at("reply") < at("acts"));
+        assert!(at("acts") < at("register") && at("sarcasm") < at("denies"));
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            back["response_format"]["schema"]["required"]
+                .as_array()
+                .unwrap()
+                .len(),
+            9
+        );
+        assert_eq!(schema()["type"], "object");
+    }
+
+    #[test]
+    fn a_reply_is_read_while_it_is_still_being_written() {
+        let whole = r#"{"gesture": "*mengangguk*", "reply": "Sena: \"Hujan \u0064eras,\nkisanak.\"", "acts": ["greet"]}"#;
+        let mut seen = Vec::new();
+        for end in 0..=whole.len() {
+            if whole.is_char_boundary(end) {
+                seen.push(partial(&whole[..end]));
+            }
+        }
+        let last = seen.last().unwrap();
+        assert_eq!(last.gesture, "mengangguk");
+        assert_eq!(last.reply, "Hujan deras,\nkisanak.");
+        assert!(last.said);
+        // The name prefix never shows, and the reply only ever grows.
+        let mut before = String::new();
+        for p in &seen {
+            assert!(!p.reply.contains("Sena"), "{p:?}");
+            if !p.said {
+                assert!(
+                    p.reply.starts_with(&before) || before.is_empty(),
+                    "{before:?} then {:?}",
+                    p.reply
+                );
+                before = p.reply.clone();
+            }
+        }
+        assert!(seen.iter().any(|p| !p.said && p.reply.starts_with("Hujan")));
+        // A string that only looks like a key is not read as one.
+        let tricky = partial(r#"{"gesture": "says \"reply\": no", "reply": "Ya"}"#);
+        assert_eq!(tricky.reply, "Ya");
+        assert_eq!(partial("").reply, "");
     }
 
     #[test]

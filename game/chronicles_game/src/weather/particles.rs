@@ -130,10 +130,7 @@ impl Field<'_> {
                 if edge == 0. {
                     continue;
                 }
-                let floor = self
-                    .control
-                    .earth
-                    .camera_floor(q.x, q.y, &self.control.water);
+                let floor = self.control.floor(q.x,q.y,true);
                 let p = Vec3::new(q.x, floor + h, q.y);
                 let delta = p - self.eye.translation;
                 let depth = self.eye.forward().dot(delta);
@@ -186,9 +183,7 @@ impl Field<'_> {
             + right.xz() * self.height * (0.40 - LAND.hash(w.serial, 5, 600) * 0.8);
         let root = Vec3::new(
             q.x,
-            self.control
-                .earth
-                .camera_floor(q.x, q.y, &self.control.water),
+            self.control.floor(q.x,q.y,true),
             q.y,
         );
         let size = self.height.clamp(5., 24.);

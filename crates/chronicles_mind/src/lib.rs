@@ -10,6 +10,7 @@
 //! `chronicles_voice` crate) may phrase replies and propose readings of the
 //! player's words, but only this crate changes state.
 pub mod act;
+pub mod body;
 pub mod bond;
 pub mod conscience;
 pub mod culture;
@@ -17,15 +18,19 @@ pub mod deed;
 pub mod dialogue;
 pub mod era;
 pub mod family;
+pub mod favour;
 pub mod lang;
 mod life;
 pub mod memory;
+pub mod nature;
 pub mod person;
+pub mod personality;
 pub mod politics;
 pub mod rand;
 pub mod rules;
 pub mod society;
 pub mod soul;
+pub mod wits;
 pub mod work;
 
 pub use society::{DayReport, Event, Society, Witnesses};

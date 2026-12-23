@@ -22,6 +22,17 @@ impl SimulationClock {
         self.ticks_per_day
     }
 
+    /// Preserve the calendar and fraction of a day when migrating a scenario.
+    pub fn rescale(&mut self, period: u32) -> Option<()> {
+        if period == 0 || !self.is_consistent() { return None; }
+        let tick = u128::from(self.tick) * u128::from(period) / u128::from(self.ticks_per_day);
+        if tick >= u128::from(u64::MAX) { return None; }
+        self.tick = tick as u64;
+        self.tick_in_day = (self.tick % u64::from(period)) as u32;
+        self.ticks_per_day = period;
+        Some(())
+    }
+
     pub fn is_consistent(&self) -> bool {
         self.ticks_per_day > 0 && self.tick != u64::MAX
             && self.tick % u64::from(self.ticks_per_day) == u64::from(self.tick_in_day)

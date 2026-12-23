@@ -1,5 +1,7 @@
 # Migration Status
 
+The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust at the owner's request. See the source list, regeneration instructions and portrait controls there.
+
 **Permanent project rule: all game visuals come from code.** No imported or embedded artwork, image files, traced reference pixels or precomputed image payloads. Generate meshes, sprites, alpha and material maps algorithmically. Reference pictures guide style only. Keep screenshots outside the repository.
 
 ## Current baseline
@@ -18,7 +20,7 @@
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 33.4 — Watershed, mountain climate and windthrow.
+Stage 36 — Bodies that feel, touch, fall ill and grow old.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -618,15 +620,229 @@ return to isometric. These temporary views do not change NPC perception,
 player identity or checkpoint format. The camera boom avoids the tall demo landmark only.
 Legacy previews keep the original camera for click-to-ground tests.
 
+## Stage 34 — Talking with residents
+
+Owner request: talk with NPCs in the game, with an unobtrusive and easy interface, a debug mode, varied faces from the procedural characters, and time that stops during a conversation with visual effects. See PROJECT_CONTEXT.md, Stage 34.
+
+| Key | Effect |
+|---|---|
+| Enter | Within 2.2 m of a resident: start talking. In a conversation: send the line, or show the rest of a reply |
+| Esc | End the conversation |
+| F1 | In a conversation: show or hide the debug panel |
+
+- `game/chronicles_game/src/talk.rs`: conversations with the residents' minds, keyboard capture, the background start of the local voice, the template fallback, and the time stop.
+- `talk/look.rs`: camera shot, depth of field, colour grading, key light, letterbox, mood vignette, ripple, panel, prompt and debug panel.
+- `talk/mood.rs`: a face for every stance and emotion, the stance labels and the vignette tints, and letter-driven lip shapes.
+- `talk/preview.rs`: `--talk-preview` and `--capture-talk`.
+- `face.rs` / `figure.rs`: `Expression`, a separate lip mesh, residents turning to each other, and expression easing on real time.
+- `soundscape.rs`: nature sounds fall while time is stopped. `viewpoint::sync` takes the conversation shot.
+- `chronicles_game` now depends on `chronicles_voice` (path dependency, nothing downloaded).
+- Fixed three clippy lints in earlier code (`hydro/world.rs` range check and `const` thread-local, `silhouette::sync` argument count) so the workspace passes `clippy -D warnings`.
+
+Tests:
+
+- `chronicles_game`: 159 pass, the whole suite. New:
+  - talking holds the world still, and the mind answers without a voice: the tick does not move, the player does not walk while typing, the bond changes, and the world goes on after Esc;
+  - the partner faces the player and moves its lips while speaking;
+  - typed spaces survive key by key; text is kept to the font;
+  - every stance and feeling has its own face within range; letters shape the lips;
+  - debug faces are found by name in either language; overlay textures fade from a clear centre;
+  - extreme expressions keep eyes and lips finite at slider limits.
+- `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
+- The game ran with `--capture-talk` on an RTX 3050 laptop: the local model answered in 10 s, in Indonesian and aware of the rain.
+
+## Stage 34.1 — Quicker replies, and each person's own pace
+
+Owner request: faster replies, with memory and the graphics card given to the model; the far world hidden in the conversation shot; a thinking time for each person, long for the slow but not too long, with satisfying answers from the sharp; a base of at most 2 s before a person speaks. See PROJECT_CONTEXT.md, Stage 34.1.
+
+- `crates/chronicles_voice`: streamed answers with the gesture and reply first (`ask_streaming`, `partial`, `schema_text`, `encode`); `Voice::heard`, `cancel`, `prime` and `up`; a read-ahead dropped when other work waits; llama-server started with flash attention and an 8-bit key/value cache, with a fallback; `examples/pace.rs` measures the pace.
+- `crates/chronicles_mind/src/wits.rs`: quickness, the thinking pause, the speaking pace, and a `Mind:` line in the dossier.
+- `talk.rs`: the pause before a reply, the reply spoken as it arrives and finished in place, the voice started at world load, dossiers read ahead, typing ahead, timing in the debug panel and the log. `talk/mood.rs`: a thinking face.
+- `talk/look.rs`, `viewpoint.rs`, `water_view/mirror.rs`, `daylight.rs`: in the settled shot, a far plane 60 m past the face, fog to the horizon colour, a smaller sky dome, two short shadow cascades, and no reflection rendering; 24 frames a second while the voice works.
+- `talk/preview.rs`: the capture waits for the voice like a player, then sends a second line.
+
+Measured in the game on an RTX 3050 6 GB laptop (`--capture-talk`): Sena (sharp, pause 1.07 s) began both replies 1.0–1.1 s after the line, against about 10 s before. Generation ran at 37 tokens a second in the game and 48 alone. Graphics memory peaked at 4.1 GB of 6 GB.
+
+Tests:
+
+- `chronicles_voice`: the schema asks for the gesture and reply first; a reply is read while still being written; a streamed reply is heard before the reading and can be stopped; the integration tests now expect streaming.
+- `chronicles_mind`: most people are ordinary, the slow take longer but not too long; each kind of mind is described to the voice; a person takes a little more or less time over each line.
+- `chronicles_game`: the listener thinks for their own pause, then speaks at their own pace; a reply spoken as it arrives is finished in place; a thinking face looks up, and a slow one frowns harder; the shot systems ask for disjoint data.
+
+## Stage 34.2 — Residents who come to ask for help
+
+Owner request: residents start conversations too, asking the player for help when they have a difficulty the player could ease and know the player well enough to ask. Examples: a shy lover asks a friend of both to put in a word; a spouse asks for food from the market or an eye on the children. It must fit each resident's situation and must not be frequent enough to interrupt play. See PROJECT_CONTEXT.md, Stage 34.2.
+
+- `crates/chronicles_mind/src/favour.rs`: what a person would ask (`Plea`: matchmaking, an errand, childcare, mending after a storm, peacemaking, solace), how much they want to, the favour and the answer kept in the society, promises kept or broken, and the asker's first line in both languages.
+- `crates/chronicles_mind/src/dialogue/mod.rs`: a conversation the listener opens, with the plea in the voice's brief; the player's yes or no is read from the line's acts.
+- `game/chronicles_game/src/talk/hail.rs`: when a resident may walk over (not in the first 90 s, at least 4 min between visits, 45 s after a conversation, once a game day per person, never in dangerous weather or while the player is busy), the wait beside the player, and promises kept outside a conversation (food bought at the stall, a while spent at the asker's home).
+- `talk/preview.rs`: `--plea-preview` and `--capture-plea`.
+
+Tests: a shy lover asks a friend of both to put in a word; a spouse asks for food or minding the children only when it is needed; strangers do not ask and nobody asks twice in a day; a broken promise hurts and a refusal is not asked again soon; the asker speaks first, hears yes, and the word is carried to the beloved; every plea has an opening and a description in both languages.
+
+## Stage 35 — Faces that change with the words
+
+Owner request: many variations of every expression, with each character's smile, laugh, sadness, anger, fear, love and jealousy drawn from their own seed; the coded face rig driving an expression for every line; and residents who speak with one face, change it and go on, or speak, stop a moment to think with a face, and go on, each according to their own state. See PROJECT_CONTEXT.md, Stage 35.
+
+- `crates/chronicles_mind/src/dialogue/perform.rs` (new): `Cue` (27 faces plus a nod and a head shake), `plan` turns a reply into words and marks (face, strength, pause), `expressiveness`, `thinking`, `bearing`, `first_face`.
+- `dialogue/brief.rs`: the voice is asked to write face tags in its reply, and each turn names the face the person likely begins with. `dialogue/mod.rs`: `Outcome.performance` and `Conversation::perform`.
+- `game/chronicles_game/src/face.rs`, `face/rig.rs`, `face/skin.rs`: new rig controls `sneer`, `press`, `pout`, `stretch`, `blush` and a head turn, nod and tilt.
+- `talk/style.rs` (new): each person's own version of every face, from their profile seed, and the face's motion (laughter, sobs, trembling, glances, a wandering gaze, nods).
+- `talk.rs`: a reply is spoken mark by mark; it waits at pauses, changes face where the plan says, and crossfades at the person's own speed. `talk/look.rs`: face names in both languages for `/e`; `talk/mood.rs`: the stance presets moved to `perform` and `style`.
+- `studio.rs`: **E** in the F2 studio cycles all 27 faces as the resident's own.
+- `talk/preview.rs`, `main.rs`: `--expression-preview` and `--capture-expressions`.
+- `chronicles_voice/src/bin/talk.rs`: `--debug` prints each reply's performance script.
+- Fixed `collapsible_match` (`dialogue/mod.rs`), `large_enum_variant` (`talk.rs`) and `too_many_arguments` (`overlay::readout`).
+
+Tests:
+
+- `chronicles_mind`: 47 unit tests (11 for `perform`) and 14 dialogue tests pass. New: tags and stage directions name faces in both languages; a reply keeps its words and opens with a face; faces change with the words when the voice gives none; a face that does not fit the person is changed into one that does; a voice that only opens with a face still changes face with the words; a reply can change face and stop to think in the middle; the slow stop to think longer than the sharp; the voice paints faces into its reply and the mind keeps only the words.
+- `chronicles_game`: 191 pass. New: every face has a few kinds and only the head moves for a nod; every face of every person stays within the rig; each person smiles their own smile and laughs their own laugh; laughter and sobs move the jaw only between words; the shy look away and back and a thinker's eyes wander; a nod moves the head and then stops; a reply waits at its pauses and changes face where it is written; the listener changes face mid-reply and stops to think with closed lips; the new rig controls move what they name and nothing at rest.
+- `cargo test --workspace` passes. `cargo clippy --workspace --all-targets -- -D warnings` reports only `manual_range_contains` in `hydro/lod.rs:37`, which predates this stage.
+- In the game (`--capture-talk`, RTX 3050 laptop, Qwen3-4B), Sena began both replies in 0.8–1.0 s after a 1.07 s pause. The first reply went calm, grateful, curious, a 0.6 s thought, then on.
+
+## Stage 36 — Bodies that feel, touch, fall ill and grow old
+
+Owner request: a rigged body with natural, connected motion for every feeling, breath under everything, tears, several feelings in one reply, every sentence remembered, the same between residents, hair that is tied and let down, touch between two people, wounds, illness, fainting, weight and age from 18 to 100. See PROJECT_CONTEXT.md, Stage 36, and BODY.md.
+
+- `crates/chronicles_motion` (new): rig, skin weights, breath, walking and running, 58 gestures, touch between two bodies, pain, fainting, cloth of the skirt. The leg solver and the contact plane of `game/chronicles_game/src/gait.rs` moved here and that file is gone; what it promised is tested in `tests/feet.rs`.
+- `tools/bind_body.py` and `body/weights.rs` (new): the weights of the whole skin.
+- `body_motion.rs`, `stride.rs`, `body/build.rs`, `growth.rs`, `tears.rs`, `hair_motion/shape.rs` (new): the living body in the game, two who move as one, weight and years, tears, ways to wear hair.
+- `talk/{bearing,stage,together,chat,ailing,alarm}.rs`, `studio/life.rs` (new): what a feeling does with the body, everybody's part in a scene, touch, residents' own talks, wounds and illness, running to see whether terrible news is true, the Life page.
+- `chronicles_mind`: `body.rs`, `dialogue/{touch,passage,among,news}.rs` (new); `memory.rs` keeps every line with its tone; `rules.rs` is version 3.
+- `save.rs`: the optional `hair` field (who wears it tied). Weight, years, wounds, illness, words and bonds are part of the village's own save.
+- Fixed on the way: a new mesh appeared one frame before its clothes did (`figure::announce`); someone who had stopped went on turning; lines round the neck where head and body meet.
+- The figure now gathers pace and slows down, and steps round people, also round those who lie on the ground. For a moment it is drawn up to half a metre behind its committed place, a runner up to 0.9 m.
+- `folk.rs`: whoever is on the way to somebody does not turn aside to bed or well, and runs from the first step on, also round an obstacle.
+
+Tests: 785 pass and none fails: 345 of the game, 440 of the other crates, 45 of them for the new motion crate. Four that only measure or print are ignored. Clippy with CI's settings finds nothing. An older finding in `hydro/lod.rs` and one in `talk/voice/synth.rs` were put right on the way. Gestures, touches, falls and bodies of different years and weight were drawn in a test renderer or filmed in the running game, and judged by eye. Three conversations were held in the game with the local language model.
+
+## Stage 35.1 — Expression generator in the character studio
+
+Owner request: an expression generator in the character studio, where every expression has its own seed that marks the character, and that seed can be changed to decide what expression the character holds.
+
+- `game/chronicles_game/src/talk/seeds.rs` (new): `Seeds`, a number from 0 to 999999 for each of the 27 faces of each resident; `natural`, the one they are born with.
+- `talk/style.rs`: every trait of an expression is drawn from its own seed. A seed takes two of the expression's kinds, now bolder, and two of 21 habits that suit it. `blend` names them, `another` draws a seed that is seen to differ, `replay` says when a laugh starts over.
+- `face/features.rs`: a lowered brow follows the ridge it lies on, so no skin comes through it.
+- `studio/generator.rs` (new): the panel beside the Face section, its keys and mouse, and the history behind **Back**.
+- `talk.rs`: `faces` now also shows the studio's chosen face, and `persona` gives everyone their seeds. `figure.rs` no longer has a preview path of its own.
+- `save.rs`: the optional `expressions` field.
+- `main.rs`: the panel's systems and `--capture-generator`.
+
+Tests:
+
+- `chronicles_game`: 221 pass. New for the seeds: everyone is born with their own for every face; a given one stays with its owner and its face until taken back; they are saved by the name of the face, damaged ones are refused and older saves leave everyone with their own; a seed given in the studio is the face they show in life.
+- New for the expressions: a seed takes two kinds of a face and two habits; the seed alone tells the expression, and another is seen to differ; two seeds are told apart at a glance; no seed makes another feeling of a face, over 500 seeds of each of the 27; a brow drawn down stays in front of the skin.
+- New for the panel: a seed is typed, stepped, drawn and taken back; it belongs to one resident and one face; the panel takes no keys while hidden; it shows every seed and marks the changed ones; everything fits the window and every button answers for itself.
+- `--capture-generator` was run on an RTX 3050 laptop at 1280 × 720 and 960 × 540. The panel stays clear of the face in both. All 81 faces the three residents are born with, and a sheet of random seeds for every expression, were looked at side by side.
+- The depth lookup under a brow fell from 0.50 to 0.20 ms in the test build. It reads twice as many points, but skips the skin that the brow does not cover.
+- `cargo test --workspace` passes: 560 tests. `cargo clippy --workspace --all-targets` reports nothing in the code of this stage. It reports `manual_range_contains` in `hydro/lod.rs:37` as before, and five argument-count and type-complexity lints in the uncommitted body and studio work (`studio.rs`, `studio/panel.rs` and `figure::populate`).
+## Water simulation LOD
+
+The direct control mode activates litre-based flow on remote continents and coasts. Use `cargo run -p chronicles_game -- --seed 42 --river-preview`, then F6 to inspect surface litres, soil litres and the update interval at the player. F12 cycles accelerated weather. Shift+F12 restores automatic weather. The simulation pauses with the game and during conversations.
+
+| Area around the resident | Volume representation | Update cadence at 1× |
+|---|---|---|
+| Central 5 × 5 tiles | Litres per m² | 0.5 s |
+| Next ring through 7 × 7 | Litres per m² | 2 s |
+| Outer ring through 9 × 9 | Litres per m² | 6 s |
+| Recently unloaded tiles | Surface and soil totals per 16 × 16 m tile | Reconstructed on return, with four game hours of recovery |
+| Remaining planet | Regional drainage and climate, sampled to the nearest litre per m² | On demand |
+
+`--profile-watershed` also times the litre solver for stationary, moving, wet and long-distance workloads. It checks the budget after each step. These CPU timings exclude the renderer and other world systems.
+
+## Stage 33.9 — Worldwide rivers, flooding, erosion and forest recruitment
+
+Run `cargo run -p chronicles_game -- --seed 42 --river-preview` to visit a river on another continent. The preview uses the `saves/river-preview` directory. F6 shows local depth, estimated discharge, root-zone moisture and signed bed change. Walk along the river or use Page Up to explore. F12 cycles through the accelerated weather demonstrations. During monsoon, water can spread beyond the channel. Drought drains the channel while preserving erosion. Shift+F12 restores automatic weather. F11 remains visual only.
+
+The original watershed retains detailed litre-based routing. Other regions use a seeded downhill drainage graph and estimate runoff from local climate, recent rain and upstream area. Bank wear and tree recruitment depend on elapsed simulation time. Re-entering a region reconstructs its state, including periods without a player nearby. Background forests use deterministic seed cohorts. Harvested trees and individual established sites retain their saved identities.
+
+Run `cargo run -p chronicles_game -- --seed 42 --profile-watershed` to compare repeated sampling of the same 81 × 81 surface with and without the moving window. The command checks equal results and builds a terrain and water mesh in memory. It reports separate CPU times for sampling, a stationary window, one-tile crossings, rain changes and 300 km jumps. These measurements exclude GPU rendering and the full simulation tick.
+
+The regional water renderer skips dry tiles. It reuses the sample window for depth, bed and current. A forced cyclone contributes additional runoff only in eligible tropical regions exposed to warm coastal water. Use monsoon for a flood demonstration on inland rivers.
+
+## Stage 33.8 — Planetary travel and seed dispersal
+
+The procedural cylinder now spans 40,075,264 m around the equator and 20,003,840 m from north to south. Longitude wraps at the date line. Polar travel stops at the boundary. The layout of continents, ocean, elevations and vegetation depends on the world seed. The original 256 m square retains its editable watershed, village, local climate demonstration and detailed hydrology.
+
+| Control | Effect |
+|---|---|
+| WASD | Walk or cross the sea with an automatic wooden skiff |
+| Page Up / Page Down | Change debug travel speed by factors of ten from 1× to 1,000,000× |
+| Home | Return to the starting point at normal speed |
+| F6 | Show the panel with latitude, longitude and speed multiplier |
+| F5 / F9 | Save or restore the global position. Loading resets the speed multiplier |
+
+Accelerated travel skips intermediate collision checks. At 100× and above, distant woodland detail returns when movement stops. At maximum speed a straight east–west circuit takes about 20 seconds of simulated frame time. A translucent silhouette follows the player behind opaque terrain.
+
+Run `cargo run -p chronicles_game -- --seed 42 --expedition-preview` to start on a distant continent. Use `--ocean-preview` instead for a crossing. Each preview uses its own save directory.
+
+Every four game hours, adult trees can seed new sites downwind. The watershed carries seeds along currents and deposits them on banks. Viable sites grow through the existing sapling stages and eventually produce wood and seeds. The save holds up to 4,096 new sites. See PROJECT_CONTEXT.md for simulation boundaries.
+
+## Stage 33.7 — Circumnavigation, climate and forest succession
+
+Stage 33.7 introduced a 256 m test circumference, expanded in Stage 33.8. At normal speed a full calendar day lasts one real hour. The market and patrol previews keep their original demonstration clocks.
+
+Run `cargo run -p chronicles_game -- --seed 42` to play a specific world. Each non-default seed uses its own player save. Run `cargo run -p chronicles_game -- --seed 42 --climate-report` to inspect twelve years of climate phases and cyclone starts without loading or modifying a game.
+
+The climate varies with latitude, season, relief, ocean exposure and a regional ENSO signal. The ITCZ migrates, subtropical high-pressure belts suppress rainfall, and circulation changes direction by latitude. Automatic cyclones require conducive ocean and atmospheric conditions. F12 remains an accelerated manual demonstration.
+
+Habitat memory affects ground pigment, grasses, shrubs and tree species. Damaged and harvested forest sites recover through ten growth intervals. Extreme cold, flooding, drought and paving can prevent recovery. Mature sites can supply wood again. The simulation does not grow replacement boulders.
+
+## Stage 33.6 — The village minds in the game
+
+Owner request: connect the NPC minds to the Bevy game, so the residents react to its weather. See PROJECT_CONTEXT.md, Stage 33.6.
+
+- `game/chronicles_game/src/folk.rs`: a 40-person `Society` beside the simulation in the player scenario.
+  - It is fed each fixed tick from `weather::Front`, the cyclone `vortex` and `hydro::Water::depth` at the homes, and lives a day per weather day.
+  - Aru, Sena and Luma are three of its villagers.
+  - Non-player residents take cover at home, flee to dry ground, wait out the weather (bag and own bed only) and rejoin their patrol afterwards.
+- `chronicles_mind`: `Nature::braced` makes frequent, small weather reports work. An all-clear lets people out of cover.
+- `chronicles_core`: `SpatialState::route()` exposes the committed patrol.
+- Saves carry the village (optional `folk` field). Older player saves get a fresh village.
+- The panel's inspect line shows the mind's activity, with a `Village` line for the weather and the number of adults in cover.
+
+Tests:
+
+- `chronicles_mind` nature tests: 9. New: a storm that creeps up in 0.5 m/s steps still sends people in, frightens them no more than a sudden one, and the all-clear lets them out to repair.
+- `chronicles_game`: 128 pass, the whole suite. Three are new:
+  - the cast is deterministic, sex and age fit, and housemates share a household;
+  - a cyclone day sends both neighbours into cover while the player's resident is untouched, and after it they walk their own rounds again;
+  - the village survives save and load, a damaged village is refused before any swap, and old saves meet a fresh village.
+- The game ran for 75 s (one village day) without errors.
+- Fixed: `weather::front::tests::mountain_has_wet_approaches_and_a_warm_rain_shadow` had never passed since Stage 33.4, and it was a bug in the climate, not an outdated test.
+  - `biome::climate` added the windward and lee terms inside the same clamp as the regional moisture.
+  - On the western mountains that regional moisture is far below zero, so every windward slope was clamped to 0.
+  - The regional supply is now clamped first; the terms are added after. Windward is now 0.191 and lee 0.003 in the test area.
+  - Cells whose supply already lay between 0 and 1 are unchanged, and no zone changed anywhere on the map.
+
+## Stage 33.5 — NPC personality, weather reactions and the bundled local voice
+
+Owner request: install the local model inside the project folder only, develop the NPC personality structure, and make NPCs react to rain, drought, flood and cyclone wind. See PROJECT_CONTEXT.md, Stage 33.5.
+
+- `chronicles_mind/personality.rs`: a `Psyche` per person with 24 HEXACO facets, coping and attachment styles, locus of control, dreads, disasters lived through and self-defining moments. Old saves gain one on load.
+- `chronicles_mind/nature.rs`: `Society::weather(Conditions)`. Severity follows the Beaufort scale (WMO), US National Weather Service flood depths and the UK Met Office absolute drought. People shelter, prepare, flee, rescue, watch, pray, fetch water and repair. Homes, crops and health take damage, rulers send relief or are blamed, and great disasters become legends.
+- Dialogue reasons, refusals and replies about the weather. `SoulRules` v2 adds `nature` and `personality` proposals.
+- `tools/llm/setup.ps1` installs llama.cpp b13559 (MIT, Vulkan) and Qwen3-4B-Instruct-2507 Q4_K_M (Apache-2.0) into `tools/llm`, verified by SHA-256. `chronicles_voice` starts and stops that server by itself and keeps its shader cache and log in the folder.
+
+Tests:
+
+- `chronicles_mind`: 27 unit tests, 13 dialogue tests, 5 life tests (1 ignored) and 8 nature tests. The nature tests cover: no change without a weather report, cyclone shelter and fear, temperament deciding who hides, drought harvests and the return of rain, flight from deep water and learned dread, refusing to go out in a storm, old saves and determinism.
+- `chronicles_voice`: 4 unit tests (device choice, finding an install) and 5 against an in-process HTTP server.
+- Run with the real model through `talk` on an RTX 3050 6 GB: the server started from `tools/llm`, ran on the NVIDIA card, and stopped with the harness.
+- A `chronicles_game` test, `weather::front::tests::mountain_has_wet_approaches_and_a_warm_rain_shadow`, failed here (Stage 33.4 code). It was fixed in Stage 33.6.
+
+Since Stage 33.6 the Bevy game hosts a `Society` and calls `Society::weather`.
+
 ## Stage 33.4 — Watershed, mountain climate and windthrow
 
 The main game now simulates runoff on a 257 × 257 metre-sample grid. Rain fills soil and irrigation plots, collects in depressions and can overtop the banks. A dry spell can expose riverbeds and stop the waterfall. The sea maintains its own level. Erosion and coastal abrasion alter the ground separately from digging and filling.
 
-Prevailing westerlies create wetter mountain approaches and warmer, drier lee slopes. A moving cyclone bends vegetation and can topple trees along its local wind vector. Tree damage, direction, ground changes and water stores survive saves. Fallen trees remain harvestable at the root. Collision still represents the root, so the length of the fallen trunk does not block paths.
+Prevailing westerlies create wetter mountain approaches and warmer, drier lee slopes. The foehn accelerates soil and surface drying on the lee side and increases the response of grass, shrubs, trunks, crowns, airborne leaves and rain to the wind. A moving cyclone bends vegetation and can topple trees along its local wind vector. Tree damage, direction, ground changes and water stores survive saves. Fallen trees remain harvestable at the root. Collision still represents the root, so the length of the fallen trunk does not block paths.
 
 Press F12 to cycle the actual world through monsoon, cyclone, drought and automatic weather. Shift+F12 returns to automatic weather. A forced event affects the saved game and returning to automatic leaves the damage in place. F11 remains a visual override. Press F10 five times from the initial view to inspect the wooded river. F4 shows depth and natural sediment at the target, regional rainfall and flow under the crossing.
 
-The automatic schedule uses a compressed twelve-day cycle. Wet spells, a possible cyclone and two dry days provide repeatable gameplay tests. Wind exposure uses the generated relief. Snow is visual only. Long-term climate oscillations, evolving ecosystems, NPC interpretation, sediment mass accounting and fully resolved ocean waves remain future work.
+Stage 33.7 supersedes the compressed twelve-day weather schedule. Wind exposure uses the generated relief. Snow is visual only. Sediment mass accounting and fully resolved ocean waves remain future work.
 
 ## Stage 33.3 — Local weather preview
 
@@ -638,7 +854,7 @@ Manual visual previews do not modify water stores. Stage 33.4 connects the under
 
 ## Stage 33.2 — Daylight, nature sounds and footfalls
 
-In the main game the sun, moon, ambient light, shadow direction, fog and water tint follow the existing day clock. The perspective view also has a procedural sky and stars. A day spans 120 half-second ticks, or one minute at normal speed. Use 1, 2 and 4 to change the simulation speed. Pause freezes daylight, and restoring the simulation also restores the time of day. The portrait studio keeps neutral lighting.
+In the main game the sun, moon, ambient light, shadow direction, fog and water tint follow the existing day clock. The perspective view also has a procedural sky and stars. A day spans 7,200 half-second ticks, or one hour at normal speed. Use 1, 2 and 4 to change the simulation speed. Pause freezes daylight, and restoring the simulation also restores the time of day. The portrait studio keeps neutral lighting.
 
 Outdoor ambience uses live stereo synthesis. Wind follows the same field as vegetation. Bird calls and insect trills respond to daylight and biome. River sounds, waterfall noise and waves respond to the listener's location. Rain follows the simulated shower. The F10 scenery camera moves the listener to its landmark.
 

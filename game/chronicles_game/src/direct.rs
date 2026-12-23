@@ -10,10 +10,15 @@ pub(super) const STEPS_PER_SECOND: f64 = 20.0;
 
 #[derive(Resource)]
 pub(super) struct Control {
+    pub window:hydro::world::Window,
+    pub origin:IVec2,
+    pub fast:usize,
     pub history: identity::History,
     pub pending: Option<(usize, identity::Transition)>,
     pub area: WalkArea,
     pub sites:gathering::Sites,
+    pub nearby:Option<IVec2>,
+    pub nearby_age:u64,
     pub removed:gathering::Sites,
     pub action:gathering::Action,
     pub preview_zone:Option<biome::Zone>,
@@ -25,6 +30,11 @@ pub(super) struct Control {
     pub direction: GroundPoint,
     pub fraction: f64,
     pub trail: Option<GroundPoint>,
+    /// The share of the usual pace at which the player walks: less with
+    /// somebody by the hand or in the arms.
+    pub pace: f64,
+    /// The player lies on the ground: nothing they press does anything.
+    pub lies: bool,
 }
 
 pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
@@ -59,6 +69,8 @@ pub(super) fn navigation(removed:&gathering::Sites,earth:&terrain::Earth,water:O
 impl Default for Control {
     fn default() -> Self {
         Self {
+            window:default(),nearby_age:0,
+            origin:IVec2::ZERO,fast:0,nearby:None,
             history: Default::default(),
             pending: None,
             preview_zone:None,water:default(),motion:default(),
@@ -72,6 +84,8 @@ impl Default for Control {
             direction: GroundPoint { x: 0, z: 0 },
             fraction: 0.0,
             trail: None,
+            pace: 1.,
+            lies: false,
         }
     }
 }
@@ -151,10 +165,28 @@ pub(super) fn input(
     }
     let zoom = held(KeyCode::KeyZ) - held(KeyCode::KeyQ);
     rig.distance = (rig.distance + zoom as f32 * time.delta_secs() * 8.0).clamp(5.0, 28.0);
-    if !keys.pressed(KeyCode::KeyE) || session.0.is_paused() || control.pending.is_some()
+    if !keys.pressed(KeyCode::KeyE) || session.0.is_paused() || control.pending.is_some() || control.lies
         || !identity::alive(&session.0,&actor(player.index)) {control.action=default();}
-    if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() {return;}
-    if keys.just_pressed(KeyCode::F4) && control.pending.is_none() {
+    // Who lies senseless on the ground does nothing at all.
+    if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() || control.lies {return;}
+    if keys.just_pressed(KeyCode::PageUp) {control.fast=(control.fast+1).min(planet::SPEED.len()-1);}
+    if keys.just_pressed(KeyCode::PageDown) {control.fast=control.fast.saturating_sub(1);}
+    if keys.just_pressed(KeyCode::Home) {
+        control.aim=None;
+        control.action=default();
+        control.fast=0;
+        control.fraction=0.;
+        control.trail=None;
+        control.direction=GroundPoint{x:0,z:0};
+        let _=session.0.relocate_debug(&actor(player.index),RESIDENTS[0].position,&control.area);
+        return;
+    }
+    let away=session.0.world().spatial_state(&actor(player.index)).is_some_and(|s|{
+        let p=s.position();
+        p.x.abs().max(p.z.abs())>terrain::LIMIT
+    });
+    if away {control.aim=None;}
+    if !away && keys.just_pressed(KeyCode::F4) && control.pending.is_none() {
         control.aim=if control.aim.is_none() {Some((2,0))} else {None};
         control.action=default();
         player.feedback.clear();
@@ -205,7 +237,7 @@ pub(super) fn input(
         return;
     }
     let eat = keys.just_pressed(KeyCode::KeyC);
-    if keys.just_pressed(KeyCode::KeyR) {
+    if !away && keys.just_pressed(KeyCode::KeyR) {
         if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
             player.feedback=control.paving.toggle(state.position()).into();
         }
@@ -258,18 +290,44 @@ impl Control {
         if d.x == 0 && d.z == 0 { return; }
         let diagonal = d.x != 0 && d.z != 0;
         let factor = if diagonal { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
-        self.fraction += f64::from(seconds) * STEPS_PER_SECOND * factor;
-        let count = (self.fraction + 0.000001).floor() as u32;
-        self.fraction = (self.fraction - f64::from(count)).max(0.0);
+        let boost=planet::SPEED[self.fast];
+        self.fraction += f64::from(seconds) * STEPS_PER_SECOND * factor * f64::from(boost) * self.pace;
+        let count = (self.fraction + 0.000001).floor() as i64;
+        self.fraction = (self.fraction - count as f64).max(0.0);
         let id = actor(index);
         if !identity::alive(engine, &id) { return; }
+        let bounds=planet::bounds();
+        if self.fast>0 && count>0 {
+            if let Some(state)=engine.world().spatial_state(&id) {
+                let target=planet::destination(state.position(),d,count);
+                if target.x.abs().max(target.z.abs())>terrain::LIMIT || self.area.open(target) || self.on_sea(target) {
+                    let _=engine.relocate_debug(&id,target,&bounds);
+                    self.trail=None;
+                }
+            }
+            return;
+        }
         let mut escape=None;
         for _ in 0..count {
             let Some(state)=engine.world().spatial_state(&id) else {break;};
-            let route=if self.area.open(state.position()) {&self.area} else {
+            let p=state.position();
+            let next=planet::destination(p,d,1);
+            let outside=next.x.abs().max(next.z.abs())>terrain::LIMIT;
+            if outside {
+                self.refresh_trees(p);
+                let near=|id:&chronicles_core::harvest::NodeId,q:GroundPoint|
+                    (id.x-q.x).abs().max((id.z-q.z).abs())<=5;
+                if self.sites.iter().any(|id|near(id,next) && !near(id,p) && !self.removed.contains(id)) {
+                    self.trail=None;
+                    break;
+                }
+            }
+            let route=if outside || self.on_sea(next) {
+                &bounds
+            } else if self.area.open(p) || p.x.abs().max(p.z.abs())>terrain::LIMIT {&self.area} else {
                 &*escape.get_or_insert_with(||navigation(&self.removed,&self.earth,None))
             };
-            if !matches!(engine.step_controlled(&id, d, route), Ok(true)) {
+            if !matches!(engine.step_on_map(&id, d, route, outside), Ok(true)) {
                 self.trail=None;
                 break;
             }
@@ -293,6 +351,7 @@ pub fn interpolate(control:Res<Control>,player:Res<market::Player>,
 type ActorFilter=(With<figure::Pose>,Without<travel::Destination>);
 
 pub(super) fn follow(
+    control:Res<Control>,
     player: Res<market::Player>,
     session: Res<SimulationSession>,
     mut rig: ResMut<CameraRig>,
@@ -301,7 +360,8 @@ pub(super) fn follow(
 ) {
     let Some(state) = session.0.world().spatial_state(&actor(player.index)) else { return };
     let p = state.position();
-    rig.target = Vec3::new(scene_units(p.x), 0.0, scene_units(p.z));
+    let local=control.local(p);
+    rig.target = Vec3::new(local.x, 0.0, local.y);
     let center=roots.iter().find(|(r,_)|r.0==actor(player.index)).map_or(rig.target,|(_,t)|t.translation);
     for (mut transform, mut visibility) in &mut marker {
         transform.translation = center + Vec3::Y * 0.035;
@@ -309,6 +369,7 @@ pub(super) fn follow(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub(super) fn refresh(
     control: Res<Control>,
     slot: Res<save::Slot>,
@@ -316,19 +377,44 @@ pub(super) fn refresh(
     session: Res<SimulationSession>,
     speed: Res<SimulationSpeed>,
     selection: Res<ResidentSelection>,
+    folk: Option<Res<folk::Folk>>,
     mut hud: Query<&mut Text, With<SimulationHud>>,
 ) {
     if let Ok(mut text) = hud.single_mut() {
         // overlay::commit_panel flags the change only when the content differs.
         let text=text.bypass_change_detection();
-        text.0 = panel(&session.0, selection.0, speed.0.max(1), &player, &slot.message, control.history.disabled);
+        text.0 = panel(&session.0, selection.0, speed.0.max(1), &player, &slot.message, control.history.disabled,
+            folk.as_deref());
         if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
             let p=state.position();
+            text.0.push_str(&format!("\n{:.4}° lat   {:.4}° lon   {}×  PgUp/PgDn   Home",
+                planet::latitude(p.z/10),planet::longitude(p.x/10),planet::SPEED[control.fast]));
+            if p.x.abs().max(p.z.abs())>terrain::LIMIT {
+                let (x,z)=(p.x.div_euclid(10),p.z.div_euclid(10));
+                let sample=control.surface(IVec2::new(x,z));
+                if let Some((litres,soil,dt))=control.water.lod.here(IVec2::new(x,z)){
+                    text.0.push_str(&format!("\n1 m²   Water {litres} L   Soil {soil} L   Step {:.1} s",dt as f32*TICK_SECONDS));
+                }
+                let site=sample.site;
+                let climate=hydro::world::climate_at(x,z,site,control.water.clock);
+                let name=if site.ocean {"Open ocean"} else if sample.flood {"Floodplain"} else if sample.channel {"Riverbed"} else {site.zone().name()};
+                text.0.push_str(&format!("\n{name}   {:.1} °C   {:.0} m   {}",
+                    climate.temp,site.surface(),climate::cell(planet::latitude(z))));
+                if !site.ocean {
+                    text.0.push_str(&format!("\nDepth {:.2} m   Flow {:.2} m³/s   Soil {:.0}%   Erosion {:+.0} mm",
+                        site.water,sample.discharge,sample.soil*100.,sample.wear*1000.));
+                }
+                if !site.ocean && !control.rushing() {
+                    text.0.push_str(&format!("\n{}",gathering::hint(&session.0,&control,player.index,p)));
+                }
+                return;
+            }
             let (x,z)=(scene_units(p.x),scene_units(p.z));
             let y=control.earth.height(x,z);
             let (i,j)=terrain::chunk(x,z);
-            let zone=biome::at(control.zone(),x,z);
-            let climate=biome::climate(x,z);
+            let zone=control.water.ecology.zone(control.zone(),x,z);
+            let front=weather::Front::new(&control.water);
+            let climate=front.ocean.local(Vec2::new(x,z),biome::climate(x,z));
             let name=format!("{} / {}   {:.1} C   Moisture {:.0}%",zone.name(),terrain::LAND.biome(x,z,y).name(),climate.temp,climate.moisture*100.);
             if let Some((i,j))=control.target(p) {
                 text.0.push_str(&format!("\nEarthworks   Soil {}   Target {i}/{j}\nLevel {:+.2} m   Change {:+.2} m\nArrows aim   E Dig   R Fill   F4 Exit",
@@ -342,7 +428,10 @@ pub(super) fn refresh(
             let inventory=gathering::hint(&session.0,&control,player.index,p);
             let (lift,lee)=biome::exposure(x,z,climate.elevation);
             let slope=if lee>0.15 {"Foehn"} else if lift>0.15 {"Windward"} else {""};
-            let front=weather::Front::new(&control.water);
+            let lat=climate::latitude(z);
+            let belt=if climate::convergence(lat,front.ocean.axis)>0.5 {"ITCZ"}
+                else if climate::horse(lat)>0.5 {"Horse latitudes"} else {climate::cell(lat)};
+            text.0.push_str(&format!("\nLocal {belt}   {}   Saplings {}   Seeds {}",front.ocean.phase(),control.water.ecology.saplings(),control.water.ecology.count()));
             let wind=weather::vortex(front.storm,Vec2::new(x,z)).length();
             text.0.push_str(&format!("\n{}  {slope}   River {} L/tick   Downed {}",
                 front.pattern.name(),control.motion.discharge,control.water.forest.toppled().count()));
@@ -354,6 +443,7 @@ pub(super) fn refresh(
 
 fn panel(
     engine: &SimulationEngine, selected: usize, speed: u8, player: &market::Player, notice: &str, disabled: bool,
+    folk: Option<&folk::Folk>,
 ) -> String {
     let id = actor(player.index);
     let name = RESIDENTS[player.index].name;
@@ -379,8 +469,9 @@ fn panel(
     let date = engine.date();
     let inspected = &RESIDENTS[selected];
     let activity = world.spatial_state(&CharacterId::from(inspected.id)).map_or("Unknown", needs::activity);
+    let (mind, village) = folk.map_or_else(Default::default, |f| (f.doing(selected), f.village()));
     format!(
-        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying {name}   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\nAchievements {achievements}    P Switch\n{prompt}\n{feedback}\n\nTab  Inspect {}  |  {activity}\nWASD  Move    C  Eat    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
+        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying {name}   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\nAchievements {achievements}    P Switch\n{prompt}\n{feedback}\n\nTab  Inspect {}  |  {activity}{mind}{village}\nWASD  Move    C  Eat    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
         date.year, date.month, date.day, engine.tick(), needs::status(engine, player.index),
         at.x, at.z, levels.food, levels.water, levels.sleep, bag.food, inspected.name,
     )

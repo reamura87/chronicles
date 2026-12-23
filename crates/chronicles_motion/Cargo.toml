@@ -1,0 +1,12 @@
+[package]
+name = "chronicles_motion"
+description = "How a body stands, breathes, walks and shows what it feels. Pure geometry: no engine, clock or simulation state."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# The version Bevy 0.16 uses, so vectors pass between them unchanged. Its
+# features are ones Bevy has on already: another would build Bevy anew.
+glam = { version = "0.29.3", default-features = false, features = ["std"] }

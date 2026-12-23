@@ -70,8 +70,8 @@ impl<'a> Frame<'a> {
             .as_ref()
             .and_then(|g| g.slot(x, z).map(|k| &g.bed[k]))
         {
-            Some(cell) => *cell.get_or_init(|| self.c.earth.vertex(x, z)),
-            None => self.c.earth.vertex(x, z),
+            Some(cell) => *cell.get_or_init(|| self.c.vertex(x, z)),
+            None => self.c.vertex(x, z),
         }
     }
 
@@ -87,6 +87,9 @@ impl<'a> Frame<'a> {
     }
 
     fn raw_depth(&self, x: i32, z: i32) -> f32 {
+        let g=self.c.global(x,z);
+        if !planet::home(g.x,g.y) {return self.c.surface(g).site.water;}
+        let x=terrain::wrap(x);
         if x.abs().max(z.abs()) > hydro::EXTENT {
             return self.c.water.depth(x, z);
         }
@@ -104,7 +107,10 @@ impl<'a> Frame<'a> {
     }
 
     fn raw_current(&self, x: i32, z: i32) -> Vec2 {
-        if terrain::LAND.coast(x as f32,z as f32)<0. {return Vec2::new(5.,-14.);}
+        let g=self.c.global(x,z);
+        if !planet::home(g.x,g.y) {return self.c.surface(g).flow;}
+        let x=terrain::wrap(x);
+        if terrain::LAND.ocean(x as f32,z as f32)<0. {return Vec2::new(5.,-14.);}
         if x.abs().max(z.abs())>hydro::EXTENT {return Vec2::ZERO;}
         let [u,v]=self.c.motion.flux.get(index(x,z)).copied().unwrap_or_default();
         let [a,b]=self.c.motion.previous_flux.get(index(x,z)).copied().unwrap_or_default();
@@ -144,11 +150,11 @@ impl<'a> Frame<'a> {
         let deep = Vec3::new(0.018, 0.134, 0.166);
         let mut c = shallow.lerp(deep, (d * 2.1).min(1.))
             + Vec3::splat(0.016 * (1. + a.cos() * b.sin()) + 0.066 * speed * phase.sin().max(0.));
-        if z < -R && (p.y - relief::FALL).abs() <= 2. {
+        if x.abs()<=terrain::HALF && z < -R && (p.y - relief::FALL).abs() <= 2. {
             let foam = (0.5 + 0.5 * (a * 3. + phase).sin()) * 0.22 + 0.14;
             c = c.lerp(Vec3::new(0.74, 0.98, 1.), foam);
         }
-        if z>R && d<0.31 {
+        if z>R && d<0.31 && planet::home(x,z) {
             c=c.lerp(Vec3::new(0.53,0.69,0.59),0.56*(1.-d/0.31));
         }
         (Vec3::new(p.x,h,p.y),n,c)
@@ -183,7 +189,7 @@ impl<'a> Frame<'a> {
     // Ribbons follow a parabolic arc from the lip to the receiving pool.
     fn cascade(&self,out:&mut Batch){
         let z=relief::FALL;
-        let land=terrain::LAND;
+        let land=*terrain::LAND;
         let lip_x=land.river(z-1.).round() as i32;
         let pool_x=land.river(z).round() as i32;
         let depth=self.depth(lip_x,z as i32-1);
@@ -283,6 +289,9 @@ impl<'a> Frame<'a> {
     }
 
     fn mesh<'s>(&self, center: (i32, i32), stones: impl Iterator<Item = &'s Stone>) -> Mesh {
+        // World samples already include bed, velocity and depth. Only the
+        // editable watershed needs the extra interpolated frame grid.
+        if self.c.water_tiles(center).is_some() {return self.build(center,stones);}
         // Lattice points of the 5x5 chunk window, inclusive of the far edge.
         let side = terrain::SIDE;
         let (x0, z0, width) = ((center.0 - 2) * side, (center.1 - 2) * side, 5 * side + 1);
@@ -327,8 +336,10 @@ impl<'a> Frame<'a> {
         let side = terrain::SIDE;
         // Chunks are independent: build them on every core, then append in
         // the original order so the vertex stream is identical.
+        let wet=self.c.water_tiles(center).unwrap_or(u32::MAX);
         let tiles: Vec<(i32, i32)> = (center.1 - 2..=center.1 + 2)
             .flat_map(|j| (center.0 - 2..=center.0 + 2).map(move |i| (i, j)))
+            .enumerate().filter_map(|(i,tile)|(wet&(1<<i)!=0).then_some(tile))
             .collect();
         let parts = landscape::parallel(&tiles, |&(i, j)| {
             let mut batch = Batch::default();
@@ -416,6 +427,10 @@ impl<'a> Frame<'a> {
     }
 }
 
+pub fn remote_mesh(c:&direct::Control,center:(i32,i32))->Mesh{
+    Frame::new(c,0.,0.).mesh(center,std::iter::empty())
+}
+
 pub fn sample_vertices(c: &direct::Control, alpha: f32) -> usize {
     let frame = Frame::new(c, alpha, alpha * TICK_SECONDS);
     std::hint::black_box(frame.mesh((0, 0), std::iter::empty())).count_vertices()
@@ -480,11 +495,17 @@ pub fn draw(
     reflection: Res<mirror::Target>,
     weather: Res<weather::Weather>,
     surface: Query<&Mesh3d, With<Surface>>,
+    mut dry:Local<bool>,
 ) {
+    let center=terrain::focus(&rig,view.as_deref());
+    let empty=c.dry_window(center);
+    if empty && *dry && !surface.is_empty(){return;}
+    *dry=empty;
     let alpha = (clock.0 / TICK_SECONDS).clamp(0., 1.);
+    let interval=c.motion.interval.max(1);
     let frame = Frame::new(
         &c,
-        alpha,
+        ((c.water.clock%interval) as f32+alpha)/interval as f32,
         ((c.water.clock % 65536) as f32 + alpha) * TICK_SECONDS,
     );
     let focus = view
@@ -496,7 +517,7 @@ pub fn draw(
         .iter()
         .flat_map(|o| &o.0)
         .filter(|s| s.base.xz().distance_squared(focus) < 32. * 32.);
-    let mut mesh = frame.mesh(terrain::focus(&rig, view.as_deref()), stones);
+    let mut mesh = if empty {Batch::default().mesh()} else {frame.mesh(center, stones)};
     // Rebuilt every frame, so the main world never needs to keep a copy.
     // Render-world-only meshes are moved into the renderer instead of cloned.
     mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;

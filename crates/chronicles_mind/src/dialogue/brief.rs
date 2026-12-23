@@ -4,7 +4,8 @@
 //! 2. [`dossier`]: who this person is, fixed for one conversation;
 //! 3. [`moment`]: the conversation so far and the new line.
 use super::analyze::Analysis;
-use super::judge::{Judgement, cares_about, status};
+use super::judge::{Judgement, Recall, Recalled, cares_about, status};
+use super::passage::Passage;
 use super::situation::{verb, why_doing};
 use super::{Conversation, Speaker};
 use crate::act::Act;
@@ -26,6 +27,7 @@ they are, what they remember and how they feel; you turn that into the words a r
 say back to the player, who types freely in English or Indonesian.
 
 The aim is that the player feels they are talking with a person, not a machine. People in conversation:
+- live in the weather: a storm, flood or drought is on everyone's mind and colours what they say;
 - respond to what was actually said first: a question gets an answer, a request or order gets a yes or a no \
 with the person's real reason, news gets a reaction;
 - answer briefly, usually one to three sentences, and rarely more than sixty words;
@@ -56,6 +58,14 @@ Content limits: romance stays tasteful and never involves anyone under adult age
 violence is spoken of plainly but not gratuitously. When the player pushes past these limits, the person \
 reacts as a real person of their culture would: with discomfort, refusal or by walking away.
 
+Show the person's face in the reply with tags in square brackets, each right before the words it \
+colours, from these only: {CUES}. Begin with the face they start with, and where the feeling turns, \
+put the new one right there: faces change while people talk, so a reply of two sentences or more \
+usually carries two or three. Where they stop a moment to think before going on, put [think]; [nod] \
+and [shake] move the head; [calm] only when nothing shows. For example: \"[smile] Ah, you came. \
+[think] The harvest... [worried] the rain has not stopped.\" Write the tags in English whatever the \
+reply's language, never inside a word, and only faces that fit how this person feels now.
+
 Also return your own reading of the player's line, judged as this listener would hear it:
 - acts: the speech acts present, from these keys only: {ACTS};
 - register: from -1 (crude or insulting) through 0 (plain) to 1 (courtly, reverent);
@@ -64,15 +74,25 @@ Also return your own reading of the player's line, judged as this listener would
 - argument: 0 to 1, the strength of any reasons given when the player tries to persuade;
 - sarcasm: true if praise or agreement is meant mockingly;
 - denies: true if the player denies an accusation or a wrong.
-The reply is what the person says aloud. The gesture is a brief third-person stage direction in the reply's \
-language (for example 'lowers her eyes'), or empty.";
+The reply is what the person says aloud, with its face tags written in it as above. The gesture is a brief \
+third-person stage direction in the reply's language (for example 'lowers her eyes'), or empty: something \
+small they do with their eyes, face or hands while they stand there, for they do not sit, lie down or walk.";
 
 /// The fixed instructions for every voice request.
 pub fn system() -> &'static str {
     static TEXT: OnceLock<String> = OnceLock::new();
     TEXT.get_or_init(|| {
         let keys: Vec<&str> = Act::ALL.iter().map(|a| a.key()).collect();
-        SYSTEM.replace("{ACTS}", &keys.join(", "))
+        // Calm goes last: a small model leans on whatever comes first.
+        let mut faces: Vec<String> = super::perform::Cue::ALL
+            .iter()
+            .filter(|c| !c.passing() && **c != super::perform::Cue::Calm)
+            .map(|c| format!("[{}]", c.key()))
+            .collect();
+        faces.push("[calm]".into());
+        SYSTEM
+            .replace("{ACTS}", &keys.join(", "))
+            .replace("{CUES}", &faces.join(" "))
     })
 }
 
@@ -224,18 +244,41 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     }
     let _ = writeln!(
         s,
-        "\n## Faith\n{} — {} Devotion: {}. Sacred place: {}. Swears by: \"{}\".",
+        "\n## Faith\n{} — {} Devotion: {}. Sacred place: {}. Swears by: \"{}\". Prays to: {} \
+(in Indonesian: {}; \"Tuanku\" and \"Paduka\" are for nobles, not for the divine).",
         f.name.en,
         f.about.en,
         amount(npc.piety),
         f.sacred_place.en,
-        f.oath.en
+        f.oath.en,
+        crate::personality::divine(npc, Lang::En),
+        crate::personality::divine(npc, Lang::Id)
     );
 
     let _ = writeln!(s, "\n## Character");
     let dispositions: Vec<&str> = npc.dispositions.iter().map(|d| d.name().en).collect();
     if !dispositions.is_empty() {
         let _ = writeln!(s, "Known as: {}.", dispositions.join(", "));
+    }
+    let _ = writeln!(
+        s,
+        "In depth: {}.",
+        npc.psyche.sketch(npc, &society.rules.personality, Lang::En)
+    );
+    let _ = writeln!(
+        s,
+        "Mind: {}",
+        crate::wits::manner(crate::wits::quickness(npc, today))
+    );
+    if !npc.psyche.moments.is_empty() {
+        let story: Vec<String> = npc
+            .psyche
+            .moments
+            .iter()
+            .take(3)
+            .map(|m| format!("{} ({})", m.en, m.year))
+            .collect();
+        let _ = writeln!(s, "Moments that made them: {}.", story.join("; "));
     }
     let t = npc.traits;
     let _ = writeln!(
@@ -502,13 +545,26 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             promise.words, promise.day
         );
     }
-    let sayings: Vec<&(i64, String)> = npc.memory.sayings.iter().rev().take(4).collect();
-    for (day, words) in sayings {
+    for said in npc.memory.deepest(&player.id, society.day, 4) {
         let _ = writeln!(
             s,
-            "- They remember the player saying \"{words}\" ({} days ago).",
-            society.day - day
+            "- They remember the player saying {}.",
+            quoted(said, society.day)
         );
+    }
+    let tone = npc
+        .memory
+        .tone(&player.id, society.day, &society.rules.words);
+    if tone.abs() > 0.15 {
+        let _ = writeln!(
+            s,
+            "- All in all the player's words to them have been {} ({}).",
+            if tone > 0.0 { "kind" } else { "hurtful" },
+            amount(tone.abs())
+        );
+    }
+    for line in super::among::told(society, npc, &player.id) {
+        let _ = writeln!(s, "- {line}");
     }
     for g in npc
         .grievances
@@ -550,6 +606,54 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     s
 }
 
+/// Something said earlier, when it was, and what it did to them.
+fn quoted(said: &crate::memory::Said, day: i64) -> String {
+    let left = match said.felt {
+        f if f > 0.35 => ", it meant a great deal to them",
+        f if f > 0.10 => ", it pleased them",
+        f if f < -0.35 => ", it hurt them deeply",
+        f if f < -0.10 => ", it hurt them",
+        _ => "",
+    };
+    let often = match said.times {
+        0 | 1 => String::new(),
+        n => format!(", {n} times"),
+    };
+    format!(
+        "\"{}\" ({}{often}{left})",
+        said.quote(),
+        super::reply::ago(Some(day - said.day), Lang::En)
+    )
+}
+
+/// What the player said earlier that this line brings back.
+fn remembered(r: &Recalled) -> String {
+    let when = super::reply::ago(r.days, Lang::En);
+    let words = &r.words;
+    match r.why {
+        Recall::Asked if words.is_empty() => {
+            "The player asks whether they remember something the player never told them: they say so \
+             honestly and make nothing up."
+                .to_owned()
+        }
+        Recall::Asked => format!(
+            "The player asks whether they remember. They do: {when} the player said \"{words}\". \
+             The reply shows it."
+        ),
+        Recall::Kept => format!(
+            "The player said this to them {when} as well (\"{words}\"); they have kept it and may say so."
+        ),
+        Recall::Broken => format!(
+            "It hurts all the more because {when} the player said \"{words}\" to them. They hold it up \
+             to the player."
+        ),
+        Recall::Doubted => format!(
+            "They have not forgotten that {when} the player said \"{words}\". They would like to \
+             believe these kind words, and cannot quite."
+        ),
+    }
+}
+
 fn capitalise(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -558,14 +662,37 @@ fn capitalise(s: &str) -> String {
     }
 }
 
-/// The volatile part: the scene, the relationship now, the talk so far and the new line.
-pub fn moment(
+/// What anybody can see of the player's body.
+fn seen(society: &Society, player: &Person) -> String {
+    let c = society.condition(&player.id);
+    let mut signs: Vec<&str> = Vec::new();
+    if c.pain > 0.45 {
+        signs.push("badly hurt");
+    } else if c.pain > 0.12 {
+        signs.push("hurt");
+    }
+    if c.cough > 0.2 {
+        signs.push("ill, and coughs");
+    }
+    if c.weak > 0.5 {
+        signs.push("so weak they can hardly stand");
+    } else if c.pale > 0.35 {
+        signs.push("pale");
+    }
+    if signs.is_empty() {
+        "well".to_owned()
+    } else {
+        signs.join(", ")
+    }
+}
+
+/// Where and how the listener is, and how they feel toward the player.
+fn situation(
     society: &Society,
     conv: &Conversation,
     npc: &Person,
     player: &Person,
-    a: &Analysis,
-    j: &Judgement,
+    patience: f32,
 ) -> String {
     let mut s = String::with_capacity(2048);
     let era = society.era;
@@ -590,6 +717,57 @@ pub fn moment(
         "Why they are doing it: {}",
         why_doing(society, npc).say(Lang::En)
     );
+    if society.nature.reported {
+        let r = &society.rules.nature;
+        let weather = crate::nature::describe(&society.nature, r, Lang::En);
+        let n = &society.nature;
+        let mut line = format!("Weather: {}", weather.en);
+        if n.dry_days >= 3 {
+            let roughly = match n.dry_days {
+                0..=6 => "a few days",
+                7..=10 => "about a week",
+                11..=17 => "about two weeks",
+                18..=24 => "about three weeks",
+                25..=45 => "about a month",
+                _ => "months",
+            };
+            line.push_str(&format!(", no rain for {roughly} ({} days)", n.dry_days));
+        }
+        let rain = matches!(
+            n.now.sky,
+            crate::nature::Sky::Rain | crate::nature::Sky::Storm
+        );
+        let after_drought = n.ongoing.as_ref().map_or_else(
+            || {
+                n.history.last().is_some_and(|d| {
+                    d.hazard == crate::nature::Hazard::Drought
+                        && d.ended.is_some_and(|e| society.day - e <= 3)
+                })
+            },
+            |d| d.hazard == crate::nature::Hazard::Drought,
+        );
+        if rain && after_drought {
+            line.push_str("; the rain has just come back after the drought: relief and joy");
+        }
+        if let Some((h, _)) = society.nature.warning(r) {
+            line.push_str(&format!("; signs of a coming {}", h.plural(Lang::En)));
+        }
+        if let Some(d) = society.nature.history.last().filter(|d| d.great(r)) {
+            let ago = society.day - d.ended.unwrap_or(d.began);
+            let when = match ago {
+                0..=1 => "just yesterday".to_owned(),
+                2..=13 => format!("{ago} days ago"),
+                14..=59 => format!("{} weeks ago", ago / 7),
+                60..=729 => format!("{} months ago", ago / 30),
+                _ => format!("{} years ago", ago / 365),
+            };
+            line.push_str(&format!(
+                "; everyone remembers {} ({when})",
+                d.name(r, Lang::En)
+            ));
+        }
+        let _ = writeln!(s, "{line}.");
+    }
     let mood = npc.affect.dominant().map_or("calm".to_owned(), |(e, x)| {
         format!("{} {}", strength(x), e.name().en.to_lowercase())
     });
@@ -612,6 +790,22 @@ pub fn moment(
     if npc.needs.get(Need::Hunger) < 0.4 {
         let _ = writeln!(s, "They are hungry.");
     }
+    if let Some(body) = crate::body::describe(society, npc) {
+        let _ = writeln!(s, "Their body: {body}.");
+        if npc.body.need_of_care() > 0.25 {
+            let _ = writeln!(
+                s,
+                "Let it be heard in how they speak: short sentences, words that break off, [pain] where \
+                 it hurts{}. They do not talk of it at length unless they are asked.",
+                if npc.body.illness.is_some() {
+                    ", [cough] where the cough breaks in"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    let _ = writeln!(s, "The player looks {}.", seen(society, player));
     let b = npc.bonds.get(&player.id).cloned().unwrap_or_default();
     let _ = writeln!(
         s,
@@ -632,7 +826,6 @@ pub fn moment(
             crate::bond::Romance::Estranged => "; estranged",
         }
     );
-    let patience = conv.patience - j.patience_cost;
     let _ = writeln!(
         s,
         "Patience for this talk: {}.",
@@ -643,6 +836,47 @@ pub fn moment(
             _ => "gone",
         }
     );
+    if let Some(f) = conv.favour.and_then(|id| crate::favour::get(society, id)) {
+        let _ = writeln!(
+            s,
+            "{} has asked the player for help{}: {}.",
+            npc.name,
+            if f.day == society.day {
+                ""
+            } else {
+                " some days ago"
+            },
+            f.plea.describe(society, Lang::En)
+        );
+        let _ = writeln!(
+            s,
+            "{}",
+            match f.answer {
+                crate::favour::Answer::Pending => "The player has not yet said yes or no.",
+                crate::favour::Answer::Promised =>
+                    "The player has promised to help; they are grateful and relieved.",
+                crate::favour::Answer::Refused =>
+                    "The player has refused; they are disappointed but keep their dignity.",
+                crate::favour::Answer::Kept => "The player has helped; they are thankful.",
+                _ => "The request was let go.",
+            }
+        );
+    }
+    s
+}
+
+/// The volatile part: the scene, the relationship now, the talk so far and the new line.
+pub fn moment(
+    society: &Society,
+    conv: &Conversation,
+    npc: &Person,
+    player: &Person,
+    a: &Analysis,
+    j: &Judgement,
+    way: &Passage,
+) -> String {
+    let era = society.era;
+    let mut s = situation(society, conv, npc, player, conv.patience - j.patience_cost);
     let start = conv.lines.len().saturating_sub(14);
     if conv.lines.is_empty() {
         let _ = writeln!(s, "\nThe player approaches and speaks first.");
@@ -660,12 +894,23 @@ pub fn moment(
             }
         }
     }
-    let _ = writeln!(
-        s,
-        "\nThe player now says (in {}): \"{}\"",
-        a.lang.name(),
-        a.text
-    );
+    if a.text.is_empty() {
+        let _ = writeln!(
+            s,
+            "\nThe player says nothing, and {}.",
+            match &a.touch {
+                Some(wish) => wish.begins(Lang::En),
+                None => "waits",
+            }
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "\nThe player now says (in {}): \"{}\"",
+            a.lang.name(),
+            a.text
+        );
+    }
     let _ = writeln!(s, "\nWhat the simulation noticed:");
     let _ = writeln!(
         s,
@@ -685,6 +930,41 @@ pub fn moment(
     }
     for note in &j.notes {
         let _ = writeln!(s, "- {note}");
+    }
+    if let Some(t) = &j.touch {
+        let _ = writeln!(s, "- {}", super::touch::describe(t, &npc.name));
+    }
+    if let Some(r) = &j.recalled {
+        let _ = writeln!(s, "- {}", remembered(r));
+    }
+    if let Some(t) = &j.news {
+        let _ = writeln!(s, "- {}", super::news::describe(society, npc, t));
+    }
+    if let Some(h) = &j.asks {
+        let _ = writeln!(s, "- {}", super::among::accusation(society, npc, h));
+    }
+    // What the words of this line bring back from other days.
+    let known = j.recalled.as_ref().map_or("", |r| r.words.as_str());
+    let echoes: Vec<String> = npc
+        .memory
+        .recall(&player.id, &a.tokens, society.day, 6)
+        .into_iter()
+        .filter(|x| x.quote() != known)
+        .filter(|x| {
+            !conv
+                .lines
+                .iter()
+                .any(|l| crate::memory::same_words(&l.text, &x.words))
+        })
+        .take(3)
+        .map(|x| quoted(x, society.day))
+        .collect();
+    if !echoes.is_empty() {
+        let _ = writeln!(
+            s,
+            "- They remember earlier words of the player about this: {}.",
+            echoes.join("; ")
+        );
     }
     let acts: Vec<&str> = j.acts.iter().map(|x| x.key()).collect();
     let _ = writeln!(s, "- Acts read: {}.", acts.join(", "));
@@ -713,6 +993,47 @@ pub fn moment(
         );
     }
     let _ = writeln!(s, "\nLikely reaction: {}.", j.stance.describe());
+    let who = super::perform::Performer {
+        person: npc,
+        bond: npc.bonds.get(&player.id),
+        today: society.date,
+        stance: j.stance,
+        passage: way,
+    };
+    match way.spoken() {
+        [first, then, ..] => {
+            let _ = writeln!(
+                s,
+                "What passes over them as they take it in: {}. They begin to speak in [{}], and halfway \
+                 it gives way to [{}]: let the words break or change with it. Use these two tags.",
+                way.describe(),
+                first.cue.key(),
+                then.cue.key()
+            );
+        }
+        [only] if way.silent > 0 => {
+            let _ = writeln!(
+                s,
+                "What passes over them as they take it in: {}. The reply begins with [{}]; put a new tag \
+                 where the feeling turns, and [think] where they stop to think.",
+                way.describe(),
+                only.cue.key()
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                s,
+                "Face tags: they likely begin with [{}]; put a new tag where the feeling turns, and [think] where they stop to think.",
+                super::perform::first_face(&who).key()
+            );
+        }
+    }
+    if way.hurry {
+        let _ = writeln!(
+            s,
+            "Every second counts to them: few words, short and breathless, and no [think]."
+        );
+    }
     if j.ends {
         let _ = writeln!(
             s,
@@ -721,11 +1042,87 @@ pub fn moment(
     }
     let _ = writeln!(
         s,
-        "Address the player as: {}.",
+        "Address the player as \"{}\" and by no other title.",
         super::reply::address(society, npc, player, a.lang)
     );
-    let _ = writeln!(s, "Reply as {} in {}.", npc.name, a.lang.name());
+    let _ = writeln!(
+        s,
+        "Reply as {} in {}; write the gesture in {} too.",
+        npc.name,
+        a.lang.name(),
+        a.lang.name()
+    );
     if era < Era::Industrial && a.lang == Lang::Id {
+        let _ = writeln!(
+            s,
+            "Use Indonesian suited to the {}, not modern slang.",
+            era.name().en
+        );
+    }
+    s
+}
+
+/// The volatile brief for a line the listener speaks first, to ask the
+/// player for the help in `conv.favour`.
+pub fn opening(society: &Society, conv: &Conversation, npc: &Person, player: &Person) -> String {
+    let era = society.era;
+    let mut s = situation(society, conv, npc, player, conv.patience);
+    let lang = conv.lang;
+    let plea = conv
+        .favour
+        .and_then(|id| crate::favour::get(society, id))
+        .map(|f| f.plea.clone());
+    let accuses = conv.accuses(society);
+    let _ = writeln!(
+        s,
+        "\nThey have come up to the player on their own{}. Nobody has spoken yet: {} speaks first.",
+        if accuses.is_some() { "" } else { " to ask it" },
+        npc.name
+    );
+    match plea {
+        Some(crate::favour::Plea::Matchmaking { .. }) => {
+            let _ = writeln!(
+                s,
+                "They are shy about it, hesitate, and may blush or look away."
+            );
+        }
+        Some(crate::favour::Plea::Solace) => {
+            let _ = writeln!(
+                s,
+                "They do not ask for a task, only for a little company and a listening ear."
+            );
+        }
+        _ => {}
+    }
+    if let Some(h) = accuses {
+        let _ = writeln!(s, "{}", super::among::accusation(society, npc, h));
+        let _ = writeln!(
+            s,
+            "Open the conversation in one to three short sentences, without a greeting, still out of breath. Do not answer for the player."
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "Open the conversation in one to three sentences: greet the player as they would, say what the trouble is, and ask for this help. Do not answer for the player."
+        );
+    }
+    let _ = writeln!(
+        s,
+        "In the reading fields, describe this opening line itself (acts such as greet, confide, request)."
+    );
+    let _ = writeln!(
+        s,
+        "Address the player as \"{}\" and by no other title.",
+        super::reply::address(society, npc, player, lang)
+    );
+    let _ = writeln!(
+        s,
+        "Speak as {} in {}; write the gesture in {} too.",
+        npc.name,
+        lang.name(),
+        lang.name()
+    );
+    if era < Era::Industrial && lang == Lang::Id {
         let _ = writeln!(
             s,
             "Use Indonesian suited to the {}, not modern slang.",

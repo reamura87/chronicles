@@ -90,6 +90,10 @@ impl TryFrom<EngineCheckpoint> for SimulationEngine {
 }
 
 impl SimulationEngine {
+    pub fn rescale_day(&mut self, period: u32) -> Option<()> {
+        self.clock.rescale(period)
+    }
+
     pub fn ticks_per_day(&self) -> u32 {
         self.clock.ticks_per_day()
     }
@@ -135,6 +139,10 @@ impl SimulationEngine {
         let receipt = self.world.craft(actor, recipe)?;
         self.events.push_back(WorldEvent::Crafted(receipt.clone()));
         Ok(receipt)
+    }
+
+    pub fn renew_tree(&mut self,node:chronicles_core::harvest::NodeId)->bool {
+        !self.is_paused() && self.world.renew_tree(node)
     }
 
     pub fn gather(&mut self,actor:&chronicles_ids::CharacterId,node:chronicles_core::harvest::NodeId,
@@ -473,13 +481,29 @@ impl SimulationEngine {
         delta: chronicles_core::GroundPoint,
         area: &chronicles_core::WalkArea,
     ) -> Result<bool, SimulationError> {
+        self.step_on_map(actor,delta,area,false)
+    }
+
+    pub fn step_on_map(
+        &mut self,
+        actor: &chronicles_ids::CharacterId,
+        delta: chronicles_core::GroundPoint,
+        area: &chronicles_core::WalkArea,
+        wrap: bool,
+    ) -> Result<bool, SimulationError> {
         if self.is_paused() { return Ok(false); }
-        let Some(step) = self.world.step_controlled(actor, delta, area)? else {
+        let Some(step) = self.world.step_on_map(actor, delta, area, wrap)? else {
             return Ok(false);
         };
         self.direct_steps.insert(actor.clone());
         self.events.push_back(WorldEvent::CharacterStepped { character: actor.clone(), step });
         Ok(true)
+    }
+
+    pub fn relocate_debug(&mut self,actor:&chronicles_ids::CharacterId,to:chronicles_core::GroundPoint,
+        area:&chronicles_core::WalkArea)->Result<bool,SimulationError>{
+        if self.is_paused(){return Ok(false);}
+        Ok(self.world.relocate_debug(actor,to,area)?)
     }
 
     /// Legacy scenarios have no implicit biological clock.

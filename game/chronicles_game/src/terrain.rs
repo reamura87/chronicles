@@ -7,7 +7,23 @@ pub const SIDE:i32=16;
 pub const LIMIT:i32=1280;
 pub const CHUNKS:i32=LIMIT/10/SIDE;
 pub const WATER:f32=-0.18;
-pub const LAND:Region=Region(profile::SEED);
+pub static LAND:std::sync::LazyLock<Region>=std::sync::LazyLock::new(|| {
+    let mut args=std::env::args().skip(1);
+    while let Some(arg)=args.next() {
+        let raw=if arg=="--seed" {args.next().expect("--seed needs an unsigned integer")}
+            else if let Some(n)=arg.strip_prefix("--seed=") {n.to_owned()} else {continue};
+        return Region(raw.parse().expect("invalid world seed"));
+    }
+    Region(profile::SEED)
+});
+
+pub const HALF:i32=LIMIT/10;
+pub fn wrap(x:i32)->i32 {(x+HALF).rem_euclid(2*HALF)-HALF}
+pub fn longitude(x:f32)->f32 {(x+HALF as f32).rem_euclid((2*HALF) as f32)-HALF as f32}
+pub fn tile((x,z):(i32,i32))->(i32,i32) {((x+CHUNKS).rem_euclid(2*CHUNKS)-CHUNKS,z)}
+
+/// The middle of the lake west of the homes.
+pub const LAKE:Vec2=Vec2::new(-19.,-7.);
 
 #[derive(Clone,Copy)]
 pub struct Region(pub u64);
@@ -69,7 +85,7 @@ impl Region {
 
     fn shore(self,x:f32,z:f32)->f32 {
         let stream=(x-self.river(z)).abs()-1.68;
-        let lake=(x+19.).hypot((z+7.)*0.82)-4.6-self.noise(x,z,4.,7);
+        let lake=(x-LAKE.x).hypot((z-LAKE.y)*0.82)-4.6-self.noise(x,z,4.,7);
         stream.min(lake)
     }
 
@@ -120,6 +136,11 @@ impl Region {
     // One anchor in each four-metre square. Keep the old playable rectangle
     // clear of solid new props so player-v3 positions remain usable.
     pub fn props(self,cx:i32,cz:i32)->Vec<Prop> {
+        self.anchors(cx,cz).into_iter().filter(|p|self.gulf(scene_units(p.x),scene_units(p.z))>=2.).collect()
+    }
+
+    // Keep the previous catalog available for validating historical harvests.
+    pub fn anchors(self,cx:i32,cz:i32)->Vec<Prop> {
         let mut out=Vec::new();
         for i in cx*4..cx*4+4 {
             for j in cz*4..cz*4+4 {
@@ -152,7 +173,7 @@ impl Region {
                 let high=ys.into_iter().fold(f32::NEG_INFINITY,f32::max);
                 let unsafe_ground=match water {
                     Some(w)=>w.blocked(x,z) || high-low>0.87,
-                    None=>self.coast(x as f32,z as f32)< -1.5 || high-low>1.5,
+                    None=>self.ocean(x as f32,z as f32)< -1.5 || high-low>1.5,
                 };
                 if x<limit && unsafe_ground {
                     run.get_or_insert(x);
@@ -168,6 +189,13 @@ impl Region {
                     if removed.contains(&prop.id()) {continue;}
                     let radius=if prop.rock {(6.*prop.size).ceil() as i32+3} else {5};
                     obstacles.push(direct::rect(prop.x,prop.z,radius,radius));
+                }
+            }
+        }
+        if let Some(w)=water {
+            for id in w.ecology.mature() {
+                if !removed.contains(&id) && id.x.abs().max(id.z.abs())<=LIMIT {
+                    obstacles.push(direct::rect(id.x,id.z,5,5));
                 }
             }
         }
@@ -248,7 +276,7 @@ mod tests {
                 assert!(area.open(p),"blocked {p:?}");
                 assert_eq!(engine.world().spatial_state(&direct::actor(i+1)).unwrap().position(),p);
             }
-            needs::plan(&mut engine,0,true);
+            needs::plan(&mut engine,0,true,&needs::Kept::default());
             engine.drain_events();
         }
     }
@@ -278,6 +306,26 @@ impl Paving {
 // Cache only immutable seed heights. Editing a vertex never invalidates
 // these samples, and rebuilding collision doesn't rerun the noise fields.
 pub(super) fn base(x:i32,z:i32)->f32 {
+    let x=wrap(x);
+    static JOINED:std::sync::LazyLock<Vec<f32>>=std::sync::LazyLock::new(||{
+        let mut grid=Vec::new();
+        for z in -HALF..=HALF {
+            let seam=(historic_base(-HALF,z)+historic_base(HALF,z))*0.5;
+            for x in -HALF..HALF {
+                let h=historic_base(x,z);
+                let t=smooth((HALF-x.abs()) as f32/16.);
+                let shelf=LAND.gulf(x as f32,z as f32);
+                let beach=WATER+0.16*shelf.max(-12.);
+                let joined=if t==1. {h} else {seam+(h-seam)*t};
+                grid.push(if shelf>=9. {joined} else {beach+(joined-beach)*smooth(shelf/9.)});
+            }
+        }
+        grid
+    });
+    if z.abs()<=HALF {JOINED[((z+HALF)*2*HALF+x+HALF) as usize]} else {historic_base(x,z)}
+}
+
+pub(super) fn historic_base(x:i32,z:i32)->f32 {
     const EXTENT:i32=LIMIT/10+SIDE*3+2;
     const WIDTH:i32=2*EXTENT+1;
     static GRID:std::sync::LazyLock<Vec<f32>>=std::sync::LazyLock::new(|| {
@@ -327,6 +375,7 @@ impl From<EarthData> for Earth {
 }
 
 impl Earth {
+    pub fn edited(&self)->bool {!self.0.is_empty()}
     fn find(&self,x:i32,z:i32)->Result<usize,usize> {
         self.0.binary_search_by_key(&(x,z),|&(i,j,_)|(i,j))
     }
@@ -336,6 +385,7 @@ impl Earth {
     }
 
     pub fn vertex(&self,x:i32,z:i32)->f32 {
+        let x=wrap(x);
         base(x,z)+0.25*f32::from(self.steps(x,z))+0.001*f32::from(self.wear(x,z))
     }
 

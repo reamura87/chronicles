@@ -1,0 +1,650 @@
+//! One Catmull-Clark pass after skinning. Cache the topology across all NPCs.
+use super::*;
+use anatomy::POINTS;
+use bevy::render::mesh::VertexAttributeValues;
+use chronicles_motion::{bone, skin::refine};
+use rig::world;
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+};
+
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    position: Vec3,
+    // RGB pigment, subdivided together with a mask: up to 1 how far this is
+    // on the front of the face, above it the gloss of the lips.
+    color: Vec4,
+    uv: Vec2,
+    arm: f32,
+    /// Where it is on the face at rest, seen from the front, in millimetres
+    /// from between the eyes.
+    plain: Vec2,
+}
+
+impl Sample {
+    fn add(&mut self, v: Self, w: f32) {
+        self.position += v.position * w;
+        self.color += v.color * w;
+        self.uv += v.uv * w;
+        self.arm += v.arm * w;
+        self.plain += v.plain * w;
+    }
+}
+
+struct Edge {
+    ends: [usize; 2],
+    faces: [usize; 2],
+}
+
+struct Topology {
+    quads: Vec<[u16; 4]>,
+    edges: Vec<Edge>,
+    degree: Vec<usize>,
+    corner_weights: Vec<[f32; 2]>,
+    border: Vec<bool>,
+    indices: Vec<u32>,
+    forehead: Vec<u32>,
+}
+
+// Insert the head first in both layouts. The corresponding faces and
+// edges then keep their order, even where the neck ring is welded.
+static HEAD: LazyLock<Topology> = LazyLock::new(|| topology(POINTS.len(), anatomy::QUADS.to_vec()));
+static WHOLE: LazyLock<Topology> = LazyLock::new(|| {
+    let mut quads = anatomy::QUADS.to_vec();
+    quads.extend_from_slice(body::QUADS);
+    topology(POINTS.len() + body::POINTS.len(), quads)
+});
+// The bones of each subdivided point, the same for every resident.
+static CARRIED: LazyLock<Vec<body::Blend>> = LazyLock::new(|| {
+    let cage: Vec<_> = body::carriers().collect();
+    refine(&cage, &WHOLE.quads)
+});
+
+fn topology(n: usize, quads: Vec<[u16; 4]>) -> Topology {
+    let edges_base = n + quads.len();
+    let mut map = HashMap::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut degree = vec![0; n];
+    let mut indices = Vec::with_capacity(24 * quads.len());
+    for (face, q) in quads.iter().enumerate() {
+        let mut e = [0; 4];
+        for i in 0..4 {
+            let a = q[i] as usize;
+            let b = q[(i + 1) % 4] as usize;
+            let key = [a.min(b), a.max(b)];
+            let id = *map.entry(key).or_insert_with(|| {
+                edges.push(Edge {
+                    ends: key,
+                    faces: [n + face, n + face],
+                });
+                edges.len() - 1
+            });
+            edges[id].faces[1] = n + face;
+            degree[a] += 1;
+            e[i] = (edges_base + id) as u32;
+        }
+        for i in 0..4 {
+            let (a, b, c, d) = (q[i] as u32, e[i], (n + face) as u32, e[(i + 3) % 4]);
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    let mut border = vec![false; n];
+    for edge in &edges {
+        if edge.faces[0] == edge.faces[1] {
+            for i in edge.ends {
+                border[i] = true;
+            }
+        }
+    }
+    // Only the front of the skull around the brow ridge can receive
+    // eyebrow projections. Cache those faces for both mesh layouts.
+    let mut forehead = Vec::new();
+    for (q, triangles) in anatomy::QUADS.iter().zip(indices.chunks_exact(24)) {
+        if q.iter().any(|&i| {
+            let p = POINTS[i as usize];
+            [0, 3, 6]
+                .into_iter()
+                .any(|j| (-1500..5600).contains(&p[j + 1]) && p[j + 2] > -3200)
+        }) {
+            forehead.extend_from_slice(triangles);
+        }
+    }
+    // Both layouts reuse these Catmull-Clark weights across expressions.
+    let corner_weights = degree
+        .iter()
+        .zip(&border)
+        .map(|(&count, &open)| {
+            let n = count as f32;
+            if open {
+                [0.75, 0.]
+            } else {
+                [1. - 2. / n, 1. / (n * n)]
+            }
+        })
+        .collect();
+    Topology {
+        forehead,
+        quads,
+        edges,
+        degree,
+        corner_weights,
+        border,
+        indices,
+    }
+}
+
+fn subdivide(cage: &[Sample], t: &Topology) -> Vec<Sample> {
+    let base = cage.len();
+    let edge_base = base + t.quads.len();
+    let mut out = vec![Sample::default(); edge_base + t.edges.len()];
+    for i in 0..base {
+        out[i].add(cage[i], t.corner_weights[i][0]);
+    }
+    for (k, q) in t.quads.iter().enumerate() {
+        let mut center = Sample::default();
+        for &i in q {
+            center.add(cage[i as usize], 0.25);
+        }
+        out[base + k] = center;
+        for &i in q {
+            let a = i as usize;
+            if !t.border[a] {
+                out[a].add(center, t.corner_weights[a][1]);
+            }
+        }
+    }
+    for (k, edge) in t.edges.iter().enumerate() {
+        let [a, b] = edge.ends;
+        let [f, g] = edge.faces;
+        let mut middle = Sample::default();
+        if f != g {
+            middle.add(out[f], 0.25);
+            middle.add(out[g], 0.25);
+        }
+        for (i, j) in [(a, b), (b, a)] {
+            middle.add(cage[i], if f == g { 0.5 } else { 0.25 });
+            if !t.border[i] {
+                out[i].add(cage[j], t.corner_weights[i][1]);
+            } else if f == g {
+                out[i].add(cage[j], 0.125);
+            }
+        }
+        out[edge_base + k] = middle;
+    }
+    out
+}
+
+/// How far weight and years have moved each point of the cage, in
+/// millimetres. This never changes with an expression and costs as much as
+/// the rest of the pose, so the last few are kept.
+fn soft(p: Profile) -> Option<Arc<Vec<Vec3>>> {
+    type Kept = ((bool, u64, i8, u8), Arc<Vec<Vec3>>);
+    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+    let build = body::build(p);
+    if build.plain() {
+        return None;
+    }
+    let key = (p.broad, p.seed, p.weight, p.years);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, soft)) = kept.iter().find(|(k, _)| *k == key) {
+        return Some(soft.clone());
+    }
+    let face = Face::new(p);
+    let made: Arc<Vec<_>> = Arc::new(
+        (0..POINTS.len())
+            .map(|i| build.face(face.rest(i)))
+            .collect(),
+    );
+    if kept.len() >= 8 {
+        kept.remove(0);
+    }
+    kept.push((key, made.clone()));
+    Some(made)
+}
+
+/// The same for a point of the neck that belongs to the body, in metres.
+fn throat(v: Vec3, build: &body::Build) -> Vec3 {
+    if build.plain() || v.y < 1.456 {
+        return v;
+    }
+    v + build.face((v - world(Vec3::ZERO)) * 1000.) * 0.001
+}
+
+impl Face {
+    fn pigment(&self, v: Vec3, index: usize, c: &Palette, lip: Vec3, blink: f32) -> Vec3 {
+        let (x, y, z) = (v.x.abs(), v.y, v.z);
+        let row = POINTS[index][10];
+        let mask = ramp((z + 9.) / 22.);
+        if mask == 0. && row == 0 && POINTS[index][9] == 0 {
+            return c.skin;
+        }
+        let socket = gauss((x - 31.) / 20.5, (y - 3.) / 11.6)
+            * mask
+            * (1. + 0.20 * self.p.value(profile::EYE_DEPTH));
+        let blush = (gauss((x - 38.) / 26., (y + 28.) / 21.)
+            + 0.47 * gauss(x / 14., (y + 39.) / 11.))
+            * mask;
+        let nostril = gauss((x - 8.1) / 4.9, (y + 43.4 - 0.14 * (x - 8.1)) / 2.75) * mask;
+        // A flush deepens the cheeks and warms the whole face a little.
+        let flush = self.e.blush;
+        let mut color = c.skin
+            * (Vec3::ONE
+                - Vec3::new(0.30, 0.51, 0.48) * socket
+                - Vec3::new(-0.018, 0.185, 0.082) * blush * (1. + 1.3 * flush)
+                - Vec3::new(0., 0.05, 0.045) * flush * mask)
+            * (1. - 0.76 * nostril);
+        let lid = POINTS[index][9] as f32 * 0.0001;
+        let liner = if lid > 0. {
+            (0.65 - 0.31 * blink) * ramp(lid * 2.25)
+        } else {
+            0.49 * ramp(-lid * 1.43)
+        };
+        let crease = self.fold(x, y) * mask;
+        color *= Vec3::ONE - Vec3::new(0.38, 0.57, 0.50) * crease * (1. - 0.81 * blink);
+        let pad = self.under_eye(x, y) * mask;
+        color *=
+            Vec3::ONE + Vec3::new(0.11, 0.08, 0.09) * pad.x - Vec3::new(0.09, 0.14, 0.12) * pad.y;
+        // Brighten the bridge and soften the peach cast at the temples.
+        color += c.skin * Vec3::new(0.053, 0.068, 0.082) * gauss(x / 6.1, (y + 24.) / 19.) * mask;
+        if x < 15. && (-65. ..-46.).contains(&y) && (0..=3).contains(&row) {
+            let relief = self.philtrum(x, y);
+            color *= Vec3::ONE
+                + (Vec3::splat(0.062) * relief.x - Vec3::new(0.085, 0.114, 0.10) * relief.y) * mask;
+        }
+        color = color.lerp(tone(0x311921), liner);
+        if row != 0 {
+            let k = row.unsigned_abs() as usize;
+            let strength = [0., 0.025, 0.20, 0.56, 0.85, 0.98, 1., 1.][k];
+            let shade = [1., 1., 1., 1., 0.94, 0.66, 0.23, 0.085][k];
+            let corner = ramp((x - 13.) / 11.);
+            color = color.lerp(
+                lip * shade * (1. - 0.23 * corner) * if row > 0 { 0.80 } else { 1. },
+                strength * (1. - 0.55 * corner * ramp((6. - k as f32) / 3.)),
+            );
+            let gloss = self.p.sliders[profile::GLOSS] as f32 / 100.;
+            let band = if row < 0 {
+                (0.76 * gauss((v.x - 2.) / 6., 0.) + 0.43 * gauss((v.x + 5.) / 4., 0.))
+                    * [0., 0., 0.08, 0.42, 1., 0.23, 0., 0.][k]
+            } else {
+                0.28 * gauss((x - 4.) / 4., (k as f32 - 3.) / 0.76)
+            };
+            color += Vec3::new(0.17, 0.12, 0.11) * band * gloss;
+        }
+        color.max(Vec3::ZERO)
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn skin(&self, m: &mut Paint, c: &Palette) {
+        self.skin_at(m, c, 0.);
+    }
+
+    pub(in super::super) fn skin_at(&self, m: &mut Paint, c: &Palette, blink: f32) {
+        self.build_skin::<false>(m, c, blink, None);
+    }
+
+    // Aperture and rounding cannot change the brows, colour or UVs. Keep
+    // those attributes in the existing mesh while the speaker articulates.
+    pub(in super::super) fn speech_motion(&self, m: &mut Paint, c: &Palette, blink: f32) {
+        self.build_skin::<true>(m, c, blink, None);
+    }
+
+    pub(in super::super) fn character(&self, m: &mut Paint, c: &Palette, study: bool) {
+        self.build_skin::<false>(m, c, 0., Some(study));
+    }
+
+    /// The neck, as wide as it is. A patch of the head takes the same shape
+    /// there as the whole figure did.
+    fn thicken(&self, cage: &mut [Sample]) {
+        let [x, z] = thicker(self.p).to_array();
+        if x == 0. && z == 0. {
+            return;
+        }
+        for v in cage {
+            let at = &mut v.position;
+            let neck = along_neck(at.y) * ramp((0.063 - at.z) / 0.024);
+            at.x *= 1. + x * neck;
+            at.z *= 1. + z * neck;
+        }
+    }
+
+    fn build_skin<const MOTION: bool>(
+        &self,
+        m: &mut Paint,
+        c: &Palette,
+        blink: f32,
+        body_mode: Option<bool>,
+    ) {
+        let build = body::build(self.p);
+        // Old lips are pale.
+        let lip = lip_colour(self.p, self.p.sliders[profile::LIP_COLOUR]).lerp(
+            c.skin * Vec3::new(0.80, 0.62, 0.60),
+            0.45 * build.old.min(1.),
+        );
+        let soft = soft(self.p);
+        let mut cage: Vec<_> = (0..POINTS.len())
+            .map(|i| {
+                let v = self.rest(i);
+                let off = soft.as_ref().map_or(Vec3::ZERO, |s| s[i]);
+                let position = world(self.deform(v, i, blink) + off);
+                if MOTION {
+                    return Sample {
+                        position,
+                        ..default()
+                    };
+                }
+                let back = ramp((-v.z - 40.) / 60.);
+                let h = (v.y + 23.) / 22.;
+                let u = 0.5 + v.x / 190.;
+                // Unwrap the skin continuously across both lips. The previous
+                // UV jump at the corners dragged gloss onto the cheek.
+                let row = POINTS[i][10];
+                let front = 0.5 + 0.3 * h.atan();
+                let wet = if row == 0 {
+                    0.
+                } else {
+                    let band =
+                        [0., 0., 0.12, 0.70, 1., 0.52, 0.04, 0.][row.unsigned_abs() as usize];
+                    band * ramp((21. - v.x.abs()) / 10.)
+                        * (0.18 + 0.82 * self.p.sliders[profile::GLOSS] as f32 / 100.)
+                        * if row > 0 { 0.74 } else { 1. }
+                };
+                let ahead = ramp((v.z + 70.) / 25.);
+                Sample {
+                    position,
+                    arm: 0.,
+                    color: self.pigment(v, i, c, lip, blink).extend(ahead + wet),
+                    uv: Vec2::new(u, blend(front, 0.83 + v.y / 1100., back)),
+                    plain: Vec2::new(v.x, v.y),
+                }
+            })
+            .collect();
+        let topology = if let Some(study) = body_mode {
+            cage.extend(body::POINTS.iter().map(|row| {
+                let (position, arm) = body::rest(row, self.p, study);
+                let position = throat(position, &build);
+                Sample {
+                    position,
+                    arm,
+                    plain: Vec2::new(position.x * 1000., -200.),
+                    ..default()
+                }
+            }));
+            relax_neck(&mut cage);
+            &*WHOLE
+        } else {
+            &*HEAD
+        };
+        self.thicken(&mut cage);
+        let points = subdivide(&cage, topology);
+        // Reserve room for both brows up front. A clone would reallocate
+        // and copy the entire index buffer on the first brow stroke.
+        if !MOTION {
+            m.indices
+                .reserve(topology.indices.len() + 2 * (30 * 3 + 32 * 2) * 6);
+            m.indices.extend_from_slice(&topology.indices);
+        }
+        let mut normals = vec![Vec3::ZERO; points.len()];
+        // One area normal per subdivided quad. The arbitrary diagonal
+        // must not contribute twice to the shading on a curved cheek.
+        for quad in topology.indices.chunks_exact(6) {
+            let [a, b, c, d] = [quad[0], quad[1], quad[2], quad[5]].map(|i| i as usize);
+            let n = (points[c].position - points[a].position)
+                .cross(points[d].position - points[b].position);
+            for i in [a, b, c, d] {
+                normals[i] += n;
+            }
+        }
+        let capacity = points.len() + 660;
+        m.xyz.reserve(capacity);
+        if !MOTION {
+            m.colors.reserve(capacity);
+            m.uv.reserve(capacity);
+        }
+        m.normals.reserve(capacity);
+        for (v, n) in points.iter().zip(normals) {
+            m.xyz.push(v.position.to_array());
+            m.normals
+                .push(n.try_normalize().unwrap_or(Vec3::Z).to_array());
+            if MOTION {
+                continue;
+            }
+            m.colors.push(v.color.to_array());
+            m.plain.push(v.plain.to_array());
+            m.uv.push(
+                Surface::Complexion
+                    .variant(self.p.skin_type())
+                    .uv(v.uv.x, v.uv.y),
+            );
+        }
+        if let Some(study) = body_mode {
+            paint_body(m, &points, self.p, c, study);
+            if !study {
+                body::boots(m, self.p, c);
+            }
+        }
+        if !MOTION {
+            // Nothing runs down a boot or the clothes, nor down a brow, where
+            // the same channel holds the tone of the hair.
+            for color in &mut m.colors[points.len()..] {
+                color[3] = 0.;
+            }
+            self.brows(m, c, &topology.forehead);
+            m.plain.resize(m.xyz.len(), [0., -200.]);
+        }
+        if body_mode.is_some() {
+            m.blend.resize(m.xyz.len(), body::Blend::one(bone::HEAD));
+        }
+    }
+}
+
+// The head is registered to the eye line, the trunk to the shoulder
+// joint. Redistribute the intervening rings after both morphs are known.
+fn relax_neck(cage: &mut [Sample]) {
+    let mut adjacent = Vec::new();
+    for edge in &WHOLE.edges {
+        let [a, b] = edge.ends;
+        for (i, j) in [(a, b), (b, a)] {
+            let v = cage[i].position;
+            if (1.45..1.541).contains(&v.y) && v.z < 0.048 && v.x.abs() < 0.072 {
+                adjacent.push((i, j));
+            }
+        }
+    }
+    let mut sums = vec![Vec3::ZERO; cage.len()];
+    for _ in 0..6 {
+        for &(i, j) in &adjacent {
+            sums[i] += cage[j].position;
+        }
+        for &(i, _) in &adjacent {
+            if sums[i] == Vec3::ZERO {
+                continue;
+            }
+            let v = cage[i].position;
+            let weight = 0.56
+                * ramp((v.y - 1.452) / 0.027)
+                * ramp((1.541 - v.y) / 0.024)
+                * ramp((0.048 - v.z) / 0.018);
+            cage[i].position = v.lerp(sums[i] / WHOLE.degree[i] as f32, weight);
+            sums[i] = Vec3::ZERO;
+        }
+    }
+}
+
+fn paint_body(m: &mut Paint, points: &[Sample], p: Profile, c: &Palette, study: bool) {
+    // Weld before subdivision and normal accumulation. Only split UVs
+    // where a triangle crosses an atlas boundary. Both copies receive
+    // identical normals and joint weights throughout the gait cycle.
+    let mut strips = vec![None; points.len()];
+    let mut split = HashMap::new();
+    let head_indices = HEAD.indices.len();
+    for &i in &m.indices[..head_indices] {
+        strips[i as usize] = Some(Surface::Complexion);
+    }
+    m.blend.clone_from(&CARRIED);
+    for tri in m.indices[head_indices..].chunks_exact_mut(3) {
+        let [a, b, d] = [tri[0], tri[1], tri[2]].map(|i| points[i as usize]);
+        let center = (a.position + b.position + d.position) / 3.;
+        let s = if center.y > 1.474 {
+            Surface::Complexion
+        } else {
+            body::surface(center, (a.arm + b.arm + d.arm) / 3., p, study)
+        };
+        for j in tri {
+            let i = *j as usize;
+            let k = match strips[i] {
+                Some(old) if old == s => continue,
+                Some(_) => *split.entry((i, s as usize)).or_insert_with(|| {
+                    m.xyz.push(m.xyz[i]);
+                    m.normals.push(m.normals[i]);
+                    m.blend.push(m.blend[i]);
+                    m.uv.push([0.; 2]);
+                    m.colors.push([0.; 4]);
+                    m.xyz.len() - 1
+                }),
+                None => {
+                    strips[i] = Some(s);
+                    i
+                }
+            };
+            let v = points[i];
+            let (tint, uv) = if s == Surface::Complexion {
+                (
+                    c.skin,
+                    s.variant(p.skin_type()).uv(0.5 + v.position.x, 0.04),
+                )
+            } else {
+                body::pigment(v.position, v.arm, p, c, s, study)
+            };
+            m.colors[k] = tint.extend(1.).to_array();
+            m.uv[k] = uv;
+            *j = k as u32;
+        }
+    }
+    // Samples adjacent to the seam also include body contributions.
+    // Correct the interpolated pigment and UV without touching the jaw.
+    for (i, v) in points.iter().enumerate() {
+        if strips[i] == Some(Surface::Complexion) && v.position.y < 1.54 && v.position.z < 0.048 {
+            m.colors[i] = c.skin.extend(v.color.w).to_array();
+            m.uv[i] = Surface::Complexion
+                .variant(p.skin_type())
+                .uv(0.5 + v.position.x, 0.04);
+        }
+    }
+}
+
+/// How much more there is of a neck, sideways and in depth, than was drawn.
+fn thicker(p: Profile) -> Vec2 {
+    body::build(p).neck() + Vec2::splat(0.142 * p.value(profile::NECK_WIDTH) - 1.)
+}
+
+/// How much of that there is at each height.
+fn along_neck(y: f32) -> f32 {
+    ramp((y - 1.411) / 0.079) * ramp((1.542 - y) / 0.037)
+}
+
+/// Expression updates use only the small head cage. Scatter the three
+/// ranges back into the welded mesh, leaving the nape and outfit alone.
+pub(in super::super) fn update_head(target: &mut Mesh, m: Paint, p: Profile) {
+    // The nape ends at 49 mm, and on a thick neck as much farther forward.
+    let (neck, deep) = (p.neck(), thicker(p).y * ramp(0.014 / 0.024));
+    let count = POINTS.len();
+    let edge = count + HEAD.quads.len();
+    let brows = edge + HEAD.edges.len();
+    let tail = target.count_vertices() - (m.xyz.len() - brows);
+    let mut changes = Vec::with_capacity(m.xyz.len());
+    for (i, &[_, h, z]) in m.xyz.iter().enumerate() {
+        if h < 1.544 + neck && z < 0.049 * (1. + deep * along_neck(h - neck)) {
+            continue;
+        }
+        let j = if i < count {
+            i
+        } else if i < edge {
+            i + body::POINTS.len()
+        } else if i < brows {
+            i + body::POINTS.len() + body::QUADS.len()
+        } else {
+            tail + i - brows
+        };
+        changes.push((i, j));
+    }
+    for (key, src) in [
+        (Mesh::ATTRIBUTE_POSITION, &m.xyz),
+        (Mesh::ATTRIBUTE_NORMAL, &m.normals),
+    ] {
+        if let Some(VertexAttributeValues::Float32x3(dst)) = target.attribute_mut(key) {
+            for &(i, j) in &changes {
+                dst[j] = src[i];
+            }
+        }
+    }
+    if !m.uv.is_empty()
+        && let Some(VertexAttributeValues::Float32x2(dst)) =
+            target.attribute_mut(Mesh::ATTRIBUTE_UV_0)
+    {
+        for &(i, j) in &changes {
+            dst[j] = m.uv[i];
+        }
+    }
+    if !m.colors.is_empty()
+        && let Some(VertexAttributeValues::Float32x4(dst)) =
+            target.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+    {
+        for &(i, j) in &changes {
+            dst[j] = m.colors[i];
+        }
+    }
+    if let Some(VertexAttributeValues::Float32x4(dst)) =
+        target.attribute_mut(Mesh::ATTRIBUTE_TANGENT)
+    {
+        for (i, j) in changes {
+            dst[j] = Paint::indexed_tangent(m.normals[i]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_open_neck_or_body_edges_after_welding() {
+        let mut seam = std::collections::BTreeSet::new();
+        for &i in body::QUADS.iter().flatten() {
+            if (i as usize) < POINTS.len() {
+                seam.insert(i);
+            }
+            assert!(!WHOLE.border[i as usize], "open edge at vertex {i}");
+        }
+        assert_eq!(seam.len(), 46);
+        assert!(seam.into_iter().all(|i| HEAD.border[i as usize]));
+    }
+
+    #[test]
+    fn expression_updates_preserve_the_neck_and_body() {
+        let p = profile::generate(preview_engine(true).world(), profile::SEED)[&direct::actor(1)];
+        let original = Part::Face.geometry(p);
+        let before = original.xyz.clone();
+        let mut mesh = original.finish();
+        let mut head = Paint::default();
+        Face::new(p).skin_at(&mut head, &Palette::new(p), 1.);
+        shape(&mut head, p);
+        update_head(&mut mesh, head, p);
+        let Some(VertexAttributeValues::Float32x3(after)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!()
+        };
+        assert_eq!(before.len(), after.len());
+        let mut changed = 0;
+        for (a, b) in before.iter().zip(after) {
+            if a[1] < 1.49 {
+                assert_eq!(a, b);
+            }
+            if Vec3::from(*a).distance(Vec3::from(*b)) > 0.0001 {
+                changed += 1;
+            }
+        }
+        assert!(changed > 30);
+    }
+}

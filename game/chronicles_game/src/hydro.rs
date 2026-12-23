@@ -4,6 +4,8 @@ use super::terrain::{Earth, LAND, WATER};
 use super::{gathering, vegetation, weather};
 use serde::{Deserialize, Serialize};
 mod watershed;
+pub mod world;
+pub mod lod;
 
 pub const R: i32 = 40;
 pub const EXTENT: i32 = super::terrain::LIMIT / 10;
@@ -18,6 +20,9 @@ pub fn point(i: usize) -> (i32, i32) {
 
 fn basin(i: usize) -> u32 {
     let (x, z) = point(i);
+    if x == EXTENT {
+        return 0;
+    }
     if x.abs().max(z.abs()) > R {
         return (LAND.outer_depth(x, z, LAND.vertex(x, z)) * 1000.).round() as u32;
     }
@@ -27,6 +32,8 @@ fn basin(i: usize) -> u32 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Water {
+    #[serde(default)]
+    pub seed: Option<u64>,
     pub litres: Vec<u32>,
     // None is unworked ground. Some stores irrigation water in the root zone.
     fields: Vec<Option<u32>>,
@@ -34,13 +41,19 @@ pub struct Water {
     pub desert: bool,
     pub clock: u64,
     #[serde(default)]
+    pub history: world::History,
+    #[serde(default)]
+    pub lod:lod::Ledger,
+    #[serde(default)]
     pub mode: weather::Pattern,
     #[serde(default)]
     pub since: u64,
     #[serde(default)]
     pub forest: vegetation::Windfall,
     #[serde(default)]
-    soil: Vec<u8>,
+    pub ecology: crate::ecology::Ecosystem,
+    #[serde(default)]
+    pub(super) soil: Vec<u8>,
     #[serde(default)]
     exchange: i64,
     #[serde(default)]
@@ -50,14 +63,18 @@ pub struct Water {
 impl Default for Water {
     fn default() -> Self {
         Self {
+            seed: Some(LAND.0),
             fields: vec![None; COUNT],
             litres: (0..COUNT).map(basin).collect(),
             vapor: 0,
             desert: false,
             clock: 0,
+            history: Default::default(),
+            lod:Default::default(),
             mode: Default::default(),
             since: 0,
             forest: Default::default(),
+            ecology: Default::default(),
             soil: vec![0; COUNT],
             exchange: 0,
             upstream: 0,
@@ -67,16 +84,39 @@ impl Default for Water {
 
 #[derive(Default)]
 pub struct Motion {
+    pub lod:lod::Scratch,
+    pub interval: u64,
     pub before: Vec<u32>,
     pub previous_flux: Vec<[i32; 2]>,
     pub flux: Vec<[i32; 2]>,
     pub rain: u32,
     pub discharge: i32,
     heads: Vec<i32>,
+    outflow:Vec<u32>,
 }
 
 impl Water {
     pub fn upgrade(&mut self) {
+        if self.seed.is_none() && LAND.0 == crate::profile::SEED {
+            self.seed = Some(LAND.0);
+            if self.litres.len() == COUNT {
+                // Replace the original border and coastal volume, retaining
+                // the old save's balance error if any, so valid() can reject it.
+                for i in 0..COUNT {
+                    let (x, z) = point(i);
+                    if x.abs() < 85 {
+                        continue;
+                    }
+                    let old = (LAND.outer_depth(x, z, crate::terrain::historic_base(x, z)) * 1000.)
+                        .round() as u32;
+                    self.exchange += i64::from(old) - i64::from(basin(i));
+                    if x == EXTENT || LAND.gulf(x as f32, z as f32) <= 0. {
+                        self.exchange += i64::from(basin(i)) - i64::from(self.litres[i]);
+                        self.litres[i] = basin(i);
+                    }
+                }
+            }
+        }
         if self.litres.len() != 81 * 81 || self.fields.len() != 81 * 81 || !self.soil.is_empty() {
             return;
         }
@@ -93,7 +133,8 @@ impl Water {
         self.soil = full.soil;
     }
     pub fn valid(&self) -> bool {
-        self.litres.len() == COUNT
+        self.seed == Some(LAND.0)
+            && self.litres.len() == COUNT
             && self.fields.len() == COUNT
             && self.soil.len() == COUNT
             && self.soil.iter().all(|&v| v <= 40)
@@ -102,6 +143,8 @@ impl Water {
             && self.exchange.unsigned_abs() <= 4_000_000_000
             && self.vapor <= 10_000_000
             && self.since <= self.clock
+            && self.history.valid(self.clock)
+            && self.lod.valid(self.clock)
             && self.forest.valid(self.clock)
             && self.fields.iter().flatten().all(|&n| n <= 120)
             && self
@@ -117,6 +160,7 @@ impl Water {
                 == self.exchange + (0..COUNT).map(|i| i64::from(basin(i))).sum::<i64>()
     }
     pub fn at(&self, x: i32, z: i32) -> u32 {
+        let x = crate::terrain::wrap(x);
         if x.unsigned_abs().max(z.unsigned_abs()) > EXTENT as u32 {
             0
         } else {
@@ -151,6 +195,7 @@ impl Water {
     }
 
     pub fn depth(&self, x: i32, z: i32) -> f32 {
+        let x = crate::terrain::wrap(x);
         if x.abs().max(z.abs()) > EXTENT {
             if LAND.coast(x as f32, z as f32) <= 0. {
                 (WATER - super::terrain::base(x, z)).max(0.)
@@ -172,7 +217,6 @@ impl Water {
     }
 
     fn prepare(&mut self, earth: &Earth, m: &mut Motion) {
-        self.clock = self.clock.wrapping_add(1);
         m.before.clone_from(&self.litres);
         std::mem::swap(&mut m.previous_flux, &mut m.flux);
         m.flux.clear();
@@ -191,19 +235,42 @@ impl Water {
         m: &mut Motion,
         removed: &gathering::Sites,
     ) -> bool {
-        self.prepare(earth, m);
+        self.clock = self.clock.saturating_add(1);
+        self.history.step(self.mode,self.desert);
         let front = weather::Front::new(self);
-        self.rainfall(front, m);
-        self.boundaries(front, m);
+        // Weather forcing is metered in game time. F12 demonstrations keep
+        // their accelerated pace. Irrigation still routes after earthworks.
+        let interval = if self.mode != weather::Pattern::Auto || self.desert {
+            1
+        } else if front.pattern == weather::Pattern::Cyclone {
+            3
+        } else {
+            60
+        };
+        let pulse = self.clock % interval == 0;
+        if !pulse && !earth.edited() && !self.fields.iter().any(Option::is_some) {
+            return false;
+        }
+        self.prepare(earth, m);
+        m.interval = if earth.edited() || self.fields.iter().any(Option::is_some) {
+            1
+        } else {
+            interval
+        };
+        if pulse {
+            self.rainfall(front, m);
+            self.boundaries(front, m);
+            self.forest
+                .advance(front, removed, &self.soil, &self.litres);
+        }
         let blocked = self.flow(m);
-        self.forest
-            .advance(front, removed, &self.soil, &self.litres);
-        self.erode(earth, m, front) || blocked
+        (pulse && self.erode(earth, m, front)) || blocked
     }
 
     // Exercise the same routing in an isolated reservoir.
     #[cfg(test)]
     fn advance(&mut self, earth: &Earth, m: &mut Motion) -> bool {
+        self.clock += 1;
         self.prepare(earth, m);
         self.flow(m)
     }
@@ -226,7 +293,9 @@ impl Water {
     }
 
     fn route(&mut self, m: &mut Motion) {
-        let mut next = self.litres.clone();
+        // Alternate donor and recipient buffers between substeps.
+        m.outflow.clone_from(&self.litres);
+        let next=&mut m.outflow;
         for (i, &available) in self.litres.iter().enumerate() {
             if available == 0 {
                 continue;
@@ -237,7 +306,7 @@ impl Water {
             for k in 0..4 {
                 let (dx, dz) =
                     [(1, 0), (0, 1), (-1, 0), (0, -1)][(k + self.clock as usize % 4) % 4];
-                let (u, v) = (x + dx, z + dz);
+                let (u, v) = (crate::terrain::wrap(x + dx), z + dz);
                 if u.abs().max(v.abs()) > EXTENT {
                     continue;
                 }
@@ -266,7 +335,7 @@ impl Water {
                 }
             }
         }
-        self.litres = next;
+        std::mem::swap(&mut self.litres,next);
     }
 }
 
@@ -315,10 +384,12 @@ mod tests {
     #[test]
     fn old_basin_migrates_without_resetting_irrigation_or_soil() {
         let original = Water::default();
-        let mut w = Water::default();
-        w.litres = (-R..=R)
-            .flat_map(|z| (-R..=R).map(move |x| basin(index(x, z))))
-            .collect();
+        let mut w = Water {
+            litres: (-R..=R)
+                .flat_map(|z| (-R..=R).map(move |x| basin(index(x, z))))
+                .collect(),
+            ..Water::default()
+        };
         w.fields = vec![None; 81 * 81];
         w.soil.clear();
         w.upgrade();

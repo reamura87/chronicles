@@ -99,6 +99,21 @@ pub enum Event {
     Unrest {
         level: f32,
     },
+    /// Somebody fell ill, or got over it.
+    Sickness {
+        who: CharacterId,
+        began: bool,
+    },
+    /// Somebody's strength gave out.
+    Collapsed {
+        who: CharacterId,
+    },
+    /// A storm, flood or drought began or ended.
+    Disaster {
+        hazard: crate::nature::Hazard,
+        severity: f32,
+        began: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -135,6 +150,15 @@ pub struct Society {
     pub player: Option<CharacterId>,
     pub next_story: u64,
     pub next_person: u64,
+    /// The weather as the host reports it, and disasters remembered.
+    #[serde(default)]
+    pub nature: crate::nature::Nature,
+    /// What people asked the player, and what became of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favours: Vec<crate::favour::Favour>,
+    /// What the host has reported of meals and sleep since the last dawn.
+    #[serde(skip)]
+    pub(crate) fed: BTreeMap<CharacterId, (f32, f32)>,
     #[serde(skip)]
     index: BTreeMap<CharacterId, usize>,
 }
@@ -205,6 +229,9 @@ impl Society {
             player: None,
             next_story: 1,
             next_person: 1,
+            nature: Default::default(),
+            favours: Vec::new(),
+            fed: BTreeMap::new(),
             index: BTreeMap::new(),
         };
         let faiths = faith_weights(c, era);
@@ -346,6 +373,17 @@ impl Society {
     /// Restore lookups after loading a save.
     pub fn after_load(&mut self) {
         self.reindex();
+        // Saves from before ruleset v2 lack the deeper layers; draw them now.
+        self.rules.version = self.rules.version.max(crate::rules::SOUL_RULES_VERSION);
+        for i in 0..self.people.len() {
+            if !self.people[i].psyche.formed {
+                self.people[i].psyche = crate::personality::Psyche::form(
+                    self.seed,
+                    &self.people[i],
+                    &self.rules.personality,
+                );
+            }
+        }
     }
 
     pub fn idx(&self, id: &CharacterId) -> Option<usize> {
@@ -496,8 +534,12 @@ impl Society {
             place: Place::Home,
             dispositions: Vec::new(),
             is_player: false,
+            psyche: Default::default(),
+            body: crate::body::Body::of(crate::body::build(self.seed, key)),
         };
         person.refresh_dispositions();
+        person.psyche =
+            crate::personality::Psyche::form(self.seed, &person, &self.rules.personality);
         let me = self.people.len();
         self.people.push(person);
         self.index.insert(id.clone(), me);
@@ -744,6 +786,12 @@ impl Society {
 
     pub fn is_player(&self, id: &CharacterId) -> bool {
         self.player.as_ref() == Some(id)
+    }
+
+    /// Whether this is the body the player lives in, be it one of their own
+    /// or a villager's they have taken over.
+    pub(crate) fn played(&self, p: &Person) -> bool {
+        p.is_player || self.is_player(&p.id)
     }
 
     /// Tell the society where someone is, so witnesses can be found.

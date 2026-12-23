@@ -4,6 +4,7 @@ use crate::conscience::Grievance;
 use crate::culture::{CultureKey, FaithKey, culture, faith};
 use crate::lang::{Bi, Lang};
 use crate::memory::Memory;
+use crate::personality::Psyche;
 use crate::soul::{Affect, Disposition, Needs, Rank, Sex, Traits, Values, dispositions};
 use crate::work::Place;
 use chronicles_ids::CharacterId;
@@ -30,6 +31,24 @@ pub enum Activity {
     Steal,
     Study,
     Play,
+    /// Indoors, waiting out a storm, flood or lightning.
+    Shelter,
+    /// Tying down roofs, raising stores, bringing animals in before it comes.
+    Prepare,
+    /// Leaving home for higher ground.
+    Flee,
+    /// Helping neighbours in a disaster.
+    Rescue,
+    /// Mending what the weather broke.
+    Repair,
+    /// Carrying water from far off in a drought.
+    FetchWater,
+    /// Out watching the storm or the floodwater.
+    Watch,
+    /// In bed, ill or hurt.
+    Ail,
+    /// Looking after somebody who is.
+    Nurse,
 }
 
 impl Activity {
@@ -58,6 +77,18 @@ impl Activity {
             ),
             Activity::Study => Bi::new("studying", "belajar"),
             Activity::Play => Bi::new("playing", "bermain"),
+            Activity::Shelter => Bi::new("sheltering indoors", "berlindung di dalam rumah"),
+            Activity::Prepare => Bi::new(
+                "making the house ready for bad weather",
+                "menyiapkan rumah menghadapi cuaca buruk",
+            ),
+            Activity::Flee => Bi::new("fleeing to higher ground", "mengungsi ke tempat tinggi"),
+            Activity::Rescue => Bi::new("helping neighbours", "menolong tetangga"),
+            Activity::Repair => Bi::new("repairing the house", "memperbaiki rumah"),
+            Activity::FetchWater => Bi::new("fetching water", "mengambil air"),
+            Activity::Watch => Bi::new("watching the storm", "menonton badai"),
+            Activity::Ail => Bi::new("lying ill", "berbaring sakit"),
+            Activity::Nurse => Bi::new("nursing somebody", "merawat orang sakit"),
         }
     }
 
@@ -67,7 +98,10 @@ impl Activity {
             Activity::Sleep => 0.05,
             Activity::Scheme | Activity::Steal => 0.2,
             Activity::Work | Activity::Petition | Activity::Worship | Activity::Mourn => 0.45,
+            Activity::Flee | Activity::Rescue => 0.25,
+            Activity::Prepare | Activity::Repair | Activity::FetchWater => 0.5,
             Activity::Brood | Activity::Court => 0.35,
+            Activity::Ail | Activity::Nurse => 0.6,
             _ => 0.9,
         }
     }
@@ -129,6 +163,12 @@ pub struct Person {
     pub dispositions: Vec<Disposition>,
     #[serde(default)]
     pub is_player: bool,
+    /// Facets, coping, attachment, beliefs about fate, dreads and life story.
+    #[serde(default)]
+    pub psyche: Psyche,
+    /// Weight, strength, wounds and illness.
+    #[serde(default)]
+    pub body: crate::body::Body,
 }
 
 impl Person {

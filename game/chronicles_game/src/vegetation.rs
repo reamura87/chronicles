@@ -24,6 +24,13 @@ struct Tree {
 }
 
 impl Tree {
+    fn living(prop:terrain::Prop,c:&direct::Control)->Option<Self> {
+        let id=prop.id();
+        let eco=&c.water.ecology;
+        if prop.rock || c.water.forest.fallen(id) || (c.removed.contains(&id) && !eco.sprouted(id)) {return None;}
+        let zone=eco.zone(c.zone(),scene_units(prop.x),scene_units(prop.z));
+        Some(Self::new(eco.tree(prop),&c.earth,Some(zone)))
+    }
     fn new(prop:terrain::Prop,earth:&terrain::Earth,zone:Option<biome::Zone>)->Self {
         let (x,z)=(scene_units(prop.x),scene_units(prop.z));
         let kind=Species::habitat(biome::at(zone,x,z),LAND.biome(x,z,LAND.height(x,z)),LAND.hash(prop.x,prop.z,80));
@@ -294,7 +301,10 @@ fn limb(out:&mut Batch,a:Vec3,b:Vec3,r:f32,s:f32,color:Vec3) {
 }
 
 pub fn trunk(out:&mut Batch,prop:terrain::Prop,earth:&terrain::Earth,zone:Option<biome::Zone>) {
-    Tree::new(prop,earth,zone).wood(out,Some(earth));
+    let tree=Tree::new(prop,earth,zone);
+    let start=out.vertex_count();
+    tree.wood(out,Some(earth));
+    out.wind(start,tree.base,tree.height);
 }
 
 #[derive(Default)]
@@ -315,14 +325,43 @@ impl Cards {
     }
 }
 
+fn extra_trees(c:&direct::Control,key:(i32,i32))->Vec<Tree> {
+    if c.rushing() {return Vec::new();}
+    let g=c.tile_origin(key);
+    let mut plants=if c.is_home_tile(key){Vec::new()} else {c.woodland(g,false)};
+    plants.extend(c.water.ecology.colonists(g));
+    plants.into_iter().filter_map(|prop|{
+        let id=prop.id();
+        if c.removed.contains(&id) && !c.water.ecology.sprouted(id) {return None;}
+        let at=c.local(id.position());
+        let y=c.floor(at.x,at.y,false);
+        if y<terrain::WATER {return None;}
+        let region=if c.is_home_tile(key) {c.water.ecology.zone(c.zone(),at.x,at.y)}
+            else {c.zone().unwrap_or_else(||c.surface(IVec2::new(prop.x.div_euclid(10),prop.z.div_euclid(10))).site.zone())};
+        let kind=Species::habitat(region,terrain::Biome::Grove,LAND.hash(prop.x,prop.z,80));
+        Some(Tree::grow(c.water.ecology.tree(prop),Vec3::new(at.x,y,at.y),kind))
+    }).collect()
+}
+pub(super) fn extra_wood(out:&mut Batch,c:&direct::Control,key:(i32,i32)){
+    for tree in extra_trees(c,key){
+        let start=out.vertex_count();
+        tree.wood(out,None);
+        out.wind(start,tree.base,tree.height);
+    }
+}
 fn canopy(key:(i32,i32),control:&direct::Control,near:bool)->Cards {
     let mut out=Cards::default();
+    for tree in extra_trees(control,key) {
+        let start=out.uv.len();
+        tree.shade(&mut out,near,control.water.desert);
+        out.batch.wind(start,tree.base,tree.height);
+    }
+    if !control.is_home_tile(key){return out;}
     for prop in LAND.props(key.0,key.1) {
-        if !prop.rock && !control.removed.contains(&prop.id()) && !control.water.forest.fallen(prop.id()) {
+        if let Some(tree)=Tree::living(prop,control) {
             let start=out.uv.len();
-            let tree=Tree::new(prop,&control.earth,control.zone());
             tree.shade(&mut out,near,control.water.desert);
-            out.batch.wind(start,tree.base.y,tree.height);
+            out.batch.wind(start,tree.base,tree.height);
         }
     }
     out
@@ -405,8 +444,8 @@ pub fn stream(
     cache.live.retain(|id, _| live.contains(id));
     let mut pending = Vec::new();
     for (&key, &parent) in &chunks.live {
-        if !cache.live.contains_key(&parent) && let Some(wood)=&chunks.material {
-            windfall::spawn(key,parent,&control,&mut commands,&mut meshes,wood,&material);
+        if control.is_home_tile(key) && !cache.live.contains_key(&parent) && let Some(wood)=&chunks.material {
+            windfall::spawn(terrain::tile(key),parent,&control,&mut commands,&mut meshes,wood,&material);
         }
         let near = (key.0 - x).abs().max((key.1 - z).abs()) <= 1;
         if let Some(&(last, dry, child)) = cache.live.get(&parent) {
@@ -422,7 +461,7 @@ pub fn stream(
     let control = &*control;
     let built = landscape::parallel(&pending, |&(key, _, near)| {
         let mut cards = canopy(key, control, near);
-        shrubs(&mut cards, key, control, near);
+        if control.is_home_tile(key) {shrubs(&mut cards, key, control, near);}
         if cards.uv.is_empty() {
             return None;
         }
@@ -430,7 +469,7 @@ pub fn stream(
             .batch
             .mesh()
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, cards.uv);
-        let fall = near
+        let fall = (near && control.is_home_tile(key))
             .then(|| fall::Fall::new(key, control))
             .flatten()
             .map(|mut fall| {
@@ -713,7 +752,7 @@ fn shrubs(out:&mut Cards,key:(i32,i32),control:&direct::Control,near:bool) {
         let z=key.1*terrain::SIDE+2*(i/8);
         let rand=|s|LAND.hash(x,z,s);
         let (u,v)=(x as f32+rand(4121)*1.8,z as f32+rand(4122)*1.8);
-        let zone=biome::at(control.zone(),u,v);
+        let zone=control.water.ecology.zone(control.zone(),u,v);
         let (soil,density,_,flower)=zone.flora();
         let patch=LAND.noise(u,v,6.3,4111);
         if zone.bare() || rand(4123)>0.48*density*patch || LAND.path(u,v)<1.85 || u.hypot(v)<5.8 {continue;}
@@ -739,7 +778,7 @@ fn shrubs(out:&mut Cards,key:(i32,i32),control:&direct::Control,near:bool) {
                 out.shoot(base+axis*t,axis*0.35,side*0.24,tint,n,Heather);
             }
         }
-        out.batch.wind(start,y,size*1.3);
+        out.batch.wind(start,base,size*1.3);
     }
 }
 

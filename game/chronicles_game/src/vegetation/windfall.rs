@@ -34,6 +34,9 @@ static TREES: LazyLock<Vec<(NodeId, f32)>> = LazyLock::new(|| {
 });
 
 impl Windfall {
+    pub fn decay(&mut self,id:NodeId) {
+        self.0.retain(|s|s.id!=id);
+    }
     pub fn valid(&self, clock: u64) -> bool {
         self.0.windows(2).all(|w| w[0].id < w[1].id)
             && self.0.iter().all(|s| {

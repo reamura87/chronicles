@@ -1,5 +1,5 @@
-//! One streaming stereo source. The game thread only publishes target gains
-//! and heel contacts. The audio thread never reads ECS or waits for a lock.
+//! One streaming stereo source. The audio thread reads gains, heel contacts
+//! and short blocks of speech without waiting for a lock or reading ECS.
 use super::*;
 use bevy::audio::{AddAudioSource, Decodable, Source};
 use biome::Zone::*;
@@ -58,6 +58,17 @@ enum Foot {
 fn foot(c: &direct::Control, p: Vec3) -> Foot {
     use ground_art::Finish::*;
     let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
+    let g=c.global(x,z);
+    if !planet::home(g.x,g.y) {
+        let s=c.surface(g).site;
+        return match s.zone() {
+            _ if s.water>0.014=>Foot::Water,
+            Polar|Alpine|Tundra=>Foot::Snow,
+            Desert|Badlands=>Foot::Sand,
+            _ if s.bed<1.=>Foot::Sand,
+            _=>Foot::Grass,
+        };
+    }
     if c.water.depth(p.x.round() as i32, p.z.round() as i32) > 0.014 {
         return Foot::Water;
     }
@@ -69,7 +80,7 @@ fn foot(c: &direct::Control, p: Vec3) -> Foot {
         {
             Foot::Snow
         }
-        _ if matches!(zone, Desert | Badlands) || terrain::LAND.coast(p.x, p.z) < 5. => Foot::Sand,
+        _ if matches!(zone, Desert | Badlands) || terrain::LAND.ocean(p.x, p.z) < 5. => Foot::Sand,
         Meadow => Foot::Grass,
         _ => Foot::Soil,
     }
@@ -88,19 +99,31 @@ const CHANNELS: usize = 9;
 type Levels = [f32; CHANNELS];
 
 fn environment(c: &direct::Control, p: Vec2, d: daylight::Day, time: f32) -> Levels {
-    let zone = biome::at(c.zone(), p.x, p.y);
+    let g=c.global(p.x.floor() as i32,p.y.floor() as i32);
+    let remote=(!planet::home(g.x,g.y)).then(||c.surface(g).site);
+    let zone=remote.map_or_else(||biome::at(c.zone(),p.x,p.y),|s|s.zone());
     let cold = matches!(zone, Polar | Tundra | Alpine);
     let dry = matches!(zone, Desert | Badlands);
     let lush = matches!(zone, Rainforest | Tropical | Wetland);
-    let land = terrain::LAND;
+    let land = *terrain::LAND;
     let distance = (p.x - land.river(p.y)).abs() - land.width(p.y);
     let flow=|z:f32|smooth(c.water.depth(land.river(z).round() as i32,z.round() as i32)/0.34);
-    let stream = smooth(1. - distance.max(0.) / 10.)*flow(p.y);
+    let stream = if remote.is_some(){
+        let mut volume=0.0_f32;
+        for i in -2..=2 {for j in -2..=2 {
+            let offset=IVec2::new(i,j)*3;
+            let water=c.surface(g+offset);
+            if !water.site.ocean {
+                volume=volume.max(smooth(water.discharge/0.85)*(1.-offset.as_vec2().length()/10.));
+            }
+        }}
+        volume
+    }else{smooth(1. - distance.max(0.) / 10.)*flow(p.y)};
     let falls = smooth(1. - p.distance(Vec2::new(land.river(relief::FALL), relief::FALL)) / 21.)*flow(relief::FALL-1.);
-    let coast = smooth(1. - land.coast(p.x, p.y).abs() / 14.);
+    let coast = remote.map_or_else(||smooth(1. - land.ocean(p.x, p.y).abs() / 14.),|s|smooth(1.-s.bed/5.));
     let gust = breeze::velocity(p, time).length();
     let wind = (0.30 + 0.53 * gust) * if cold || dry { 1.19 } else { 0.84 };
-    let life = if cold {
+    let life = if remote.is_some_and(|s|s.ocean) {0.} else if cold {
         0.06
     } else if dry {
         0.21
@@ -128,9 +151,16 @@ fn environment(c: &direct::Control, p: Vec2, d: daylight::Day, time: f32) -> Lev
 struct Bus {
     targets: [AtomicU32; CHANNELS],
     contact: AtomicU32,
+    speech: talk::voice::Channel,
+    speech_gain: AtomicU32,
 }
 #[derive(Resource, Asset, TypePath, Clone, Default)]
-struct Sound(Arc<Bus>);
+pub(super) struct Sound(Arc<Bus>);
+impl Sound {
+    pub(super) fn speech(&self) -> &talk::voice::Channel {
+        &self.0.speech
+    }
+}
 fn start(mut commands: Commands, mut sounds: ResMut<Assets<Sound>>) {
     let sound = Sound::default();
     commands.spawn((
@@ -154,6 +184,7 @@ fn listen(
     roots: Query<(&ResidentVisual, &Transform, &figure::Pose)>,
     sound: Res<Sound>,
     mut volume: ResMut<Volume>,
+    talk: Option<Res<talk::Talk>>,
 ) {
     if keys.just_pressed(KeyCode::KeyN) {
         volume.muted = !volume.muted;
@@ -177,8 +208,14 @@ fn listen(
     levels[BIRDS] *= 1. - 0.91 * weather.rain().max(weather.snow());
     levels[INSECTS] *= 1. - weather.rain().max(weather.snow());
     let playing = !volume.muted && !view.portrait() && !session.0.is_paused();
+    // Only the scenery is hushed during dialogue. A muted stream still
+    // advances so captions and lips stay in step on unmute.
+    let gain = if volume.muted { 0. } else { volume.percent as f32 / 100. };
+    sound.0.speech_gain.store(gain.to_bits(), Relaxed);
+    // A conversation holds time still: the world falls nearly silent.
+    let hush = 1. - 0.72 * talk.map_or(0., |t| t.depth);
     levels[MASTER] = if playing {
-        volume.percent as f32 / 100.
+        volume.percent as f32 / 100. * hush
     } else {
         0.
     };
@@ -192,8 +229,9 @@ fn listen(
     }
 }
 
-struct Stream {
+pub(super) struct Stream {
     bus: Arc<Bus>,
+    voice: talk::voice::Reader,
     mixer: Mixer,
     right: Option<f32>,
     block: u8,
@@ -204,6 +242,7 @@ impl Decodable for Sound {
     fn decoder(&self) -> Stream {
         Stream {
             bus: self.0.clone(),
+            voice: Default::default(),
             mixer: Mixer::new(),
             right: None,
             block: 0,
@@ -222,8 +261,9 @@ impl Iterator for Stream {
         }
         self.block = self.block.wrapping_add(1);
         let [l, r] = self.mixer.frame();
-        self.right = Some(r);
-        Some(l)
+        let voice = self.voice.sample(&self.bus.speech, &self.bus.speech_gain);
+        self.right = Some((r + voice).clamp(-1., 1.));
+        Some((l + voice).clamp(-1., 1.))
     }
 }
 impl Source for Stream {
@@ -246,8 +286,10 @@ mod tests {
     use super::*;
     #[test]
     fn meadow_and_falls_have_distinct_sounds() {
-        let mut c = direct::Control::default();
-        c.preview_zone = Some(Plains);
+        let mut c = direct::Control {
+            preview_zone: Some(Plains),
+            ..Default::default()
+        };
         let noon = daylight::Day::sample(60, 120, 0.);
         let day = environment(&c, Vec2::ZERO, noon, 1.);
         let night = environment(&c, Vec2::ZERO, default(), 1.);

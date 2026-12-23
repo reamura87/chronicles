@@ -1,5 +1,7 @@
 # Project Context — The Chronicles Rust Foundation
 
+The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust at the owner's request. See the source list, regeneration instructions and portrait controls there.
+
 **Permanent project rule: all game visuals come from code.** No imported or embedded artwork, image files, traced reference pixels or precomputed image payloads. Generate meshes, sprites, alpha and material maps algorithmically. Reference pictures guide style only. Keep screenshots outside the repository.
 
 > Persistent handoff document for maintainers and AI coding sessions.
@@ -616,7 +618,7 @@ All ten real-world eras are supported, from Paleolithic to Modern. Each era sets
 
 Spamming one line therefore stops paying off: repeated compliments and apologies wear thin.
 
-**Ruleset.** `rules.rs` holds `SoulRules` v1, which contains every tunable number. These are a *proposed calibration* requested by the owner, not values from the legacy design. The ruleset is versioned and saved with each society, so any change to it must bump the version.
+**Ruleset.** `rules.rs` holds `SoulRules` (v1 here, v2 since Stage 33.5), which contains every tunable number. These are a *proposed calibration* requested by the owner, not values from the legacy design. The ruleset is versioned and saved with each society, so any change to it must bump the version.
 
 **AI is not the authority.** `Conversation::prepare` builds a dossier and the moment. An optional voice may then return a `Reading` (acts, register, sincerity, hostility) and a phrased reply. `Reading::from_voice` sanitizes and clamps the reading, and `Conversation::commit` alone changes state. Without a voice, deterministic fallback replies keep the dialogue usable.
 
@@ -631,7 +633,7 @@ It finds a server on the usual local ports, loads the model before the first lin
 
 | Variable | Purpose |
 |---|---|
-| `CHRONICLES_LLM_URL` | Server address; unset tries ports 11434, 8080, 1234 and 5001 on 127.0.0.1 |
+| `CHRONICLES_LLM_URL` | Server address; unset tries ports 11434, 9931, 8080, 1234 and 5001 on 127.0.0.1, then starts the server in `tools/llm` (Stage 33.5) |
 | `CHRONICLES_LLM_API` | `ollama` or `openai`; unset detects it |
 | `CHRONICLES_LLM_MODEL` | Model name; unset uses the default on Ollama, or the model the server serves |
 | `CHRONICLES_LLM_TIMEOUT_SECS` | Longest wait for one reply |
@@ -641,11 +643,98 @@ It finds a server on the usual local ports, loads the model before the first lin
 
 The whole workspace keeps MSRV 1.85.
 
-**Harness.** Install Ollama, run `ollama pull qwen3:4b-instruct-2507-q4_K_M`, then try `cargo run -p chronicles_voice --bin talk -- --era medieval --lang id`. Add `--offline` to run without the voice, or `--debug` to show the judgement.
+**Harness.** Run `tools/llm/setup.ps1` once (Stage 33.5; Ollama with `qwen3:4b-instruct-2507-q4_K_M` also works), then try `cargo run -p chronicles_voice --bin talk -- --era medieval --lang id`. `/cuaca <cerah|hujan|badai|siklon|banjir|kemarau>` changes the weather. Add `--offline` to run without the voice, or `--debug` to show the judgement.
 
 **Performance.** With `chronicles_mind` at opt-level 3, one simulated day costs about 0.5 ms for 100 people and 15 ms for 1,000. Bond upkeep is spread across the week, so there is no weekly spike.
 
 Still open: wiring societies into the Bevy game and the `WorldState` event ledger, and calibrating `SoulRules` against play.
+
+### Stage 33.5 — NPC personality, weather reactions and the bundled local voice
+
+Requested by the project owner on 21 December 2026: install the local model inside the project folder only (nothing on drive C, not even AppData), develop the NPC personality structure, and make NPCs react to rain, drought, flood and cyclone wind. Only `chronicles_mind`, `chronicles_voice` and `tools/llm` changed.
+
+**Personality (`personality.rs`).** Each person gets a `Psyche`, formed once from their temperament with a keyed draw, so a seed always gives the same person. Old saves gain one in `Society::after_load`. A psyche holds:
+
+- The 24 HEXACO facets (four per factor), drawn around their factor.
+- A coping style (act, seek others, pray, endure, avoid) and a fallback for when it fails.
+- An attachment style (secure, anxious, avoidant, fearful).
+- Where they place control: themselves, the powers, or fate (or what their faith calls it).
+- Dreads learned from disasters, which grow with harm and slowly fade, and a count of the disasters they lived through.
+- Up to five self-defining moments (loss, survival, kindness, love, joy).
+
+**Weather (`nature.rs`).** The host reports the weather with `Society::weather(Conditions)` whenever it changes: sky, season pattern (monsoon, cyclone, drought), rain, wind in m/s, flood depth in metres, drought level and lightning. Without a report nothing changes, so existing societies behave as before. Severity for each hazard (storm, flood, drought, lightning, cold) follows public reference scales held in `NatureRules`:
+
+- Wind: the lower bounds of Beaufort 6, 8, 10 and 12 (10.8, 17.2, 24.5 and 32.7 m/s, WMO).
+- Flood: 0.15 m can knock an adult down and 0.6 m can carry a car away (US National Weather Service).
+- Drought: 15 days without rain is an absolute drought (UK Met Office). The 30-day drought and 60-day famine marks are proposals.
+
+People re-decide at once when danger rises. They shelter, prepare, flee to high ground, rescue neighbours, watch the storm, pray, fetch water, repair homes or stay with family, and children stay in. Fear depends on fearfulness, dread, and composure from age and experience. At the end of the day:
+
+- Homes take damage; sturdier eras and preparation reduce it.
+- Crops are lost, and people caught outside may be hurt or die.
+- Rescues become deeds that the household witnesses.
+- The ruler sends relief from the treasury or loses legitimacy and is blamed.
+
+Each person makes sense of it by coping style and blame. A great disaster becomes a family legend and a moment in survivors' lives, and elders compare new ones to it. `Event::Disaster` announces a disaster once, when it strikes, and again when it ends.
+
+**Dialogue.** `situation` adds danger, flight, help, damage and drought as reasons. A proposal to go out in a storm is refused. An urgent "get inside" is taken as concern, not rudeness, and fear makes sheltering and fleeing easier to agree to. Fallback replies talk about the weather by hazard, fear, trade, blame, dread and remembered disasters. The voice brief adds the psyche sketch, the life story, the weather with its length and remembered disasters, the name the person prays to, and the exact form of address.
+
+`SoulRules` is now version 2. Its new `nature` and `personality` numbers are owner-requested proposals, apart from the reference scales above.
+
+**Bundled local voice.** `tools/llm/setup.ps1` downloads llama.cpp b13559 (MIT, Vulkan build) and `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (Apache-2.0, 2.5 GB) into `tools/llm`. Each file is checked against a pinned SHA-256, and nothing is written outside the project folder. When no model server is running, `chronicles_voice` starts `tools/llm/bin/*/llama-server` itself:
+
+- on 127.0.0.1:9931 with `--offline`;
+- on the discrete GPU picked from `--list-devices`;
+- with the driver's shader cache in `tools/llm/cache` (`__GL_SHADER_DISK_CACHE_PATH`) and the log in `tools/llm/logs`;
+- with no console window, and stopped again when the voice is dropped.
+
+`tools/llm/README.md` covers the settings, Linux and macOS, and licences.
+
+Measured on an RTX 3050 6 GB laptop GPU while another game shared it: prompts ran at 400–650 tokens/s and generation at 7–17 tokens/s, so a reply took 10–20 s. The first reply of a session waits about 8 s for the warm-up.
+
+The Bevy game hosts a `Society` since Stage 33.6.
+
+### Stage 33.6 — The village minds in the game
+
+Owner request: connect `chronicles_mind` to the Bevy game, so the residents react to the game's own weather (the F12 monsoon, cyclone and drought patterns, cyclone wind and flood depth).
+
+**Village.** In the player scenario (`direct::Control`), `folk.rs` holds a `Folk` resource. It contains a `Society` of 40 people, generated from `profile::SEED` (Medieval, RiverCurrent, Indonesian). The era, culture and size are owner-tunable proposals at the top of the file. Five days are lived before play. Three adults whose sex and age best fit the residents take the names Aru, Sena and Luma:
+
+- Aru and Luma share the west bed, so they come from one household;
+- Sena comes from another household.
+
+**Ticks.** Each fixed tick, after the watershed step, the village hears the weather over the two homes. A new day is lived when the weather clock (`hydro::Water::clock`) reaches a multiple of `MARKET_DAY_TICKS`, so a mind day is a weather day. The weather report is taken from the same fixed-tick sources as the watershed:
+
+| `Conditions` field | Game source |
+|---|---|
+| sky | `weather::Front::kind` between the homes (F11 previews are ignored) |
+| season | the front's `Pattern` |
+| rain | the kind's rain level |
+| wind | the `vortex` speed at the homes, in 0.5 m/s steps |
+| flood | `hydro::Water::depth` at the homes, in cm |
+| lightning | a thunderstorm |
+
+Conditions are reported only when they change.
+
+**Residents.** The player's resident is never moved by the village. For the other two:
+
+- **Shelter or Prepare:** they walk to their own bed.
+- **Any choice under a roof while danger is at or above `shelter_danger`:** they also go home. The hamlet has no hall, shrine or workshop. Those who chose to watch or to help stay out.
+- **Flee:** they walk to the driest, highest open site on their own side.
+- **While in cover:** `needs::plan` lets them use their bag and their own bed, but not the well or the stall.
+- **When the mind lets them go:** they walk to the nearest waypoint of the patrol they gave up and go on round it.
+
+The inspect line shows what the inspected resident's mind is doing. A `Village` line shows the weather as the village feels it, and how many adults are in cover.
+
+**Mind changes found through the game.** The game reports every half second, so danger creeps up in small steps. `Nature::braced` remembers the danger people last took cover from:
+
+- they re-decide whenever the danger rises 0.05 above it;
+- the fear felt scales with the new part of the danger, so a creeping cyclone frightens no more than a sudden one;
+- when the danger falls below half of `shelter_danger` and no warning remains, an all-clear sends those in cover out again: to repairs after a damaging storm or flood, otherwise to work or home life.
+
+**Saves.** `save::Session` has an optional `folk` field (player format only). Loading checks that each resident has a distinct mind. A player save from before this stage meets a freshly generated village.
+
+**Measured.** The cyclone arc over the hamlet rises from rain through a gale to 50 m/s and back within one weather day. Four days of monsoon raise water at the homes to 0.16 m, and a cyclone raises it to 0.40 m.
 
 ### Stage 33.1 — Scenery reflections and local river flow
 
@@ -667,11 +756,325 @@ Still open: wiring societies into the Bevy game and the `WorldState` event ledge
 
 ### Stage 33.4 — Watershed and storm damage
 
-`weather::Front` samples the saved water clock once per simulation tick. The camera and `hydro/watershed.rs` use the same front. Prevailing west winds sample elevation differences and upwind barriers in `biome::exposure`. F12 selects monsoon, cyclone, drought or automatic weather and Shift+F12 restores automatic scheduling. Both the forced mode and its start tick are saved. The compressed automatic cycle lasts twelve game days. The first cyclone passes on day six. Snow remains a surface effect.
+`weather::Front` samples the saved water clock once per simulation tick. The camera and `hydro/watershed.rs` use the same front. Prevailing winds sample elevation differences and upwind barriers in `biome::exposure`. F12 selects monsoon, cyclone, drought or automatic weather and Shift+F12 restores automatic scheduling. Both the forced mode and its start tick are saved. Snow remains a surface effect.
 
 Water is measured in litres over one-square-metre cells. The balance includes surface water, plots, soil retention, delayed recharge and any legacy vapour. Net exchange accounts for rain, springs, evaporation, drainage and the sea boundary. Older 81 × 81 basins expand on restore. `Earth` stores millimetres of natural sediment separately from quarter-metre player edits. A resident caught by rising water can wade out. Navigation blocks entry at 180 mm depth.
 
+The foehn effect uses the same upwind barrier for temperature, humidity and drying. The watershed caches extra evaporation opportunities per sixteen ticks for each cell. `biome::wind_gain` interpolates that exposure for sound, rain, leaves and surface drying. Plant meshes bake it into the bending response at the root. The trunk and crown share their generated height and root position, including for young trees.
+
 The moving vortex drives the vegetation and reflected-scene shaders, rain, leaves, wind audio and persistent tree stress. `vegetation/windfall.rs` uses the original resource IDs and a sorted damage list. It derives storm resistance from the generated tree, stores the direction at failure and rotates the wood and crown around the root over 3.4 ticks. The harvest site and collider stay at the root. All gameplay calculations are independent of streamed mesh lifetimes.
+
+### Stage 33.7 — Circumnavigation, climate and forest succession
+
+The executable chooses one immutable terrain seed at startup. `--seed N` accepts an unsigned decimal integer. The default retains the original player slot. Non-default seeds use `player-N.json`. Cached geography, tree anchors and the ocean cycle share that seed. The existing cast keeps its own identity seed. Stage 33.8 replaces the original 256 m loop.
+
+A live player day uses 7,200 fixed steps at 0.5 s each. The calendar, daylight, daily village update and metabolism use that period. On load, the clock migrates old 120-tick player days while preserving calendar phase. Natural runoff normally samples every 60 ticks, with faster routing for earthworks and storms. F12 explicitly accelerates forced weather. F11 only affects presentation.
+
+`climate.rs` combines seasonal migration of the convergence belt, Hadley, Ferrel and polar circulation, an upwind rain shadow and opposite longitudinal responses to warm and cold ENSO phases. A seeded multi-year curve approximates the oscillation. The latitudes, event rates, intensity and track equations are gameplay parameters. The model draws on NOAA's descriptions of [ENSO](https://www.climate.gov/enso), [the ITCZ](https://oceanservice.noaa.gov/facts/doldrums.html), [subtropical high pressure](https://oceanservice.noaa.gov/facts/horse-latitudes.html) and [tropical cyclone formation](https://www.aoml.noaa.gov/hrd/tcfaq/A15.html?print=yes). Automatic genesis checks sea surface temperature, humidity, shear and latitude. The manual demonstration still requires ocean and latitude but bypasses other thresholds. Run `--climate-report` to sample phases and storm counts without advancing a save.
+
+`ecology.rs` samples the watershed six times per game day. Each 8 m cell tracks moisture history and updates habitat in discrete bands. The persisted growth list tracks harvested and toppled trees by site. Growth depends on local climate, soil, surface water and species habitat. The harvest ledger accounts for earlier yields when a recovered site becomes harvestable again.
+
+### Stage 33.8 — Planetary travel and seed dispersal
+
+`planet.rs` keeps signed decimetres in the simulation and save. It subtracts a moving integer origin before projecting to local Bevy positions. The 5 × 5 active tiles use 16 m sides. Longitude repeats after 40,075,264 m and latitude reaches ±90° at 10,001,920 m from the equator. This cylindrical projection preserves east–west game distance at every latitude. It uses fictional seeded geography and a common world clock. The equatorial scale approximates [Earth's circumference](https://pwg.gsfc.nasa.gov/stargaze/Srotfram1.htm).
+
+Inside the original basin, the detailed soil, flood, river and cyclone models retain their compressed climate zones. Outside, periodic fields generate continents, temperature, moisture, elevation and ocean. The weather presentation uses geographic latitude and a seasonal ocean anomaly. Ocean crossings automatically display a generated skiff. Stage 33.9 adds regional drainage. Sailing physics and long-distance NPC routes remain future work.
+
+`ecology/dispersal.rs` samples established forest and natural woodland near travelling residents at six intervals a day. A seed can drift through up to 24 cells of the simulated watershed before landing. Cold, water depth, paving, crowded sites and drought limit establishment. At most three new sites establish per interval, with a 4,096-site save limit. Each site keeps its global resource identity through growth, harvest and regrowth. Old saves default to an empty colony list.
+
+Page Up and Page Down adjust debug speed. Home resets it and returns the player. `silhouette.rs` reuses the active character meshes and the depth prepass to tint occluded surfaces. Portrait mode omits the overlay.
+
+### Stage 33.9 — Worldwide rivers, flooding, erosion and forest recruitment
+
+`hydro/world.rs` chooses the steepest descending neighbour of each jittered 128 m drainage node. Contributing area includes two upstream edges. Cells without a lower outlet form pools. Tile generation uses a halo and wrapped integer coordinates. Shared channel samples supply the ground mesh, water surface, reflections, sound, boat, habitat and panel. Precipitation depends on latitude, season, ENSO, temperature, windward lift and rain shadow. The local weather and regional runoff share the same forecast function.
+
+Regional runoff weights twelve recent weather samples and stored wetness. The natural erosion estimate uses up to 24 historical samples and extrapolates their mean for older terrain, with a bedrock limit. The save stores cumulative forced wet and dry time and a decaying water reserve. This regional approximation omits exact per-litre and sediment balance. The detailed editable basin remains a separate solver. Save files without the history field start with neutral forcing.
+
+`ecology/wild.rs` reconstructs background tree cohorts from upwind stands and stream transport at seed release. Growing time excludes forced drought. Resident areas also retain the individually tracked growth and harvest ledger. Dry windows skip repeated water mesh uploads and reflection rendering. The 85 × 85 active sample window reuses its overlap as the player moves. A 25-bit mask includes each tile's shared edges so newly flooded tiles become active at the next hydrology update. Bounded per-worker caches keep the drainage graph independent of travel distance. In the original basin, flow routing swaps two reusable water buffers after each substep.
+
+### Worldwide water volumes and simulation LOD
+
+`hydro/lod.rs` follows the controlled resident on fixed world ticks. The 9 × 9 moving grid stores up to 20,736 one-square-metre columns of integer surface and root-zone litres. The central 5 × 5 tiles update every tick. The two outer rings update every four and twelve ticks. Each shared face transfers water once at the slower cadence. A scratch buffer applies equal debits and credits together. The existing settlement grid owns its original coordinates exclusively.
+
+The ledger verifies that stored surface and soil litres equal net regional exchange plus rain minus evaporative losses. Regional exchange includes upstream supply, drainage, sea level, biome recovery and activating or retiring tiles. The reservoir outside the moving grid uses the regional climate model. This keeps local volume accounting separate from a closed ocean simulation.
+
+Tiles leaving the grid retain two totals and their original regional reference volumes. On return, integer residuals are apportioned over the new reference profile. Only the totals survive coarsening. Local deviations relax over 1,200 world ticks, or four game hours. The ledger persists in the water save, with a default empty ledger for pre-LOD saves. Terrain guides and transfer buffers are rebuilt on demand. High-speed debug flight uses the regional model while moving at 100× or faster.
+
+### Stage 34 — Talking with residents
+
+Owner request: talk with NPCs inside the game, with a calm, good-looking and very easy interface, a debug mode, more varied faces from the procedural character generator, and time that stops during a conversation with visual effects that make it felt.
+
+**Controls.** Walk within 2.2 m of a living resident. A small pill above their head reads `Enter  Bicara dengan <name>`.
+
+- **Enter** opens the conversation. The keyboard then belongs to it: typing writes the line, Enter sends it, Backspace deletes (Ctrl+Backspace deletes a word).
+- **Enter while the resident is speaking** shows the rest of the line at once.
+- **Esc** ends the conversation.
+- **F1** shows or hides the debug panel.
+
+No key reaches the game while a conversation is open, so typing never walks, saves or switches resident.
+
+**Mind and voice.** `talk.rs` opens a `chronicles_mind::dialogue::Conversation` between the player's mind and the resident's mind in `folk::Folk`.
+
+- Each line is prepared by the mind, then voiced by the bundled local model (`chronicles_voice`).
+- The model starts on a background thread once the world has loaded (Stage 34.1), so the first reply is usually ready.
+- The mind's own template reply is used when the voice is off or broken, when no words come within 20 s of the voice getting the line, or after 75 s in all.
+- A resident who ends a conversation will not talk again that day.
+- While the model thinks or writes, the game draws at 24 frames a second (`WinitSettings`), leaving the graphics card to the model.
+
+**Time stops.** `advance_simulation` returns while a conversation is open, so no tick, need, route or weather step runs. `Time<Virtual>` is paused too, which freezes rain drops in the air, foliage sway and water. The two speakers are animated on real time.
+
+**Visual effects** (`talk/look.rs`):
+
+- the camera swoops from the isometric view to a shot over the player's shoulder onto the resident's face. It starts as a long lens matched to the orthographic view, so there is no cut;
+- the background falls out of focus (Gaussian depth of field focused on the face);
+- the colour drains a little and cools (`ColorGrading`), and the fog moves back for the close shot;
+- a soft key light falls on the faces;
+- black bars close in at the top and bottom, hiding the game readout;
+- a ripple rings out from the resident and the screen flashes faintly as time stops;
+- the edges glow with the resident's mood: amber when warm, crimson when hostile, violet when afraid, steel when cold;
+- the nature sounds fall to 28 percent.
+
+**Panel.** A dark, translucent panel at the bottom holds the resident's name and current stance, the player's last line, and the reply. The reply opens with the gesture in brackets and types out at the resident's own pace (Stage 34.1). Small chips report changes in the resident's regard (`+ akrab`, `- percaya`, …) and fade after 4.5 s. While the model thinks, the stance reads `berpikir` and dots pulse. The footer shows the keys and whether the reply comes from the local model or the built-in templates. All text is ASCII, because Bevy's default font has no other glyphs; `talk::plain` maps typographic punctuation and accented letters.
+
+**Faces.** `face.rs` gains an `Expression`: smile, mouth opening, brow height, inner brow, lids, squint, skew and gaze. Each is applied on top of the resident's own profile sliders.
+
+- The lips are their own mesh (`Part::Mouth`), so speech rebuilds only them. Eyes and lips are rebuilt only when their quantised expression changes.
+- `talk/mood.rs` gives each of the 25 dialogue stances and 12 emotions its own face.
+- In a conversation the resident shows the stance of its last line, blended with its feeling. Before the first line it shows its feeling, and the player and the resident turn to face each other.
+- Lips follow the letters as the reply types out (open vowels open wide; m, b and p close).
+- Outside conversations every resident shows its dominant emotion faintly.
+
+**Debug mode (F1).** A panel at the top right shows:
+
+- the voice state and endpoint;
+- the listener's age, activity and place;
+- their dominant feeling, valence and stress;
+- their regard for the player;
+- the live face values;
+- the scene depth, patience and how long the model has been thinking;
+- the mind's reading of the last line (stance, acts, register against the expected register, face threat, sincerity, bond changes, whether the model or a template voiced it and in how many seconds).
+
+Commands typed in the line while debug is on:
+
+- `/e <name>` holds any stance or emotion face, in Indonesian or English; `/e off` releases it;
+- `/suara` turns the local voice on or off;
+- `/prompt` shows the brief sent to the model.
+
+### Stage 34.1 — Quicker replies, and each person's own pace
+
+Owner request: make the replies come faster and give the model the memory and graphics card it needs. Hide the far world in the conversation shot. Give each person their own thinking time: a slow person thinks long, but not too long, and a sharp person gives a satisfying answer. As a base, a person starts speaking within 2 s.
+
+**Measured** on an RTX 3050 6 GB laptop with Qwen3-4B Q4_K_M, in the game (`--capture-talk`):
+
+| | Before | After |
+|---|---|---|
+| First words of a reply | about 10 s, the whole answer at once | 1.0–1.1 s, then spoken as it arrives |
+| First line, model already loaded | waited for the model to load | dossier read while the player types |
+| Graphics memory at peak | not measured | 4.1 GB of 6 GB |
+
+**Streaming** (`chronicles_voice`):
+
+- The answer schema lists `gesture` and `reply` first. serde_json sorts object keys, so the schema is written by hand (`schema_text`) and put into the request text (`encode`).
+- `Client::ask_streaming` reads server-sent events (OpenAI-compatible servers) or NDJSON (Ollama). A server that ignores `stream` and sends a whole message is read too.
+- `partial` reads the gesture and reply out of unfinished JSON. It never shows a `Name:` prefix and never takes back text already shown.
+- `Voice::heard` gives what has arrived of a line. `Voice::cancel` stops a line nobody wants any more. `Voice::prime` has the model read a system prompt and dossier into its cache. The worker drops a read-ahead when anything else is waiting. `Voice::up` reports when the model is loaded and warm.
+- `launch.rs` starts llama-server with flash attention and an 8-bit key/value cache. A build that refuses them is started again without them.
+
+**Each person's wits** (`chronicles_mind::wits`):
+
+- `quickness` from 0 to 1 is mostly innate: three rolls keyed by the person, so it is the same in every world. The rest comes from inquisitiveness and creativity, a learned trade, skill, and childhood or old age. About one adult in ten is slow and one in ten is sharp.
+- `pause` is how long they think before a line: ordinary people at most 2 s, the slow up to 4.8 s. Prudence lengthens it, anger shortens it, and fear or shame lengthens it. Each line varies by up to 12 percent.
+- `pace` is how fast they speak, 26 to 50 letters a second, from quickness and liveliness.
+- `manner` adds a `Mind:` line to the dossier. The slow answer in short, plain sentences and miss hints and irony. The sharp grasp a point at once and give a concrete, well-reasoned answer.
+
+**In the game** (`talk.rs`):
+
+- A sent line waits for the listener's pause. If the voice has the first words by then, the reply begins at once and grows as the model writes. The mind's reading arrives a moment later and replaces the reply in place, keeping the letters already spoken.
+- The voice starts once the world has loaded. A resident's dossier is read when the player walks up to them, and again when a conversation opens.
+- The player may type the next line while the reply is being spoken.
+- While thinking, the listener's eyes drift up and aside. A slow mind knits its brows and presses its lips; a quick one lifts its brows. While a reply is still arriving the face shows the mind's expectation of the line.
+- The debug panel shows quickness and wit, the pause, the speaking pace, and when the first words and the whole answer arrived. Each answer is also logged (`talk: Sena thought 1.07 s; first words 1.01 s; ...`).
+
+**The world behind the shot** (`talk/look.rs`, `viewpoint.rs`, `water_view/mirror.rs`):
+
+- Once the shot settles, the far plane stops 60 m past the listener's face. The fog closes before it and turns the sky's horizon colour, so nothing is seen to be cut.
+- The sky dome shrinks to sit just inside the far plane, so the sky still shows.
+- The sun's shadow cascades are cut to two, reaching 36 m. They are restored when the conversation ends.
+- The water reflection camera stops while the shot is settled; its last image stays on the water.
+- The swoop in and out keeps the whole world, and each view starts again from its own lens afterwards.
+
+**Preview.** `cargo run -p chronicles_game -- --talk-preview` puts Sena beside the player after ten seconds and opens a conversation by itself. `--capture-talk` also writes five screenshots to `target/talk-preview` and closes the game. Both use the `saves/talk-preview` directory.
+
+**Not saved.** Conversations change the minds' bonds and memories, which are saved with the village. The open conversation itself, the camera shot and the overlay are not saved.
+
+### Stage 34.2 — Residents who come to ask for help
+
+Owner request: residents should not only answer; they may start a conversation and ask the player for help, when they have a difficulty the player could ease and know the player well. For example, someone with a crush asks a friend of both to talk to the one they love, and a spouse asks the player to buy food or mind the children. It must fit each resident's situation and must not be so frequent that it interrupts play.
+
+**What they ask** (`chronicles_mind::favour`). A resident who knows the player well enough may ask:
+
+- a shy lover: a good word with the one they love, if the player knows them too;
+- a spouse: food from the market when the household's food runs low, or an eye on a child when they are busy or worn out;
+- a neighbour after a storm, flood or cyclone: hands to mend the home;
+- someone at odds with a friend of the player: a word of peace;
+- a mourner or a lonely person: company.
+
+Close kin and a spouse ask readily; friends ask in proportion to their affection, trust and familiarity, and the outgoing and the emotional more readily. Acquaintances and strangers do not ask, nor does anyone who resents or fears the player. The favour, what the player answered, and whether a promise was kept are kept in the society. A promise kept is thanked; a promise broken after two days is remembered and hurts the bond. A refusal is not asked again for four days, and nobody asks anything twice in a day.
+
+**When they come** (`game/chronicles_game/src/talk/hail.rs`):
+
+- not in the first minute and a half of play;
+- at least four minutes between visits, and not right after a conversation;
+- at most once a game day for each person, and nothing new while a promise to them is open;
+- never in dangerous weather or while the player is busy.
+
+The resident walks over and waits beside the player for 15 s; **Enter** hears them out, walking on lets them go. They open the conversation with their request, voiced by the local model or the mind's own line. The player's yes or no is read from the line. Food bought at the stall, and a while spent at the asker's home, count as keeping the promise without a conversation.
+
+**Preview.** `--plea-preview` wears Luma out at work with the children at home, and lets her come over to ask the player for help; the player says yes. `--capture-plea` also writes screenshots to `target/plea-preview` and closes the game.
+
+### Stage 35 — Faces that change with the words
+
+Owner request: every expression should have very many variations, with each character's smile, laugh, sadness, anger, fear, love and jealousy drawn from their own seed. The coded face rig should give every line its expression. Residents should speak with a face, change it and go on, or speak, stop a moment to think with a face, and go on, each according to their own state.
+
+**How a line is performed** (`chronicles_mind::dialogue::perform`). There are 27 faces (`Cue`) and two head gestures:
+
+- faces: calm, smile, laugh, smirk, sad, cry, angry, annoyed, afraid, worried, surprised, love, shy, jealous, disgust, ashamed, proud, grateful, relieved, think, doubt, confused, curious, pleading, tired, cold and determined;
+- gestures: nod and shake.
+
+The voice writes them as tags in its reply, right before the words they colour, such as `[smile] Ah, kamu datang. [think] Soal itu... [worried] hujannya belum reda.` Stage directions between asterisks count too. Each turn's brief names the face the person likely begins with. The mind treats the tags only as proposals; `plan` removes them from the words and builds the performance:
+
+- **Faces fit the person.** There is no laugh in grief or fear, and a smirk replaces a smile when they are hostile. A stranger gets no lover's face and no jealous one. Little anger shows as annoyance, a little fear as worry, and a little sadness as a sad face rather than tears.
+- **Strength follows the person.** How strongly a face shows follows how openly the person shows feelings (`expressiveness`: liveliness, social boldness and sentimentality, less prudence) and how strongly they feel now.
+- **Every reply opens with a face.** It is the feeling its first words name, or the stance's face. When the stance is a neutral one, a strong feeling shows through it.
+- **Where the voice put no face, the words choose one.** Indonesian and English word lists are used, and Indonesian endings (`-kan`, `-nya`, `ke-…-an`) are recognised. A sentence that begins with "tapi" or "but" returns to the stance's face, when the stance has a feeling of its own. When the voice gave no more than an opening face, a question looks curious, and a strong feeling may show through once. A voiced `[calm]` gives way to a feeling the sentence's own words name.
+- **Thinking.** They stop to think where the voice wrote `[think]`, after a trailing "...", and after a filler such as "hmm" or "anu". Now and then they also stop at a comma: more often if slow, frightened or ashamed, and hardly ever in anger. A thought lasts 0.25–1.3 s, or up to 2.2 s for the slow (`thinking`).
+- **Head gestures.** They nod for a yes or when agreeable, and shake their head for a no or a refusal.
+- **Pauses.** There is a laugh before the words go on, a sigh at a sad sentence, a catch in tears and a gasp of surprise. A short beat falls wherever the face changes between sentences. One reply holds at most five faces and at most 2.2 s of pauses, or 3.6 s for the slow.
+
+**Each person's own faces** (`game/chronicles_game/src/talk/style.rs`). Each face has two to four kinds. For example, a smile may be closed and warm, a toothy beam, a polite one or a lopsided half smile. Anger may glare over pressed lips, snarl, or go cold. From the profile seed (`figure::Cast`), each person gets:
+
+- their own mix of kinds for every face, with one kind leading;
+- their own slant on each of the 18 rig controls;
+- a side for one-sided expressions, and a lean of the head;
+- how readily they blush, and how much fear makes them tremble;
+- how fast their face changes, from 0.1 to 0.45 s.
+
+Every showing varies again: the mix shifts, the controls jitter a little, one in ten is mirrored, and the whole face is 0.8–1.2 times as strong. So a person's smile is always theirs and unlike anyone else's, but never quite the same twice.
+
+The faces also move:
+
+- laughter shakes the jaw and head at 2.8–6.5 Hz between words, then settles into a smile;
+- sobs catch at 1.2–2.2 Hz;
+- fear trembles and darts the eyes;
+- the shy and the ashamed look away and back;
+- a thinking person's eyes wander to their own side;
+- a nod or a shake lasts 1.4 s.
+
+**In the conversation** (`talk.rs`):
+
+- The listener first reacts to the player's line with their stance's face. Then they think, eyes aside, with the stance still in the face; the slow think longer.
+- The reply is revealed mark by mark. It holds at every pause and changes face where the plan says, crossfading at the person's own speed. The lips close while they think.
+- After the reply, the last face lingers (longer for the expressive), then eases to the person's resting face for the stance.
+- Residents outside the conversation show their dominant feeling faintly, in their own style.
+
+**Rig controls** (`face.rs`, `face/rig.rs`, `face/skin.rs`). `Expression` gains these controls:
+
+- `sneer`: nose wings and upper lip rise, and the bridge bunches;
+- `press`: the lips thin and roll in;
+- `pout`: the lower lip pushes out and up, and the chin bunches;
+- `stretch`: the mouth corners pull out, and the lower lip drops;
+- `blush`: the cheeks deepen and warm;
+- `head`: a nod, a turn and a tilt on the neck.
+
+**Debug.**
+
+- `/e <name> [n]` holds a face by name, in Indonesian or English, by stance or emotion; `n` picks another showing.
+- `/e` alone goes to the next face, and `/e off` releases it.
+- The panel shows the face, its tint, the showing number and the person's openness.
+- The panel also shows the last line's performance, as in `[calm 0.77*] … [think 0.6s*] …`. A star marks a face the voice wrote; `+0.2s` is a pause.
+- In the F2 studio, **E** cycles all 27 faces as the selected resident's own.
+- `cargo run -p chronicles_voice --bin talk -- --debug` prints the same performance after each reply.
+
+**Preview.** `--expression-preview` puts Sena and then Luma before the camera, with twelve faces each, three showings of Sena's smile, and a laugh and anger. `--capture-expressions` writes them to `target/expression-preview` and closes the game.
+
+**Measured.** In the game (`--capture-talk`, RTX 3050 laptop, Qwen3-4B Q4_K_M), Sena paused 1.07 s, and her first words came 0.8–1.0 s after that.
+
+- Her first reply went calm, then grateful, then curious, then a 0.6 s thought, then on.
+- Her second reply was worried throughout, with a thought before its last sentence.
+- In the terminal harness the voice wrote face tags in five replies out of five once each turn named the opening face, against one in five without it.
+
+**Not saved.** The performance and the faces are presentation only; nothing about them is saved.
+
+### Stage 35.1 — Expression generator in the character studio
+
+Owner request: an expression generator in the character studio, where every expression (sad, happy, angry and the others) has its own seed that marks the character, and that seed can be changed to decide what expression the character holds.
+
+**A seed for every expression** (`game/chronicles_game/src/talk/seeds.rs`). Each of the 27 faces of each resident has a number from 0 to 999999. The one they are born with comes from the seed of their face and the name of the expression. Its last two bits are the person's own, so all their lopsided looks still fall to one side and their head leans one way. `Seeds` holds only the numbers given in the studio; giving someone the number they were born with removes it again.
+
+**The number alone tells the expression** (`talk/style.rs`). Everything Stage 35 drew from the face's seed now comes from the expression's: its kinds, the slant on each control, the side, the lean, how it flushes and trembles, its strength and its rhythm. So the same number gives the same expression to anyone, on their own face, and changing one leaves the other 26 as they were. There are two exceptions. A thinking face still follows how quick the mind is, and how fast faces change belongs to the person. Every showing still varies a little around the person's form.
+
+**Seeds that can be told apart.** In Stage 35 every face was a blend of all its kinds. Side by side, sixteen seeds gave sixteen nearly equal smiles, because the blend always came out near the average. Now:
+
+- the kinds are bolder and use most of the rig's range. The main expressions have three or four;
+- a seed takes two kinds, and the first makes up at least 55% of the face;
+- it adds two of 21 habits, such as crooked, narrow eyes, high brows, tight lips, a wrinkled nose, a tilted head or chin up;
+- a habit that would make another feeling of the face is left out. Each habit lists the expressions it does not suit, and none may work against a control the face is made of. Anger keeps its lowered brows and sadness its raised ones, whatever the seed.
+
+Brows can only be drawn down so far. Past that the skin between them folds in the mesh, so `expression` eases both controls there. `Face::brows` now lays every row of a brow on the skin, not only its two edges. Before, the ridge came through a broad brow as it was lowered, which showed as holes in Aru's.
+
+The faces the three residents were born with therefore differ from those of Stage 35.
+
+**The panel** (`studio/generator.rs`, documented in `docs/FACE.md`). It stands on the right of the F2 studio while the Face section is open. It lists all 27 expressions with their seeds, and the resident wears the chosen one. A seed can be drawn at random, typed, stepped and taken back, for one expression or for all of them. The panel also names the kinds and the habits that the seed gives.
+
+**One path for every face** (`talk.rs`). `faces` decides what every resident shows, in the world, in a conversation and in the studio, and `persona` gives it their seeds and their quickness. The studio therefore shows what the game will show. It also counts the time from the moment an expression or a seed is chosen. Before, a laugh had always quieted into a smile by the time it was looked at.
+
+**Saved.** Player saves gain an optional `expressions` field: the given seeds by resident and by the name of the expression. It is left out when nobody was given one, and older saves load as before. An unknown resident, an unknown expression or a number out of range is refused before anything is changed.
+
+### Stage 36 — Bodies that feel, touch, fall ill and grow old
+
+Owner request, in short: a fully rigged body animated as if by motion capture, with laughter, tears, anger, shyness and breath that go through the whole person; tears; one signature gesture for every expression of every character; several feelings in one reply; every sentence of the player remembered and felt in the relationship; the same between residents; hair that is tied, let down and played with; handshake, hug, kiss, carrying and walking hand in hand; wounds, illness and fainting for residents and player; fat and thin bodies; age from 18 to 100. Reuse the inverse kinematics the game already has. Performance stays first. The rig, the shape and the studio page are described in [BODY.md](BODY.md).
+
+**A new crate, `chronicles_motion`.** Geometry without Bevy, so it is tested by itself. The two-link solver of Stage 31.1 and the contact plane of Stage 32 moved there from the game's `gait.rs` and now serve hands as well as feet. A person is stepped with their own `Ask` (mood, gesture, breath, what hurts, whom they look at) and answers with 67 joints. Nothing is played back from a clip: a gesture is a few targets, and the body gets there by springs whose speed and reach are limited like a person's. That is what lets anything break off at any time and flow into anything else.
+
+**From feeling to body** (`talk/bearing.rs`, `talk/stage.rs`). `faces` still decides the face. `bearing` takes the same cue, strength and seed and gives it a stance, a mood of the muscles and now and then one of 58 gestures. Each expression seed has a signature among them. `follows` keeps two feelings connected: what comes after a gesture is chosen for what it follows. The two in a conversation live on real time while the world stands still. Everybody else lives on world time. Two cues are new: Pain, a face with seeds of its own like the other 27, and Cough, which passes like a nod.
+
+**Several feelings in one reply** (`dialogue/passage.rs`, `dialogue/perform.rs`). A line that hurts in the middle of a happy talk is met by a passage: the smile stops, a fright, then anger or tears, by that person's nature. The listener's face changes while the player's words are still being taken in. The voice may still write its own tags.
+
+**Every sentence counts** (`memory.rs`, `Said`; `WordRules`). Whatever the player says is kept with how it was meant and how deep it went. It comes back by itself (`echoes`), moves affection a little each time, colours how sincere the next words sound, and is quoted when it matters. Residents keep only the last 24 lines of each other and all of the player's. A cruel line hurts more after kind ones, and kind ones do less while a cruel one is fresh.
+
+**Terrible news, and a player who needs somebody** (`dialogue/news.rs`, `talk/alarm.rs`; `NewsRules`). What the player says of a death, a danger, a wound, a burnt house, or of their own grief, fear and loneliness is read together with whom it is about: the player, the listener's own kin, or somebody by name. How it is taken depends on what the listener knows. A mother who hears that her child went under drops everything and runs, to the river, the lake, the well, the market, the woods or the house that was named, else to the one it is about, or home. There she looks about. Whoever was not told where asks for it first. A stranger's need sends people running as well once they know the place. She doubts somebody she does not trust, but goes when they insist. Nobody goes to bed or to the well on the way to somebody. Whoever has lied to her once does not make her run a second time. She sees for herself. If it was true, she knows whom to rely on. If not, she comes back to the player, speaks first and asks why, and later tells others of the lie. When it is the player who has lost somebody, the listener stays with that for up to six lines without losing patience, asks about the dead and may tell of a loss of their own. Whoever writes that they want to die is taken seriously by everybody, also by those who resent them. The panel then shows the help line of the Indonesian Ministry of Health until the talk ends, because it may not be part of the game.
+
+**Residents with each other** (`dialogue/among.rs`, `talk/chat.rs`). Now and then one walks up to another and they talk: weather and work, worries, a grudge, love, or what the player said to one of them. The words are captions over their heads, readable from nearby. Both keep what was said, and the bond changes. One pair talks at a time. Two who love each other may then walk hand in hand to the lake or the river, look at the water side by side and go back to their day.
+
+**Touch** (`dialogue/touch.rs`, `talk/together.rs`). Either side can ask. The mind answers from the bond, custom, onlookers, mood and nature: gladly, willingly, shyly, not now, or no, and a forced touch costs far more than a refused one. Under eighteen there is only a handshake and a *salim*. Kin do not kiss on the lips unless they are married.
+
+**Bodies in the mind** (`chronicles_mind::body`; `BodyRules`). Wounds with a place and a cause, four ailments, vigour, shock and weight. The weather wounds for real, wet and hungry people fall ill, one infects the house, the old are frailer. Somebody who falls below the threshold faints. Care by a relative shortens an illness. The player's own body follows the same rules but never falls to where people die. Residents can die of it, and the engine records the death. The game tells the engine's `HealthCondition` records about each wound and illness.
+
+**Its director in the game** (`talk/ailing.rs`). Coughs, stabs of pain, the faint, who runs to help, what the player sees and hears of it. Whoever faints falls to a side where there is room, not into a bed or a wall. A helper runs right to their side without stepping over them, and drops to their knees. Everybody else walks round whoever lies there (`pass::skirt`). The condition enters every face: pallor, tired lids, and fear, tears or a blank look by turns.
+
+**Weight and years** (`body/build.rs`, `growth.rs`, `Profile::lived`). `Profile` carries weight and years beside the sliders. They are never part of the slider array or of saved looks: the mind owns them. The anatomical study in the studio always shows the plain body.
+
+**The panel and the picture** (`talk/look.rs`). A long reply is seen three rows at a time and slides on as it is spoken, like a subtitle, so the body behind it stays in view. The wheel and the arrow keys turn it back. While the voice writes, the game draws 24 frames a second whether its window is in front or not. In ten live replies (RTX 3050 laptop, Qwen3-4B Q4_K_M) the first words took 0.8–1.9 s and were there by the end of the listener's own pause every time, give or take 0.03 s.
+
+**Order in a frame.** `approach → converse → alarm::run → hail::call → chat::tend → together::tend → ailing::tend → advance_simulation → stage::play → render_residents → animate → joints → drape → weep → blink → fasten`. `figure::populate` and `figure::grow` run right after the world step. Somebody nobody sees is not drawn: no cloth, no hair, no tears.
+
+**Calibration, all of it proposed.** `SOUL_RULES_VERSION` is 3. It adds `WordRules`, `AmongRules`, `NewsRules` and `BodyRules` with their defaults in `rules.rs`; older saves load with those defaults. Some numbers still live beside the code that uses them and are proposals as well:
+
+| Where | What |
+|---|---|
+| `dialogue/touch.rs`, `Touch::{asks, warms, offends}` | nearness a touch asks for (handshake 0, hug 0.36, kiss on the cheek 0.46, lips 0.52), affection it brings, how much it offends |
+| `dialogue/among.rs`, `matters`, `hear`, `settles`, `strolls` | what presses to be said, how it is taken, when a grudge is settled |
+| `dialogue/news.rs`, `DEAR`, `FRESH`, `STAYS` | closeness from which news strikes home (0.35), days for which word of a death means the one they already mourn (40), lines they stay with somebody's trouble (6) |
+| `talk/alarm.rs` | a run lasts 45 s at most, a look about 5.2 s, somebody they came for is seen from 5 m |
+| `dialogue/judge.rs` | plain and friendly words threaten nobody's face: closeness takes away up to all of the threat, tender words 70% |
+| `body.rs`, `Condition`, `tend`, `shows` | how wounds and illness add up to pallor, weakness and pain, and which face they put on |
+| `folk.rs`, `RUNS`, `BRISK`, `pace` | steps a tick: 3 on a stroll, 8 at a brisk walk, 16 or 14 at a run by years and weight, the ill 1 or 2 and twice that in haste |
+| `run.rs`, `FROM` | a run begins above 2.5 m/s and ends below 2.25 |
+| `talk/ailing.rs` | lying 15–38 s after a faint (the player 9–12 s), at least 100 s on one's feet before the next one |
+
+In six villages over six years: 49–55 people living, about one illness each a year (a tenth of them lung fever), ill for 2% of the days, too weak to stand for 0.04%, one to three deaths of it.
+
+**Not there yet.** Ages 0–17, which the owner has set aside for their own session. A sound for the cough, and a voice for residents who talk with each other. Lying in the beds of the hamlet, and lifting somebody who has fainted. Hands do not push hair aside in a hug.
 
 ## 6. Migration stage map
 
@@ -716,6 +1119,17 @@ The project has progressed through these foundations:
 | 33.2 | Calendar lighting, synthesized outdoor ambience and surface footsteps | Local implementation |
 | 33.3 | Local weather, wet surfaces, snow cover and rain ripples | Local implementation |
 | 33.4 | Regional runoff, flooding, drought, weathering, rain shadows and windthrow | Local implementation |
+| 33.5 | NPC personality, weather reactions and local voice | Local implementation |
+| 33.6 | Village minds in the game | Local implementation |
+| 33.7 | Circumnavigation, one-hour player day, ENSO and forest succession | Local implementation |
+| 33.8 | Earth-scale circumference, long-range travel, wind and river dispersal, occlusion overlay | Local implementation |
+| 34 | Conversations with residents: time stop, cinematic shot, expressive faces and debug panel | Local implementation |
+| 34.1 | Streamed replies, a per-person thinking pause and speaking pace, the far world hidden in the conversation shot | Local implementation |
+| 34.2 | Residents who come to the player to ask for help, and promises kept or broken | Local implementation |
+| 35 | Faces planned with every line, each person's own expressions from their seed, face changes and thinking pauses mid-reply | Local implementation |
+| 35.1 | Expression generator in the character studio: a seed for every expression of every resident, saved and used everywhere | Local implementation |
+| 36 | Bodies that feel, touch, fall ill and grow old: full rig, motion for every feeling, tears, touch between two, every sentence remembered, wounds, illness, weight and age | Local implementation |
+| 33.9 | Global drainage, regional climate, persistent erosion and forest recruitment | Local implementation |
 | 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
 | 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |
 | 32.10 | Erosion, rock faces, tree ages, shoots, shrub cover, wind and haze | Local implementation |

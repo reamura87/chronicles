@@ -23,8 +23,9 @@ wait_landscape() {
   done
   return 1
 }
+# The information panel starts hidden in play. Keep it open to read it.
 start_preview() {
-( cd "$scratch" && exec nice -n 5 "$binary" "$@" ) >>preview-evidence/game.log 2>&1 &
+( cd "$scratch" && exec nice -n 5 "$binary" --show-panel "$@" ) >>preview-evidence/game.log 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; rm -rf "$scratch"; tail -40 preview-evidence/game.log' EXIT
 for attempt in $(seq 1 60); do
@@ -44,7 +45,7 @@ expect_hud() {
   for attempt in $(seq 1 30); do
     sleep 1
     capture "$1"
-    convert "preview-evidence/$1.png" -crop 480x425+0+0 +repage -resize 200% -colorspace Gray -negate -depth 8 -define png:compression-level=1 png:- |
+    convert "preview-evidence/$1.png" -crop 480x700+0+0 +repage -resize 200% -colorspace Gray -negate -depth 8 -define png:compression-level=1 png:- |
       tesseract stdin stdout --psm 6 >"preview-evidence/$1.txt"
     if grep -Eiq "$2" "preview-evidence/$1.txt"; then
       cat "preview-evidence/$1.txt"
@@ -86,7 +87,7 @@ xdotool keyup i
 xdotool key F2
 sleep 3
 expect_hud studio 'CHARACTER STUDIO'
-xdotool mousemove --window "$window" 247 99 mousedown 1
+xdotool mousemove --window "$window" 247 187 mousedown 1
 sleep 1
 xdotool mouseup 1
 sleep 2

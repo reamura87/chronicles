@@ -8,7 +8,7 @@ pub type Sites=BTreeSet<NodeId>;
 
 impl terrain::Prop {
     pub fn id(self)->NodeId {
-        NodeId{seed:profile::SEED,x:self.x,z:self.z,
+        NodeId{seed:terrain::LAND.0,x:self.x,z:self.z,
             source:if self.rock {Source::Boulder} else {Source::Tree}}
     }
 }
@@ -52,7 +52,9 @@ pub fn hint(engine:&SimulationEngine,control:&direct::Control,index:usize,at:Gro
     let bag=ledger.carried(&direct::actor(index));
     let mut line=format!("Wood {}   Stone {}",bag.wood,bag.stone);
     if let Some(node)=ledger.nearest(at,&control.sites) {
-        let hint=if node.in_reach(at) {
+        let hint=if control.water.ecology.sprouted(node) {
+            "Growing sapling".to_owned()
+        }else if node.in_reach(at) {
             if let Some((_,target))=control.action.target {
                 let percent=(100.*control.action.elapsed/duration(target,ledger.goods(&direct::actor(index)).axes)) as u32;
                 format!("{}   {percent}%",label(target))
@@ -103,6 +105,11 @@ pub fn interact(control:&mut direct::Control,player:&mut market::Player,
         control.action=default();
         return false;
     };
+    if control.water.ecology.sprouted(node) {
+        control.action=default();
+        player.feedback="Growing sapling".into();
+        return true;
+    }
     if control.direction.x!=0 || control.direction.z!=0 {
         control.action=default();
         player.feedback="Stop moving to gather".into();

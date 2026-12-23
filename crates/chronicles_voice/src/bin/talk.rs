@@ -8,7 +8,8 @@
 //! Options: `--era`, `--culture`, `--lang en|id`, `--rank`, `--name`, `--seed`,
 //! `--people`, `--offline` (no language model), `--debug` (show the mind's reading).
 //!
-//! The voice runs on a local model server (Ollama or llama-server); see
+//! The voice runs on a local model server. With none running, it starts the
+//! llama.cpp server that `tools/llm/setup.ps1` installs in the project; see
 //! `chronicles_voice` for the `CHRONICLES_LLM_*` settings.
 //! Type `/help` while talking for commands.
 use chronicles_ids::CharacterId;
@@ -17,6 +18,7 @@ use chronicles_mind::deed::DEEDS;
 use chronicles_mind::dialogue::{Conversation, Spoken};
 use chronicles_mind::era::Era;
 use chronicles_mind::lang::Lang;
+use chronicles_mind::nature::{Conditions, Hazard};
 use chronicles_mind::person::Person;
 use chronicles_mind::soul::{Rank, Sex};
 use chronicles_mind::work::job;
@@ -172,6 +174,13 @@ fn main() {
                     t("Local AI voice on", "Suara AI lokal aktif"),
                     v.endpoint
                 );
+                if let Some(install) = &v.launched {
+                    println!(
+                        "{} {}",
+                        t("Started llama-server from", "Menyalakan llama-server dari"),
+                        install.home.display()
+                    );
+                }
                 println!(
                     "{}",
                     t(
@@ -190,12 +199,11 @@ fn main() {
                     )
                 );
                 println!(
-                    "{} ollama pull {}",
+                    "{} powershell -ExecutionPolicy Bypass -File tools\\llm\\setup.ps1",
                     t(
-                        "To turn it on: install Ollama (ollama.com), then run",
-                        "Untuk menyalakannya: pasang Ollama (ollama.com), lalu jalankan"
-                    ),
-                    chronicles_voice::DEFAULT_MODEL
+                        "To turn it on, install the local model once:",
+                        "Untuk menyalakannya, pasang model lokal sekali saja:"
+                    )
                 );
                 None
             }
@@ -232,8 +240,8 @@ fn main() {
                 "help" | "h" => println!(
                     "{}",
                     t(
-                        "/who  people nearby · /talk <name>  talk to someone · /day [n]  let days pass · /deed <deed> [name]  do something · /deeds  list deeds · /me  how they see you · /quit",
-                        "/who  orang sekitar · /talk <nama>  bicara dengan seseorang · /day [n]  lewati hari · /deed <perbuatan> [nama]  lakukan sesuatu · /deeds  daftar perbuatan · /me  pandangan mereka tentangmu · /quit"
+                        "/who  people nearby · /talk <name>  talk to someone · /day [n]  let days pass · /deed <deed> [name]  do something · /deeds  list deeds · /me  how they see you · /weather <clear|rain|storm|cyclone|flood|drought>  change the weather · /quit",
+                        "/who  orang sekitar · /talk <nama>  bicara dengan seseorang · /day [n]  lewati hari · /deed <perbuatan> [nama]  lakukan sesuatu · /deeds  daftar perbuatan · /me  pandangan mereka tentangmu · /cuaca <cerah|hujan|badai|siklon|banjir|kemarau>  ubah cuaca · /quit"
                     )
                 ),
                 "who" => {
@@ -277,6 +285,35 @@ fn main() {
                         s.date.month,
                         s.date.day
                     );
+                }
+                "cuaca" | "weather" => {
+                    let now = match arg.to_lowercase().as_str() {
+                        "cerah" | "clear" => Conditions::clear(),
+                        "hujan" | "rain" => Conditions::rain(0.5),
+                        "badai" | "storm" => Conditions::storm(22.0),
+                        "siklon" | "topan" | "cyclone" => Conditions::cyclone(38.0),
+                        "banjir" | "flood" => Conditions::flood(0.9),
+                        "kemarau" | "kekeringan" | "drought" => Conditions::drought(0.7),
+                        _ => {
+                            println!(
+                                "{}",
+                                t(
+                                    "/weather clear|rain|storm|cyclone|flood|drought",
+                                    "/cuaca cerah|hujan|badai|siklon|banjir|kemarau"
+                                )
+                            );
+                            continue;
+                        }
+                    };
+                    for e in s.weather(now) {
+                        if let Some(text) = notable(&s, &e, &player, &partner, lang) {
+                            println!("  [{}] {text}", t("weather", "cuaca"));
+                        }
+                    }
+                    let what = chronicles_mind::nature::describe(&s.nature, &s.rules.nature, lang);
+                    println!("  ({})", what.get(lang));
+                    conv = None;
+                    meet(&s, &partner, lang);
                 }
                 "deeds" => {
                     let names: Vec<String> = DEEDS.iter().map(|d| key(&d.deed)).collect();
@@ -425,6 +462,9 @@ fn main() {
                     format!(" · {}", j.notes.join("; "))
                 }
             );
+            // How the reply is said: its faces and pauses, the voice's own
+            // marked with a star.
+            println!("    [{}]", out.performance.script());
         }
         if out.ended {
             done_today.push((partner.clone(), s.day));
@@ -507,6 +547,32 @@ fn notable(
             against,
             response,
         } if me(against) => format!("{} → {}: {}", n(who), n(against), response.describe(lang)),
+        Event::Disaster {
+            hazard,
+            severity,
+            began,
+        } => {
+            let what = hazard_name(*hazard, lang);
+            if *began {
+                format!(
+                    "{} {what} ({:.0}%)",
+                    lang.pick("Disaster:", "Bencana:"),
+                    severity * 100.0
+                )
+            } else {
+                format!("{what} {}", lang.pick("is over", "telah berlalu"))
+            }
+        }
         _ => return None,
     })
+}
+
+fn hazard_name(h: Hazard, lang: Lang) -> &'static str {
+    match h {
+        Hazard::Storm => lang.pick("storm", "badai"),
+        Hazard::Flood => lang.pick("flood", "banjir"),
+        Hazard::Drought => lang.pick("drought", "kemarau"),
+        Hazard::Lightning => lang.pick("lightning", "petir"),
+        Hazard::Cold => lang.pick("cold", "dingin"),
+    }
 }

@@ -3,8 +3,10 @@
 use super::lexicon::{
     self, ACT_CUES, ACTIVITY_CUES, CASUAL, DENIAL, DOING_QUESTIONS, ELEVATED, FIRST_PERSON,
     IMPERATIVES, LAH_PARTICLES, MARRIAGE, NEGATION, POLITE, QUESTION_WORDS, STRONG_ANSWERS,
-    SUGGEST, TOPIC_CUES, TRADE_WORDS, Topic, URGE, VULGAR, WHY,
+    SUGGEST, TENDER, TOPIC_CUES, TRADE_WORDS, Topic, URGE, VULGAR, WHY, WOUNDS,
 };
+use super::news::{self, News, What};
+use super::touch;
 use crate::act::Act;
 use crate::deed::Deed;
 use crate::era::{Era, anachronisms};
@@ -43,6 +45,12 @@ pub struct Analysis {
     pub denies: bool,
     /// The line speaks of marriage.
     pub marriage: bool,
+    /// How much the words hurt somebody to whom the speaker is dear, `[0, 1]`.
+    #[serde(default)]
+    pub wound: f32,
+    /// How much the words warm somebody to whom the speaker is dear, `[0, 1]`.
+    #[serde(default)]
+    pub tender: f32,
     pub uses_name: bool,
     /// The line asks why.
     #[serde(default)]
@@ -59,9 +67,62 @@ pub struct Analysis {
     /// A trade the line names, as a job key.
     #[serde(default)]
     pub trade: Option<String>,
+    /// The speaker wants to touch the listener, or be touched.
+    #[serde(default)]
+    pub touch: Option<touch::Wish>,
+    /// They reach out without a word: what that looks like.
+    #[serde(default)]
+    pub gesture: String,
+    /// The line asks whether they remember what was said.
+    #[serde(default)]
+    pub remembers: bool,
+    /// Terrible news it brings.
+    #[serde(default)]
+    pub news: Option<News>,
     /// Human-readable cues, shown to the voice and in debugging.
     pub cues: Vec<String>,
 }
+
+/// Words that ask after a memory and name nothing of it.
+pub(super) const ASKS_MEMORY: &[&str] = &[
+    "ingat",
+    "ingatkah",
+    "teringat",
+    "lupa",
+    "remember",
+    "forgot",
+    "forget",
+    "bilang",
+    "kubilang",
+    "kata",
+    "kataku",
+    "kukata",
+    "ucap",
+    "kuucap",
+    "ucapan",
+    "perkataan",
+    "kalimat",
+    "omong",
+    "omongan",
+    "say",
+    "said",
+    "says",
+    "told",
+    "tell",
+    "words",
+    "what",
+    "everything",
+    "pernah",
+    "kemarin",
+    "dulu",
+    "tadi",
+    "semua",
+    "segala",
+    "apa",
+    "masih",
+    "yesterday",
+    "still",
+];
 
 impl Analysis {
     pub fn has(&self, act: Act) -> bool {
@@ -137,9 +198,11 @@ pub fn analyze(
     let why = count(WHY) > 0;
     let asks_doing = count(DOING_QUESTIONS) > 0;
     let negated = count(NEGATION) > 0;
+    // "Kok" asks why, but at the end of a line it only assures.
+    let assures = tokens.last().is_some_and(|t| t == "kok");
     let question = text.contains('?')
         || QUESTION_WORDS.contains(&first)
-        || tokens
+        || tokens[..tokens.len() - usize::from(assures)]
             .iter()
             .any(|t| matches!(t.as_str(), "apakah" | "kah" | "kok" | "ngapain"));
     // An order: a bare verb first ("menenun!", "go"), a verb with "-lah"
@@ -237,6 +300,40 @@ pub fn analyze(
         acts.push((Act::Insult, 0.5 + vulgar.len() as f32 * 0.1));
     }
 
+    // Words that wound. "I do not hate you" is no wound, but the "not" of
+    // "I do not love you" is part of it.
+    let meant = |phrase: &str| {
+        let phrase = format!(" {} ", phrase.replace('-', " "));
+        padded.match_indices(&phrase).any(|(at, _)| {
+            let mut before = padded[..at].rsplit(' ').filter(|w| !w.is_empty());
+            let mut word = before.next().unwrap_or("");
+            if ["pernah", "akan", "mau", "ever", "really", "want", "to"].contains(&word) {
+                word = before.next().unwrap_or("");
+            }
+            !(NEGATION.contains(&word) || word == "jangan")
+        })
+    };
+    // Terrible news is no threat, and "I just want to die" no curse.
+    let news = news::heard(text, names);
+    if news.is_some() {
+        acts.retain(|(a, _)| !matches!(a, Act::Threaten | Act::Challenge | Act::Joke | Act::Flirt));
+    }
+    let despair = news.as_ref().is_some_and(|n| n.what == What::Despair);
+    let wound = WOUNDS
+        .iter()
+        .find(|(_, phrases)| !despair && phrases.iter().any(|p| meant(p)))
+        .map_or(0.0, |(k, _)| *k);
+    if wound > 0.0 {
+        cues.push("words that hurt".into());
+    }
+    let tender = TENDER
+        .iter()
+        .find(|(_, phrases)| wound == 0.0 && news.is_none() && phrases.iter().any(|p| meant(p)))
+        .map_or(0.0, |(k, _)| *k);
+    if tender > 0.0 {
+        cues.push("words from the heart".into());
+    }
+
     let denies = count(DENIAL) > 0;
     let marriage = count(MARRIAGE) > 0;
     let mut topics: Vec<Topic> = TOPIC_CUES
@@ -269,6 +366,14 @@ pub fn analyze(
     }
     named.sort_by_key(|(at, _)| *at);
     let mentions: Vec<CharacterId> = named.into_iter().map(|(_, id)| id).collect();
+    let touch = touch::heard(&tokens, !mentions.is_empty());
+    let remembers = question
+        && tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "ingat" | "ingatkah" | "teringat" | "lupa" | "remember" | "forgot" | "forget"
+            )
+        });
 
     // Claims: a named person plus a deed word. "I" plus a deed word is an admission.
     let deeds: Vec<Deed> = tokens
@@ -304,6 +409,12 @@ pub fn analyze(
                 acts.push((Act::Gossip, 0.6));
             }
         }
+    }
+
+    if news.as_ref().is_some_and(|n| n.own_doing) {
+        // Whether it is true shows when they go and see.
+        claims.clear();
+        acts.retain(|(a, _)| *a != Act::Admit);
     }
 
     let anachronism_ids: Vec<String> = anachronisms(&tokens, era)
@@ -344,12 +455,18 @@ pub fn analyze(
         question,
         denies,
         marriage,
+        wound,
+        tender,
         uses_name,
         why,
         asks_doing,
         negated,
         activity,
         trade,
+        touch,
+        gesture: String::new(),
+        remembers,
+        news,
         cues,
     }
 }
@@ -399,6 +516,41 @@ mod tests {
         assert!(e.claims[0].by_speaker && e.has(Act::Admit));
         assert!(read("Itu fitnah! Bukan aku yang melakukannya.").denies);
         assert!(read("Maukah kamu menikah denganku?").marriage);
+    }
+
+    #[test]
+    fn words_that_wound_are_heard_and_their_denial_is_not() {
+        assert_eq!(read("Aku benci kamu.").wound, 1.0);
+        assert_eq!(read("aku tidak pernah mencintaimu").wound, 1.0);
+        assert_eq!(read("Sebenarnya aku tidak peduli padamu").wound, 0.75);
+        assert_eq!(read("I hate you!").wound, 1.0);
+        assert_eq!(read("kamu cengeng").wound, 0.5);
+        for kind in [
+            "Aku tidak benci kamu.",
+            "I don't hate you",
+            "Aku sayang kamu",
+            "Panen tahun ini gagal",
+            "Jangan pernah tinggalkan aku",
+            "Kamu tidak lemah",
+        ] {
+            assert_eq!(read(kind).wound, 0.0, "{kind}");
+        }
+    }
+
+    #[test]
+    fn words_from_the_heart_are_heard() {
+        assert_eq!(read("Aku bersyukur punya istri sepertimu.").tender, 1.0);
+        assert_eq!(read("Terima kasih untuk semuanya").tender, 1.0);
+        assert_eq!(read("Thank you for everything, Laras").tender, 1.0);
+        assert_eq!(read("aku bangga padamu").tender, 0.7);
+        for other in [
+            "Terima kasih.",
+            "Aku tidak bangga padamu",
+            "I do not trust you",
+            "Berapa harga ikan ini?",
+        ] {
+            assert_eq!(read(other).tender, 0.0, "{other}");
+        }
     }
 
     #[test]

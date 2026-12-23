@@ -137,7 +137,7 @@ fn ollama_is_found_and_asked_for_structured_json() {
     let (_, path, body) = log.last().unwrap();
     assert_eq!(path, "/api/chat");
     assert_eq!(body["model"], DEFAULT_MODEL);
-    assert_eq!(body["stream"], false);
+    assert_eq!(body["stream"], true);
     assert_eq!(body["think"], false);
     assert_eq!(body["format"]["type"], "object");
     assert!(
@@ -225,6 +225,71 @@ fn an_openai_compatible_server_falls_back_to_looser_json() {
     assert_eq!(posts[1]["response_format"]["type"], "json_object");
 }
 
+/// An answer written piece by piece as server-sent events, keys in the
+/// order the schema asks for.
+fn events(pieces: &[&str]) -> String {
+    let mut out = String::new();
+    for piece in pieces {
+        let chunk = json!({"choices": [{"delta": {"content": piece}, "finish_reason": null}]});
+        out.push_str(&format!("data: {chunk}\n\n"));
+    }
+    let end = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+    out.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+    out
+}
+
+const PIECES: [&str; 8] = [
+    r#"{"gesture": "mengaduk "#,
+    r#"periuk", "reply": "Anak-anak "#,
+    "belum makan, ",
+    r#"kisanak.", "acts": ["ask"], "#,
+    r#""register": 0.1, "sincerity": 0.8, "#,
+    r#""hostility": 0, "argument": 0, "#,
+    r#""sarcasm": false, "#,
+    r#""denies": false}"#,
+];
+
+#[test]
+fn the_reply_is_heard_before_the_reading_is_written_and_can_be_stopped() {
+    let openai = || Endpoint {
+        base: String::new(),
+        api: Api::OpenAi,
+        model: "m".into(),
+    };
+    let (base, _) = serve(vec![Route {
+        method: "POST",
+        path: "/v1/chat/completions",
+        status: 200,
+        body: events(&PIECES),
+    }]);
+    let mut client = Client::new(Endpoint { base, ..openai() }, Settings::default());
+    let mut heard = Vec::new();
+    let spoken = client
+        .ask_streaming("s", "d", "m", &mut |p| {
+            heard.push(p.clone());
+            true
+        })
+        .expect("an answer");
+    assert_eq!(spoken.reply, "Anak-anak belum makan, kisanak.");
+    assert_eq!(spoken.gesture, "mengaduk periuk");
+    assert!(spoken.reading.is_some());
+    // The reply was readable before the reading arrived.
+    let first = heard.iter().position(|p| !p.reply.is_empty()).unwrap();
+    assert!(first < 3, "reply first heard at piece {first}");
+    assert!(heard[2].reply.starts_with("Anak-anak belum"));
+
+    // Stopping as soon as the reply begins.
+    let (base, _) = serve(vec![Route {
+        method: "POST",
+        path: "/v1/chat/completions",
+        status: 200,
+        body: events(&PIECES),
+    }]);
+    let mut client = Client::new(Endpoint { base, ..openai() }, Settings::default());
+    let stopped = client.ask_streaming("s", "d", "m", &mut |p| p.reply.is_empty());
+    assert_eq!(stopped, Err(VoiceError::Cancelled));
+}
+
 #[test]
 fn a_conversation_runs_through_the_local_voice() {
     let (base, log) = serve(vec![
@@ -253,6 +318,8 @@ fn a_conversation_runs_through_the_local_voice() {
     );
     assert!(out.voiced);
     assert!(out.reply.contains("Tenun"));
+    // An answer came, so the model was up before it.
+    assert_eq!(voice.up(), Some(Ok(())));
     let log = log.lock().unwrap();
     let chat = log
         .iter()

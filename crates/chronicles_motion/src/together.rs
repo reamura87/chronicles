@@ -1,0 +1,1190 @@
+//! What two people do with each other: a hand is given, arms are put round
+//! somebody, two walk hand in hand, one carries the other.
+//!
+//! Both bodies move by themselves and see the other one as it was a frame
+//! ago. What they have in common, the deed, its clock and a seed, is the same
+//! for both, so each knows what the other is doing. How two builds fit each
+//! other is worked out once before they begin: how near they stand, how far
+//! each bends and where the heads go, so that nobody has to be moved through
+//! somebody else while it lasts.
+use crate::{
+    act::Moment,
+    actor::{self, Shake},
+    aim::{Aim, Pace},
+    bone::{self, CHEST, CORE, HEAD, LOIN, PELVIS, RIBS},
+    gait::Gait,
+    hand::{Contact, Hang, Hold, OPEN, Touch},
+    marks::{Marks, Spot},
+    math::{lerp, reach, smooth, swell, unit},
+    pose::{Digits, Joint, Joints},
+    rig::Skeleton,
+};
+use glam::{Quat, Vec3};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+mod along;
+mod carry;
+mod kiss;
+pub use along::Escort;
+pub use kiss::{Face, face};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Deed {
+    Handshake,
+    /// The younger one takes the elder's hand and bows the forehead to it.
+    Salim,
+    Hug,
+    KissCheek,
+    KissBrow,
+    KissLips,
+    HandInHand,
+    /// In the arms, before the chest.
+    Carry,
+}
+
+impl Deed {
+    pub const ALL: [Deed; 8] = [
+        Deed::Handshake,
+        Deed::Salim,
+        Deed::Hug,
+        Deed::KissCheek,
+        Deed::KissBrow,
+        Deed::KissLips,
+        Deed::HandInHand,
+        Deed::Carry,
+    ];
+
+    pub fn kiss(self) -> bool {
+        matches!(self, Deed::KissCheek | Deed::KissBrow | Deed::KissLips)
+    }
+
+    /// Whether it goes on until one of them wants it to end, and wherever
+    /// the one who leads goes.
+    pub fn lasts(self) -> bool {
+        matches!(self, Deed::HandInHand | Deed::Carry)
+    }
+
+    /// It begins when they have this much further to go to each other,
+    /// metres.
+    pub fn begins(self) -> f32 {
+        match self {
+            Deed::Hug => 0.42,
+            Deed::KissCheek | Deed::KissBrow | Deed::KissLips => 0.30,
+            Deed::HandInHand => 0.35,
+            _ => 0.10,
+        }
+    }
+}
+
+/// What is the same for both while it lasts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Common {
+    pub deed: Deed,
+    pub seed: u64,
+    /// Seconds since they were near enough to begin.
+    pub age: f32,
+    /// Seconds since one of them wanted to let go.
+    pub leave: Option<f32>,
+    /// 0 is a courtesy, 1 the dearest there is.
+    pub warmth: f32,
+    /// How much one of them needs to be held.
+    pub comfort: f32,
+    /// Set to a new number to do the same thing again.
+    pub turn: u32,
+    /// The hand by which the one who began it leads the other: 0 the right,
+    /// and the seconds since the two changed hands.
+    pub hand: usize,
+    pub changed: f32,
+    /// The one who is carried is not conscious.
+    pub limp: bool,
+}
+
+/// Somebody as the other one finds them, in the world.
+#[derive(Clone, Debug)]
+pub struct Partner {
+    pub skeleton: Skeleton,
+    pub marks: Marks,
+    pub joints: Joints,
+    pub root: Vec3,
+    pub facing: f32,
+    pub scale: f32,
+    pub gait: Gait,
+}
+
+impl Partner {
+    /// The way they stand when they do nothing.
+    fn stands(&self) -> Aim {
+        Aim::carried(self.skeleton.weight.max(0.), self.skeleton.old)
+    }
+}
+
+/// One of the two and what they do.
+pub struct With<'a> {
+    pub common: Common,
+    /// 0 began it, or is the younger one; 1 is the other.
+    pub part: usize,
+    pub other: &'a Partner,
+    pub plan: &'a Plan,
+}
+
+/// The one who moves.
+pub struct Me<'a> {
+    pub skeleton: &'a Skeleton,
+    pub marks: &'a Marks,
+    /// As it was shown last.
+    pub joints: &'a Joints,
+    pub root: Vec3,
+    pub facing: f32,
+    pub scale: f32,
+    pub gait: Gait,
+    pub own: u64,
+    pub clock: f64,
+}
+
+/// The posture that brings two builds together.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fit {
+    /// The trunk forward and to the figure's right, in all.
+    pub bend: f32,
+    pub lean: f32,
+    pub neck: Vec3,
+    /// Knees given, metres, and the heels raised, radians.
+    pub sink: f32,
+    pub tiptoe: f32,
+    /// Which arms go over the other one's shoulders.
+    pub over: [bool; 2],
+    /// Where each palm lies on the other's back, at rest: from the middle
+    /// toward the side it comes from, and how high.
+    pub palms: [[f32; 2]; 2],
+}
+
+/// How two people stand for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Plan {
+    /// Metres between them when they are nearest, and how far each stands to
+    /// the own left of the other.
+    pub apart: f32,
+    pub aside: f32,
+    /// Where they come together and which way that place looks, in the model
+    /// space of the one who began.
+    pub meet: [Vec3; 2],
+    pub fits: [Fit; 2],
+    /// How they stay together for a while afterwards, or how they get into
+    /// it before.
+    pub after: [Fit; 2],
+    pub cradle: carry::Cradle,
+}
+
+impl Plan {
+    /// How far each of them is turned to the left of facing the other.
+    pub fn turned(&self, c: &Common) -> [f32; 2] {
+        if c.deed == Deed::Carry {
+            [0., -FRAC_PI_2]
+        } else {
+            [0.; 2]
+        }
+    }
+}
+
+impl Common {
+    fn u(&self, key: u64) -> f32 {
+        unit(self.seed, 40 + key)
+    }
+
+    /// When they let go of their own accord.
+    pub fn holds(&self) -> f32 {
+        let (w, u) = (self.warmth, self.u(0));
+        match self.deed {
+            Deed::Handshake => 2.1 + 0.9 * w + 0.3 * u,
+            Deed::Salim => 3.35 + 0.4 * u,
+            Deed::Hug => 2.4 + 2.6 * w + 0.8 * u + 5. * self.comfort,
+            Deed::KissCheek | Deed::KissBrow | Deed::KissLips => kiss::Beats::of(self).end(),
+            Deed::HandInHand | Deed::Carry => f32::INFINITY,
+        }
+    }
+
+    /// Seconds since they began to let go, below zero before that.
+    pub fn parting(&self) -> f32 {
+        let own = self.age - self.holds();
+        self.leave.map_or(own, |l| l.max(own))
+    }
+
+    /// How far apart they are now: metres, and each to the own left.
+    pub fn stance(&self, plan: &Plan) -> [f32; 2] {
+        let out = self.parting();
+        match self.deed {
+            Deed::Hug | Deed::KissCheek | Deed::KissBrow | Deed::KissLips => {
+                let back = smooth((out - 0.15) / 0.9);
+                let far = if self.deed == Deed::Hug { 0.30 } else { 0.17 };
+                [
+                    lerp(plan.apart, plan.apart + far, back),
+                    lerp(plan.aside, 0., back),
+                ]
+            }
+            _ => [plan.apart, plan.aside],
+        }
+    }
+}
+
+/// The other body as this one sees it, in its own model space.
+pub struct Seen<'a> {
+    pub who: &'a Partner,
+    at: Vec3,
+    turn: Quat,
+    size: f32,
+}
+
+impl<'a> Seen<'a> {
+    pub fn new(who: &'a Partner, root: Vec3, facing: f32, scale: f32) -> Self {
+        let back = Quat::from_rotation_y(-facing);
+        Self {
+            who,
+            at: back * (who.root - root) / scale,
+            turn: back * Quat::from_rotation_y(who.facing),
+            size: who.scale / scale,
+        }
+    }
+
+    /// A place in the other's model space.
+    fn place(&self, p: Vec3) -> Vec3 {
+        self.at + self.turn * (p * self.size)
+    }
+
+    /// A hand of this one laid on a place on the other. `along` is in the
+    /// rest space of the bone that place is on, as it is for one's own body.
+    fn on(&self, spot: Spot, along: Vec3, with: Touch) -> Contact {
+        let (at, out) = spot.now(&self.who.skeleton, &self.who.joints);
+        let bone = self.who.joints.all[spot.bone].turn;
+        let spot = Spot {
+            bone: OPEN,
+            at: self.place(at),
+            out: self.turn * out,
+        };
+        Contact::new(spot, self.turn * (bone * along), with)
+    }
+
+    /// Toward the other, and to the own left of that way.
+    fn line(&self) -> (Vec3, Vec3) {
+        let f = self.at.with_y(0.).normalize_or(Vec3::Z);
+        (f, Vec3::Y.cross(f))
+    }
+
+    /// Half way between where this one and the other would hold something.
+    fn middle(&self, own: Vec3) -> Vec3 {
+        0.5 * (own + self.place(own))
+    }
+
+    /// How deep a point is in the other's trunk, neck, shoulders or head.
+    pub fn depth(&self, p: Vec3) -> f32 {
+        let q = self.turn.inverse() * (p - self.at) / self.size;
+        let j = &self.who.joints.all;
+        let mut deep = self.who.marks.depth(&self.who.skeleton, j, q);
+        let mut limb = |a: Vec3, b: Vec3, r: f32| {
+            let long = b - a;
+            let t = ((q - a).dot(long) / long.length_squared().max(1e-6)).clamp(0., 1.);
+            deep = deep.max(r - q.distance(a + long * t));
+        };
+        let head = &j[HEAD];
+        limb(j[bone::NECK].at, head.at, 0.055);
+        limb(
+            head.at + head.turn * Vec3::Y * 0.05,
+            head.at + head.turn * Vec3::Y * 0.10,
+            0.092,
+        );
+        for k in 0..2 {
+            let shoulder = j[bone::of(k, bone::ARM)].at;
+            limb(j[bone::NECK].at, shoulder, 0.046);
+            limb(shoulder, j[bone::of(k, bone::ELBOW)].at, 0.044);
+        }
+        deep * self.size
+    }
+}
+
+/// The part of the trunk a height at rest belongs to.
+fn part_at(s: &Skeleton, y: f32) -> usize {
+    [CHEST, RIBS, LOIN]
+        .into_iter()
+        .find(|b| y >= s.rest[*b].y)
+        .unwrap_or(PELVIS)
+}
+
+/// How far apart two stand upright when the first of their fronts touch.
+fn touching(a: &Partner, b: &Partner) -> f32 {
+    let front = |p: &Partner, y: f32| p.marks.slice(y / p.scale)[0] * p.scale;
+    (0..12).fold(0_f32, |far, i| {
+        let y = 0.95 + 0.04 * i as f32;
+        far.max(front(a, y) + front(b, y))
+    })
+}
+
+/// A place on somebody's back, `x` to their left.
+fn back(who: &Partner, x: f32, y: f32) -> Spot {
+    // A waist is narrower than the chest above it.
+    let side = 0.90 * who.marks.slice(y)[2];
+    let x = x.clamp(-side, side);
+    let (z, fall) = who.marks.rear(x, y);
+    Spot {
+        bone: part_at(&who.skeleton, y),
+        at: Vec3::new(x, y, z),
+        // It falls away toward the sides.
+        out: Vec3::new(x.signum() * fall, 0., -1.).normalize(),
+    }
+}
+
+/// Somebody in a posture, in the space both share while it is worked out.
+struct Shape<'a> {
+    who: &'a Partner,
+    trunk: [Joint; CORE],
+    at: Vec3,
+    turn: Quat,
+}
+
+impl<'a> Shape<'a> {
+    fn new(who: &'a Partner, fit: &Fit, at: Vec3, yaw: f32) -> Self {
+        let mut a = who.stands();
+        fit.hold(&mut a);
+        Self {
+            who,
+            trunk: actor::stands(&who.skeleton, &a, 1.15),
+            at,
+            turn: Quat::from_rotation_y(yaw),
+        }
+    }
+
+    fn out(&self, bone: usize, p: Vec3) -> Vec3 {
+        let p = self.trunk[bone].place(self.who.skeleton.rest[bone], p);
+        self.at + self.turn * (p * self.who.scale)
+    }
+
+    /// The way something on a bone faces.
+    fn way(&self, bone: usize, out: Vec3) -> Vec3 {
+        self.turn * (self.trunk[bone].turn * out)
+    }
+
+    fn depth(&self, p: Vec3) -> f32 {
+        let q = self.turn.inverse() * (p - self.at) / self.who.scale;
+        self.who.marks.depth(&self.who.skeleton, &self.trunk, q) * self.who.scale
+    }
+
+    /// Middle of the head, and how deep a point is in it.
+    fn head(&self) -> Vec3 {
+        let brow = self.who.marks.brow.at.y;
+        self.out(HEAD, Vec3::new(0., brow - 0.030, 0.004))
+    }
+
+    fn in_head(&self, p: Vec3) -> f32 {
+        let size = Vec3::new(0.082, 0.120, 0.106) * self.who.scale;
+        let q = (self.turn * self.trunk[HEAD].turn).inverse() * (p - self.head());
+        let r = (q / size).length();
+        (1. - r) * size.x
+    }
+
+    /// The front of the trunk, on both sides of the middle.
+    fn front(&self) -> impl Iterator<Item = Vec3> + '_ {
+        (0..12).flat_map(move |i| {
+            let y = 0.92 + 0.043 * i as f32;
+            let z = self.who.marks.slice(y)[0];
+            [-0.07, 0., 0.07].map(move |x: f32| {
+                self.out(
+                    part_at(&self.who.skeleton, y),
+                    Vec3::new(x, y, z - 2.0 * x * x),
+                )
+            })
+        })
+    }
+
+    /// Points round the head at the height of ears, nose and jaw.
+    fn round(&self) -> impl Iterator<Item = Vec3> + '_ {
+        let mid = self.who.marks.brow.at.y - 0.030;
+        (0..24).map(move |i| {
+            let a = TAU * (i % 8) as f32 / 8.;
+            let (y, size) = [(0.05, 0.92), (-0.02, 1.), (-0.085, 0.72)][i / 8];
+            let p = Vec3::new(
+                0.082 * a.sin() * size,
+                mid + y,
+                0.004 + 0.106 * a.cos() * size,
+            );
+            self.out(HEAD, p)
+        })
+    }
+}
+
+/// How an arm lies round somebody.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lies {
+    /// Over the shoulder and down the back.
+    Over,
+    /// Round the shoulders of a smaller one.
+    Round,
+    /// Under the arm and round the ribs.
+    Under,
+}
+
+impl Lies {
+    /// The way the fingers point on the other's back, the arm coming from
+    /// the side of `x`.
+    fn along(self, x: f32) -> Vec3 {
+        match self {
+            Self::Over => Vec3::new(-0.60 * x, -0.80, 0.),
+            Self::Round => Vec3::new(-0.96 * x, -0.27, 0.),
+            Self::Under => Vec3::new(-0.96 * x, 0.26, 0.),
+        }
+    }
+
+    /// Where the elbow of the arm on the side of `x` would be.
+    fn elbow(self, x: f32) -> Vec3 {
+        match self {
+            Self::Over => Vec3::new(0.40 * x, 0.45, 0.80),
+            Self::Round => Vec3::new(0.80 * x, -0.10, 0.55),
+            Self::Under => Vec3::new(0.92 * x, -0.36, 0.10),
+        }
+    }
+}
+
+impl Shape<'_> {
+    /// How far round the other's back this one's palm goes: the upper arm
+    /// lies against their side or shoulder, and from there it is as far as
+    /// the forearm is long.
+    fn embrace(&self, other: &Shape, k: usize, lies: Lies, first: bool) -> [f32; 2] {
+        let (s, o) = (&self.who.skeleton, &other.who.skeleton);
+        // My right is the other's left.
+        let far = -bone::sign(k);
+        let shoulder = o.at(1 - k, bone::ARM);
+        let y = match (lies, first) {
+            (Lies::Over, true) => 1.235,
+            (Lies::Over, false) => 1.310,
+            (Lies::Round, true) => 1.310,
+            (Lies::Round, false) => 1.215,
+            // As high as the arm goes level from the own ribs.
+            (_, first) => {
+                let level = (1.15 * self.who.scale / other.who.scale).clamp(1.085, 1.185);
+                level + if first { 0.042 } else { -0.042 }
+            }
+        };
+        let (bone, by) = match lies {
+            Lies::Over => (CHEST, shoulder + Vec3::new(-0.045 * far, 0.075, -0.010)),
+            Lies::Round => (CHEST, shoulder + Vec3::new(0.085 * far, -0.060, -0.020)),
+            Lies::Under => {
+                let side = other.who.marks.slice(y)[2] + 0.045;
+                (part_at(o, y), Vec3::new(side * far, y, -0.010))
+            }
+        };
+        let by = other.out(bone, by);
+        let own = self.out(CHEST, s.at(k, bone::ARM) + Vec3::new(0., 0.02, 0.03));
+        let [upper, fore] = s.arm[k].lengths.map(|l| l * self.who.scale);
+        let elbow = own + (by - own).normalize_or(Vec3::Z) * upper;
+        let near = |x: f32, y: f32| {
+            let spot = back(other.who, far * x, y);
+            let wrist = spot.at - lies.along(far) * 0.072 + spot.out * 0.021;
+            (elbow.distance(other.out(spot.bone, wrist)) - fore).abs()
+        };
+        // An arm that comes over a shoulder stays by it: farther round, the
+        // elbow would stand off the back.
+        let wide = other.who.marks.slice(y)[2];
+        let steps = if lies == Lies::Over {
+            10
+        } else {
+            (4.5 + 92. * wide) as u32
+        };
+        // Round somebody thin an arm is too long: it goes up across the back.
+        let ups = if lies == Lies::Under { 4 } else { 0 };
+        let mut best = (f32::MAX, [0., y]);
+        for up in 0..=ups {
+            let up = 0.03 * up as f32;
+            for i in 0..=steps {
+                let at = [0.045 - 0.010 * i as f32, y + up];
+                let cost = near(at[0], at[1]) + 0.30 * up;
+                if cost < best.0 {
+                    best = (cost, at);
+                }
+            }
+        }
+        best.1
+    }
+}
+
+impl Fit {
+    /// How the arm `k` lies, for shoulders this much higher than the other's.
+    fn lies(&self, k: usize, up: f32) -> Lies {
+        match self.over {
+            [true, true] if up > 0.05 => Lies::Round,
+            over if over[k] => Lies::Over,
+            _ => Lies::Under,
+        }
+    }
+
+    /// Puts the posture into an aim. The head goes with the body.
+    pub fn hold(&self, a: &mut Aim) {
+        a.bend(self.bend).lean(self.lean);
+        a.neck += 0.55 * self.neck;
+        a.head += 0.45 * self.neck;
+        a.look = 0.;
+        a.toward += 0.3;
+        a.shift.y -= self.sink;
+        a.tiptoe = self.tiptoe;
+    }
+
+    fn from(v: &[f32], over: [bool; 2]) -> Self {
+        Self {
+            bend: v[0],
+            lean: v[1],
+            neck: Vec3::new(v[2], v[3], v[4]),
+            sink: v[5].max(0.),
+            tiptoe: (-9. * v[5]).max(0.),
+            over,
+            palms: [[0.; 2]; 2],
+        }
+    }
+}
+
+/// Looks for the least of `cost` from `at`, one number after the other.
+fn settle<const N: usize>(
+    mut at: [f32; N],
+    mut step: [f32; N],
+    cost: impl Fn(&[f32; N]) -> f32,
+) -> ([f32; N], f32) {
+    let mut best = cost(&at);
+    for _ in 0..26 {
+        for i in 0..N {
+            for by in [step[i], -step[i]] {
+                let mut next = at;
+                next[i] += by;
+                let c = cost(&next);
+                if c < best {
+                    (at, best) = (next, c);
+                    step[i] *= 1.5;
+                    break;
+                }
+            }
+            step[i] *= 0.72;
+        }
+    }
+    (at, best)
+}
+
+fn square(x: f32) -> f32 {
+    x * x
+}
+
+impl Plan {
+    /// Finds how these two do it.
+    pub fn new(c: &Common, a: &Partner, b: &Partner) -> Self {
+        let mean = 0.5 * (a.scale + b.scale);
+        match c.deed {
+            Deed::Handshake => Self {
+                apart: 0.80 * mean,
+                ..Self::default()
+            },
+            Deed::Salim => Self::salim(a, b),
+            Deed::Hug => Self::hug(c, a, b),
+            Deed::KissCheek | Deed::KissBrow | Deed::KissLips => kiss::plan(c, a, b),
+            Deed::HandInHand => along::plan(c, a, b),
+            Deed::Carry => carry::plan(c, a, b),
+        }
+    }
+
+    /// The younger one bows until the brow comes to the hand that is held
+    /// out to them.
+    fn salim(a: &Partner, b: &Partner) -> Self {
+        let brow = |bend: f32| {
+            let mut aim = a.stands();
+            bent_over(&mut aim, bend, 1.);
+            let head = &actor::stands(&a.skeleton, &aim, 0.9)[HEAD];
+            [
+                head.place(a.skeleton.rest[HEAD], a.marks.brow.at),
+                head.turn * a.marks.brow.out,
+            ]
+        };
+        let want = 1.16 * b.scale / a.scale;
+        let (mut low, mut high) = (0.45, 1.10);
+        for _ in 0..12 {
+            let mid = 0.5 * (low + high);
+            if brow(mid)[0].y > want {
+                low = mid
+            } else {
+                high = mid
+            }
+        }
+        let bend = 0.5 * (low + high);
+        let meet = brow(bend);
+        Self {
+            apart: (meet[0].z * a.scale + 0.42 * b.scale).clamp(0.60, 0.98),
+            aside: 0.,
+            meet,
+            fits: [
+                Fit {
+                    bend,
+                    ..Fit::default()
+                },
+                Fit::default(),
+            ],
+            ..Self::default()
+        }
+    }
+
+    fn hug(c: &Common, a: &Partner, b: &Partner) -> Self {
+        let mean = 0.5 * (a.scale + b.scale);
+        let shoulder = |p: &Partner| p.skeleton.at(0, bone::ARM).y * p.scale;
+        let above = shoulder(a) - shoulder(b);
+        // The arm that goes over, and the head that goes to the other side.
+        let high = usize::from(c.u(3) < 0.10);
+        let go = -bone::sign(high);
+        // Of two who are dear to each other one often takes the neck and the
+        // other the waist.
+        let round = c.warmth > 0.75 && c.u(4) < 0.45 && above.abs() < 0.13;
+        let over = |up: f32, first: bool| {
+            if round {
+                [first; 2]
+            } else if up.abs() > 0.085 {
+                [up > 0.; 2]
+            } else {
+                std::array::from_fn(|k| k == high)
+            }
+        };
+        let shorter = above < -0.02 || above.abs() <= 0.02 && c.u(5) < 0.5;
+        let overs = [over(above, shorter), over(-above, !shorter)];
+        let press = lerp(-0.004, 0.012, c.warmth);
+        let near = lerp(0.030, -0.004, smooth(c.warmth * 1.4));
+        // How each would like to stand: friends bend to each other, those
+        // who are dear stand close. The smaller one lays the head on the
+        // taller one, who bows to it.
+        let like = |up: f32| {
+            let tall = smooth((up - 0.05) / 0.12);
+            let small = smooth((-up - 0.05) / 0.12);
+            [
+                lerp(0.15, 0.05, c.warmth) + 0.05 * tall,
+                -0.05 * go,
+                0.10 + 0.22 * tall - 0.10 * small,
+                (0.10 - 0.62 * small) * go,
+                // The taller one leans the cheek against the other's hair.
+                lerp(-0.14 * (1. - 0.5 * small), 0.16, tall) * go,
+                0.012 * tall - 0.022 * small,
+            ]
+        };
+        let likes = [like(above), like(-above)];
+        let first: [f32; 14] = std::array::from_fn(|i| match i {
+            0 => (touching(a, b) + 0.02).max(0.265 * mean),
+            1 => 0.090,
+            2..=7 => likes[0][i - 2],
+            _ => likes[1][i - 8],
+        });
+        let step = std::array::from_fn(|i| match i {
+            0 | 1 => 0.02,
+            7 | 13 => 0.01,
+            _ => 0.06,
+        });
+        let cost = |v: &[f32; 14]| {
+            let fits = [
+                Fit::from(&v[2..8], overs[0]),
+                Fit::from(&v[8..14], overs[1]),
+            ];
+            let off = 0.5 * v[1] * go;
+            let one = Shape::new(a, &fits[0], Vec3::new(off, 0., 0.), 0.);
+            let two = Shape::new(b, &fits[1], Vec3::new(-off, 0., v[0]), PI);
+            let deep = one.front().map(|p| two.depth(p));
+            let deep = deep.chain(two.front().map(|p| one.depth(p)));
+            let deep = deep.fold(f32::MIN, f32::max);
+            let mut sum = square((deep - press) / 0.006);
+            // Neither head goes into the other or into a shoulder.
+            let mut heads = f32::MIN;
+            for (x, y) in [(&one, &two), (&two, &one)] {
+                for p in x.round() {
+                    heads = heads.max(y.in_head(p));
+                    sum += square((y.depth(p) - 0.004).max(0.) / 0.006);
+                }
+            }
+            sum += square((heads + near).max(0.) / 0.005) + square((heads + near).min(0.) / 0.04);
+            for (v, like) in [(&v[2..8], &likes[0]), (&v[8..14], &likes[1])] {
+                for (i, (v, like)) in v.iter().zip(like).enumerate() {
+                    let loose = [0.16, 0.10, 0.20, 0.35, 0.14, 0.02][i];
+                    sum += square((v - like) / loose);
+                }
+            }
+            // However thin they are, the feet and the arms need some room:
+            // they bend to each other instead.
+            sum += square((0.265 * mean - v[0]).max(0.) / 0.006);
+            // Then the feet of one fit between and beside those of the other.
+            sum + square((v[1] - 0.092) / 0.02)
+        };
+        let (v, _) = settle(first, step, cost);
+        let mut fits = [
+            Fit::from(&v[2..8], overs[0]),
+            Fit::from(&v[8..14], overs[1]),
+        ];
+        let off = 0.5 * v[1] * go;
+        let one = Shape::new(a, &fits[0], Vec3::new(off, 0., 0.), 0.);
+        let two = Shape::new(b, &fits[1], Vec3::new(-off, 0., v[0]), PI);
+        for (fit, (me, who)) in fits.iter_mut().zip([(&one, &two), (&two, &one)]) {
+            let up = shoulder(me.who) - shoulder(who.who);
+            for k in 0..2 {
+                let first = k == high || fit.over[0] == fit.over[1] && k == 0;
+                fit.palms[k] = me.embrace(who, k, fit.lies(k, up), first);
+            }
+        }
+        Self {
+            apart: v[0],
+            aside: off,
+            fits,
+            ..Self::default()
+        }
+    }
+}
+
+/// Puts one of the two into it. `a` comes in as they would stand anyway, and
+/// `near` is how far this one has gone to meet the other besides what was
+/// planned.
+pub fn play(
+    w: &With,
+    me: &Me,
+    seen: &Seen,
+    a: &mut Aim,
+    sh: &mut Shake,
+    near: &mut Vec3,
+    dt: f32,
+) -> Moment {
+    match w.common.deed {
+        Deed::Handshake => handshake(w, me, seen, a),
+        Deed::Salim => salim(w, me, seen, a),
+        Deed::Hug => hug(w, me, seen, a, sh),
+        Deed::KissCheek | Deed::KissBrow | Deed::KissLips => kiss::play(w, me, seen, a, near, dt),
+        Deed::HandInHand => along::play(w, me, seen, a),
+        Deed::Carry => carry::play(w, me, seen, a),
+    }
+}
+
+/// Two right hands in each other: where, which way the fingers point and
+/// which way this one's palm looks. Both work it out alike.
+fn clasped(seen: &Seen, at: Vec3) -> (Vec3, Vec3, Vec3) {
+    let (f, l) = seen.line();
+    let (sn, cs) = 0.24_f32.sin_cos();
+    let (down, flat) = 0.36_f32.sin_cos();
+    let along = (f * cs + l * sn) * flat - Vec3::Y * down;
+    (seen.middle(at), along, l * cs - f * sn)
+}
+
+fn handshake(w: &With, me: &Me, seen: &Seen, a: &mut Aim) -> Moment {
+    let (c, t) = (&w.common, w.common.age);
+    let own = |k: u64| unit(me.own ^ c.seed, 60 + k);
+    let start = if w.part == 0 {
+        0.
+    } else {
+        0.18 + 0.16 * own(1)
+    };
+    let grip = 0.84;
+    let out = c.parting();
+    // Many lay the hand on the heart afterwards.
+    let heart = own(2) < 0.30 + 0.35 * c.warmth;
+    let step = if out >= 0. {
+        if heart && out < 1.05 { 4 } else { 5 }
+    } else if t >= grip {
+        3
+    } else if t >= start {
+        2
+    } else {
+        1
+    };
+    let (at, along, face) = clasped(seen, Vec3::new(-0.05, 1.02, 0.40));
+    let beat = 1.75 + 0.5 * c.u(1);
+    let x = t - grip - 0.16;
+    let shakes = (2. + c.warmth + c.u(2)).round();
+    let swing = (0.030 + 0.010 * c.u(3)) / me.scale;
+    let wave = -(TAU * beat * x).sin() * swell(x, -0.02, 0.12, shakes / beat - 0.10, 0.25);
+    let at = at + Vec3::Y * (swing * wave);
+    let hold = |gap: f32, short: f32| {
+        let spot = Spot {
+            bone: OPEN,
+            at: at - along * short,
+            out: -face,
+        };
+        Contact::new(spot, along, Touch::Palm)
+            .gap(gap)
+            .elbow(-0.55, -0.84, -0.12, 0.7)
+    };
+    match step {
+        2 | 3 => {
+            a.bend(0.05 + 0.04 * c.warmth).twist(0.09);
+            a.girdle[0][1] += 0.10;
+            a.feet[0].y += 0.055;
+            a.feet[1].y -= 0.025;
+            a.weight = -0.25;
+            a.toward += 0.35;
+            // A small bow as the hands meet.
+            let nod = swell(t, grip - 0.22, 0.34, grip + 0.42, 0.55);
+            a.bend(0.11 * nod);
+            a.head.x += 0.13 * nod;
+            a.look = 0.9 - 0.25 * nod;
+            let closed = step == 3;
+            a.hands[0] = Hold::On(if closed {
+                hold(0.002, 0.)
+            } else {
+                hold(0.026, 0.045)
+            });
+            a.digits[0] = if closed {
+                Digits::shake()
+            } else {
+                Digits::give()
+            };
+            a.first = 0;
+            if closed && c.warmth > 0.5 && own(3) < 0.60 {
+                // The other hand over both.
+                let spot = Spot {
+                    bone: OPEN,
+                    at: at + face * 0.040 - along * 0.004,
+                    out: face,
+                };
+                let along = (along + Vec3::Y * 0.10).normalize();
+                a.hands[1] = Hold::On(
+                    Contact::new(spot, along, Touch::Palm)
+                        .gap(0.004)
+                        .elbow(0.58, -0.82, -0.05, 0.7),
+                );
+                a.digits[1] = Digits::cup();
+                a.twist(-0.07);
+            }
+        }
+        4 => {
+            let z = me.marks.heart;
+            let spot = Spot {
+                at: Vec3::new(-0.012, z.at.y, z.at.z),
+                ..z
+            };
+            a.hands[0] = Hold::On(
+                Contact::new(spot, Vec3::new(0.92, 0.36, 0.), Touch::Palm)
+                    .gap(0.004)
+                    .elbow(-0.75, -0.65, 0.05, 0.6),
+            );
+            a.digits[0] = Digits::flat();
+            a.bend(0.06);
+            a.head.x += 0.10;
+        }
+        _ => {}
+    }
+    let pace = match step {
+        2 => Pace::of(0.62).hand(0, 0.02, grip - start - 0.06),
+        3 => Pace::of(0.60).hand(0, 0., 0.24).hand(1, 0.10, 0.60),
+        4 => Pace::of(0.70).hand(0, 0.02, 0.62),
+        _ => Pace::of(0.85),
+    };
+    Moment {
+        step,
+        pace,
+        over: out > if heart { 1.7 } else { 0.7 },
+    }
+}
+
+/// Somebody bent by so much who brings the forehead down.
+fn bent_over(a: &mut Aim, bend: f32, bowed: f32) {
+    a.bend(0.08 + (bend - 0.08) * bowed);
+    a.neck.x += 0.20 * bowed;
+    a.head.x += 0.10 + 0.30 * bowed;
+    a.look = 0.75 * (1. - bowed);
+    a.shift.y -= 0.02 * bowed;
+}
+
+/// Part 0 is the younger one, who bows; part 1 lets the hand be taken.
+fn salim(w: &With, me: &Me, seen: &Seen, a: &mut Aim) -> Moment {
+    let (c, t) = (&w.common, w.common.age);
+    let own = |k: u64| unit(me.own ^ c.seed, 70 + k);
+    let (grip, bow, up) = (0.86, 1.00, c.holds() - 0.98);
+    let out = c.parting();
+    let bowed = reach((t - bow) / 1.02) * (1. - reach((t - up) / 0.92));
+    let start = if w.part == 0 { 0. } else { 0.20 };
+    // The other hand of the elder on the bowed head or shoulder.
+    let lays = w.part == 1 && own(2) < 0.25 + 0.6 * c.warmth;
+    let step = if out >= 0. {
+        6
+    } else if t >= up {
+        5
+    } else if lays && t >= bow + 0.30 {
+        4
+    } else if t >= bow {
+        3
+    } else if t >= grip {
+        2
+    } else {
+        u32::from(t >= start)
+    };
+    let (f, l) = seen.line();
+    let at = seen.middle(Vec3::new(-0.03, 1.04, 0.38));
+    if w.part == 0 {
+        if (1..6).contains(&step) {
+            let bend = w.plan.fits[0].bend;
+            bent_over(a, bend, bowed);
+            a.shrug(0.02, 0.08);
+            // The elbows stay down, which is forward for a bent chest.
+            let (sn, cs) = (0.08 + (bend - 0.08) * bowed).sin_cos();
+            let down = |out: f32| Vec3::new(out, -0.85 * cs, 0.85 * sn - 0.15);
+            a.girdle[0][1] += 0.08;
+            a.feet[0].y += 0.05;
+            a.toward += 0.3;
+            a.first = 0;
+            if step >= 2 {
+                // From below, the fingers across the palm.
+                let p = &seen.who.skeleton.palm[0];
+                let wrist = seen.who.skeleton.at(0, bone::HAND);
+                let hand = bone::of(0, bone::HAND);
+                let spot = |far: f32| Spot {
+                    bone: hand,
+                    at: wrist + p.along * far + p.face * 0.020,
+                    out: p.face,
+                };
+                let along = -(p.thumb * 0.66 + p.along * 0.75);
+                let e = down(-0.42);
+                a.hands[0] = Hold::On(
+                    seen.on(spot(0.088), along, Touch::Palm)
+                        .gap(0.002)
+                        .elbow(e.x, e.y, e.z, 0.8),
+                );
+                a.digits[0] = Digits::shake();
+                if own(1) < 0.55 {
+                    let along = p.thumb * 0.55 - p.along * 0.84;
+                    let e = down(0.42);
+                    a.hands[1] = Hold::On(
+                        seen.on(spot(0.022), along, Touch::Palm)
+                            .gap(0.004)
+                            .elbow(e.x, e.y, e.z, 0.8),
+                    );
+                    a.digits[1] = Digits::cup();
+                }
+            } else {
+                let palm = (Vec3::Y * 0.8 + l * 0.6).normalize();
+                let spot = Spot {
+                    bone: OPEN,
+                    at: at - f * 0.05 - Vec3::Y * 0.04,
+                    out: -palm,
+                };
+                a.hands[0] = Hold::On(
+                    Contact::new(spot, f * 0.8 + l * 0.6, Touch::Palm)
+                        .elbow(-0.60, -0.80, -0.1, 0.7),
+                );
+                a.digits[0] = Digits::give();
+            }
+        }
+    } else if (1..6).contains(&step) {
+        // The hand is held out with the palm down and let go with.
+        a.bend(0.04 + 0.04 * bowed).twist(0.07);
+        a.girdle[0][1] += 0.10;
+        a.head.x += 0.10 * bowed;
+        a.first = 0;
+        let brow = seen
+            .on(seen.who.marks.brow.by(0., -0.010, 0.), Vec3::X, Touch::Back)
+            .spot;
+        let palm = (Vec3::NEG_Y * 0.92 + l * 0.30 - f * 0.1).normalize();
+        // It waits where the forehead comes down to.
+        let near = smooth((bowed - 0.6) / 0.4);
+        let there = seen.place(w.plan.meet[0]).lerp(brow.at, near);
+        let looks = (seen.turn * w.plan.meet[1]).lerp(brow.out, near);
+        let along = f * lerp(0.90, 0.96, bowed) + l * lerp(0.42, 0.20, bowed);
+        // The knuckles are what it touches.
+        let there = there - along * 0.068;
+        let spot = Spot {
+            bone: OPEN,
+            at: at.lerp(there, bowed),
+            out: palm.lerp(looks, bowed).normalize_or(palm),
+        };
+        a.hands[0] = Hold::On(
+            Contact::new(spot, along, Touch::Back)
+                .gap(0.003)
+                .elbow(-0.70, -0.68, 0.0, 0.7),
+        );
+        a.digits[0] = Digits::loose().lerp(&Digits::flat(), 0.55);
+        if step == 4 {
+            let who = seen.who;
+            let spot = if own(3) < 0.5 {
+                let top = who.marks.brow.at.y + 0.080;
+                Spot {
+                    bone: HEAD,
+                    at: Vec3::new(-0.030, top, -0.030),
+                    out: Vec3::new(-0.2, 0.95, -0.2),
+                }
+            } else {
+                let at = who.skeleton.at(0, bone::ARM);
+                Spot {
+                    bone: CHEST,
+                    at: at + Vec3::new(0.035, 0.050, -0.004),
+                    out: Vec3::new(-0.15, 1., 0.1),
+                }
+            };
+            let spot = spot.facing(spot.out);
+            a.hands[1] = Hold::On(
+                seen.on(spot, Vec3::new(0.25, 0.1, -0.95), Touch::Palm)
+                    .gap(0.004)
+                    .elbow(0.78, -0.55, 0.15, 0.7),
+            );
+            a.digits[1] = Digits::cup();
+        }
+    }
+    let pace = match step {
+        1 => Pace::of(0.65).hand(0, 0.02, grip - start - 0.08),
+        2 => Pace::of(0.5).hand(0, 0., 0.24).hand(1, 0.05, 0.45),
+        // A hand that has hold of the other goes where that one goes.
+        3 | 5 if w.part == 0 => Pace::of(0.70).keep(0).keep(1),
+        3 => Pace::of(0.70).keep(0).keep(1),
+        4 => Pace::of(0.70).keep(0).hand(1, 0., 0.75),
+        5 => Pace::of(0.80).keep(0).hand(1, 0., 0.85),
+        _ => Pace::of(0.95),
+    };
+    Moment {
+        step,
+        pace,
+        over: out > 0.8,
+    }
+}
+
+/// Feet that find room between and beside those of the other.
+fn beside(a: &mut Aim) {
+    for k in 0..2 {
+        a.feet[k] = glam::Vec2::new(0.092 * bone::sign(k), 0.);
+        a.turns[k] = 0.05 * bone::sign(k);
+    }
+}
+
+fn hug(w: &With, me: &Me, seen: &Seen, a: &mut Aim, sh: &mut Shake) -> Moment {
+    let (c, t) = (&w.common, w.common.age);
+    let own = |k: u64| unit(me.own ^ c.seed, 80 + k);
+    let fit = &w.plan.fits[w.part];
+    let who = seen.who;
+    let start = if w.part == 0 {
+        0.
+    } else {
+        0.10 + 0.12 * own(1)
+    };
+    let close = 0.52;
+    let out = c.parting();
+    // Those who are dear to each other do not let go all at once.
+    let linger = c.warmth > 0.45 || c.comfort > 0.3;
+    let step = if out >= 0. {
+        if linger && out < 1.9 { 3 } else { 4 }
+    } else if t >= close {
+        2
+    } else {
+        u32::from(t >= start)
+    };
+    // How much higher the own shoulders are, in own metres.
+    let shoulder = |s: &Skeleton| s.at(0, bone::ARM).y;
+    let tall = shoulder(me.skeleton) - seen.size * shoulder(&who.skeleton);
+    let high = if fit.over[0] == fit.over[1] {
+        usize::from(own(2) < 0.5)
+    } else {
+        usize::from(fit.over[1])
+    };
+    match step {
+        1 => {
+            // Arms open on the way, the head already goes to its side.
+            a.bend(-0.02).lean(fit.lean);
+            a.neck += 0.6 * fit.neck * Vec3::new(0., 0.4, 1.);
+            a.head += 0.6 * fit.neck * Vec3::new(0., 0.4, 1.) + Vec3::new(-0.04, 0., 0.);
+            a.look = 0.45;
+            for k in 0..2 {
+                let up = f32::from(u8::from(fit.over[k]));
+                a.hands[k] = Hold::Hang(Hang {
+                    forward: lerp(0.55, 1.00, up),
+                    out: lerp(0.62, 0.72, up),
+                    inward: -0.10,
+                    elbow: lerp(0.75, 0.62, up),
+                    roll: -0.25,
+                    wrist: [-0.10, 0.],
+                    plumb: 0.4,
+                });
+                a.digits[k] = Digits::give();
+                a.girdle[k][0] += 0.05 + 0.06 * up;
+                a.girdle[k][1] += 0.04;
+            }
+        }
+        2 => {
+            let x = t - close;
+            fit.hold(a);
+            beside(a);
+            // It takes a moment until all of it is close.
+            let tight = swell(x, 0.55, 0.45, 1.05 + 0.8 * c.warmth, 0.9);
+            a.shrug(0.05 + 0.03 * tight, 0.14 + 0.07 * tight);
+            let sway = 0.013 * smooth(2.2 * c.warmth - 0.6) + 0.010 * c.comfort;
+            let sway = sway * smooth((x - 1.0) / 1.5) * (TAU * (0.17 * x + c.u(6))).sin();
+            sh.shift.x += sway * if w.part == 0 { 1. } else { -1. };
+            // Friends pat a back; one who needs it is stroked.
+            let pats = c.warmth < 0.62 && c.comfort < 0.3 && own(3) < 0.75;
+            let strokes = c.comfort > 0.3 || c.warmth > 0.5 && own(3) < 0.6;
+            let busy = if own(4) < 0.6 { high } else { 1 - high };
+            for k in 0..2 {
+                let x_ = bone::sign(k);
+                // My right is the other's left.
+                let far = -x_;
+                let mut gap = 0.;
+                let mut move_ = 0.;
+                if k == busy && x > 0.75 {
+                    let x = x - 0.75;
+                    if pats {
+                        let rate = 2.6 + 0.6 * own(5);
+                        let n = (3. + 2. * own(6)).floor();
+                        if x * rate < n {
+                            gap = 0.030 * (PI * (x * rate).fract()).sin();
+                        }
+                    } else if strokes {
+                        let rate = 0.30 + 0.10 * own(5);
+                        move_ = 0.045 * (1. - (TAU * rate * x).cos()) * smooth(x / 0.6);
+                    }
+                }
+                let lies = fit.lies(k, tall);
+                let [px, y] = fit.palms[k];
+                let spot = back(who, far * px, y - move_);
+                let elbow = lies.elbow(x_);
+                a.hands[k] = Hold::On(
+                    seen.on(spot, lies.along(far), Touch::Palm)
+                        .gap(0.004 + gap)
+                        .elbow(elbow.x, elbow.y, elbow.z, 0.9),
+                );
+                a.digits[k] = Digits::flat().lerp(&Digits::cup(), 0.5);
+            }
+            a.first = high;
+        }
+        3 => {
+            // The hands stay on the other's arms for a look at the face.
+            a.bend(0.05);
+            a.head += Vec3::new(0.04, 0., 0.07 * bone::sign(high));
+            a.look = 0.95;
+            a.shrug(0., 0.07);
+            for k in 0..2 {
+                let (x_, far) = (bone::sign(k), -bone::sign(k));
+                let contact = if fit.over[k] {
+                    let at = who.skeleton.at(1 - k, bone::ARM);
+                    let spot = Spot {
+                        bone: bone::of(1 - k, bone::CLAVICLE),
+                        at: at + Vec3::new(far * 0.045, -0.035, 0.012),
+                        out: Vec3::new(far * 0.93, 0.25, 0.27),
+                    };
+                    seen.on(
+                        spot.facing(spot.out),
+                        Vec3::new(0., 0.55, -0.83),
+                        Touch::Palm,
+                    )
+                } else {
+                    let spot = who.marks.waist[1 - k].by(0., 0.035, 0.010);
+                    seen.on(spot, Vec3::new(0., 0.25, -0.97), Touch::Palm)
+                };
+                a.hands[k] = Hold::On(contact.gap(0.004).elbow(x_ * 0.70, -0.70, 0.05, 0.6));
+                a.digits[k] = Digits::cup();
+            }
+        }
+        _ => {}
+    }
+    let pace = match step {
+        1 => Pace::of(0.55)
+            .hand(high, 0., 0.46)
+            .hand(1 - high, 0.05, 0.48),
+        2 => Pace::of(0.85)
+            .hips(0., 0.80)
+            .trunk(0.06, 0.78)
+            .head(0., 0.55)
+            .hand(high, 0.10, 0.74)
+            .hand(1 - high, 0.16, 0.80),
+        3 => Pace::of(1.05)
+            .hand(high, 0.08, 0.95)
+            .hand(1 - high, 0., 0.95),
+        _ => Pace::of(1.0),
+    };
+    Moment {
+        step,
+        pace,
+        over: out > if linger { 2.7 } else { 0.9 },
+    }
+}

@@ -1,0 +1,404 @@
+//! Starts the llama.cpp server installed in the project's `tools/llm`
+//! folder (see `tools/llm/setup.ps1`) when no model server is running, and
+//! stops it with the voice. Everything it touches stays in that folder: the
+//! server binary, the model, the server's log, and the graphics driver's
+//! shader cache, which drivers would otherwise keep in the user's profile.
+use super::{Settings, VoiceError, agent, get};
+use std::fs::File;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// llama-server's own default port, then a few after it.
+const PORTS: std::ops::Range<u16> = 9931..9941;
+
+/// A llama.cpp install and the model it will serve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Install {
+    /// The `tools/llm` folder.
+    pub home: PathBuf,
+    pub server: PathBuf,
+    pub model: PathBuf,
+}
+
+impl Install {
+    /// The name the server answers to: the model file's name.
+    pub fn alias(&self) -> String {
+        self.model
+            .file_stem()
+            .map_or_else(|| "local".to_owned(), |s| s.to_string_lossy().into_owned())
+    }
+
+    fn logs(&self) -> PathBuf {
+        self.home.join("logs")
+    }
+
+    /// A command for the server binary, its caches kept in `home/cache`.
+    fn command(&self) -> Command {
+        let cache = self.home.join("cache");
+        let _ = std::fs::create_dir_all(&cache);
+        let mut command = Command::new(&self.server);
+        command
+            .current_dir(&self.home)
+            .stdin(Stdio::null())
+            // NVIDIA (Windows and Linux), Mesa, and CUDA's compiled kernels.
+            .env("__GL_SHADER_DISK_CACHE_PATH", &cache)
+            .env("MESA_SHADER_CACHE_DIR", cache.join("mesa"))
+            .env("CUDA_CACHE_PATH", cache.join("cuda"));
+        quiet(&mut command);
+        command
+    }
+}
+
+fn server_name() -> &'static str {
+    if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
+/// The server binary under `home/bin`: a GPU build before the CPU one.
+fn find_server(home: &Path) -> Option<PathBuf> {
+    let bin = home.join("bin");
+    let direct = bin.join(server_name());
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let mut builds: Vec<PathBuf> = std::fs::read_dir(&bin)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path().join(server_name()))
+        .filter(|p| p.is_file())
+        .collect();
+    let rank = |p: &PathBuf| {
+        let dir = p
+            .parent()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        match dir.as_str() {
+            "cuda" => 0,
+            "vulkan" => 1,
+            "cpu" => 3,
+            _ => 2,
+        }
+    };
+    builds.sort_by_key(|p| (rank(p), p.clone()));
+    builds.into_iter().next()
+}
+
+/// The model under `home/models`: the configured file, the default one, or the first by name.
+fn find_model(home: &Path, wanted: Option<&str>) -> Option<PathBuf> {
+    let dir = home.join("models");
+    if let Some(name) = wanted {
+        let path = Path::new(name);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            dir.join(path)
+        };
+        return path.is_file().then_some(path);
+    }
+    let mut models: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("gguf"))
+        })
+        .collect();
+    models.sort();
+    let default = models.iter().position(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy() == super::DEFAULT_GGUF)
+    });
+    match default {
+        Some(i) => Some(models.swap_remove(i)),
+        None => models.into_iter().next(),
+    }
+}
+
+fn install_at(home: &Path, settings: &Settings) -> Option<Install> {
+    let server = find_server(home)?;
+    let model = find_model(home, settings.gguf.as_deref())?;
+    Some(Install {
+        home: home.to_path_buf(),
+        server,
+        model,
+    })
+}
+
+/// Find the install: `CHRONICLES_LLM_HOME`, then `tools/llm` beside the
+/// program or in a folder above it, then above the working directory, then
+/// in the workspace this crate was built from.
+pub fn find_install(settings: &Settings) -> Option<Install> {
+    if let Some(home) = &settings.home {
+        return install_at(home, settings);
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        roots.extend(exe.ancestors().skip(1).map(Path::to_path_buf));
+    }
+    if let Ok(dir) = std::env::current_dir() {
+        roots.extend(dir.ancestors().map(Path::to_path_buf));
+    }
+    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    roots
+        .iter()
+        .find_map(|root| install_at(&root.join("tools").join("llm"), settings))
+}
+
+/// A local port nothing listens on.
+fn free_port() -> Option<u16> {
+    PORTS
+        .clone()
+        .find(|&p| TcpListener::bind(("127.0.0.1", p)).is_ok())
+}
+
+/// Integrated graphics share system memory and are slow; prefer a card of its own.
+fn discrete(name: &str) -> bool {
+    let n = name.to_lowercase();
+    [
+        "nvidia",
+        "geforce",
+        "quadro",
+        "rtx",
+        "radeon rx",
+        "radeon pro",
+        "arc(tm) a",
+        "arc a",
+        "arc b",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+}
+
+/// Pick the device to run on from `llama-server --list-devices`.
+pub fn pick_device(listing: &str) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for line in listing.lines() {
+        let line = line.trim();
+        let Some((id, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if id.is_empty()
+            || id.contains(' ')
+            || !id.chars().last().is_some_and(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if !discrete(rest) {
+            continue;
+        }
+        let memory = rest
+            .split('(')
+            .nth(1)
+            .and_then(|m| m.split_whitespace().next())
+            .and_then(|m| m.parse::<u64>().ok())
+            .unwrap_or(0);
+        if best.as_ref().is_none_or(|(m, _)| memory > *m) {
+            best = Some((memory, id.to_owned()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn quiet(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console window pops up behind the game.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// The running server, shared between the voice and its worker.
+#[derive(Clone, Default)]
+pub struct Server {
+    child: Arc<Mutex<Option<Child>>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Server {
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.reap();
+    }
+
+    /// End the child process, if any, without stopping the server for good.
+    fn reap(&self) {
+        if let Ok(mut slot) = self.child.lock() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn exited(&self) -> Option<String> {
+        let mut slot = self.child.lock().ok()?;
+        let child = slot.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => Some(status.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Choose a device, start the server and wait until the model is loaded.
+    /// Runs on the voice's worker thread.
+    pub fn run(&self, install: &Install, port: u16, settings: &Settings) -> Result<(), VoiceError> {
+        let device = settings.device.clone().or_else(|| {
+            let out = install.command().arg("--list-devices").output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            pick_device(&text)
+        });
+        // Flash attention is quicker at reading the prompt and lets the
+        // context cache be stored in 8 bits: as fast, and 0.6 GB less video
+        // memory for the game beside it. A card that cannot run it gets the
+        // plain server.
+        match self.start(install, port, settings, device.as_deref(), &LEAN) {
+            Err(VoiceError::Failed(_)) if !self.stopped.load(Ordering::SeqCst) => {
+                self.reap();
+                self.start(install, port, settings, device.as_deref(), &[])
+            }
+            other => other,
+        }
+    }
+
+    fn start(
+        &self,
+        install: &Install,
+        port: u16,
+        settings: &Settings,
+        device: Option<&str>,
+        extra: &[&str],
+    ) -> Result<(), VoiceError> {
+        let logs = install.logs();
+        std::fs::create_dir_all(&logs)
+            .map_err(|e| VoiceError::Failed(format!("cannot create {}: {e}", logs.display())))?;
+        let log_path = logs.join("llama-server.log");
+        let log = File::create(&log_path)
+            .map_err(|e| VoiceError::Failed(format!("cannot write {}: {e}", log_path.display())))?;
+        let err_log = log
+            .try_clone()
+            .map_err(|e| VoiceError::Failed(e.to_string()))?;
+        let mut command = install.command();
+        command
+            .arg("--model")
+            .arg(&install.model)
+            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+            .args(["--ctx-size", &settings.context.to_string()])
+            .args(["--parallel", "1"])
+            .args(["--n-gpu-layers", &settings.gpu_layers.to_string()])
+            .args(["--alias", &install.alias()])
+            // Never reach the network for models or anything else.
+            .arg("--offline")
+            .args(extra)
+            .stdout(log)
+            .stderr(err_log);
+        if let Some(device) = device {
+            command.args(["--device", device]);
+        }
+        let child = command.spawn().map_err(|e| {
+            VoiceError::Failed(format!("cannot start {}: {e}", install.server.display()))
+        })?;
+        {
+            let mut slot = self
+                .child
+                .lock()
+                .map_err(|_| VoiceError::Failed("server handle poisoned".into()))?;
+            *slot = Some(child);
+        }
+        if self.stopped.load(Ordering::SeqCst) {
+            self.stop();
+            return Err(VoiceError::Closed);
+        }
+        // Loading a few gigabytes from disk takes a while the first time.
+        let probe = agent(Duration::from_secs(5));
+        let health = format!("http://127.0.0.1:{port}/health");
+        let deadline = Instant::now() + settings.timeout.max(Duration::from_secs(60));
+        loop {
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(VoiceError::Closed);
+            }
+            if let Some(status) = self.exited() {
+                return Err(VoiceError::Failed(format!(
+                    "llama-server stopped ({status}); see {}",
+                    log_path.display()
+                )));
+            }
+            if let Ok((200, _)) = get(&probe, &health) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                self.stop();
+                return Err(VoiceError::Timeout);
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+/// Server options tried first: flash attention and an 8-bit context cache.
+pub const LEAN: [&str; 6] = [
+    "--flash-attn",
+    "on",
+    "--cache-type-k",
+    "q8_0",
+    "--cache-type-v",
+    "q8_0",
+];
+
+/// Reserve a port for a server about to start.
+pub fn port() -> Result<u16, VoiceError> {
+    free_port().ok_or_else(|| VoiceError::Failed("no free local port between 9931 and 9940".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_discrete_card_is_chosen() {
+        let listing = "Available devices:\n  Vulkan0: Intel(R) UHD Graphics 770 (14189 MiB, 13421 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 3050 6GB Laptop GPU (6001 MiB, 5233 MiB free)\n";
+        assert_eq!(pick_device(listing).as_deref(), Some("Vulkan1"));
+        assert_eq!(
+            pick_device("  Vulkan0: Intel(R) UHD Graphics (8000 MiB, 7000 MiB free)"),
+            None
+        );
+        assert_eq!(
+            pick_device("  CUDA0: NVIDIA GeForce RTX 4090 (24000 MiB, 23000 MiB free)").as_deref(),
+            Some("CUDA0")
+        );
+    }
+
+    #[test]
+    fn an_install_is_found_in_its_folder() {
+        // Inside the workspace's target folder, never the system temp.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("chronicles-llm-{}", std::process::id()));
+        let home = root.join("tools").join("llm");
+        std::fs::create_dir_all(home.join("bin").join("vulkan")).unwrap();
+        std::fs::create_dir_all(home.join("models")).unwrap();
+        std::fs::write(home.join("bin").join("vulkan").join(server_name()), b"").unwrap();
+        std::fs::write(home.join("models").join("other.gguf"), b"").unwrap();
+        std::fs::write(home.join("models").join(super::super::DEFAULT_GGUF), b"").unwrap();
+        let settings = Settings {
+            home: Some(home.clone()),
+            ..Settings::default()
+        };
+        let install = find_install(&settings).expect("found");
+        assert!(install.server.ends_with(server_name()));
+        assert_eq!(install.alias(), "Qwen3-4B-Instruct-2507-Q4_K_M");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

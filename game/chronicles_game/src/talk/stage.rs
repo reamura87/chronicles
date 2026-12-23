@@ -1,0 +1,813 @@
+//! Everybody's part in the scene, frame by frame: the face they wear, what
+//! their body does with it, whom they look at and how near they stand.
+//!
+//! In a conversation the two speakers live on real time while the world
+//! stands still. The listener comes up to where they like to stand, laughs,
+//! weeps or folds their arms in the way that is theirs (`bearing`), and the
+//! player's own figure is a person too: it looks at them, talks with its
+//! hands, bends to somebody in tears and flinches from a raised hand.
+//!
+//! Two residents who talk with each other (`chat`) do the same, in the time
+//! of the world around them: both see to the room between them.
+//!
+//! Outside a conversation everybody carries what they feel in the way they
+//! stand and walk, gives in to it now and then, and looks up when the player
+//! comes by: gladly, sorely or in fear, as things are between them.
+//!
+//! What somebody's body suffers (`ailing`) shows over all of it: the hand on
+//! the wound, the pale face, a cough in the middle of a word. Whoever falls
+//! is out of every scene until they are on their feet, and whoever looks
+//! after them kneels at their side.
+//!
+//! An open character studio shows the face chosen there instead, just as it
+//! would be shown in life, and in the full-length view the body with it.
+//!
+//! Nothing here reaches the simulation. A step toward the player is only
+//! drawn, and it is taken back when the talk is over.
+use super::bearing::{self, Gesture, Gestures, Showing};
+use super::style::unit;
+use super::*;
+use chronicles_mind::body::{frailty, shows};
+use chronicles_motion::ail::{Ail, Place};
+use chronicles_motion::bone;
+use chronicles_motion::person::Mood;
+use chronicles_motion::together::Deed;
+
+const COUNT: usize = RESIDENTS.len();
+/// How far off, in metres, somebody takes notice of the player.
+const NOTICE: f32 = 5.5;
+/// Seconds before somebody with an idle moment decides anew whom to look at.
+const GLANCE: f32 = 2.1;
+/// How much of the time two who go hand in hand look at each other.
+const GLANCES: f32 = 0.36;
+/// Metres at which two who are about to talk look at each other.
+const SEES: f32 = 5.;
+/// The most a resident leaves their place for another one, in metres.
+const LEANS: f32 = 0.9;
+/// Metres from which a stab of pain or a cough can be read in a face.
+const READS: f32 = 12.;
+/// How near somebody kneels beside one who lies there, and how far off they
+/// stand while that one gets up.
+pub(super) const KNEELS: f32 = 0.60;
+const STANDS_BACK: f32 = 1.25;
+/// Metres from somebody who has fallen at which who runs to them turns to
+/// them.
+const TURNS_TO: f32 = 2.2;
+
+/// One resident's part.
+#[derive(Default)]
+pub(super) struct Part {
+    gestures: Gestures,
+    /// Seconds they have lived on this stage.
+    clock: f32,
+    /// How near they have settled to the person they talk with.
+    apart: Option<f32>,
+    /// Seconds until they think of their hair again.
+    fuss: f32,
+    /// When in the talk they last shrank from a touch.
+    shrank: f32,
+    /// Somebody has just raised a hand against them.
+    struck: bool,
+    /// They have come to where they were told somebody needs them.
+    sought: bool,
+    /// Where they have knelt down. It does not follow whoever gets up there.
+    knelt: Vec3,
+    /// Whom they have knelt down beside.
+    cares: Option<usize>,
+    /// The player has come near, and they have shrunk from it.
+    scared: bool,
+}
+
+/// Where somebody is, as they were drawn last.
+#[derive(Clone, Copy)]
+pub(super) struct Stand {
+    home: Vec3,
+    pub at: Vec3,
+    pub eyes: Vec3,
+    walking: bool,
+    chest: Vec3,
+    hips: Vec3,
+    shoulders: [Vec3; 2],
+}
+
+impl Stand {
+    pub fn of(pose: &figure::Pose) -> Self {
+        Self {
+            home: pose.home(),
+            at: pose.at(),
+            eyes: pose.eyes(),
+            walking: pose.walking(),
+            chest: pose.joint(bone::CHEST),
+            hips: pose.joint(bone::PELVIS),
+            shoulders: [0, 1].map(|k| pose.joint(bone::of(k, bone::ARM))),
+        }
+    }
+
+    /// The other side of this one, seen from `from`.
+    pub fn across(&self, from: Vec3) -> Vec3 {
+        2. * self.chest - from
+    }
+
+    /// Where somebody who comes from `from` is beside this one, who lies
+    /// there.
+    pub fn beside(&self, from: Vec3, apart: f32) -> Vec3 {
+        let along = (self.eyes - self.hips).with_y(0.).normalize_or(Vec3::X);
+        let side = Vec3::Y.cross(along);
+        let to = if (from - self.chest).dot(side) < 0. {
+            -side
+        } else {
+            side
+        };
+        (self.chest + to * apart + along * 0.06).with_y(0.)
+    }
+
+    /// The shoulder a hand from `from` is laid on.
+    fn shoulder(&self, from: Vec3) -> Vec3 {
+        let [a, b] = self.shoulders;
+        let near = |p: Vec3| (p - from).with_y(0.).length() - 0.6 * p.y;
+        if near(a) < near(b) { a } else { b }
+    }
+}
+
+/// How things are between a resident and the player.
+#[derive(Clone, Copy, Default)]
+struct Between {
+    warm: f32,
+    sore: f32,
+    wary: f32,
+}
+
+impl Between {
+    fn of(folk: &folk::Folk, one: usize, player: usize) -> Self {
+        let mind = folk.society.get(folk.mind(one));
+        mind.and_then(|p| p.bonds.get(folk.mind(player)))
+            .map_or_else(Self::default, |b| Self {
+                warm: b.affection.max(b.attraction).clamp(0., 1.),
+                sore: b.resentment.max(-b.affection).clamp(0., 1.),
+                wary: b.fear.clamp(0., 1.),
+            })
+    }
+
+    /// The part of the time they look at the player, `near` from 0 at the
+    /// edge of their notice to 1 beside them.
+    fn interest(self, near: f32) -> f32 {
+        let stir = self.warm.max(self.sore).max(0.8 * self.wary);
+        (0.14 + 0.34 * near + 0.36 * stir).min(0.9)
+    }
+}
+
+/// The feeling somebody goes about with, and how much of it there is.
+fn feeling(folk: Option<&folk::Folk>, i: usize) -> Option<(Cue, f32)> {
+    let person = folk?.society.get(folk?.mind(i))?;
+    let (e, amount) = person.affect.dominant()?;
+    Some((Cue::of_emotion(e), amount))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
+pub(super) fn play(
+    talk: Res<Talk>,
+    folk: Option<Res<folk::Folk>>,
+    player: Res<market::Player>,
+    cast: Res<figure::Cast>,
+    seeds: Res<Seeds>,
+    (editor, generator): (Res<studio::Editor>, Res<studio::Generator>),
+    shot: Option<Res<TonguePreview>>,
+    (view, selection): (Option<Res<viewpoint::View>>, Option<Res<ResidentSelection>>),
+    control: Option<Res<direct::Control>>,
+    (sky, day): (Option<Res<weather::Weather>>, Option<Res<daylight::Day>>),
+    session: Option<Res<SimulationSession>>,
+    (together, chats, ailing, alarm): (
+        Res<Together>,
+        Res<chat::Chats>,
+        Res<ailing::Ailing>,
+        Res<alarm::Alarm>,
+    ),
+    mut parts: Local<[Part; COUNT]>,
+    mut roots: Query<(&ResidentVisual, &mut figure::Pose)>,
+) {
+    let folk = folk.as_deref();
+    let mut stands = [None; COUNT];
+    for (resident, pose) in &roots {
+        if let Some(i) = (0..COUNT).find(|&i| resident.0 == direct::actor(i)) {
+            stands[i] = Some(Stand::of(pose));
+        }
+    }
+    let me = player.index;
+    let s = talk.session.as_ref();
+    // The listener first: the player's figure answers what they do.
+    let mut order: [usize; COUNT] = std::array::from_fn(|i| i);
+    order.sort_by_key(|&i| s.is_none_or(|s| s.partner != i));
+    for i in order {
+        let id = direct::actor(i);
+        let Some((_, mut pose)) = roots.iter_mut().find(|(r, _)| r.0 == id) else {
+            continue;
+        };
+        let who = persona(i, &cast, folk, &seeds);
+        let broad = pose.broad();
+        let hair = pose.hairdo();
+        let stiff = pose.stiff();
+        let dt = pose.passed();
+        let part = &mut parts[i];
+        part.clock += dt;
+        let done = |turn: u32| pose.done(turn);
+        let mut d = figure::Direction::default();
+        let share = together.share(i);
+        let glance = unit(who.seed, 991, (part.clock / GLANCE) as u64);
+        let taken = share.as_ref().is_some_and(|s| s.begun || s.stand.is_some());
+        let partner = s.map(|s| s.partner);
+        let mut blow = None;
+        // Who talks, and with whom: with the player, in real time, or with
+        // another resident while the world goes on.
+        let spoken = match s.filter(|_| partner == Some(i)) {
+            Some(s) => Some((s, me)),
+            None => chats.side(i),
+        };
+
+        // Whoever looks after somebody goes down beside them.
+        let cares = ailing.tends(i).and_then(|of| Some((of, stands[of]?)));
+        let tends = matches!(part.gestures.doing(), Some(d) if d.act == Gesture::Tend);
+        let place = cares.map(|(of, o)| match part.cares == Some(of) {
+            true if tends => part.knelt,
+            true => o.beside(pose.home(), STANDS_BACK),
+            false => o.beside(pose.home(), KNEELS),
+        });
+        match (cares, place) {
+            (Some((of, o)), Some(to)) if part.cares != Some(of) => {
+                let there = (to - pose.at()).with_y(0.).length() < 0.2;
+                let them = (o.chest - pose.at()).with_y(0.).normalize_or_zero();
+                let faces = them.dot(pose.turned() * Vec3::Z) > 0.75;
+                if there && faces && !pose.walking() {
+                    (part.cares, part.knelt) = (Some(of), to);
+                    part.gestures.answer(who, Gesture::Tend, 1.);
+                }
+            }
+            (None, _) => part.cares = None,
+            _ => {}
+        }
+        // Somebody who lies there is in everybody's eyes.
+        let sight = (0..COUNT)
+            .filter(|&k| k != i && ailing.lies(k))
+            .find_map(|k| {
+                let (o, me) = (stands[k]?, stands[i]?);
+                (o.at.distance(me.at) < NOTICE + 2.).then_some(o)
+            });
+
+        let whole = selection.as_ref().is_some_and(|s| s.0 == i)
+            && view
+                .as_ref()
+                .is_some_and(|v| v.full_length() && v.study().is_none());
+        // A page of the studio shows somebody as they live.
+        let lives = editor.living()
+            && editor.cue().is_none()
+            && selection.as_ref().is_some_and(|s| s.0 == i);
+        if editor.open && !lives {
+            if let Some(cue) = editor.cue() {
+                let mut t = generator.age();
+                let mut breath = None;
+                if whole {
+                    // The body is seen: the seed shows all it does.
+                    let m = part.gestures.step(
+                        who,
+                        broad,
+                        &bearing::studio(cue, hair, stiff),
+                        dt,
+                        done,
+                    );
+                    d.awake = true;
+                    d.bearing = bearing::mood(who, cue, 1.);
+                    d.act = m.act;
+                    d.weeping = part.gestures.weeping(who);
+                    breath = part.gestures.breath(who, cue);
+                    if replay(cue).is_some() {
+                        t = part.gestures.since();
+                    }
+                    if cue == Cue::Pain {
+                        // Where it hurts belongs to the seed as well.
+                        let at = who.way(cue).unit(211) * Place::ALL.len() as f32;
+                        d.ail = Ail {
+                            place: Some(Place::ALL[at as usize]),
+                            pain: 0.8,
+                            weak: 0.,
+                        };
+                    }
+                }
+                d.mood = style::face(who, cue, 1., 0, (Some(t), breath), true);
+                d.tears = bearing::water(who, cue, 1.);
+            }
+            if !whole || editor.cue().is_none() {
+                part.gestures = Gestures::default();
+            }
+            if let Some(frame) = shot.as_ref().filter(|_| i == 1).and_then(|p| p.pose) {
+                (d.voiced, d.tongue) = (true, frame.tongue);
+                (d.speech, d.mood.round) = (frame.open, frame.round);
+            }
+        } else if let Some((s, with)) = spoken {
+            let real = partner == Some(i);
+            d.awake = real;
+            let other = stands[with];
+            d.toward = other.map(|o| o.at);
+            d.look = other.map(|o| o.eyes);
+            // What is heard leads the lips; without a sound the letters do.
+            let sound = s.narration.current();
+            let lips = sound.map_or_else(|| s.lips(), |f| Some((f.open, f.round)));
+            let silent = sound.map_or(lips.is_none(), voice::Frame::silent);
+            let act = s.worn();
+            let (at, home) = (pose.at(), pose.home());
+            let beside = |o: Stand, near| home + bearing::place(home, o.at, Some(near));
+            let show = Showing {
+                stiff,
+                talking: !silent,
+                suffers: pains(&ailing, i),
+                walking: pose.walking(),
+                apart: other.map(|o| (o.at - at).with_y(0.).length()),
+                clear: other.is_some_and(|o| footing(control.as_deref(), beside(o, 0.9))),
+                stirred: s.stirred(),
+                hair,
+                taken,
+                ..Showing::plain(act.cue, act.strength, act.variant)
+            };
+            if std::mem::take(&mut part.struck) {
+                part.gestures.answer(who, Gesture::Start, 0.8);
+            }
+            let before = part.gestures.doing().copied();
+            match s.recoil {
+                Some((act, at)) if s.age >= at && part.shrank != at => {
+                    part.gestures.answer(who, act, 0.8);
+                    part.shrank = at;
+                }
+                None => part.shrank = 0.,
+                _ => {}
+            }
+            let m = part.gestures.step(who, broad, &show, dt, done);
+            blow = strikes(before.as_ref(), m.act.as_ref()).then_some(with);
+            d.act = m.act;
+            d.weeping = part.gestures.weeping(who);
+            d.bearing = bearing::mood(who, act.cue, act.strength);
+            d.tears = bearing::water(who, act.cue, act.strength);
+            if let Some((cue, k)) = act.tint {
+                d.bearing = d.bearing.lerp(&bearing::mood(who, cue, k), 0.4);
+            }
+            d.mood = s.expression(who, &part.gestures, silent);
+            d.blink = s.blink(who);
+            if let Some(frame) = sound {
+                frame.accent(&mut d.mood, act.cue, s.show);
+                d.tongue = frame.tongue;
+                d.voiced = true;
+            }
+            if let Some((open, round)) = lips {
+                // A bilabial can close even a surprised mouth, and lips
+                // pressed or pushed out loosen to speak.
+                d.mood.open = 0.;
+                d.mood.press *= 0.35;
+                d.mood.pout *= 0.5;
+                d.speech = open;
+                d.mood.round = round;
+                d.stress = s.stress();
+            }
+            if let Some(o) = other {
+                // They settle where they like to stand, and shift only when
+                // it is worth a step.
+                let like = bearing::distance(who, act.cue, act.strength);
+                let kept = part.apart.filter(|a| (a - like).abs() < 0.2);
+                let near = m.apart.or(kept).unwrap_or(like);
+                part.apart = Some(near);
+                let there = if real || m.apart.is_some() {
+                    beside(o, near)
+                } else {
+                    // Both see to the room between them, each to half of it.
+                    let gap = (o.home - home).with_y(0.).length();
+                    home + bearing::place(home, o.home, Some(0.5 * (gap + near)))
+                };
+                let most = if real { f32::INFINITY } else { LEANS };
+                if footing(control.as_deref(), there) {
+                    d.aside = (there - home).clamp_length_max(most);
+                }
+            }
+            if !real
+                && lips.is_none()
+                && let (Some(at), Some(o)) = (stands[i], stands[me])
+                && o.at.distance(at.at) < NOTICE
+                && unit(who.seed, 953, (part.clock / GLANCE) as u64) < 0.12
+            {
+                // Somebody stands by.
+                d.look = Some(o.eyes);
+            }
+        } else {
+            part.apart = None;
+            // The body comes before the heart, unless that is very full. How
+            // they bear it changes every now and then.
+            let felt = feeling(folk, i);
+            let fond = share.as_ref().and_then(|s| fond(s, glance));
+            let felt = felt.filter(|f| f.1 > 0.4).or(fond).or(felt);
+            let turn = (part.clock / (18. + 22. * unit(who.seed, 957, 0))) as u64;
+            let person = folk.and_then(|f| f.society.get(f.mind(i)));
+            let ails = person.and_then(|p| shows(p, unit(who.seed, 958, turn)));
+            let ails = ails.filter(|a| felt.is_none_or(|f| 0.75 * f.1 < a.1));
+            let frets = (sight.is_some() || ailing.helps(i)).then_some((Cue::Worried, 0.85));
+            let frets = alarm.runs(i).then_some((Cue::Afraid, 0.9)).or(frets);
+            let felt = frets.or(ails.map(|(cue, k)| (cue, 1.2 * k))).or(felt);
+            let (cue, amount) = felt.unwrap_or((Cue::Calm, 0.));
+            if felt.is_some() {
+                // Held still, so the face is built once and not every frame.
+                d.mood = style::face(who, cue, amount * 0.7, 0, (None, None), false);
+            }
+            let alive = session.as_ref().is_none_or(|s| identity::alive(&s.0, &id));
+            if !alive {
+                part.gestures = Gestures::default();
+            } else if let Some(s) = s.filter(|_| i == me) {
+                d.awake = true;
+                let other = stands[s.partner];
+                d.toward = other.map(|o| o.at);
+                d.look = other.map(|o| o.eyes);
+                let speaks = s.speaking > 0.;
+                if speaks {
+                    (d.speech, d.mood.round) = s.typed_lips();
+                    d.mood.open = 0.;
+                    d.mood.press *= 0.35;
+                    d.mood.pout *= 0.5;
+                    // They typed the words, so only their rhythm is known.
+                    d.stress =
+                        (s.age * 7.1).sin().max(0.) * unit(who.seed, 971, (s.age * 1.13) as u64);
+                }
+                if std::mem::take(&mut part.struck) {
+                    part.gestures.answer(who, Gesture::Start, 0.8);
+                }
+                let show = Showing {
+                    stiff,
+                    talking: speaks,
+                    leisure: 4.,
+                    taken,
+                    ..Showing::plain(Cue::Calm, 0., 0)
+                };
+                d.act = part.gestures.step(who, broad, &show, dt, done).act;
+                d.bearing = attend(&bearing::mood(who, cue, amount * 0.5), s);
+            } else {
+                let suffers = pains(&ailing, i);
+                let worst = suffers.into_iter().fold(0., f32::max);
+                let show = Showing {
+                    stiff,
+                    walking: pose.walking(),
+                    // Whoever is in pain does not rest from it for long.
+                    leisure: if lives {
+                        1.4
+                    } else {
+                        7. - 5.6 * (1.7 * worst).min(1.)
+                    },
+                    suffers,
+                    chill: sky
+                        .as_ref()
+                        .map_or(0., |w| (0.8 * w.rain() + w.snow()).min(1.)),
+                    hair,
+                    taken,
+                    ..Showing::plain(cue, amount * 0.9, 0)
+                };
+                part.fuss -= dt;
+                let well = worst < 0.25 && !ailing.busy(i);
+                let free = i != me && well && !taken && !pose.walking() && part.gestures.idle();
+                if free && part.fuss < 0. && hair.tied.is_some() {
+                    // Not everybody at the same time, and seldom.
+                    part.fuss = 8. + 14. * unit(who.seed, 985, part.clock as u64);
+                    let at = pose.at();
+                    let (gale, rain) = sky.as_ref().map_or((0., 0.), |w| {
+                        let wind = breeze::velocity(at.xz(), w.time).length();
+                        (
+                            (wind * (1. + 0.4 * w.cloud() + 0.55 * w.rain()) - 2.) / 5.,
+                            w.rain(),
+                        )
+                    });
+                    let hour = day.as_ref().map_or(12., |d| d.hour);
+                    let wish = bearing::grooming(who, hour, gale, rain);
+                    if wish.is_some() && wish != hair.tied && part.clock > 6. {
+                        let act = if wish == Some(true) {
+                            Gesture::TieHair
+                        } else {
+                            Gesture::LetDownHair
+                        };
+                        part.gestures.answer(who, act, 0.6);
+                        part.fuss = 90.;
+                    }
+                }
+                d.awake |= lives;
+                if lives && !whole {
+                    part.gestures = Gestures::default();
+                } else {
+                    d.act = part.gestures.step(who, broad, &show, dt, done).act;
+                }
+                d.bearing = bearing::mood(who, cue, amount * 0.9);
+                // Nobody weeps all day long. It comes over them.
+                d.weeping = d
+                    .act
+                    .filter(|a| bearing::tearful(a.act))
+                    .and_then(|_| part.gestures.weeping(who));
+                d.tears = bearing::water(who, cue, amount * 0.9);
+                if cue == Cue::Cry && d.weeping.is_none() {
+                    d.tears = d.tears.min(0.3);
+                }
+                if i != me
+                    && !lives
+                    && let (Some(folk), Some(o)) = (folk, stands[me])
+                {
+                    let calls = talk.caller == Some(i);
+                    let between = Between::of(folk, i, me);
+                    regard(&mut d, part, between, stands[i], o, calls);
+                    let far = stands[i].map_or(f32::INFINITY, |s| s.at.distance(o.at));
+                    let shaken = ailing.condition(i).shock;
+                    if between.wary.max(shaken) > 0.4 && between.wary > 0.25 && far < 3.4 {
+                        // Whoever has been hurt has not forgotten it.
+                        if !std::mem::replace(&mut part.scared, true) && !taken {
+                            let act = if between.wary + shaken > 1.1 {
+                                Gesture::Cower
+                            } else {
+                                Gesture::Shrink
+                            };
+                            part.gestures.answer(who, act, between.wary.max(shaken));
+                        }
+                    } else if far > NOTICE + 1. {
+                        part.scared = false;
+                    }
+                }
+                if let (Some(at), Some(o)) = (stands[i], chats.meets(i).and_then(|o| stands[o]))
+                    && o.at.distance(at.at) < SEES
+                {
+                    // They have seen each other, and one of them waits.
+                    d.look = Some(o.eyes);
+                    if !at.walking {
+                        d.toward = Some(o.at);
+                    }
+                }
+                if let (Some(o), None) = (sight, cares) {
+                    d.look = Some(o.eyes);
+                }
+                if alarm.runs(i) {
+                    // Nothing else is in their eyes.
+                    (d.toward, d.look) = (None, None);
+                }
+                if let (Some((spot, since)), Some(at), Some(c)) =
+                    (alarm.looks(i), stands[i], control.as_deref())
+                {
+                    if !std::mem::replace(&mut part.sought, true) {
+                        part.gestures.answer(who, Gesture::HandToChest, 0.8);
+                    }
+                    let spot = c.local(spot);
+                    let spot = Vec3::new(spot.x, at.at.y, spot.y);
+                    d.toward = Some(spot);
+                    d.look = Some(at.eyes + about(spot - at.at, since, who));
+                } else {
+                    part.sought = false;
+                }
+            }
+        }
+        if let Some(share) = share {
+            with_somebody(&mut d, &share, &pose, stands[share.other], glance);
+            // Whoever is with somebody the player speaks to lets go of them.
+            d.awake |= partner == Some(share.other);
+        }
+        if let Some(of) = ailing.comes_to(i).filter(|of| part.cares != Some(*of)) {
+            d.aids = Some(of);
+            if let Some(o) = stands[of].filter(|o| o.chest.distance(pose.at()) < TURNS_TO) {
+                (d.toward, d.look) = (Some(o.chest), Some(o.eyes));
+            }
+        }
+        if let (Some((_, o)), Some(to)) = (cares, place) {
+            if footing(control.as_deref(), to) {
+                d.aside = (to - pose.home()).with_y(0.);
+            }
+            d.toward = Some(o.chest);
+            d.look = Some(o.eyes);
+            d.lies = Some(o.shoulder(pose.at()) + Vec3::Y * 0.05);
+        }
+        if !editor.open || whole || lives {
+            let near = editor.open || d.awake || {
+                let both = stands[i].zip(stands[me]);
+                both.is_some_and(|(a, b)| a.at.distance(b.at) < READS)
+            };
+            suffer(&mut d, who, &pose, &ailing, i, near);
+        }
+        if ailing.lies(i) && !editor.open {
+            let helper = ailing.beside(i).and_then(|k| stands[k]);
+            lie(&mut d, who, &pose, &ailing, i, helper);
+            part.gestures = Gestures::default();
+            d.buried = i != me
+                && folk.is_some_and(|f| {
+                    let p = f.society.get(f.mind(i));
+                    p.and_then(|p| p.death)
+                        .is_some_and(|day| day < f.society.date)
+                });
+        }
+        if let Some(other) = blow {
+            parts[other].struck = true;
+        }
+        if pose.direction != d {
+            pose.direction = d;
+        }
+    }
+}
+
+/// Where somebody looks, from their eyes, who has come to find somebody `way`
+/// from them, for `since` seconds: there first, then all about, then there
+/// once more.
+fn about(way: Vec3, since: f32, who: Persona) -> Vec3 {
+    let first = if unit(who.seed, 993, 0) < 0.5 {
+        1.
+    } else {
+        -1.
+    };
+    let own = 0.85 + 0.3 * unit(who.seed, 993, 1);
+    let (yaw, down) = match since / own {
+        t if t < 1.1 => (0., 1.5),
+        t if t < 2.4 => (0.95, 0.5),
+        t if t < 3.8 => (-1.05, 0.5),
+        _ => (-0.10, 1.4),
+    };
+    let way = way.with_y(0.).normalize_or(Vec3::Z);
+    Quat::from_rotation_y(first * yaw) * way * 4. - Vec3::Y * down
+}
+
+/// How much somebody is in pain, out of strength and beside themselves.
+fn pains(ailing: &ailing::Ailing, i: usize) -> [f32; 3] {
+    let now = ailing.condition(i);
+    [now.pain, now.weak, now.shock]
+}
+
+/// What somebody's body does to them, whatever they are about.
+fn suffer(
+    d: &mut figure::Direction,
+    who: Persona,
+    pose: &figure::Pose,
+    ailing: &ailing::Ailing,
+    i: usize,
+    near: bool,
+) {
+    let now = ailing.condition(i);
+    if now.pain > 0.02 {
+        d.ail.place = now.site.map(|s| Place::ALL[s as usize]);
+        d.ail.pain = now.pain;
+    }
+    let weak = now.weak.max(0.5 * now.fever).max(0.6 * frailty(now.years));
+    d.ail.weak = d.ail.weak.max(weak);
+    (d.pale, d.worn) = (now.pale.min(1.), now.worn.min(1.));
+    // Heavy lids, and the skin round them drawn together.
+    d.mood.lids -= 0.30 * d.worn;
+    d.mood.squint += 0.08 * d.worn;
+    d.cough = ailing.cough(i);
+    if near {
+        style::stab(who, &mut d.mood, pose.pang());
+        if let Some(fit) = &d.cough {
+            style::cough(&mut d.mood, &fit.beat(), fit.cough.strength);
+        }
+    }
+}
+
+/// Somebody whose legs have given way, and who knows of nothing for a while.
+fn lie(
+    d: &mut figure::Direction,
+    who: Persona,
+    pose: &figure::Pose,
+    ailing: &ailing::Ailing,
+    i: usize,
+    helper: Option<Stand>,
+) {
+    let Some(down) = ailing.down(i) else { return };
+    let awake = if down.gone { 0. } else { down.awake() };
+    // The face goes slack, and does not know where it is afterwards.
+    let slack = Expression {
+        open: 0.17,
+        brow: 0.06,
+        inner: 0.05,
+        ..default()
+    };
+    let (cue, k) = if down.up.is_some() {
+        (Cue::Confused, 0.65)
+    } else {
+        (Cue::Tired, 1.)
+    };
+    let dazed = style::face(who, cue, k, 0, (None, None), false);
+    *d = figure::Direction {
+        mood: slack.lerp(dazed, awake),
+        blink: down.lids(),
+        awake: d.awake,
+        aside: pose.aside(),
+        ail: d.ail,
+        pale: if down.gone { 1. } else { d.pale.max(0.85) },
+        worn: d.worn.max(0.6),
+        down: Some(down),
+        look: helper
+            .filter(|_| down.up.is_some_and(|t| t > 3.2))
+            .map(|o| o.eyes),
+        ..default()
+    };
+}
+
+/// What shows in the face of somebody who has somebody dear at hand, by their
+/// own way of showing it, and more so while they look at each other.
+fn fond(share: &together::Share, glance: f32) -> Option<(Cue, f32)> {
+    let near = !matches!(share.deed, Deed::Handshake | Deed::Salim);
+    let cue = if near && share.warmth > 0.6 {
+        Cue::Love
+    } else {
+        Cue::Smile
+    };
+    let looks = if glance > GLANCES { 0. } else { 0.15 };
+    (share.warmth > 0.35).then_some((cue, 0.30 + 0.40 * share.warmth + looks))
+}
+
+/// What it changes that two do something together. `glance` is new every
+/// couple of seconds.
+fn with_somebody(
+    d: &mut figure::Direction,
+    share: &together::Share,
+    pose: &figure::Pose,
+    other: Option<Stand>,
+    glance: f32,
+) {
+    if let Some((stand, facing)) = share.stand {
+        d.aside = stand - pose.home();
+        d.toward = Some(pose.at() + Quat::from_rotation_y(facing) * Vec3::Z * 2.);
+    }
+    if let Some(o) = other {
+        // Two who go somewhere look where they go, and at each other now and
+        // then.
+        d.look = match share.deed {
+            Deed::HandInHand if glance > GLANCES => None,
+            Deed::Carry if share.stand.is_none() && glance > 0.55 => None,
+            _ => Some(o.eyes),
+        };
+    }
+    d.blink = d.blink.max(share.face.lids);
+    // Lips that kiss are neither open nor drawn into a smile.
+    let lips = share.face.lips;
+    d.mood.pout = d.mood.pout.max(0.85 * lips);
+    d.mood.smile *= 1. - 0.7 * lips;
+    d.mood.open *= 1. - lips;
+    d.mood.press *= 1. - lips;
+    d.speech *= 1. - lips;
+}
+
+/// Whether the blow that is held back has just come.
+fn strikes(before: Option<&bearing::Doing>, now: Option<&bearing::Doing>) -> bool {
+    // A flinch begins while the hand is still on its way.
+    const AHEAD: f32 = 0.10;
+    let (Some(a), Some(b)) = (before, now) else {
+        return false;
+    };
+    let at = b.act.blow(b.seed).map(|t| t - AHEAD);
+    a.turn == b.turn && at.is_some_and(|t| a.age < t && b.age >= t)
+}
+
+/// How the player's figure stands before what it sees.
+fn attend(own: &Mood, s: &Session) -> Mood {
+    let act = s.worn();
+    let k = act.strength.min(1.);
+    let mut m = own.lerp(&Mood::default(), 0.5);
+    match act.cue {
+        // Bends toward somebody in tears or in shame.
+        Cue::Cry | Cue::Sad | Cue::Pleading | Cue::Ashamed => {
+            m.toward += 0.55 * k;
+            m.droop += 0.15 * k;
+        }
+        Cue::Angry => {
+            m.toward -= 0.45 * k;
+            m.tense += 0.35 * k;
+        }
+        Cue::Smirk | Cue::Disgust => m.toward -= 0.25 * k,
+        Cue::Laugh | Cue::Love | Cue::Smile => m.toward += 0.2 * k,
+        _ => {}
+    }
+    m
+}
+
+/// What the player's coming by does to somebody who goes about their day.
+fn regard(
+    d: &mut figure::Direction,
+    part: &Part,
+    between: Between,
+    me: Option<Stand>,
+    player: Stand,
+    calls: bool,
+) {
+    let Some(me) = me else { return };
+    let far = (player.at - me.at).with_y(0.).length();
+    if far > NOTICE {
+        return;
+    }
+    let near = ((NOTICE - far) / (NOTICE - 1.2)).clamp(0., 1.);
+    // Whom they look at is settled anew every couple of seconds, for each
+    // person at their own times.
+    let own = me.home.x.abs().fract();
+    let turn = (part.clock / GLANCE + own).floor();
+    let draw = unit(turn as u64, 951, 0);
+    if calls || draw < between.interest(near) {
+        d.look = Some(player.eyes);
+    }
+    let beside = far < REACH + 0.3;
+    if calls || beside && !me.walking && between.sore < 0.45 {
+        // Somebody who comes that close is faced, unless they are not
+        // welcome.
+        d.toward = Some(player.at);
+    }
+    // Who is afraid of the player draws back from them.
+    let shy = between.wary * near;
+    d.bearing.toward -= 0.8 * shy;
+    d.bearing.closed = (d.bearing.closed + 0.5 * shy).min(1.);
+    d.bearing.tense = (d.bearing.tense + 0.4 * shy + 0.3 * between.sore * near).min(1.);
+}

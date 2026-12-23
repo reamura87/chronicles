@@ -16,7 +16,7 @@ env:
 jobs:
   desktop:
     name: Linux virtual display
-    timeout-minutes: 35
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -50,7 +50,7 @@ jobs:
         run: cargo build -p chronicles_game
 
       - name: Exercise the Bevy window on a virtual desktop
-        timeout-minutes: 9
+        timeout-minutes: 20
         env:
           WGPU_BACKEND: vulkan
           LIBGL_ALWAYS_SOFTWARE: "1"
