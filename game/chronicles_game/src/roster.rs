@@ -1159,8 +1159,8 @@ mod tests {
                 Some(&control.area),
             );
             life::tick_lives(&mut engine, &roster, &folk, &control, Some(&village), 0);
-            for i in 1..roster.entries.len() {
-                if let Some(st) = engine.world().spatial_state(&roster.entries[i].id)
+            for entry in roster.entries.iter().skip(1) {
+                if let Some(st) = engine.world().spatial_state(&entry.id)
                     && let Some(dst) = st.destination()
                 {
                     distinct_goals.insert((dst.x, dst.z));
@@ -1224,10 +1224,10 @@ mod tests {
         roster.activate();
 
         let mut sexes = std::collections::BTreeMap::new();
-        for i in 0..roster.entries.len() {
+        for (i, entry) in roster.entries.iter().enumerate() {
             let is_male = folk.society.get(folk.mind(i)).unwrap().sex
                 == chronicles_mind::soul::Sex::Male;
-            sexes.insert(roster.entries[i].id.clone(), is_male);
+            sexes.insert(entry.id.clone(), is_male);
         }
         let profiles = profile::build_with_sex(
             engine.world(),
@@ -1240,21 +1240,21 @@ mod tests {
         let mut min_female_hz = f32::MAX;
         let mut saw_male = false;
         let mut saw_female = false;
-        for i in 0..roster.entries.len() {
-            let id = &roster.entries[i].id;
+        for (i, entry) in roster.entries.iter().enumerate() {
+            let id = &entry.id;
             let is_male = sexes[id];
             let p = profiles[id];
             assert_eq!(
                 p.broad, is_male,
                 "NPC {i} ({}) visual body sex does not match mind sex",
-                roster.entries[i].name
+                entry.name
             );
             let tone = talk::Tone::of(&folk, &voices, i).expect("tone must exist");
             let voice_is_male = tone.is_low();
             assert_eq!(
                 voice_is_male, is_male,
                 "NPC {i} ({}) voice sex does not match mind sex",
-                roster.entries[i].name
+                entry.name
             );
             let hz = tone.hertz(talk::Engine::Formant);
             if is_male {

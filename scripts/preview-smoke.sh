@@ -71,7 +71,9 @@ expect_gone() {
   cat "preview-evidence/$1.txt"
   return 1
 }
-start_preview
+# Without a mode the game makes up a new world. These steps know the classic
+# village and its residents, and its view from above.
+start_preview --debug-001 --no-film
 expect_hud direct 'Playing Aru'
 xdotool keydown F3
 expect_hud terrain 'Terrain overview'

@@ -390,7 +390,7 @@ fn sounds(word: &str) -> Vec<(char, usize, usize)> {
             ('g', ' ') => 'k',
             // "tidak" and "tidaknya", but not "takdir" or "masakan".
             ('k', ' ') => 'ʔ',
-            ('k', 'n' | 'l' | 'm') if i > 1 && v(w[i - 1]) => 'ʔ',
+            ('k', 'l'..='n') if i > 1 && v(w[i - 1]) => 'ʔ',
             ('y', ' ') => 'i',
             _ if c.is_ascii_alphabetic() => c,
             _ => {
