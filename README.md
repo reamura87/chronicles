@@ -62,6 +62,12 @@ cargo run -p chronicles_game -- --seed 42 --era medieval --skip-creation
 
 Worlds are saved in `saves/` with **F5**.
 
+**The build ends with `LNK1120` and names that contain `.llvm.`?** The code is fine; the cache of an earlier build is damaged. Delete the cache and build again. That takes some minutes once:
+
+```powershell
+Remove-Item -Recurse -Force target\debug\incremental
+```
+
 ### Optional: local language model and voices
 
 Both run on your own computer. Nothing is sent to the cloud, and neither is part of this repository. On Windows:
