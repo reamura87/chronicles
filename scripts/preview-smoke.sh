@@ -23,11 +23,25 @@ wait_landscape() {
   done
   return 1
 }
+# Where the game was when it crashed, and what else was going on.
+ulimit -c unlimited
+crash() {
+  local core="/tmp/core.$pid"
+  # The process stays until its memory is written, which takes a while.
+  for attempt in $(seq 1 120); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  test -s "$core" || return 0
+  timeout 300 gdb -batch -iex 'set debuginfod enabled off' -ex 'bt 40' -ex 'info registers rip rsp' -ex 'x/3i $pc' -ex 'thread apply all bt 6' \
+    "$binary" "$core" >preview-evidence/crash.txt 2>&1 || true
+  grep -Ev '^\[New LWP' preview-evidence/crash.txt | head -90
+}
 # The information panel starts hidden in play. Keep it open to read it.
 start_preview() {
 ( cd "$scratch" && exec nice -n 5 "$binary" --show-panel "$@" ) >>preview-evidence/game.log 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true; rm -rf "$scratch"; tail -40 preview-evidence/game.log' EXIT
+trap 'kill "$pid" 2>/dev/null || true; rm -rf "$scratch"; tail -40 preview-evidence/game.log; crash' EXIT
 for attempt in $(seq 1 60); do
   kill -0 "$pid"
   window=$(xdotool search --onlyvisible --pid "$pid" | head -1 || true)
@@ -39,7 +53,8 @@ xdotool windowfocus "$window"
 }
 capture() {
   kill -0 "$pid"
-  import -window "$window" -define png:compression-level=1 "preview-evidence/$1.png"
+  # Without its window, `import` waits for a click on another one.
+  timeout 30 import -window "$window" -define png:compression-level=1 "preview-evidence/$1.png"
 }
 read_hud() {
     capture "$1"
@@ -71,7 +86,9 @@ expect_gone() {
   cat "preview-evidence/$1.txt"
   return 1
 }
-start_preview
+# Without a mode the game makes up a new world. These steps know the classic
+# village and its residents, and its view from above.
+start_preview --debug-001 --no-film
 expect_hud direct 'Playing Aru'
 xdotool keydown F3
 expect_hud terrain 'Terrain overview'

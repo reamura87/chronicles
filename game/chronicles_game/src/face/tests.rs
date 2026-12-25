@@ -306,6 +306,34 @@ fn under_eye_pad_flows_into_a_shallow_groove_below_the_lash_line() {
 }
 
 #[test]
+fn ribbons_of_lashes_and_brows_keep_off_the_strips_beside_them() {
+    let (p, c) = (profile(), Palette::new(profile()));
+    let face = Face::new(p);
+    let (mut eyes, mut skin) = (Paint::default(), Paint::default());
+    face.eyes(&mut eyes, &c, 0.);
+    face.skin(&mut skin, &c);
+    for (mesh, strip) in [(eyes, Surface::Glass), (skin, Surface::Hair)] {
+        let at = mesh.uv.iter().map(|uv| uv[1] * crate::surface::ATLAS.z);
+        let own: Vec<_> = at.filter(|v| v.floor() == strip as usize as f32).collect();
+        assert!(own.len() > 100);
+        assert!(own.iter().all(|v| (0.09..0.91).contains(&v.fract())));
+    }
+}
+
+#[test]
+fn skin_climbs_to_a_ridge_before_the_lower_lid() {
+    let face = Face::new(profile());
+    let at = |d: f32| face.ridge(0., d, 0.);
+    // Nothing at the edge itself, which the eye and the upper lid share.
+    assert_eq!(at(0.), 0.);
+    assert!(at(1.4) > 1. && at(1.4) > at(4.) && at(4.) > at(7.));
+    assert!(at(10.9) < 0.02 && at(11.) == 0. && at(-1.) == 0.);
+    // It ends before the corners and flattens as the eye closes.
+    assert_eq!(face.ridge(1.2, 1.4, 0.), 0.);
+    assert!(face.ridge(0., 1.4, 1.) < 0.5 * at(1.4));
+}
+
+#[test]
 fn under_eye_slider_changes_contour_and_shading_without_rebuilding_topology() {
     let [flat, mid, full] = [0, 50, 100].map(|v| {
         let mut p = profile();

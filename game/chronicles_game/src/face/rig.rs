@@ -375,6 +375,20 @@ impl Face {
         ) * (mask * (1. + self.p.value(profile::UNDER_EYE)))
     }
 
+    /// How far the skin stands before the edge of the lower lid, `d`
+    /// millimetres below it and `along` from corner to corner (-1 to 1). It
+    /// climbs from the cheek to a ridge, behind which the lid is as thick as
+    /// it is and slopes back to the eye.
+    pub(super) fn ridge(&self, along: f32, d: f32, blink: f32) -> f32 {
+        if !(0. ..11.).contains(&d) {
+            return 0.;
+        }
+        let ends = ramp((1.10 - along.abs()) / 0.52);
+        let climb = ramp(d / 1.1) * gauss((d - 1.5).max(0.) / 3.9, 0.);
+        let much = 1.30 * (1. + 0.35 * self.p.value(profile::UNDER_EYE)) + 0.35 * self.e.squint;
+        much * ends * climb * (1. - 0.6 * blink)
+    }
+
     pub(super) fn deform(&self, v: Vec3, index: usize, blink: f32) -> Vec3 {
         let p = self.p;
         let side = if v.x < 0. { -1. } else { 1. };
@@ -490,6 +504,10 @@ impl Face {
         }
         let pad = self.under_eye(x, y) * front;
         q.z += pad.x * (0.80 + 0.53 * self.e.squint) - 0.27 * pad.y;
+        // Measured on the face at rest, from the edge of the lower lid.
+        let t = (x - 31.) / 13.5;
+        let below = 1.35 * along - 4.3 * (1. - along * along).max(0.).sqrt() - y;
+        q.z += self.ridge(t, below, blink) * front;
         let orbital = ramp((y.abs() - 6.) / 9.);
         // Move the fold above the mobile lid, leaving the lash line fixed.
         let crease = self.fold(x, y) * front;

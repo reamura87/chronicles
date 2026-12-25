@@ -433,10 +433,10 @@ fn procedural_studio_hotkeys_work_for_all_residents() {
     assert!(count > RESIDENTS.len());
 
     let mut sexes = BTreeMap::new();
-    for i in 0..count {
+    for (i, entry) in roster.entries.iter().enumerate() {
         let is_male =
             folk.society.get(folk.mind(i)).unwrap().sex == chronicles_mind::soul::Sex::Male;
-        sexes.insert(roster.entries[i].id.clone(), is_male);
+        sexes.insert(entry.id.clone(), is_male);
     }
     let mut cast = figure::Cast::default();
     cast.profiles = profile::build_with_sex(engine.world(), roster.world_seed, &Edits::default(), &sexes);

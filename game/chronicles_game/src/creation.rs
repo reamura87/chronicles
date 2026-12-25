@@ -1195,11 +1195,12 @@ fn handle_input(
     mut kb: EventReader<KeyboardInput>,
     mut creation: ResMut<Creation>,
     control: Option<Res<direct::Control>>,
-    (editor, talk, settings, planner): (
+    (editor, talk, settings, planner, roster): (
         Option<Res<studio::Editor>>,
         Option<Res<talk::Talk>>,
         Option<Res<settings::Settings>>,
         Option<Res<build::Planner>>,
+        Option<Res<roster::Roster>>,
     ),
     buttons: Query<(&Interaction, &Btn), Changed<Interaction>>,
 ) {
@@ -1216,7 +1217,9 @@ fn handle_input(
         return;
     }
 
-    if keys.just_pressed(KeyCode::F4) && !talk::films() {
+    // In the classic village F4 is for earthworks. Its button still opens this.
+    let digs = !creation.open && roster.is_some_and(|r| !r.procedural);
+    if keys.just_pressed(KeyCode::F4) && !digs && !talk::films() {
         if creation.open && creation.has_started {
             creation.open = false;
             creation.focus = InputFocus::None;
@@ -1824,5 +1827,26 @@ mod tests {
             .any(|p| p[1] > p[2].saturating_add(15) && p[1] > 60);
         assert!(has_water, "map preview should render water pixels");
         assert!(has_land, "map preview should render land pixels");
+    }
+
+    #[test]
+    fn f4_opens_a_new_world_but_digs_in_the_classic_village() {
+        for procedural in [false, true] {
+            let mut roster = roster::Roster::classic();
+            roster.procedural = procedural;
+            let mut app = App::new();
+            app.add_event::<KeyboardInput>()
+                .init_resource::<Creation>()
+                .init_resource::<direct::Control>()
+                .insert_resource(roster)
+                .insert_resource(ButtonInput::<KeyCode>::default())
+                .add_systems(Update, handle_input);
+            app.world_mut().resource_mut::<Creation>().open = false;
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::F4);
+            app.update();
+            assert_eq!(app.world().resource::<Creation>().open, procedural);
+        }
     }
 }

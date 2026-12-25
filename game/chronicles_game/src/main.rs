@@ -346,7 +346,7 @@ fn main() {
                 app.add_systems(PreUpdate,studio::capture_hair.after(bevy::input::InputSystem));
             }
         }
-        if let Some(what)=std::env::args().find(|arg|matches!(arg.as_str(),"--capture-generator"|"--capture-eyes"|"--capture-skin")) {
+        if let Some(what)=std::env::args().find(|arg|matches!(arg.as_str(),"--capture-generator"|"--capture-eyes"|"--capture-lids"|"--capture-skin")) {
             app.insert_resource(save::Slot{directory:"saves/hair-preview".into(),..default()});
             app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                 std::time::Duration::from_secs_f64(1./30.)));

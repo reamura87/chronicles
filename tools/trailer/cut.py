@@ -1,18 +1,22 @@
-"""Joins the takes in target/trailer into target/video/the-chronicles-9x16.mp4.
+"""Joins the takes in target/trailer into target/video/the-chronicles-9x16.mp4,
+or with --wide those in target/trailer/wide into the-chronicles-16x9.mp4.
 
 Every shot says which take, from which second, how long, and how many times
 as fast. Needs numpy and ffmpeg. Run from the root of the repository.
 """
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
-SRC, OUT = Path("target/trailer"), Path("target/video")
+WIDE = "--wide" in sys.argv
+SRC, OUT = Path("target/trailer/wide" if WIDE else "target/trailer"), Path("target/video")
 PARTS = SRC / "parts"
 PARTS.mkdir(parents=True, exist_ok=True)
-FPS, RATE, LONG = 30, 48000, 60.0
+OUT.mkdir(parents=True, exist_ok=True)
+FPS, RATE, LONG = 30, 48000, 48.0 if WIDE else 60.0
 
 # what it shows, loudness aimed at, shots
 SCENES = [
@@ -31,6 +35,20 @@ SCENES = [
       ("knife", 27.0, 1.8, 1)]),
     ("Night", -34, [("sky", 24.3, None, 1)]),
 ]
+# The preview in the README. No knife here: anybody may open that page.
+if WIDE:
+    SCENES = [
+        ("The village", -30, [("walk", 0.0, 3.6, 1)]),
+        ("Talking", -20, [("talk", 0.1, 1.2, 1), ("talk", 2.1, 7.9, 1)]),
+        ("Residents among themselves", -23, [("chat", 0.0, 3.5, 1)]),
+        ("Closeness", -31, [("love", 6.0, 3.2, 1)]),
+        ("The studio", -20, [("studio", 1.3, 2.7, 1.5), ("studio", 6.0, 1.8, 1.4), ("studio", 9.85, 2.75, 1)]),
+        ("Weather", -29, [("rain", 0.0, 1.6, 1), ("sky", 17.5, 1.3, 1), ("sky", 21.9, 2.0, 1)]),
+        ("One planet", -30, [("land-polar", 1.2, 1.1, 1), ("land-savanna", 0.4, 1.1, 1), ("land-cherry", 0.0, 1.1, 1)]),
+        ("River and ocean", -30, [("river", 3.2, 2.4, 1), ("sea", 0.6, 2.2, 1)]),
+        ("A house", -31, [("build", 0.8, 1.4, 1), ("build", 4.2, 3.4, 7.9), ("build", 32.0, 1.2, 1)]),
+        ("Night", -34, [("sky", 24.3, None, 1)]),
+    ]
 # What the studio says about its keys is not for the film.
 PLATE = "drawbox=x={}:y={}:w={}:h={}:color=0x0b1216:t=fill"
 HINTS = {1.3: PLATE.format(30, 658, 284, 80), 6.0: PLATE.format(30, 376, 284, 80), 9.85: PLATE.format(30, 518, 284, 80)}
@@ -48,8 +66,6 @@ def db(x):
 
 
 shots, audio, at = [], [], 0.0
-air = sound("walk", 0.3, 4.5)
-air *= 10 ** ((-37 - db(air)) / 20)
 for _, aim, takes in SCENES:
     pieces = []
     for take, start, long, fast in takes:
@@ -63,8 +79,6 @@ for _, aim, takes in SCENES:
     x = np.concatenate(pieces)
     voiced = np.abs(x).max(1) > 10 ** (-40 / 20)
     x = x * 10 ** (min(aim - db(x[voiced] if voiced.sum() > RATE else x), 22) / 20)
-    # Nowhere is it quite silent.
-    x = x + np.tile(np.concatenate([air, air[::-1]]), (4, 1))[:len(x)] * (takes[0][0] != "walk")
     audio.append(x)
 assert abs(at - LONG) < 1e-6, at
 
@@ -77,7 +91,7 @@ x.astype("<f4").tofile(PARTS / "sound.f32")
 def cut(job):
     n, (take, start, frames, fast) = job
     look = [f"setpts=(PTS-STARTPTS)/{fast}", f"fps={FPS}", "setsar=1"]
-    if take == "studio":
+    if take == "studio" and not WIDE:
         look.append(HINTS[start])
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-i", SRC / f"{take}.mp4", "-an",
                     "-vf", ",".join(look), "-frames:v", str(frames), "-c:v", "libx264", "-preset", "veryfast",
@@ -90,4 +104,4 @@ with ThreadPoolExecutor(3) as pool:
 subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-i", PARTS / "list.txt", "-f", "f32le", "-ar", str(RATE),
                 "-ac", "2", "-i", PARTS / "sound.f32", "-vf", f"fade=t=in:d=0.4,fade=t=out:st={LONG - 0.7}:d=0.7", "-af", "volume=4.5dB,alimiter=limit=0.84:level=0",
                 "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart", "-t", str(LONG), OUT / "the-chronicles-9x16.mp4"], check=True)
+                "-movflags", "+faststart", "-t", str(LONG), OUT / ("the-chronicles-16x9.mp4" if WIDE else "the-chronicles-9x16.mp4")], check=True)

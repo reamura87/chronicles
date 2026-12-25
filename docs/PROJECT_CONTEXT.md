@@ -11,11 +11,12 @@ The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust 
 ## 1. Project identity
 
 - **Project:** The Chronicles
-- **Repository:** `reamura87/the-chronicles-rust-foundation`
+- **Repository:** `reamura87/chronicles` (formerly `the-chronicles-rust-foundation`)
 - **Legacy/source project:** `reamura87/the-chronicles`
 - **Legacy NPC design:** `design/vision/NPC_SYSTEM.md`
-- **Primary purpose:** migrate the simulation and game architecture from the legacy Godot implementation into a Rust workspace with a deterministic, engine-independent domain core and a Bevy client.
-- **Current status:** an incremental migration foundation. This is not yet a complete port, a complete NPC simulation, or a production-ready world renderer.
+- **Primary purpose:** a copy of the real world as a game: residents who decide for themselves, on a planet that follows the laws of nature, where things can happen that no developer wrote. [Vision and roadmap](VISION.md) holds the owner's goals.
+- **Origin:** the Rust workspace began as a migration of the simulation from the legacy Godot implementation, with a deterministic, engine-independent domain core and a Bevy client.
+- **Current status:** version 0.01, in active development. Most of the vision is not built yet.
 
 The Rust foundation should preserve the design intent of the legacy project while replacing implicit coupling with explicit domain contracts, stable identifiers, validated commands, serializable state, and deterministic orchestration.
 
@@ -57,7 +58,7 @@ The workspace currently contains these crates:
 - Keep presentation state (selection, camera, UI state) separate from world truth.
 - Prefer deterministic ordered collections and stable query ordering where practical.
 - Keep serialization backward-compatible when adding persistent fields: use an explicit migration or a carefully justified `#[serde(default)]`.
-- New event kinds and domain enums should be closed and deliberate. Do not silently accept arbitrary unknown strings as domain categories.
+- New event kinds and domain enums should be closed and deliberate. Do not silently accept arbitrary unknown strings as domain categories. Things made in play (materials, inventions, plans) are not new categories but data: describe them by properties the simulation can compute with, so that they need no entry in a list.
 
 ## 4. Simulation principles
 
@@ -69,7 +70,7 @@ These are project-wide invariants:
 4. **No invented calibration.** Do not introduce unapproved probabilities, learning rates, decay constants, half-lives, thresholds, weights, retention budgets, demographic rates, or recovery coefficients.
 5. **Determinism matters.** Any future stochastic process must use seeded/keyed deterministic randomness and stable inputs.
 6. **Explainability matters.** Domain transitions should be explicit and inspectable through commands, events, records, and tests.
-7. **AI is not the simulation authority.** AI may propose text or presentation, but the simulation must remain coherent and usable without an AI model.
+7. **AI may propose anything; the laws of the world decide.** A language model may propose text, actions, plans, inventions and names. A proposal changes nothing until the simulation has checked it like any other action (ability, knowledge, materials, place, time) and worked out its result. Accepted proposals are saved, so that loading never asks the model again. The simulation must remain coherent and usable without an AI model. See [how the unforeseen becomes possible](VISION.md#how-the-unforeseen-becomes-possible).
 8. **Preserve provenance.** Information should retain how it was acquired and, where applicable, from whom or from which shared event.
 9. **Do not duplicate facts.** Observer records should point to shared event IDs rather than copying the world event.
 10. **Do not silently destroy history.** Removal and cleanup policies must distinguish observer-owned data from shared historical facts.

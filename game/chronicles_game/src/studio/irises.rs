@@ -1,5 +1,5 @@
 //! Photographs of the eyes alone, in the light and in the dark, afraid and
-//! angry, and of the skin in light from several sides.
+//! angry, of the skin round them, and of all skin in light from several sides.
 use super::*;
 
 /// How many frames each of them has to settle in.
@@ -37,6 +37,16 @@ const EYES: [Shot; 7] = [
     shot("one", 0, 12, None, 0),
     shot("two", 2, 12, None, 0),
 ];
+/// Lids, folds and corners, without hair in the way.
+const LIDS: [Shot; 7] = [
+    shot("noon", 1, 12, None, 0),
+    shot("evening", 1, 17, None, 8),
+    shot("side", 1, 12, None, 14),
+    shot("smile", 1, 12, Some(Cue::Smile), 0),
+    shot("sad", 1, 12, Some(Cue::Sad), 0),
+    shot("man", 0, 12, None, 0),
+    shot("third", 2, 13, None, 6),
+];
 /// The skin in light from before, from the side and from behind, without hair
 /// in the way.
 const SKIN: [Shot; 7] = [
@@ -59,8 +69,15 @@ pub(in super::super) fn capture_eyes(
 ) {
     use KeyCode::*;
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
-    let skin = std::env::args().any(|arg| arg == "--capture-skin");
-    let (shots, folder) = if skin { (SKIN, "skin") } else { (EYES, "eyes") };
+    let asked = |what: &str| std::env::args().any(|arg| arg == what);
+    let skin = asked("--capture-skin");
+    let (shots, folder) = if skin {
+        (SKIN, "skin")
+    } else if asked("--capture-lids") {
+        (LIDS, "lids")
+    } else {
+        (EYES, "eyes")
+    };
     *frame += 1;
     if *frame < WARM {
         // The pipelines are made meanwhile.
@@ -94,7 +111,7 @@ pub(in super::super) fn capture_eyes(
     };
     // An expression would have the whole body show it.
     (editor.full, editor.close) = (false, true);
-    editor.hide_hair = skin;
+    editor.hide_hair = folder != "eyes";
     let turn = |keys: &mut ButtonInput<KeyCode>, on: bool, key| {
         if on {
             keys.press(key);
