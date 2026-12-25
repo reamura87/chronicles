@@ -130,7 +130,9 @@ impl Default for Settings {
             timeout: Duration::from_secs(120),
             temperature: 0.62,
             context: 4096,
-            max_tokens: 220,
+            // An answer with three moments of the body takes about 450. One cut
+            // off is no JSON and would be thrown away.
+            max_tokens: 512,
             launch: true,
             home: None,
             gguf: None,
@@ -1681,7 +1683,7 @@ mod tests {
     #[test]
     fn verbose_replies_are_trimmed_to_two_concise_sentences_preserving_cue_tags() {
         let defaults = Settings::default();
-        assert_eq!(defaults.max_tokens, 220);
+        assert!(defaults.max_tokens >= 512, "the longest answer has to fit");
         assert!(schema_text().contains(r#""maxLength":220"#));
         assert!(schema_text().contains(r#""body":"#));
 
