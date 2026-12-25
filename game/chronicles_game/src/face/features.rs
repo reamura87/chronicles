@@ -1,5 +1,6 @@
 //! Eye and mouth inserts. Their coordinates and pivots are shared with the skin.
 use super::*;
+use crate::surface::ATLAS;
 use anatomy::{CORNEA, LID};
 use rig::world;
 
@@ -88,6 +89,17 @@ fn caruncle(m: &mut Paint, start: usize, side: f32, blink: f32, iris: usize, sor
     }
 }
 
+/// Keeps thin ribbons in the middle of their strip of the atlas. A pixel on
+/// the edge of one is read a little beside it, and must not find what lies
+/// next in the atlas. `wide` in the shader undoes it.
+fn inset(uv: &mut [[f32; 2]]) {
+    for [_, v] in uv {
+        let at = *v * ATLAS.z;
+        let middle = at.floor() + 0.5;
+        *v = (middle + 0.8 * (at - middle)) / ATLAS.z;
+    }
+}
+
 impl Face {
     pub(super) fn brows(&self, m: &mut Paint, c: &Palette, forehead: &[u32]) {
         let shape = self.p.brow_shape();
@@ -162,6 +174,7 @@ impl Face {
                     (p, ink.lerp(c.skin, 0.12 + 0.18 * t * t + 0.08 * phase))
                 });
             }
+            inset(&mut m.uv[bed..]);
         }
     }
 
@@ -338,6 +351,8 @@ impl Face {
                 }
             }
             let ink = c.hair * 0.055 + tone(0x291620);
+            // How far the ridge of the lower lid stands before its edge.
+            let shelf = |u: f32| 0.55 * self.ridge(2. * u - 1., 1.1, blink);
             for (upper, row) in [(true, &top), (false, &bottom)] {
                 let sign = if upper { 1. } else { -1. };
                 // Round the moist inner rim into the lash roots. Taper the
@@ -351,29 +366,51 @@ impl Face {
                         0.68 + 0.20 * density
                     };
                     let width = thickness * (0.12 + 0.88 * arch) * (0.64 + 0.73 * u);
+                    // The lower lid is as thick as a coin, and what is seen of
+                    // that is a moist shelf from the eye up to the lashes.
+                    let width = if upper {
+                        width
+                    } else {
+                        (width + 0.46 * arch) * (0.22 + 0.78 * ramp((1. - u) * 3.4))
+                    };
                     let roll = (PI * v).sin();
                     let feather = ramp((v - 0.54) / 0.46);
+                    let rise = if upper {
+                        0.
+                    } else {
+                        shelf(u) * (width * (v - 0.26) / 1.1).clamp(0., 1.)
+                    };
                     let offset = Vec3::new(
                         side * 0.64 * arch * u.powi(3) * v,
                         sign * width * (v - 0.26),
                         0.15 + (if upper { 0.32 } else { 0.15 }) * roll * arch + 0.25 * v
-                            - 0.20 * feather,
+                            - 0.20 * feather
+                            + rise,
                     );
                     let line = ink.lerp(c.skin, if upper { 0.014 } else { 0.29 });
                     let water = c.skin * Vec3::new(0.78, 0.54 - 0.15 * sore, 0.53 - 0.13 * sore);
+                    // Bare flesh under a film of water: pink, whatever the skin,
+                    // and paler where it rounds over into the lashes.
+                    let flesh = Vec3::new(0.80, 0.44 - 0.12 * sore, 0.43 - 0.10 * sore)
+                        * (0.30 + 0.70 * c.skin.x);
+                    let water = if upper {
+                        water
+                    } else {
+                        flesh * (0.80 + 0.34 * roll)
+                    };
                     let mut tint = line.lerp(
                         water,
                         if upper {
                             0.055 + 0.19 * (1. - ramp(v * 3.))
                         } else {
-                            0.28 + 0.46 * (1. - ramp(v * 2.1))
+                            0.94 - 0.16 * ramp((v - 0.45) * 2.6)
                         },
                     );
                     let skin = c.skin
                         * if upper {
                             Vec3::new(0.51, 0.35, 0.34)
                         } else {
-                            Vec3::new(0.77, 0.59, 0.58)
+                            Vec3::new(0.93, 0.80, 0.79)
                         };
                     tint = tint.lerp(skin, feather);
                     tint = tint.lerp(water, 0.64 * (1. - arch));
@@ -394,9 +431,9 @@ impl Face {
                     let (jitter, variation) = phase.sin_cos();
                     let u = 0.18 + 0.79 * (k as f32 + 0.34 * jitter) / count as f32;
                     let root = at(row, u)
-                        + Vec3::Z * 0.465
-                        + Vec3::Y * sign * if upper { 0.57 } else { 0.25 };
-                    let len = if upper { 5.3 } else { 2.0 } * if self.p.broad { 0.72 } else { 1. };
+                        + Vec3::Z * (0.465 + if upper { 0. } else { 0.9 * shelf(u) })
+                        + Vec3::Y * sign * if upper { 0.57 } else { 0.95 };
+                    let len = if upper { 5.3 } else { 2.7 } * if self.p.broad { 0.72 } else { 1. };
                     let len = len
                         * length
                         * (0.24 + 0.77 * ramp((u - 0.18) * 2.2))
@@ -420,6 +457,7 @@ impl Face {
                             ink.lerp(c.skin, if upper { 0.07 * t * t } else { 0.11 + 0.19 * t });
                         (world(root + offset + Vec3::X * taper), tint)
                     });
+                    inset(&mut m.uv[tuft..]);
                     for color in &mut m.colors[tuft..] {
                         color[3] = 0.05 + 0.9 * (0.5 + 0.5 * variation);
                     }

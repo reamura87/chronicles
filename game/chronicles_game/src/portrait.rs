@@ -30,14 +30,14 @@ pub struct Detail {
     living: [Vec4; 26],
 }
 
-/// Whether this is hair or lashes, which are cut out of their strips strand
-/// by strand, and not skin.
+/// Whether this is hair, which is cut out of its strips strand by strand, or
+/// skin and eyes, over which brows and lashes are blended.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Cut(bool);
 
 impl From<&Detail> for Cut {
     fn from(detail: &Detail) -> Self {
-        Self(detail.atlas.w > 0.5)
+        Self(detail.atlas.w > 0.5 && detail.atlas.w < 1.5)
     }
 }
 
@@ -150,7 +150,9 @@ impl MaterialExtension for Detail {
             }
         } else if let Some(Some(target)) = fragment.targets.first_mut() {
             // The brow triangles follow the skin in the same index buffer.
-            // Blend their fringe over the lit forehead.
+            // Blend their fringe over the lit forehead. Eyes come after all
+            // skin, and their lashes after them: a lash finer than a pixel
+            // is blended as well, or it would fall apart into dots.
             target.blend = Some(BlendState::ALPHA_BLENDING);
         }
         Ok(())
@@ -252,23 +254,29 @@ fn covered(uv:vec2<f32>,k:Lock)->bool {
     return abs(at.x-id-0.5)<shown && fract(rnd.x*7.+rnd.z*3.)*shown<=w;
 }
 
+// Brows and lashes keep to the middle of their strip of the atlas.
+fn wide(uv:vec2<f32>)->vec2<f32> {
+    return vec2<f32>(uv.x,(uv.y-0.5)/0.8+0.5);
+}
+
 // A tuft of three lashes on a ribbon: rooted apart, bent, and leaning
-// together at their tips.
-fn lash(uv:vec2<f32>,own:f32,grain:f32)->bool {
+// together at their tips. How much of a pixel they cover that is `grain` wide.
+fn lash(uv:vec2<f32>,own:f32,grain:f32)->f32 {
+    var bare=1.;
     for (var i=0;i<3;i++) {
         let rnd=hash3(vec2<f32>(own*97.+f32(i)*7.,f32(i)+own*31.));
         let far=0.70+0.30*rnd.x;
         let t=uv.y/far;
-        if t>=1. {continue;}
+        if t>=1. || t<=-0.1 {continue;}
         let from_root=0.17+0.33*f32(i)+0.16*(rnd.y-0.5);
         let bend=0.10*(rnd.z-0.5)*sin(3.1416*t);
         let x=mix(from_root,0.5+0.72*(from_root-0.5),t*t)+bend;
         let w=0.056*(1.-0.92*pow(t,1.3))*(0.8+0.4*rnd.z);
-        // Finer than a pixel, some of them stand for all.
-        let shown=max(w,0.20*grain);
-        if abs(uv.x-x)<shown && fract(rnd.x*5.+rnd.y*3.+own*13.)*shown<=1.25*w {return true;}
+        // Finer than a pixel it grows fainter, and not wider or broken.
+        let shown=max(w,0.5*grain);
+        bare*=1.-clamp((shown-abs(uv.x-x))/max(grain,1e-5)+0.5,0.,1.)*min(1.75*w/shown,1.);
     }
-    return false;
+    return 1.-bare;
 }
 "#;
 
@@ -276,7 +284,7 @@ fn lash(uv:vec2<f32>,own:f32,grain:f32)->bool {
 /// casts its own without a shader.
 const CAST: &str = r#"
 #import bevy_pbr::prepass_io
-#import chronicles::strands::{lock_of,covered,lash}
+#import chronicles::strands::{lock_of,covered,lash,wide}
 @group(2) @binding(100) var<uniform> atlas:vec4<f32>;
 @group(2) @binding(101) var<uniform> skin:vec4<f32>;
 
@@ -288,7 +296,7 @@ fn blocks(in:prepass_io::VertexOutput)->bool {
     let dy=dpdy(uv);
     if atlas.w>1.5 {
         // Lashes, and of the eye itself nothing: it lies behind its lids.
-        return strip==skin.x && lash(uv,in.color.a,length(vec2<f32>(dx.x,dy.x)));
+        return strip==skin.x && lash(wide(uv),in.color.a,length(vec2<f32>(dx.x,dy.x)))>0.4;
     }
     return in.color.a<0.01 || in.color.a>1.5 || covered(uv,lock_of(uv,dx,dy,in.color.a));
 }
@@ -320,7 +328,7 @@ const SOURCE: &str = r#"
     pbr_bindings::{base_color_texture,base_color_sampler},
     pbr_functions::{apply_pbr_lighting,main_pass_post_lighting_processing},
 }
-#import chronicles::strands::{hash3,lock_of,lane,strand_seed,covered,lash}
+#import chronicles::strands::{hash3,lock_of,lane,strand_seed,covered,lash,wide}
 @group(2) @binding(100) var<uniform> atlas:vec4<f32>;
 @group(2) @binding(101) var<uniform> skin:vec4<f32>;
 
@@ -658,6 +666,86 @@ fn cloud(p:vec2<f32>)->vec3<f32> {
 }
 
 fn hump(x:f32)->f32 {return exp(-x*x);}
+
+// The skin round an eye, `p` in millimetres from between the eyes on the face
+// at rest: how far it stands out there, how dark and how red it is. It moves
+// with the lids, since the face at rest does not.
+fn orbit(p:vec2<f32>)->vec3<f32> {
+    let x=abs(p.x);
+    // No two eyes are the same, not even in one face.
+    let mine=9.*living.lids.w+select(0.,2.7,p.x>0.);
+    let old=living.lines.x;
+    let t=(x-31.)/13.5;
+    let c=clamp(t,-1.,1.);
+    let arc=sqrt(max(1.-c*c,0.));
+    // Above the edge of the upper lid, and below that of the lower one.
+    let u=p.y-1.35*c-4.7*arc;
+    let v=1.35*c-4.3*arc-p.y;
+    var out=vec3<f32>(0.);
+    if p.y>1.35*c {
+        // The skin under the brow hangs over the fold of the lid a little,
+        // and the fold wavers and is not equally deep all along.
+        let k=living.lids.x+1.28*c-3.52*c*c-living.lids.y*(1.38+0.76*c)-3.4*max(t-0.86,0.)
+            +0.15*sin(x*0.27+mine)+0.035*sin(x*0.83+2.*mine);
+        let e=p.y-k;
+        let reach=smoothstep(3.,5.5,p.y)*smoothstep(-1.22,-0.55,t)*(1.-smoothstep(0.86,1.36,t))*living.lids.z;
+        let deep=reach*(0.80+0.20*sin(x*0.19+1.3*mine));
+        let over=smoothstep(-0.50,0.45,e)*exp(-max(e,0.)/3.1);
+        let line=hump(e/0.40);
+        out.x+=deep*(0.46*over-0.20*line);
+        out.y+=deep*(0.52*line+0.13*hump((e+0.55)/0.8));
+        // A second one that does not go all the way.
+        let again=hump((e-1.7+0.9*c*c-0.12*sin(x*0.21+mine))/0.42)*reach*smoothstep(-0.5,0.2,t+0.3*sin(mine))*(1.-smoothstep(0.45,0.95,t));
+        out.x-=0.060*again;
+        out.y+=0.09*again;
+        // The lid itself is thin and creased like crepe along its length.
+        let lid=smoothstep(0.5,1.3,u)*smoothstep(0.1,-0.6,e)*smoothstep(1.25,0.9,abs(t));
+        let s=u/max(k-1.35*c-4.7*arc,1.);
+        out.x+=lid*(0.100*cloud(vec2<f32>(x*0.42+mine,s*6.5)).x+0.040*cloud(vec2<f32>(x*1.1-1.4*u,u*2.6+mine)).x);
+        out.z+=0.55*lid;
+        // Where the lashes stand the edge is rounded.
+        out.x+=0.10*hump((u-0.6)/0.5)*arc;
+    } else {
+        let ends=smoothstep(-1.04,-0.62,t)*(1.-smoothstep(0.72,1.12,t));
+        // The muscle that closes the eye is a soft roll under the lashes, with
+        // a fold below it that runs from the inner corner outwards.
+        out.x+=(0.04+0.26*old)*ends*hump((v-2.6)/1.8);
+        let way=v-5.3-0.9*c+0.6*c*c-0.25*sin(x*0.37+mine);
+        let part=smoothstep(-1.15,-0.7,t)*(1.-smoothstep(0.05,0.75,t+0.25*sin(1.7*mine)));
+        out.x-=(0.055+0.21*old)*part*hump(way/0.70);
+        out.y+=(0.075+0.13*old)*part*hump(way/0.85);
+        // The edge of the lid is as thick as a coin, moist and red.
+        let edge=arc*hump((v-0.45)/0.60);
+        out.x+=0.05*edge;
+        out.y-=0.30*edge;
+        out.z+=0.9*edge+0.12*ends*exp(-max(v,0.)/3.2);
+        // Many short lines follow it.
+        let crepe=smoothstep(0.9,2.,v)*(1.-smoothstep(6.5,11.,v))*smoothstep(1.35,0.9,abs(t));
+        out.x+=crepe*((0.042+0.09*old)*cloud(vec2<f32>((x+0.7*v)*0.34+mine,(v-0.10*x)*1.45)).x
+            +(0.022+0.03*old)*cloud(vec2<f32>(x*0.9+0.8*v,v*2.3-0.5*x+mine)).x);
+        // From the inner corner a hollow goes down between lid and cheek.
+        let q=vec2<f32>(x-17.,p.y+4.6);
+        let on=dot(q,vec2<f32>(0.812,-0.584));
+        let hollow=hump((dot(q,vec2<f32>(0.584,0.812))-0.02*on*on+0.6)/2.5)*smoothstep(-2.,3.5,on)*(1.-smoothstep(9.,21.,on));
+        out.x-=(0.42+0.35*old)*hollow;
+        out.y+=0.085*hollow;
+    }
+    // The cord that holds the inner corner, and what gathers beside it.
+    let cord=hump((x-14.9)/1.9)*hump((p.y+1.5)/1.25);
+    out.x+=0.26*cord;
+    out.z+=0.35*hump((x-16.6)/1.6)*hump((p.y+1.4)/2.2);
+    let beside=smoothstep(12.6,14.4,x)*(1.-smoothstep(16.6,18.4,x));
+    let fan=hump((p.y+3.5+0.55*(15.-x))/0.33)+0.8*hump((p.y-1.2-0.5*(15.-x))/0.33);
+    out.x-=0.055*beside*fan;
+    out.y+=0.05*beside*fan;
+    // At the outer corner the upper lid goes on over the lower one.
+    let past=x-43.9;
+    let tail=smoothstep(0.,0.9,past)*(1.-smoothstep(2.4,6.2+1.2*sin(mine),past));
+    let d=p.y-1.25+0.40*past+0.035*past*past;
+    out.x+=tail*(0.13*smoothstep(-0.35,0.35,d)*exp(-max(d,0.)/1.6)-0.10*hump(d/0.36));
+    out.y+=0.24*tail*hump(d/0.42);
+    return out;
+}
 
 // The bones and cords at the front of the shoulders, `p` in millimetres from
 // between the eyes: how far they stand out there, and how dark it is.
@@ -1059,16 +1147,8 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
     if atlas.w>1.5 {
         if strip==skin.x {
             let grain=length(vec2<f32>(dx.x,dy.x));
-#ifdef SAMPLED
-            mask=0u;
-            for (var i=0u;i<4u;i++) {
-                let o=SAMPLES[i];
-                if lash(uv+dx*o.x+dy*o.y,in.color.a,grain) {mask|=1u<<i;}
-            }
-            if mask==0u {discard;}
-#else
-            if !lash(uv,in.color.a,2.*grain) {discard;}
-#endif
+            alpha=lash(wide(uv),in.color.a,grain);
+            if alpha<0.04 {discard;}
             pbr.material.perceptual_roughness=0.9;
             pbr.material.reflectance=vec3<f32>(0.);
             pbr.material.metallic=0.;
@@ -1160,7 +1240,9 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
         if strip==1. {
             // The bed of a brow carries all its hairs. Thin strips beside it
             // stand off the skin.
-            alpha=select(0.62*smoothstep(0.,0.23,uv.y)*(1.-smoothstep(0.56,1.,uv.y)),brow(uv),in.color.a<0.5);
+            let at=wide(uv);
+            alpha=select(0.62*smoothstep(0.,0.23,at.y)*(1.-smoothstep(0.56,1.,at.y)),
+                brow(at)*smoothstep(-0.02,0.04,at.y)*(1.-smoothstep(0.90,1.,at.y)),in.color.a<0.5);
             pbr.material.base_color=vec4<f32>(in.color.rgb,1.);
             if alpha<0.012 {discard;}
             pbr.material.perceptual_roughness=0.85;
@@ -1208,7 +1290,12 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
                 let mm=select(uv*scale,vec2<f32>(uv.x*190.,22.*slope),face);
                 let p=mat2x2<f32>(1.27,0.64,-0.64,1.27)*mm
                     +0.34*sin(mm.yx*0.89+mm*0.31);
-                let pore=pore_field(p)*resolve*softness*amount;
+                var fine=1.;
+#ifdef VERTEX_UVS_B
+                // The skin of the lids has hardly any.
+                if face {fine=1.-0.8*exp(-pow((abs(in.uv_b.x)-31.)/17.,4.)-pow((in.uv_b.y-0.5)/9.5,4.));}
+#endif
+                let pore=pore_field(p)*resolve*softness*amount*fine;
 #ifdef VERTEX_TANGENTS
                 let t=in.world_tangent.xyz;
                 let b=cross(pbr.N,t);
@@ -1294,19 +1381,22 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
                     let b=cloud(own.yx*vec2<f32>(2.9,3.3)+11.);
                     slope+=near*(0.034*a.yz+0.026*b.zy);
                 }
-                // The fold over the eye, and a fainter one above it.
-                if living.lids.z>0. && p.y>2. && p.y<22. && x>13. && x<52. {
-                    let t=clamp((x-31.)/13.5,-1.3,1.3);
-                    let c=clamp(t,-1.,1.);
-                    let h=living.lids.x+1.28*c-3.52*c*c-living.lids.y*(1.38+0.76*c);
-                    let reach=smoothstep(3.,5.5,p.y)*(1.-smoothstep(0.75,1.3,abs(t)));
-                    let w=max(0.42,0.8*grain);
-                    let d=(p.y-h)/w;
-                    let line=exp(-d*d)*reach*0.42/w*living.lids.z*front;
-                    slope.y-=1.05*d*line;
-                    pbr.material.base_color*=vec4<f32>(vec3<f32>(1.)-vec3<f32>(0.34,0.47,0.45)*line,1.);
-                    let faint=exp(-pow((p.y-h-2.1-0.5*c)/max(0.35,0.8*grain),2.))*reach*front;
-                    pbr.material.base_color*=vec4<f32>(vec3<f32>(1.)-vec3<f32>(0.05,0.08,0.075)*faint,1.);
+                // Lids, folds, bags and corners. A pixel sees no finer than itself.
+                if living.lids.z>0. && grain<2.6 && x>11. && x<56. && p.y>-22. && p.y<18. {
+                    let much=smoothstep(11.,14.,x)*(1.-smoothstep(51.,56.,x))*smoothstep(-22.,-17.,p.y)
+                        *(1.-smoothstep(14.,18.,p.y))*(1.-smoothstep(1.4,2.6,grain));
+                    let h=max(0.11,0.55*grain);
+                    let here=orbit(p);
+                    slope+=much*vec2<f32>(orbit(p+vec2<f32>(h,0.)).x-here.x,orbit(p+vec2<f32>(0.,h)).x-here.x)/h;
+                    // Blood shows through thin skin, and here and there a vein.
+                    let vein=cloud(own*vec2<f32>(0.17,0.26)+3.*small.yz*0.05);
+                    let blue=hump(vein.x/(0.022+0.05*grain))*0.5/(0.5+grain)
+                        *exp(-pow((x-29.)/11.,2.)-pow((p.y-1.)/8.5,2.));
+                    pbr.material.base_color*=vec4<f32>(vec3<f32>(1.)-much*(vec3<f32>(0.62,0.92,0.90)*here.y
+                        +vec3<f32>(0.015,0.125,0.085)*here.z+vec3<f32>(0.085,0.050,0.012)*blue),1.);
+                    // Moist at the edge, and finely creased skin shines less.
+                    pbr.material.perceptual_roughness=clamp(pbr.material.perceptual_roughness
+                        -much*(0.10*here.z-0.20*here.y),0.2,1.);
                 }
                 pbr.N=normalize(pbr.N-(ex*slope.x+ey*slope.y)*front);
             }

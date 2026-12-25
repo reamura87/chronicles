@@ -302,18 +302,18 @@ impl Face {
         let flush = self.e.blush;
         let mut color = c.skin
             * (Vec3::ONE
-                - Vec3::new(0.15, 0.25, 0.23) * socket
+                - Vec3::new(0.115, 0.19, 0.17) * socket
                 - Vec3::new(-0.012, 0.135, 0.072) * blush * (1. + 1.3 * flush)
                 - Vec3::new(0., 0.05, 0.045) * flush * mask)
             * (1. - 0.76 * nostril);
         let lid = POINTS[index][9] as f32 * 0.0001;
         let liner = if lid > 0. {
-            (0.65 - 0.31 * blink) * ramp(lid * 2.25)
+            (0.52 - 0.22 * blink) * ramp(lid * 2.25)
         } else {
-            0.49 * ramp(-lid * 1.43)
+            0.27 * ramp(-lid * 1.43)
         };
         let crease = self.fold(x, y) * mask;
-        color *= Vec3::ONE - Vec3::new(0.36, 0.50, 0.47) * crease * (1. - 0.81 * blink);
+        color *= Vec3::ONE - Vec3::new(0.24, 0.34, 0.32) * crease * (1. - 0.81 * blink);
         let pad = self.under_eye(x, y) * mask;
         color *=
             Vec3::ONE + Vec3::new(0.11, 0.08, 0.09) * pad.x - Vec3::new(0.09, 0.14, 0.12) * pad.y;
