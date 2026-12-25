@@ -5,6 +5,8 @@
 
 A life simulation in a world made entirely by code. Every world grows from a seed: its land, rivers, weather, houses and the people who live there. The residents remember what you say, feel something about it, and answer in their own voice.
 
+The aim is a copy of the real world: people who decide for themselves, on a planet that follows the laws of nature, where things can happen that nobody wrote. Most of that is still ahead. The [vision and roadmap](docs/VISION.md) says what exists, what is missing and where you can help.
+
 Built in Rust with [Bevy](https://bevyengine.org) 0.16. Version 0.01, in active development.
 
 [![Scenes from the game: the village, a conversation, the character studio, the weather, other lands, a river and a house being built](https://github.com/reamura87/chronicles/releases/download/v0.01/preview.webp)](https://github.com/reamura87/chronicles/releases/download/v0.01/preview.mp4)
@@ -121,11 +123,14 @@ The simulation does not depend on Bevy. The game only shows it and passes on wha
 
 More to read:
 
+- [Vision and roadmap](docs/VISION.md): the goals, what is missing and what you can take
 - [Project context](docs/PROJECT_CONTEXT.md): architecture, principles and decisions
 - [Migration status](docs/MIGRATION_STATUS.md): what each stage added, and what is still missing
 - [Faces, hair and voices](docs/FACE.md) and [bodies](docs/BODY.md)
 
 ## Contributing
+
+Looking for something to do? The roadmap lists [parts you can take](docs/VISION.md#where-you-can-help), for people who know geology, astronomy, biology or politics as well as Rust.
 
 Run what CI runs before you open a pull request:
 
@@ -140,7 +145,7 @@ Three rules matter most:
 
 1. **Visuals come from code.** CI rejects image files.
 2. **Simulation crates stay free of Bevy**, and give the same result for the same seed.
-3. **The language model never decides.** It only puts into words what the simulation has decided.
+3. **A language model may propose, the simulation decides.** The game must also work without a model.
 
 The scenes of the preview are scripts in [`tools/trailer`](tools/trailer). With `ffmpeg` on the path, `--capture-trailer=tools/trailer/walk.txt --wide` records one of them.
 
