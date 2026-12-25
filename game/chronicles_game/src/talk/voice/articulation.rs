@@ -12,11 +12,13 @@ pub(super) fn duration(c: char, after: char) -> f32 {
         'y' | 'w' => 5.,
         'ʔ' => 4.,
         c if vowel(c) => {
-            if after.is_alphabetic() {
-                9.
+            // An open jaw takes longer to move than a nearly closed one.
+            let own = if matches!(c, 'i' | 'u' | 'ɪ' | 'ʊ') {
+                0.88
             } else {
-                13.
-            }
+                1.
+            };
+            own * if after.is_alphabetic() { 9. } else { 13. }
         }
         's' | 'ʃ' | 'z' | 'f' | 'h' | 'ŋ' | 'ɲ' => 8.,
         'r' => 4.,
@@ -96,7 +98,8 @@ fn phone(c: char) -> Phone {
         'ŋ' => (0.60, 0.01, 0.19, 0.),
         's' | 'z' => (if c == 'z' { 0.42 } else { 0. }, 0., 0.14, -0.25),
         'f' | 'v' => (if c == 'v' { 0.38 } else { 0. }, 0., 0.09, -0.10),
-        'h' => (0., 0.56, 0.32, 0.),
+        // Soft and half voiced, as between the vowels of "tahu".
+        'h' => (0.24, 0.24, 0.32, 0.),
         'x' => (0., 0.12, 0.30, 0.),
         'ʃ' => (0., 0., 0.19, 0.34),
         'b' | 'p' | 'd' | 't' | 'k' | 'g' | 'c' | 'j' => {
@@ -139,6 +142,8 @@ pub(super) struct Gesture {
     pub(super) phone: Phone,
     pub(super) next: Phone,
     pub(super) duration: f32,
+    /// Blocks of it that have gone by.
+    pub(super) at: f32,
     pub(super) link: bool,
     pub(super) release: f32,
     pub(super) burst: f32,
@@ -194,6 +199,7 @@ impl Gesture {
             phone: p,
             next,
             duration,
+            at: 0.,
             link,
             release: (duration - lag).max(0.5),
             burst,

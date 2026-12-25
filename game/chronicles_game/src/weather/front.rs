@@ -56,7 +56,7 @@ impl Front {
     }
     pub fn new(w: &hydro::Water) -> Self {
         let tick = w.clock;
-        let ocean = climate::Ocean::sample(*LAND, tick);
+        let ocean = climate::Ocean::sample(land(), tick);
         let day = tick / u64::from(DAY);
         let hour = tick % u64::from(DAY);
         let start = climate::landfall_time(day);
@@ -67,7 +67,7 @@ impl Front {
             hour.saturating_sub(start)
         };
         let possible = (start..start + 360).contains(&hour)
-            && LAND.hash(day as i32, 0, 7223) < 0.045 + 0.025 * ocean.enso.abs();
+            && land().hash(day as i32, 0, 7223) < 0.045 + 0.025 * ocean.enso.abs();
         let mut pattern = if w.mode == Pattern::Auto && w.desert {
             Pattern::Drought
         } else {
@@ -76,8 +76,8 @@ impl Front {
         let mut storm = Vec4::ZERO;
         if (forced || (possible && pattern == Pattern::Auto))
             && let Some(origin) = climate::genesis(
-                *LAND,
-                climate::Ocean::sample(*LAND, day * u64::from(DAY)),
+                land(),
+                climate::Ocean::sample(land(), day * u64::from(DAY)),
                 day,
                 forced,
             )
@@ -102,9 +102,9 @@ impl Front {
         let itcz = climate::convergence(lat, self.ocean.axis);
         let slot = self.tick / 180;
         let x = terrain::longitude(p.x - climate::wind_at(p).x * (self.tick % 180) as f32 * 0.032);
-        let pressure = LAND.noise(x, p.y, 48., slot.wrapping_add(8244));
+        let pressure = land().noise(x, p.y, 48., slot.wrapping_add(8244));
         let blend = smooth((x.abs() - 100.) / 28.) * 0.5;
-        let seam = LAND.noise(x - x.signum() * 256., p.y, 48., slot.wrapping_add(8244));
+        let seam = land().noise(x - x.signum() * 256., p.y, 48., slot.wrapping_add(8244));
         let mut front = pressure.lerp(seam, blend) + 0.27 * climate::horse(lat) - 0.31 * itcz;
         front -= 0.24 * self.ocean.anomaly(p);
         if self.pattern == Pattern::Monsoon {
@@ -136,7 +136,7 @@ mod tests {
                 let (x, z) = (x as f32, z as f32);
                 let c = biome::climate(x, z);
                 let (lift, shadow) = biome::exposure(x, z, c.elevation);
-                let dry_temp = 14. + z * 0.238 + (LAND.noise(x, z, 36., 703) - 0.5) * 10.
+                let dry_temp = 14. + z * 0.238 + (land().noise(x, z, 36., 703) - 0.5) * 10.
                     - 0.58 * c.elevation.max(0.);
                 if lift > 0.5 && shadow < 0.1 {
                     assert!(c.temp < dry_temp);

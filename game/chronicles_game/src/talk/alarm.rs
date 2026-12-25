@@ -100,7 +100,7 @@ fn there(
     let round = |k: usize, of: usize| Vec2::from_angle(k as f32 / of as f32 * TAU);
     let nearest =
         |found: &mut dyn Iterator<Item = Goal>| found.min_by_key(|g| g.stand.distance_squared(at));
-    let land = *terrain::LAND;
+    let land = terrain::land();
     let goal = match place {
         Place::Well => Some(site(folk::sites(i)[1].position)),
         Place::Market => Some(site(needs::WEST[0].position)),
@@ -157,6 +157,7 @@ pub(super) fn run(
     mut folk: ResMut<folk::Folk>,
     mut session: ResMut<SimulationSession>,
     (ailing, chats, editor): (Res<ailing::Ailing>, Res<chat::Chats>, Res<studio::Editor>),
+    blade: Res<blade::Blade>,
     (control, player): (Res<direct::Control>, Res<market::Player>),
     time: Res<Time>,
     real: Option<Res<Time<Real>>>,
@@ -174,10 +175,13 @@ pub(super) fn run(
         let state = engine.world().spatial_state(&direct::actor(i))?;
         Some(state.position())
     };
-    for (i, resident) in RESIDENTS.iter().enumerate() {
+    for i in 0..roster::len() {
         let able = i != me
             && !alarm.runs(i)
             && !ailing.busy(i)
+            // Nobody walks out of a knife, and whoever runs from one goes on.
+            && !together.stabs(i)
+            && blade.flees(i).is_none()
             && identity::alive(engine, &direct::actor(i));
         let mind = folk.society.get(folk.mind(i)).filter(|_| able);
         let Some(news) = mind.and_then(|p| p.memory.tidings.iter().find(|t| t.urgent())) else {
@@ -191,7 +195,7 @@ pub(super) fn run(
         let Some(at) = place(engine, i).filter(|_| folk.free(i) && !chats.holds(i)) else {
             continue;
         };
-        let others = (0..RESIDENTS.len()).filter(|&o| o != i && o != me);
+        let others = (0..roster::len()).filter(|&o| o != i && o != me);
         let about = { others }.find(|&o| news.people.contains(folk.mind(o)));
         let told = news.place;
         let known = told.and_then(|p| Some((p, there(area, i, p, at, 0.)?)));
@@ -208,15 +212,16 @@ pub(super) fn run(
                 let stand = hail::beside(area, spot, at);
                 (
                     Goal { stand, spot },
-                    format!("mencari {}", RESIDENTS[o].name),
+                    format!("mencari {}", roster::name(o)),
                 )
             }
             _ => (home(i), "pulang".to_owned()),
         };
         if folk.seek(engine, area, i, goal.stand) {
             folk.hasten(i);
-            info!("talk: {} runs to see for themselves", resident.name);
-            hail::note(&mut talk, format!("{} berlari {whither}", resident.name));
+            let who_name = roster::name(i);
+            info!("talk: {} runs to see for themselves", who_name);
+            hail::note(&mut talk, format!("{} berlari {whither}", who_name));
             alarm.runs.push(Run {
                 index: i,
                 about,
@@ -257,7 +262,7 @@ pub(super) fn run(
         if r.looked < LOOKS {
             return true;
         }
-        let (who, name) = (folk.mind(i).clone(), RESIDENTS[i].name);
+        let (who, name) = (folk.mind(i).clone(), roster::name(i));
         let so = folk.society.look_into(&who);
         // The day may have shown it to them before they came to look.
         let lied = folk.society.deceived(&who, folk.mind(me));
@@ -301,8 +306,8 @@ mod tests {
     #[test]
     fn there_is_somewhere_to_run_to_from_wherever_they_live() {
         let area = direct::Control::default().area;
-        for (i, resident) in RESIDENTS.iter().enumerate() {
-            for at in [resident.position, folk::Folk::home(i)] {
+        for i in 0..roster::len() {
+            for at in [roster::entry(i).spawn, folk::Folk::home(i)] {
                 for place in [
                     Place::River,
                     Place::Lake,
@@ -417,7 +422,7 @@ mod tests {
             seconds += 0.05;
         }
         let to = place(&app);
-        let bank = (to.x - terrain::LAND.river(to.y)).abs();
+        let bank = (to.x - terrain::land().river(to.y)).abs();
         assert!(
             alarm(&app).is_some() && bank < 5.,
             "{to}, {bank} m from the river"

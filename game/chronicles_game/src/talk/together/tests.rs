@@ -381,3 +381,54 @@ fn nobody_leaves_an_embrace_for_their_bed_but_hunger_ends_a_walk() {
         "{notice:?}"
     );
 }
+
+/// Along the river there is little room to stand, but whoever can come up to
+/// somebody there also finds a place to go at them from.
+#[test]
+fn there_is_ground_for_a_knife_wherever_two_can_stand_by_the_river() {
+    let control = direct::Control::default();
+    let open = |at: Vec3| footing(Some(&control), at);
+    let mut p = Pair::new(
+        Wanted {
+            who: [0, 2],
+            deed: Deed::Stab,
+            warmth: 0.,
+            comfort: 0.,
+            wait: [0.; 2],
+            by: 0,
+            of: Some(0),
+            lasting: f32::INFINITY,
+            place: Some(Place::Belly),
+        },
+        0,
+    );
+    let (mut all, mut none) = (0, Vec::new());
+    for apart in [0.45, 0.6, 0.75] {
+        p.plan.apart = apart;
+        for z in -56..=56 {
+            let z = 0.5 * z as f32;
+            let river = terrain::land().river(z);
+            for side in [-1., 1.] {
+                let bank = (0..60).map(|k| Vec3::new(river + side * 0.1 * k as f32, 0., z));
+                let Some(them) = bank.into_iter().find(|at| open(*at)) else {
+                    continue;
+                };
+                for k in 0..24 {
+                    let way = k as f32 / 24. * std::f32::consts::TAU;
+                    for far in [0.8, 1.4, 2.1] {
+                        let me = them + ahead(way) * far;
+                        if !open(me) {
+                            continue;
+                        }
+                        all += 1;
+                        if meets(&p, [me, them], [0.; 2], Some(1), &open).is_none() {
+                            none.push((apart, me, them));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{} of {all} without ground: {:?}", none.len(), none.first());
+    assert!(all > 1000 && none.is_empty(), "{} of {all}", none.len());
+}

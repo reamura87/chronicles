@@ -82,7 +82,9 @@ pub fn address(society: &Society, npc: &Person, player: &Person, lang: Lang) -> 
     if knows {
         return player.name.clone();
     }
-    if modern {
+    if pre {
+        s("stranger", "orang asing")
+    } else if modern {
         s(
             if female { "miss" } else { "mister" },
             if female { "Mbak" } else { "Mas" },

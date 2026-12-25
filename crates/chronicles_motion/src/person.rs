@@ -10,7 +10,7 @@ use crate::{
     gait::Way,
     hand::{Hang, Hold},
     marks::Marks,
-    math::{Spring, lerp, signed, smooth, unit, wander},
+    math::{Spring, bell, lerp, signed, smooth, swell, unit, wander},
     pose::{Digits, Joints},
     rig::Skeleton,
     together::{self, Deed, Me, Partner, Seen, With},
@@ -93,6 +93,8 @@ pub struct Ask {
     pub lies: Option<Vec3>,
     /// The face's own nod, turn and tilt.
     pub nod: Vec3,
+    /// Optional neural/LLM motion drive. `None` keeps pure procedural control.
+    pub neural: Option<crate::neural::NeuralDrive>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -145,6 +147,13 @@ struct Habit {
     old: f32,
 }
 
+fn urgent_act(act: Act) -> bool {
+    matches!(
+        act,
+        Act::Start | Act::AlmostSlap | Act::Freeze | Act::Shrink | Act::BackAway | Act::Cower
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct Person {
     pub body: Actor,
@@ -191,10 +200,14 @@ pub struct Person {
     near: Vec3,
     /// How far they lean into their steps.
     stoop: f32,
+    /// How much of what a body does out of boredom shows, 0 to 1.
+    bored: f32,
     started: bool,
     pub full: f32,
     /// What it does to its hair just now.
     pub hair: Strands,
+    /// Lazy per-person 30 Hz neural animation stepper (only allocated when used).
+    neural: Option<crate::neural::NeuralStepper>,
 }
 
 impl Person {
@@ -244,9 +257,11 @@ impl Person {
             winded: 0.,
             near: Vec3::ZERO,
             stoop: 0.,
+            bored: 0.,
             started: false,
             full: 0.,
             hair: Strands::default(),
+            neural: None,
         }
     }
 
@@ -402,12 +417,29 @@ impl Person {
         if !ask.still && down.is_none() {
             about.1 = self.idle(&marks, &mood, walking, held, &mut a);
         }
+        // Whoever has nothing to do sighs, rolls a stiff shoulder or neck,
+        // looks about and rocks on the soles.
+        let free = !(ask.still || held || walking || doing.is_some());
+        let free = free && with.is_none() && down.is_none() && !speaking && self.rest > 1.5;
+        let free = free && ail.pain.max(ail.weak) < 0.3 && ask.weeping.is_none();
+        let bored = if free { 1. } else { 0. };
+        self.bored += (bored - self.bored) * (1. - (-2.5 * dt).exp());
+        if self.bored > 0.003 {
+            let looks = ask.look.is_none();
+            self.habit
+                .whims(self.clock, self.bored, looks, &mood, &mut a, &mut sh);
+        }
         let mut pace = Pace::of(if walking || self.body.walker.amount > 0.3 {
             0.55
         } else {
             1.5
         });
-        self.posture(&mood, &mut a, &mut sh);
+        let live = if ask.still || down.is_some() || walking {
+            0.
+        } else {
+            awake
+        };
+        self.posture(&mood, live, sh.breath, &mut a, &mut sh);
         let hand = ail.uses(self.habit.hand);
         // Who holds a hurt arm goes to where that one is bound for.
         let arms = ail::Arms::seen(&self.body.skeleton, &self.body.meant);
@@ -454,49 +486,17 @@ impl Person {
         let mut size = 1.;
         let calm = sh;
         if let Some(d) = doing {
-            let back = Quat::from_rotation_y(-way.facing);
-            let who = Who {
-                marks: &marks,
-                own: d.own,
-                seed: d.seed,
-                broad: self.body.skeleton.broad,
-                strength: d.strength,
-                hand,
-                other: ask.look.map(|p| back * (p - way.root) / way.scale),
-                lies: ask.lies.map(|p| back * (p - way.root) / way.scale),
-                clock: self.clock,
-                stress,
-                hurt: ail.hurts(),
-                arms,
-            };
-            // Somebody who means something lets go of what the hands were
-            // idly doing.
-            let mut with = a;
-            with.hands = self.habit.stand().hands;
-            with.digits = [Digits::loose(); 2];
-            let own = (self.habit.seed, self.habit.hand);
-            let mut held = ail.tend((&marks, &arms), own, self.place, (true, false), &mut with);
-            let slung = with;
-            let mut m = act::play(d.act, d.age, &who, &self.hands, &mut with, &mut sh);
-            // The arm that hurts is not lifted for anything.
-            if let Some((ail::Place::Arm(k), _)) = ail.hurts().filter(|_| held > 0) {
-                (with.hands[k], with.digits[k]) = (slung.hands[k], slung.digits[k]);
-                with.first = k;
-                m.pace = m.pace.keep(k);
-            }
-            if m.over {
+            let (with_d, sh_d, m, held, over) = self.eval_doing(
+                d, &a, &sh, &marks, arms, ail, hand, ask, &way, stress,
+            );
+            if over {
                 self.done = Some(d.turn);
                 if self.about.0.is_some() {
-                    pace = Pace::of(1.1);
+                    pace = Pace::of(1.15).morphism(self.habit.hand, 1.15);
                 }
             } else {
-                // What it does with a hand comes before what that one held.
-                for k in 0..2 {
-                    if with.hands[k] != slung.hands[k] {
-                        held &= !(1 << k);
-                    }
-                }
-                a = with;
+                sh = sh_d;
+                a = with_d;
                 pace = m.pace;
                 size = 0.6 * (1. + a.shift.y / 0.3).max(0.);
                 about = (Some((About::Act(d.act), d.turn)), m.step);
@@ -513,8 +513,14 @@ impl Person {
             };
             let pelvis = self.joints().all[bone::PELVIS];
             let pelvis = (pelvis.at, pelvis.turn);
+            let own_hand = (self.habit.seed, self.habit.hand);
             let own = (&marks, self.habit.hand);
             let m = fall.play(d, own, pelvis, self.clock, &mut fallen, &mut sh);
+            if d.wound.is_some() && m.step == 1 {
+                // As long as they are on their feet they hold on to it.
+                let at = (&marks, &arms);
+                ail.tend(at, own_hand, self.place, (false, false), &mut fallen);
+            }
             a = fallen;
             pace = m.pace;
             size = 0.;
@@ -616,7 +622,7 @@ impl Person {
         let beside = |p: Vec3| seen.as_ref().map_or(f32::MIN, |s| s.depth(p));
         let near = seen.is_some() && close > 0.;
         // A laugh that is cut short still ebbs away.
-        const EBB: f32 = 0.42;
+        const EBB: f32 = 0.48;
         let left = |t: f32| 1. - smooth(t / EBB);
         if about.0 != self.about.0 {
             self.ebb = (self.shook.and(&self.ebb.0, left(self.ebb.1)), 0.);
@@ -628,6 +634,35 @@ impl Person {
         }
         if !walking {
             hipshot(&mut a, size * (1. - 0.45 * old));
+        }
+        if let Some(drive) = ask.neural
+            && !ask.still
+            && down.is_none()
+            && with.is_none()
+            && !walking
+            && tends == 0
+            && drive.blend > 0.01
+        {
+            let stepper = self.neural.get_or_insert_with(|| {
+                crate::neural::NeuralStepper::new(
+                    crate::neural::NeuralMotion::load_default(),
+                    self.habit.seed,
+                )
+            });
+            stepper.step_and_apply(
+                dt,
+                &mut a,
+                &mut sh,
+                &mood,
+                ask.speech,
+                stress,
+                &drive,
+                &self.body.pose,
+                &self.body.joints,
+                &self.body.skeleton,
+            );
+        } else if let Some(stepper) = &mut self.neural {
+            stepper.reset();
         }
         for (side, digits) in a.digits.iter_mut().enumerate() {
             *digits = digits.alive(self.habit.seed, side, self.clock, awake);
@@ -662,6 +697,14 @@ impl Person {
             }
             if let Some(k) = now.filter(|_| was.is_none()) {
                 pace = pace.hand(k, 0., 0.37);
+            }
+        }
+        if new && !tended && with.is_none() && down.is_none() {
+            let incoming_urgent = matches!(about.0, Some((About::Act(act), _)) if urgent_act(act));
+            if self.about.0.is_some() && about.0.is_some() && self.about.0 != about.0 && !incoming_urgent {
+                pace = pace.morphism(self.habit.hand, 0.58);
+            } else if self.about.0.is_some() && about.0.is_none() {
+                pace = pace.morphism(self.habit.hand, 1.05);
             }
         }
         if with.is_none() && !tended {
@@ -785,8 +828,61 @@ impl Person {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn eval_doing(
+        &self,
+        d: Doing,
+        base_a: &Aim,
+        base_sh: &Shake,
+        marks: &Marks,
+        arms: ail::Arms,
+        ail: Ail,
+        hand: usize,
+        ask: &Ask,
+        way: &Way,
+        stress: f32,
+    ) -> (Aim, Shake, act::Moment, u32, bool) {
+        let back = Quat::from_rotation_y(-way.facing);
+        let who = Who {
+            marks,
+            own: d.own,
+            seed: d.seed,
+            broad: self.body.skeleton.broad,
+            strength: d.strength,
+            hand,
+            other: ask.look.map(|p| back * (p - way.root) / way.scale),
+            lies: ask.lies.map(|p| back * (p - way.root) / way.scale),
+            clock: self.clock,
+            stress,
+            hurt: ail.hurts(),
+            arms,
+        };
+        let mut with = *base_a;
+        let mut sh = *base_sh;
+        with.hands = self.habit.stand().hands;
+        with.digits = [Digits::loose(); 2];
+        let own = (self.habit.seed, self.habit.hand);
+        let mut held = ail.tend((marks, &arms), own, self.place, (true, false), &mut with);
+        let slung = with;
+        let mut m = act::play(d.act, d.age, &who, &self.hands, &mut with, &mut sh);
+        if let Some((ail::Place::Arm(k), _)) = ail.hurts().filter(|_| held > 0) {
+            (with.hands[k], with.digits[k]) = (slung.hands[k], slung.digits[k]);
+            with.first = k;
+            m.pace = m.pace.keep(k);
+        }
+        let over = m.over;
+        if !over {
+            for k in 0..2 {
+                if with.hands[k] != slung.hands[k] {
+                    held &= !(1 << k);
+                }
+            }
+        }
+        (with, sh, m, held, over)
+    }
+
     /// What a feeling does to somebody who only stands or walks.
-    fn posture(&self, m: &Mood, a: &mut Aim, sh: &mut Shake) {
+    fn posture(&self, m: &Mood, live: f32, breath: f32, a: &mut Aim, sh: &mut Shake) {
         // A back that is bent already does not sag any further.
         let bent = a.pelvis.x + a.waist.x + a.chest.x;
         let d = m.droop
@@ -813,6 +909,23 @@ impl Person {
             }
             let runs = 0.42 * self.body.walker.running();
             a.digits[side] = a.digits[side].lerp(&Digits::fist(), runs.max(0.55 * m.tense));
+        }
+        // Subtle continuous zero-mean standing micro-life so characters breathe and
+        // balance organically instead of freezing like statues between animations.
+        if live > 0.01 {
+            let phase = (self.habit.seed & 0xFFFF) as f64 * 0.001;
+            let t = self.clock + phase;
+            let sway_a = (t * 0.17 * std::f64::consts::TAU).sin() as f32;
+            let sway_b = (t * 0.23 * std::f64::consts::TAU + 1.1).sin() as f32;
+            let sway_c = (t * 0.31 * std::f64::consts::TAU + 2.3).sin() as f32;
+            let talk_gain = if self.speaking > 0. { 1.35 } else { 1.0 };
+            let k = live * talk_gain;
+            a.pelvis.z += 0.004 * sway_a * k;
+            a.waist.x += 0.003 * sway_b * k;
+            a.chest.y += 0.004 * sway_c * k;
+            a.head += Vec3::new(0.005 * sway_b, 0.006 * sway_a, 0.004 * sway_c) * k;
+            let b_float = (breath - 0.5) * 0.012 * live;
+            a.shrug(b_float, -0.004 * b_float);
         }
         // Old hands and an old head are never quite still.
         let old = smooth((self.habit.old - 0.45) / 0.55);
@@ -938,6 +1051,68 @@ impl Habit {
     fn grow(&mut self, s: &Skeleton, t: f32) {
         self.heavy += (s.weight.max(0.) - self.heavy) * t;
         self.old += (s.old - self.old) * t;
+    }
+
+    /// The small things of somebody who only stands there: one every ten
+    /// seconds or so, each beginning and ending in nothing.
+    fn whims(&self, clock: f64, much: f32, looks: bool, mood: &Mood, a: &mut Aim, sh: &mut Shake) {
+        let long = 9. + 4. * f64::from(unit(self.seed, 230));
+        let n = (clock / long).floor();
+        let draw = |k: u64| unit(self.seed ^ 0xb0ed, (31 * k).wrapping_add(n as u64));
+        let t = (clock - n * long) as f32 - 0.4 - 3.2 * draw(1);
+        let side = if draw(2) < 0.5 { 1. } else { -1. };
+        let k = usize::from(side < 0.);
+        let much = much * (0.75 + 0.5 * draw(3));
+        let calm = 1. - 0.7 * mood.tense;
+        // Low spirits sigh, a tense body shrugs itself loose.
+        let sighs = 0.24 + 0.30 * mood.droop.max(0.);
+        let rolls = sighs + 0.18 + 0.20 * mood.tense;
+        let turns = rolls + 0.14;
+        let rocks = turns + 0.18;
+        let pick = draw(4);
+        if pick < sighs {
+            // In, held for a moment, and all of it out again.
+            let full = swell(t, 0., 1.15, 1.45, 1.5) * much;
+            let empty = swell(t, 1.9, 1., 3.2, 1.6) * much;
+            sh.breath += 0.85 * full - 0.30 * empty;
+            a.shrug(0.10 * full - 0.05 * empty, 0.05 * empty - 0.04 * full);
+            a.chest.x += 0.05 * empty - 0.045 * full;
+            a.head.x += 0.10 * empty - 0.06 * full;
+        } else if pick < rolls {
+            // A shoulder goes up, back and down.
+            let up = bell((t - 0.75) / 0.42) * much;
+            let back = bell((t - 1.25) / 0.45) * much;
+            a.girdle[k][0] += 0.26 * up;
+            a.girdle[k][1] += 0.10 * up - 0.24 * back;
+            a.girdle[1 - k][1] -= 0.09 * back;
+            a.chest.x -= 0.04 * back;
+            a.neck.z -= 0.10 * side * up;
+            a.head.z -= 0.08 * side * up;
+        } else if pick < turns {
+            // The head sinks to one side, and round by the front to the other.
+            let one = bell((t - 0.9) / 0.55) * much * calm;
+            let low = bell((t - 1.75) / 0.60) * much * calm;
+            let other = bell((t - 2.6) / 0.60) * much * calm;
+            a.look *= 1. - 0.8 * swell(t, 0., 0.7, 3., 0.8) * much.min(1.);
+            a.neck.z += 0.14 * side * (one - other);
+            a.head.z += 0.15 * side * (one - other);
+            a.head.x += 0.22 * low;
+            a.neck.x += 0.08 * low;
+        } else if pick < rocks {
+            // Up on the balls of the feet a little, and back on the heels.
+            let up = bell((t - 0.8) / 0.38) * much * (1. - self.old);
+            a.toward += 0.45 * up - 0.25 * bell((t - 1.6) / 0.40) * much;
+            a.tiptoe += 0.13 * up;
+        } else if looks {
+            // Something over there, and what is on the other side?
+            let there = swell(t, 0., 0.65, 1.5 + draw(5), 0.8) * much;
+            let after = swell(t, 2.6 + draw(5), 0.8, 4.2, 0.9) * much;
+            let round = side * (0.50 * there - 0.34 * after);
+            a.head.y += round;
+            a.chest.y += 0.16 * round;
+            a.waist.y += 0.10 * round;
+            a.look *= 1. - 0.9 * (there + after).min(1.);
+        }
     }
 
     fn stand(&self) -> Aim {

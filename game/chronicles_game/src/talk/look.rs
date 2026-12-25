@@ -8,7 +8,7 @@ use super::*;
 use crate::daylight::SKY_RADIUS;
 use bevy::asset::RenderAssetUsages;
 use bevy::core_pipeline::dof::{DepthOfField, DepthOfFieldMode};
-use bevy::pbr::{CascadeShadowConfig, CascadeShadowConfigBuilder};
+use bevy::pbr::CascadeShadowConfig;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::view::ColorGrading;
 use bevy::window::PrimaryWindow;
@@ -100,13 +100,17 @@ pub(crate) struct Cut {
     /// How much of the sun is behind the listener, `[0, 1]`.
     shade: f32,
     graded: bool,
-    /// The sun's shadow cascades from before the shot settled.
-    shadows: Option<CascadeShadowConfig>,
+    /// How the sun's shadows were drawn before the shot settled.
+    shadows: Option<(f32, CascadeShadowConfig)>,
 }
 
 /// A button of the row of touches: one of them, or the one that opens it.
 #[derive(Component)]
 pub(super) struct Reach(pub Option<usize>);
+
+/// The button in the conversation footer that draws the knife (`Y bunuh`).
+#[derive(Component)]
+pub(super) struct KillButton;
 
 /// The button that ends what goes on until somebody has had enough of it.
 #[derive(Component)]
@@ -156,6 +160,8 @@ enum Bit {
     TouchText(usize),
     ReachButton,
     ReachText,
+    KillButton,
+    KillText,
     Release,
     ReleasePill,
     ReleaseText,
@@ -174,7 +180,7 @@ impl Plugin for Scene {
     fn build(&self, app: &mut App) {
         app.init_resource::<Cut>()
             .init_resource::<Leaf>()
-            .add_systems(Startup, spawn)
+            .add_systems(Startup, (spawn, aim::spawn))
             .add_systems(
                 Update,
                 (
@@ -183,7 +189,7 @@ impl Plugin for Scene {
                         .before(viewpoint::isolate)
                         .after(super::converse),
                     grade.after(viewpoint::lighting).after(daylight::illuminate),
-                    (show, turn, inspect, throttle).after(super::converse),
+                    (show, turn, inspect, throttle, aim::show).after(super::converse),
                 ),
             );
     }
@@ -531,6 +537,15 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                                     TextColor(Color::NONE),
                                 ));
                             });
+                        foot.spawn((Bit::KillButton, KillButton, Button, Node::default()))
+                            .with_children(|b| {
+                                b.spawn((
+                                    Bit::KillText,
+                                    Text::new(""),
+                                    font(11.),
+                                    TextColor(Color::NONE),
+                                ));
+                            });
                         foot.spawn(Node {
                             flex_grow: 1.,
                             ..default()
@@ -836,7 +851,7 @@ fn choose_side(me: &Subject, them: &Subject, hidden: &dyn Fn(Vec3, Vec3) -> bool
 
 /// Whether a trunk, a boulder or the landmark stands on the line between two
 /// places. Stalls, wells and beds are lower than the camera looks.
-fn hidden(control: &direct::Control, from: Vec3, to: Vec3) -> bool {
+pub(crate) fn hidden(control: &direct::Control, from: Vec3, to: Vec3) -> bool {
     use chronicles_core::harvest::Source;
     let (from, to) = (from.xz(), to.xz());
     let way = to - from;
@@ -873,6 +888,7 @@ fn frame(
     mut ring: Query<&mut Visibility, With<travel::Destination>>,
     (together, time, real): (Res<Together>, Res<Time>, Option<Res<Time<Real>>>),
     sun: Query<&Transform, With<daylight::KeyLight>>,
+    windows: Query<&Window>,
     mut cut: ResMut<Cut>,
 ) {
     let (Some(s), true) = (talk.session.as_ref(), talk.depth > 0.) else {
@@ -927,6 +943,12 @@ fn frame(
     // The shot at rest.
     let floor = |p: Vec3| control.floor(p.x, p.z, true);
     let [eye, look, face] = shot(&me, &them, (side, cut.hands), s.age, &floor);
+    // In an upright window there is no room beside a face: it comes to the
+    // middle, and nearer.
+    let tall = windows.single().map_or(0., |w| 1. - w.width() / w.height());
+    let tall = (tall / 0.4375).clamp(0., 1.) * (1. - ease(cut.hands));
+    let look = look.lerp(face.with_y(look.y), 0.85 * tall);
+    let lens = FOV * (1. - 0.30 * tall);
     if let Ok(sun) = sun.single() {
         let back = sun.forward().dot((eye - face).normalize_or_zero());
         cut.shade = ease((0.35 + back).clamp(0., 1.));
@@ -950,7 +972,7 @@ fn frame(
     );
     let distance = (far.ln() + (near.ln() - far.ln()) * k).exp();
     let view_height =
-        ((height).ln() + ((2. * near * (FOV * 0.5).tan()).ln() - height.ln()) * k).exp();
+        ((height).ln() + ((2. * near * (lens * 0.5).tan()).ln() - height.ln()) * k).exp();
     let target = start.lerp(look, k);
     let eye = target - rotation * Vec3::NEG_Z * distance;
     let fov = 2. * (view_height * 0.5 / distance).atan();
@@ -992,10 +1014,16 @@ fn grade(
     mut cut: ResMut<Cut>,
     mut fog: Query<&mut DistanceFog, MainCamera>,
     mut cameras: Query<Lens, MainCamera>,
-    fill: Query<Entity, With<viewpoint::PortraitFill>>,
-    mut lights: Query<(&mut DirectionalLight, &mut Transform), Without<Camera3d>>,
+    (fill, cinema): (
+        Query<Entity, With<viewpoint::PortraitFill>>,
+        Option<Res<cinema::Cinema>>,
+    ),
+    mut lights: Query<
+        (&mut DirectionalLight, &mut Transform),
+        (Without<Camera3d>, Without<daylight::KeyLight>),
+    >,
     (mut sun, mut sky, clear): (
-        Query<&mut CascadeShadowConfig, With<daylight::KeyLight>>,
+        Query<(&mut DirectionalLight, &mut CascadeShadowConfig), With<daylight::KeyLight>>,
         Query<
             &mut Transform,
             (
@@ -1022,18 +1050,23 @@ fn grade(
     }
     // Once the shot settles, the sun's shadows reach only as far as the shot
     // can see, so the graphics card draws far fewer of them.
-    if let Ok(mut config) = sun.single_mut() {
-        if settled && cut.shadows.is_none() {
-            cut.shadows = Some(config.clone());
-            *config = CascadeShadowConfigBuilder {
-                num_cascades: 2,
-                minimum_distance: 0.1,
-                first_cascade_far_bound: 6.,
-                maximum_distance: 36.,
-                overlap_proportion: 0.2,
+    if let Ok((mut sunlight, mut config)) = sun.single_mut() {
+        if settled {
+            if cut.shadows.is_none() {
+                cut.shadows = Some((sunlight.shadow_depth_bias, config.clone()));
+                sunlight.shadow_depth_bias = viewpoint::CLOSE;
             }
-            .build();
-        } else if !settled && let Some(old) = cut.shadows.take() {
+            // The first map is for the two who talk and for their hair.
+            let near = cut.focus + 0.6;
+            if config.bounds.len() != 3 || (config.bounds[0] - near).abs() > 0.02 {
+                *config = CascadeShadowConfig {
+                    bounds: vec![near, near.max(3.) * 2., 36.],
+                    overlap_proportion: 0.2,
+                    minimum_distance: 0.1,
+                };
+            }
+        } else if let Some((bias, old)) = cut.shadows.take() {
+            sunlight.shadow_depth_bias = bias;
             *config = old;
         }
     }
@@ -1042,8 +1075,25 @@ fn grade(
     };
     let k = ease(talk.depth);
     if cut.shot.is_none() || k <= 0. {
-        if focus.is_some() {
-            commands.entity(camera).remove::<DepthOfField>();
+        // Close to two people the camera of a film keeps only them sharp.
+        match (cinema.as_ref().and_then(|c| c.focus), focus) {
+            (Some(far), Some(mut f)) => {
+                f.focal_distance += (far - f.focal_distance) * 0.12;
+                f.aperture_f_stops = 5.6;
+            }
+            (Some(far), None) => {
+                commands.entity(camera).insert(DepthOfField {
+                    mode: DepthOfFieldMode::Gaussian,
+                    focal_distance: far,
+                    aperture_f_stops: 5.6,
+                    max_circle_of_confusion_diameter: 20.,
+                    ..default()
+                });
+            }
+            (None, Some(_)) => {
+                commands.entity(camera).remove::<DepthOfField>();
+            }
+            (None, None) => {}
         }
         if std::mem::take(&mut cut.graded)
             && let Some(mut grading) = grading
@@ -1109,8 +1159,12 @@ fn grade(
 /// barely moves, so nothing is lost.
 fn throttle(talk: Res<Talk>, settings: Option<ResMut<WinitSettings>>) {
     let Some(mut settings) = settings else { return };
+    let thinking = talk.session.as_ref().is_some_and(|s| s.thinking().is_some());
     let working = talk.session.as_ref().is_some_and(|s| s.working());
-    let (focused, unfocused) = if working {
+    let (focused, unfocused) = if thinking {
+        let slow = UpdateMode::reactive_low_power(std::time::Duration::from_millis(83));
+        (slow, slow)
+    } else if working {
         let slow = UpdateMode::reactive_low_power(std::time::Duration::from_millis(42));
         (slow, slow)
     } else {
@@ -1243,7 +1297,7 @@ fn show(
     camera: Query<(&Camera, &GlobalTransform), MainCamera>,
     roots: Query<(&ResidentVisual, &Transform, &figure::Pose)>,
     (together, player, ailing): (Res<Together>, Res<market::Player>, Res<ailing::Ailing>),
-    (chats, editor, leaf): (Res<chat::Chats>, Res<studio::Editor>, Res<Leaf>),
+    (chats, editor, leaf, blade): (Res<chat::Chats>, Res<studio::Editor>, Res<Leaf>, Res<blade::Blade>),
     mut nodes: Query<Piece>,
     mut texts: Query<(&Bit, &mut Text, &mut TextColor)>,
     mut spans: Query<(&Bit, &mut TextSpan, &mut TextColor), Without<Text>>,
@@ -1471,13 +1525,15 @@ fn show(
                 let line = match (&talk.notice, talk.near, talk.caller) {
                     (Some((note, _)), _, _) => note.clone(),
                     (None, Some(i), _) if ailing.lies(i) => {
-                        format!("Tolong {}", RESIDENTS[i].name)
+                        format!("Tolong {}", roster::name(i))
                     }
                     (None, Some(i), Some(c)) if i == c => {
-                        format!("{} ingin bicara denganmu", RESIDENTS[i].name)
+                        format!("{} ingin bicara denganmu", roster::name(i))
                     }
-                    (None, Some(i), _) => format!("Bicara dengan {}", RESIDENTS[i].name),
-                    (None, None, Some(c)) => format!("{} menghampirimu", RESIDENTS[c].name),
+                    (None, Some(i), _) => {
+                        format!("Bicara dengan {}", roster::name(i))
+                    }
+                    (None, None, Some(c)) => format!("{} menghampirimu", roster::name(c)),
                     _ => String::new(),
                 };
                 if text.0 != line {
@@ -1521,12 +1577,20 @@ fn show(
         Some(stance) => mood::label(stance).to_owned(),
         None => "mendengarkan".to_owned(),
     };
-    let keys = if reply.is_some_and(|e| !e.done()) {
+    let keys = if blade.menu.is_some() {
+        "1-7 pilih sasaran    Enter tusuk    Esc batal"
+    } else if reply.is_some_and(|e| !e.done()) {
         "Enter lewati    Esc selesai    F1 debug"
     } else if reply.is_some() && leaf.more() {
         "Enter kirim    Esc selesai    F1 debug    Scroll baca ulang"
     } else {
         "Enter kirim    Esc selesai    F1 debug"
+    };
+    // Whoever listens is told that no person speaks.
+    let notice = if voice::learned() {
+        "    Suara dibuat AI"
+    } else {
+        ""
     };
     for (bit, mut text, mut color) in &mut texts {
         let (line, tone) = match bit {
@@ -1536,7 +1600,7 @@ fn show(
             Bit::Said => (String::new(), PAPER),
             Bit::Help => (HELP.to_owned(), GOLD),
             Bit::Entry => ("> ".to_owned(), GOLD),
-            Bit::Keys => (keys.to_owned(), DIM.with_alpha(0.8)),
+            Bit::Keys => (format!("{keys}{notice}"), DIM.with_alpha(0.8)),
             Bit::VoiceNote => (voice_note(&speech.state()).to_owned(), DIM.with_alpha(0.8)),
             Bit::ChipText(i) => match s.chips.get(*i) {
                 Some(chip) => {
@@ -1564,6 +1628,15 @@ fn show(
                 ("Tab sentuhan".to_owned(), tone)
             }
             Bit::ReachText => (String::new(), DIM),
+            Bit::KillText if !s.leaving && !ailing.lies(s.partner) => {
+                let tone = if blade.menu.is_some() {
+                    Color::srgb(0.98, 0.34, 0.30)
+                } else {
+                    Color::srgb(0.90, 0.44, 0.40)
+                };
+                ("Y bunuh".to_owned(), tone)
+            }
+            Bit::KillText => (String::new(), DIM),
             _ => continue,
         };
         if text.0 != line {

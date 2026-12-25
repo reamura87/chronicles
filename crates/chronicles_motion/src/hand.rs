@@ -84,6 +84,50 @@ impl Default for Hang {
     }
 }
 
+impl Hang {
+    /// Smooth linear blend between two hanging arm poses.
+    pub fn lerp(&self, to: &Self, t: f32) -> Self {
+        Self {
+            forward: lerp(self.forward, to.forward, t),
+            out: lerp(self.out, to.out, t),
+            inward: lerp(self.inward, to.inward, t),
+            elbow: lerp(self.elbow, to.elbow, t),
+            roll: lerp(self.roll, to.roll, t),
+            wrist: [
+                lerp(self.wrist[0], to.wrist[0], t),
+                lerp(self.wrist[1], to.wrist[1], t),
+            ],
+            plumb: lerp(self.plumb, to.plumb, t),
+        }
+    }
+}
+
+impl Hold {
+    /// Procedural morphism between two holds: continuously blends `Hang <-> Hang`
+    /// and same-bone `On <-> On` contacts; switches cleanly across different bones
+    /// or `Hang <-> On` so `Actor`'s `Glide<ARM>` + clearance arc handles the path.
+    pub fn morph(&self, to: &Self, t: f32) -> Self {
+        let t = t.clamp(0., 1.);
+        match (self, to) {
+            (Self::Hang(a), Self::Hang(b)) => Self::Hang(a.lerp(b, t)),
+            (Self::On(a), Self::On(b)) if a.spot.bone == b.spot.bone => Self::On(Contact {
+                spot: Spot {
+                    bone: a.spot.bone,
+                    at: a.spot.at.lerp(b.spot.at, t),
+                    out: a.spot.out.lerp(b.spot.out, t).normalize_or(b.spot.out),
+                },
+                along: a.along.lerp(b.along, t).normalize_or(b.along),
+                with: if t < 0.5 { a.with } else { b.with },
+                gap: lerp(a.gap, b.gap, t),
+                lift: lerp(a.lift, b.lift, t),
+                elbow: a.elbow.lerp(b.elbow, t),
+                firm: lerp(a.firm, b.firm, t),
+            }),
+            (_, b) => *b,
+        }
+    }
+}
+
 impl Contact {
     pub fn new(spot: Spot, along: Vec3, with: Touch) -> Self {
         let side = if spot.at.x < 0. { -1. } else { 1. };

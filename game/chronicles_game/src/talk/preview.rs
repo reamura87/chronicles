@@ -576,7 +576,7 @@ fn faces(
             let (cue, showing) = list[*shown];
             let name = format!(
                 "{}-{:02}-{}{}",
-                RESIDENTS[partner].name.to_lowercase(),
+                roster::name(partner).to_lowercase(),
                 *shown,
                 cue.key(),
                 if showing > 0 {

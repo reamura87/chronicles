@@ -142,7 +142,8 @@ impl Surface {
                 // The first rows are drawn out over the whole neck, where any
                 // grain would show as stripes.
                 let calm=((v-0.055)/0.06).clamp(0.,1.);
-                let detail=detail*calm*calm*(3.-2.*calm);
+                let calm=calm*calm*(3.-2.*calm);
+                let detail=detail*calm;
                 let cell=(p/8.).floor();
                 let mut seed=(cell.x as u32+64*cell.y as u32).wrapping_mul(0x9e3779b9);
                 seed=(seed^(seed>>15)).wrapping_mul(0x85ebca6b);
@@ -153,7 +154,8 @@ impl Surface {
                 let spot=(-band-d*d*1.48).exp()*dot(24).powi(3);
                 // Lip creases and gloss are filtered on the moving lip rings.
                 let dry=0.60+matte*0.76+detail*grain*0.055;
-                (0.982+detail*grain*0.023-0.23*spot,dry,0.,0.014+0.028*spot)
+                // The neck ends in the tone of the skin of the body.
+                (0.963+0.019*calm+detail*grain*0.023-0.23*spot,dry-0.01*(1.-calm),0.,0.034-0.020*calm+0.028*spot)
             }
             Self::Eye | Self::EyeGreen | Self::EyeBlue => {
                 // Four 128 px tiles. All pigment and gloss are baked once.
@@ -178,7 +180,7 @@ impl Surface {
                 // Let radial fibres fade into a translucent limbus. A wider
                 // cool halo diffuses the edge of the ring into the sclera.
                 let border=r+0.009*(ray*17.).sin()+0.012*filament;
-                let mut tint=pupil.lerp(rim.lerp(iris,smooth((0.984-border)*4.8)),smooth((r-0.39)*13.));
+                let mut tint=pupil.lerp(rim.lerp(iris,smooth((0.984-border)*4.8)),smooth((r-0.34)*13.));
                 let white=smooth((border-0.937)*7.8);
                 let sclera=Vec3::new(178.,175.,179.).lerp(Vec3::new(244.,234.,229.),smooth((r-0.98)*5.6))
                     .lerp(Vec3::new(218.,169.,165.),0.36*smooth((r-1.17)*2.9));

@@ -2,7 +2,7 @@
 //! middle and tropical latitudes, with a narrower Antarctic ocean.
 use super::*;
 use std::f32::consts::TAU;
-use terrain::{LAND, Region, smooth};
+use terrain::{land, Region, smooth};
 
 pub fn latitude(z: f32) -> f32 {
     let z = z.clamp(-128., 128.);
@@ -147,10 +147,10 @@ pub fn track(origin: Vec2, t: f32, day: u64) -> Vec4 {
     let travel = if sign > 0. { 200. } else { 119. };
     let p = origin - Vec2::new(travel * t, sign * 94. * t * t * 1.62);
     let lat = latitude(p.y);
-    let coast = LAND.ocean(terrain::longitude(p.x), p.y);
+    let coast = land().ocean(terrain::longitude(p.x), p.y);
     let decay = 1. - 0.88 * smooth((coast - 54.).max(0.) / 116.);
     let envelope = smooth(t * 5.) * smooth((1. - t) * 4.) * (1. - smooth((lat.abs() - 28.) / 18.));
-    let peak = 49. + 8. * LAND.hash(day as i32, 0, 7731) + 4. * (t * 39.).sin();
+    let peak = 49. + 8. * land().hash(day as i32, 0, 7731) + 4. * (t * 39.).sin();
     Vec4::new(
         terrain::longitude(p.x),
         p.y,
@@ -164,7 +164,7 @@ pub fn report() {
     let mut water = hydro::Water::default();
     println!(
         "Seed {}  |  12 years, 365 days per row  |  {} ticks/day",
-        LAND.0, DAY
+        land().0, DAY
     );
     println!("Year    El Nino days   La Nina days   Neutral days    Cyclones");
     for year in 0..12 {
@@ -194,7 +194,7 @@ pub fn report() {
 }
 
 pub fn landfall_time(day: u64) -> u64 {
-    (LAND.hash(day as i32, 0, 7224) * (DAY - 360) as f32) as u64
+    (land().hash(day as i32, 0, 7224) * (DAY - 360) as f32) as u64
 }
 
 #[cfg(test)]
@@ -207,7 +207,7 @@ mod tests {
         let mut different = false;
         for day in (0..4380).step_by(23) {
             let tick = day * DAY as u64;
-            let o = Ocean::sample(*LAND, tick);
+            let o = Ocean::sample(land(), tick);
             phases[if o.enso > 0.35 {
                 0
             } else if o.enso < -0.35 {
@@ -218,7 +218,7 @@ mod tests {
             let p = Vec2::new(12., 78.);
             assert!((o.anomaly(p) - o.anomaly(p + Vec2::X * 256.)).abs() < 0.00001);
             assert!((o.anomaly(p) + o.anomaly(p - Vec2::X * 128.)).abs() < 0.00001);
-            different |= o.enso != Ocean::sample(Region(LAND.0 + 1), tick).enso;
+            different |= o.enso != Ocean::sample(Region(land().0 + 1), tick).enso;
         }
         assert_eq!(phases, [true; 3]);
         assert!(different);
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn cyclones_start_over_warm_water_off_the_equator() {
-        for seed in [1, 91, LAND.0, 987654] {
+        for seed in [1, 91, land().0, 987654] {
             let r = Region(seed);
             let mut storms = 0;
             for day in 0..365 {

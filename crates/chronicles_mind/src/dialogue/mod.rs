@@ -197,12 +197,57 @@ pub struct Line {
     pub day: i64,
 }
 
+/// A word-anchored spontaneous body-language beat emitted by the conversation
+/// LLM in the same call as `reply`. Drives the pure-Rust neural motion model
+/// with synchronized anticipation ahead of the spoken word.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BodyBeat {
+    /// 0-based word index in the spoken `reply` (ignoring `[cue]` tags).
+    #[serde(default)]
+    pub w: u16,
+    /// Brief free-form physical tone note (e.g. "wide sweeping", "wary lean back").
+    #[serde(default)]
+    pub tone: String,
+    #[serde(default)]
+    pub energy: f32,
+    #[serde(default)]
+    pub open: f32,
+    #[serde(default)]
+    pub reach: f32,
+    #[serde(default)]
+    pub lean: f32,
+    #[serde(default)]
+    pub tension: f32,
+    #[serde(default)]
+    pub height: f32,
+    #[serde(default)]
+    pub asym: f32,
+}
+
+impl BodyBeat {
+    /// Sanitize untrusted LLM values into safe anatomical bounds.
+    pub fn clamped(mut self) -> Self {
+        let c = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
+        self.w = self.w.min(64);
+        self.tone = self.tone.trim().chars().take(36).collect();
+        self.energy = c(self.energy, 0.0, 1.0);
+        self.open = c(self.open, -1.0, 1.0);
+        self.reach = c(self.reach, 0.0, 1.0);
+        self.lean = c(self.lean, -1.0, 1.0);
+        self.tension = c(self.tension, 0.0, 1.0);
+        self.height = c(self.height, -1.0, 1.0);
+        self.asym = c(self.asym, -1.0, 1.0);
+        self
+    }
+}
+
 /// What the voice returned for a line.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Spoken {
     pub reading: Option<Reading>,
     pub reply: String,
     pub gesture: String,
+    pub body: Vec<BodyBeat>,
 }
 
 /// Everything the mind worked out about a line before the voice answers.
@@ -242,6 +287,8 @@ pub struct Outcome {
     pub performance: perform::Performance,
     /// One of the two reaches out to the other, and what comes of it.
     pub touch: Option<touch::Answer>,
+    /// Word-anchored body-language beats emitted by the LLM on the same turn.
+    pub body: Vec<BodyBeat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -568,6 +615,11 @@ impl Conversation {
         if judgement.news.is_some() || !analysis.text.is_empty() {
             self.news = judgement.news.clone();
         }
+        let body: Vec<BodyBeat> = spoken
+            .as_ref()
+            .filter(|_| voiced)
+            .map(|s| s.body.iter().take(3).cloned().map(BodyBeat::clamped).collect())
+            .unwrap_or_default();
         Outcome {
             reply,
             gesture,
@@ -579,6 +631,7 @@ impl Conversation {
             voiced,
             favours,
             performance,
+            body,
         }
     }
 
@@ -745,6 +798,11 @@ impl Conversation {
         if let (Some(h), Some(npc)) = (&asks, society.get_mut(&self.npc)) {
             npc.memory.asked(h);
         }
+        let body: Vec<BodyBeat> = spoken
+            .as_ref()
+            .filter(|_| voiced)
+            .map(|s| s.body.iter().take(3).cloned().map(BodyBeat::clamped).collect())
+            .unwrap_or_default();
         Outcome {
             reply,
             gesture,
@@ -784,6 +842,7 @@ impl Conversation {
             favours: Vec::new(),
             performance,
             touch: None,
+            body,
         }
     }
 

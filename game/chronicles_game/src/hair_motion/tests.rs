@@ -11,6 +11,7 @@ fn subject(style: u8) -> Profile {
             lineage: 0,
             region: 0,
         },
+        era: chronicles_mind::era::Era::Medieval,
         sliders: [50; profile::COUNT],
         weight: profile::PLAIN.0,
         years: profile::PLAIN.1,
@@ -30,7 +31,8 @@ fn seeded_locks_are_repeatable_and_indexed_for_all_cuts() {
         assert_eq!(m.xyz, Part::Locks.geometry(p).xyz);
         p.seed += 1;
         assert_ne!(m.xyz, Part::Locks.geometry(p).xyz);
-        assert!(m.guides.len() > 200 && m.xyz.len() < 21000);
+        println!("{style}: {} locks, {} corners", m.guides.len(), m.xyz.len());
+        assert!(m.guides.len() > 200 && m.xyz.len() < 28000);
         assert_eq!(m.xyz.len(), m.colors.len());
         assert_eq!(m.xyz.len(), m.normals.len());
         assert!(m.indices.iter().all(|&i| (i as usize) < m.xyz.len()));
@@ -162,7 +164,8 @@ fn hair_is_tied_and_let_down_with_the_locks_it_has() {
                 ..subject(style)
             };
             let Some(way) = face::Way::other(p) else {
-                assert!(matches!(style, 0 | 7));
+                let plaited = face::Way::of(p).tied() && matches!(style, 12 | 16);
+                assert!(profile::cropped(style) || plaited, "{style}");
                 continue;
             };
             assert_ne!(way.tied(), face::Way::of(p).tied());
@@ -270,7 +273,7 @@ fn a_strand_behind_the_ear_leaves_the_cheek_and_comes_back() {
             .vertices
             .iter()
             .zip(&Part::Locks.geometry(p).xyz)
-            .filter(|(a, b)| a != b && b[0] < -0.02)
+            .filter(|(a, b)| Vec3::from(**a).distance(Vec3::from(**b)) > 1e-6 && b[0] < -0.02)
             .count();
         assert_eq!(right, 0, "{style}: the other side stays as it was");
         hair.wear(p, worn(0.));

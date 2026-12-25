@@ -161,6 +161,10 @@ pub fn bend_leg(s: &Skeleton, hip: Vec3, ankle: Vec3, knee: Vec3) -> (Quat, Quat
     )
 }
 
+/// Heads are drawn a little smaller than they were sculpted: seven and a half
+/// of them make a body.
+const HEAD_SIZE: f32 = 0.95;
+
 impl Pose {
     /// Joints of the trunk and head only, for what must know where the
     /// chest and face are before the arms can be placed.
@@ -178,6 +182,7 @@ impl Pose {
                 scale: Vec3::ONE,
             };
         }
+        out[HEAD].scale = Vec3::splat(HEAD_SIZE);
         out
     }
 

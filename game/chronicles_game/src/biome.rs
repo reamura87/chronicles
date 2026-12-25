@@ -1,6 +1,6 @@
 //! Regional vegetation and soils. The original habitat still controls solid
 //! resource anchors, so changing the view never invalidates a saved harvest.
-use super::{direct, terrain::LAND};
+use super::{direct, terrain::land};
 use Zone::*;
 use bevy::prelude::*;
 
@@ -103,13 +103,21 @@ pub fn climate(x: f32, z: f32) -> Climate {
     // Prevailing westerlies. Rising air condenses on the approach to a
     // ridge. On descent it warms and retains a decaying rain shadow.
     let (lift, lee) = exposure(x, z, elevation);
-    let inland = LAND.noise(x, z, 36., 703);
-    let weather = LAND.noise(x, z, 17., 704);
-    let temp = (14. + z * 0.238).min(32.-lat.abs()*0.56) + (inland - 0.5) * 10. - 0.58 * elevation.max(0.)
+    let active = land();
+    let (nx, nz, temp_bias, moisture_bias) = if active.is_classic() {
+        (x, z, 0.0, 0.0)
+    } else {
+        let g = active.geo();
+        (x + g.noise_off.x, z + g.noise_off.y, g.temp_bias, g.moisture_bias)
+    };
+    let inland = active.noise(nx, nz, 36., 703);
+    let weather = active.noise(nx, nz, 17., 704);
+    let temp = (14. + z * 0.238).min(32.-lat.abs()*0.56) + temp_bias + (inland - 0.5) * 10. - 0.58 * elevation.max(0.)
         + 5.2 * lee - 1.6 * lift;
-    let river = 1. - super::terrain::smooth(((x - LAND.river(z)).abs() - 2.) / 11.);
-    let ocean = 1. - super::terrain::smooth(LAND.ocean(x, z) / 19.);
+    let river = 1. - super::terrain::smooth(((x - active.river(z)).abs() - 2.) / 11.);
+    let ocean = 1. - super::terrain::smooth(active.ocean(x, z) / 19.);
     let regional = (0.46
+        + moisture_bias
         + 0.0035 * x * (1.-super::terrain::smooth((x.abs()-95.)/33.))
         + 0.38 * (weather - 0.5)
         + 0.24 * (inland - 0.5)

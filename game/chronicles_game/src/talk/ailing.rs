@@ -21,11 +21,10 @@ use super::style::unit;
 use super::*;
 use chronicles_mind::body::{Ailment, Cause, Condition, Site};
 use chronicles_mind::{Society, society::Witnesses};
-use chronicles_motion::ail::Fit;
+use chronicles_motion::ail::{Fit, Place};
 use chronicles_motion::breath::Cough;
 use chronicles_motion::down::{Down, ROUND};
 
-const COUNT: usize = RESIDENTS.len();
 /// Seconds from one cough to the next, for the worst cough and the least.
 const COUGHS: [f32; 2] = [3.5, 14.];
 /// A cough lighter than this one is not worth a fit.
@@ -63,6 +62,18 @@ fn between([from, to]: [f32; 2], t: f32) -> f32 {
     from + (to - from) * t
 }
 
+/// A wound nobody gets over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Mortal {
+    pub place: Place,
+    /// Who did it.
+    pub by: usize,
+    /// Seconds they still keep on their feet.
+    pub stands: f32,
+    /// Seconds they live once they lie there.
+    pub lives: f32,
+}
+
 /// How it stands with one resident.
 #[derive(Clone, Debug, Default)]
 struct Case {
@@ -82,12 +93,15 @@ struct Case {
     /// Whether they were alive when they were looked at last.
     lived: Option<bool>,
     settles: u8,
+    mortal: Option<Mortal>,
 }
 
 /// What has just happened to somebody.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum News {
     Falls,
+    /// The last of the blood that one can live without.
+    Ends,
     Dies,
     /// Has opened their eyes.
     Stirs,
@@ -156,12 +170,13 @@ impl Case {
         self.fit = None;
         // Not into a wall or a bed, if there is another way to fall. As it
         // comes if there is room, and else round to where some is.
-        let falls = self.falls.rotate_left(32);
+        let (falls, wound) = (self.falls.rotate_left(32), self.mortal.map(|m| m.place));
         let ways = TURNS.into_iter().flat_map(|round| {
             (0..8_u64).map(move |n| Down {
                 seed: style::mix(seed ^ falls ^ n),
                 round,
                 gone,
+                wound,
                 ..default()
             })
         });
@@ -185,6 +200,9 @@ impl Case {
     ) -> Option<News> {
         if let Some(d) = &mut self.down {
             d.age += dt;
+            if let Some(dead) = &mut d.dead {
+                *dead += dt;
+            }
             if let Some(up) = &mut d.up {
                 *up += dt;
             }
@@ -212,6 +230,7 @@ impl Case {
                 Some(d) if d.up.is_some() => {}
                 Some(d) => {
                     (d.gone, self.lived) = (true, Some(false));
+                    d.dead = d.wound.map(|_| 0.);
                     return Some(News::Dies);
                 }
                 None => {
@@ -224,9 +243,22 @@ impl Case {
             (Some(false), false) => {}
         }
         if let Some(d) = &mut self.down {
+            if let Some(m) = self.mortal {
+                let out = !d.gone && d.age > d.lands() + m.lives;
+                return out.then_some(News::Ends);
+            }
             if !d.gone && d.lies() && d.age > self.until {
                 d.up = Some(0.);
                 return Some(News::Stirs);
+            }
+            return None;
+        }
+        if let Some(m) = &mut self.mortal {
+            m.stands -= dt;
+            // In water, or in somebody's arms, a little longer.
+            if m.stands <= 0. && (firm || m.stands < -6.) && alive {
+                self.falls(seed, false, lies, room);
+                return Some(News::Falls);
             }
             return None;
         }
@@ -256,29 +288,41 @@ struct Help {
 
 /// How it stands with everybody's body, for the scene and for whoever has to
 /// know that somebody lies there.
-#[derive(Resource, Default)]
+#[derive(Resource, Clone, Default)]
 pub(crate) struct Ailing {
-    cases: [Case; COUNT],
+    cases: Vec<Case>,
     help: Vec<Help>,
     tick: Option<u64>,
 }
 
 impl Ailing {
+    fn case(&self, i: usize) -> Option<&Case> {
+        self.cases.get(i)
+    }
+
+    fn ensure(&mut self, count: usize) {
+        if self.cases.len() < count {
+            self.cases.resize_with(count, Case::default);
+        }
+    }
+
     /// Whether `i` has fallen and is not on their feet yet, or is dead.
     pub fn lies(&self, i: usize) -> bool {
-        self.cases[i].down.is_some()
+        self.case(i).is_some_and(|c| c.down.is_some())
     }
 
     pub fn down(&self, i: usize) -> Option<Down> {
-        self.cases[i].down
+        self.case(i)?.down
     }
 
     pub fn condition(&self, i: usize) -> &Condition {
-        &self.cases[i].now
+        static HEALTHY: std::sync::OnceLock<Condition> = std::sync::OnceLock::new();
+        self.case(i)
+            .map_or_else(|| HEALTHY.get_or_init(Condition::default), |c| &c.now)
     }
 
     pub fn cough(&self, i: usize) -> Option<Fit> {
-        self.cases[i].fit
+        self.case(i).and_then(|c| c.fit)
     }
 
     /// Whom `i` looks after, once they are there.
@@ -305,13 +349,27 @@ impl Ailing {
 
     /// Whether nothing else may have `i` just now.
     pub fn busy(&self, i: usize) -> bool {
-        self.lies(i) || self.helps(i)
+        self.lies(i) || self.helps(i) || self.dying(i)
+    }
+
+    /// Somebody has got a wound they will not get over.
+    pub(super) fn dooms(&mut self, i: usize, mortal: Mortal) {
+        self.ensure(i + 1);
+        self.help.retain(|h| h.by != i);
+        self.cases[i].mortal.get_or_insert(mortal);
+    }
+
+    /// Whether `i` has such a wound.
+    pub fn dying(&self, i: usize) -> bool {
+        self.case(i).is_some_and(|c| c.mortal.is_some())
     }
 
     /// Whether the player could look after `i`, who lies in reach.
     pub fn needs(&self, i: usize) -> bool {
         let lies = |d: Down| !d.gone && d.up.is_none();
-        self.cases[i].down.is_some_and(lies) && self.beside(i).is_none()
+        self.case(i).is_some_and(|c| c.down.is_some_and(lies))
+            && self.beside(i).is_none()
+            && !self.dying(i)
     }
 
     /// Somebody kneels down beside `of`.
@@ -330,7 +388,7 @@ impl Ailing {
     /// How dark it is before the eyes of `i`, 0 to 1. Whoever has somebody
     /// kneeling at their side makes out a shape through it.
     pub fn dark(&self, i: usize) -> f32 {
-        let Some(d) = self.cases[i].down else {
+        let Some(d) = self.case(i).and_then(|c| c.down) else {
             return 0.;
         };
         if d.gone {
@@ -356,11 +414,11 @@ impl Ailing {
                 format!("  lies {:.1}/{:.1} s up {:?} gone {}", d.age, c.until, d.up, d.gone)
             });
             let by = self.help.iter().find(|h| h.of == i).map_or(String::new(), |h| {
-                format!("  helped by {} {:?}", RESIDENTS[h.by].name, h.beside)
+                format!("  helped by {} {:?}", roster::name(h.by), h.beside)
             });
             format!(
                 "{}  pain {:.2} {place}  cough {:.2}  fever {:.2}  weak {:.2}  shock {:.2}  pale {:.2}  worn {:.2}{down}{by}",
-                RESIDENTS[i].name, n.pain, n.cough, n.fever, n.weak, n.shock, n.pale, n.worn
+                roster::name(i), n.pain, n.cough, n.fever, n.weak, n.shock, n.pale, n.worn
             )
         })
         .collect()
@@ -410,9 +468,11 @@ pub(super) fn tend(
     }
     ailing.tick = Some(tick);
     let me = player.index;
-    let (mut stands, mut turned) = ([None; COUNT], [Quat::IDENTITY; COUNT]);
+    let count = roster::len();
+    ailing.ensure(count);
+    let (mut stands, mut turned) = (vec![None; count], vec![Quat::IDENTITY; count]);
     for (resident, pose) in &poses {
-        if let Some(i) = (0..COUNT).find(|&i| resident.0 == direct::actor(i)) {
+        if let Some(i) = roster::index_of(&resident.0) && i < count {
             stands[i] = Some((pose.passed().min(0.1), stage::Stand::of(pose)));
             turned[i] = pose.turned();
         }
@@ -424,7 +484,7 @@ pub(super) fn tend(
         })
     };
 
-    for i in 0..COUNT {
+    for i in 0..count {
         let Some((dt, at)) = stands[i].map(|(dt, s)| (dt, s.at)) else {
             continue;
         };
@@ -451,15 +511,31 @@ pub(super) fn tend(
             [-0.85, -0.45, 0.4, 0.8].iter().filter(open).count()
         };
         let news = case.goes(seed, (alive, firm), lies, room, dt);
-        let name = RESIDENTS[i].name;
+        if let Some(d) = &mut case.down
+            && d.gone
+            && d.wound.is_none()
+            && d.age >= 3600.
+        {
+            // They were killed before this was loaded.
+            d.wound = blade::scar(folk, i);
+        }
+        if news == Some(News::Ends)
+            && let Some(m) = case.mortal
+        {
+            blade::dies(folk, engine, m.by, i);
+        }
+        let name = roster::name(i);
         if matches!(news, Some(News::Falls | News::Dies)) {
-            info!("body: {name} {}", if alive { "faints" } else { "dies" });
+            let bled = case.mortal.is_some();
+            info!("body: {name} {}", if alive { "falls" } else { "dies" });
             // Nobody goes on talking to somebody who lies there.
             if let Some(s) = talk.session.as_mut().filter(|s| i == me || s.partner == i) {
                 s.leaving = true;
             }
             if i != me && far(i, me) < NOTICED {
-                let what = if alive {
+                let what = if alive && bled {
+                    "roboh bersimbah darah"
+                } else if alive {
                     "jatuh pingsan"
                 } else {
                     "mengembuskan napas terakhir"
@@ -468,7 +544,8 @@ pub(super) fn tend(
             }
         }
         let case = &mut ailing.cases[i];
-        if case.down.is_some() && alive && i != me && !folk.along(i) {
+        let taken = case.down.is_some() || case.mortal.is_some();
+        if taken && alive && i != me && !folk.along(i) {
             folk.take(engine, i);
         }
         if case.down.is_none() && case.settles > 0 {
@@ -480,7 +557,7 @@ pub(super) fn tend(
         }
         match (news, ailing.beside(i)) {
             (Some(News::Stirs), Some(by)) if i == me && by != me => {
-                let who = RESIDENTS[by].name;
+                let who = roster::name(by);
                 talk.notice = Some((format!("Kamu siuman. {who} ada di sampingmu"), -2.5));
             }
             (Some(News::Stirs), Some(by)) if by == me => {
@@ -508,7 +585,7 @@ pub(super) fn tend(
     );
 }
 
-type Stands = [Option<(f32, stage::Stand)>; COUNT];
+type Stands = Vec<Option<(f32, stage::Stand)>>;
 
 /// Where somebody who comes from `from` goes down beside the one who lies
 /// there: on the side they come from, if there is room.
@@ -578,7 +655,7 @@ fn helpers(
     for (of, them) in stands.iter().enumerate() {
         let lies = |d: Down| !d.gone && d.up.is_none() && d.age > d.lands() + SEES;
         let calls = ailing.cases[of].down.is_some_and(lies);
-        if !calls || ailing.help.iter().any(|h| h.of == of) {
+        if !calls || ailing.dying(of) || ailing.help.iter().any(|h| h.of == of) {
             continue;
         }
         let Some(to) = place(engine, of) else {
@@ -596,7 +673,7 @@ fn helpers(
                 && folk.free(i)
                 && identity::alive(engine, &direct::actor(i))
         };
-        let comes = (0..COUNT).filter(able).filter_map(|i| {
+        let comes = (0..roster::len()).filter(able).filter_map(|i| {
             let far = hail::metres(place(engine, i)?, to);
             let near = heart(folk, i, of)?;
             (far < between([HEARS, KNOWS], near)).then_some((i, near - 0.02 * far))
@@ -615,7 +692,7 @@ fn helpers(
         let over = [them.at, them.eyes].map(|p| control.point(p));
         if folk.seek_past(engine, area, by, goal, over) {
             folk.hasten(by);
-            let name = |i: usize| RESIDENTS[i].name;
+            let name = roster::name;
             info!("body: {} goes to help {}", name(by), name(of));
             if of == me {
                 talk.notice = Some((format!("{} berlari ke arahmu", name(by)), -1.));

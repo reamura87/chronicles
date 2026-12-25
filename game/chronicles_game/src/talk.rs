@@ -51,12 +51,16 @@ use figure::face::{Expression, Tongue};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-mod ailing;
+pub(crate) mod ailing;
+mod aim;
 mod alarm;
 mod bearing;
+pub(crate) mod blade;
+mod booth;
+mod cries;
 mod chat;
 mod hail;
-mod look;
+pub(crate) mod look;
 mod mood;
 mod preview;
 mod seeds;
@@ -65,12 +69,18 @@ mod style;
 mod together;
 pub(crate) mod voice;
 pub(super) use bearing::{Hairdo, habit};
+pub(super) use booth::{Booth, Tone, Voices};
 pub(super) use look::{Cut, FACES, Scene};
 pub(super) use preview::Preview;
 pub(super) use preview::TonguePreview;
+mod reel;
+pub(super) use reel::{RATE as REEL, Scenes};
+mod trailer;
+pub(super) use trailer::{Trailer, films, place as film_place, window as film_window};
 pub(super) use seeds::{Given, SEEDS, Seeds, natural};
 pub(super) use style::{Persona, another, blend, replay};
 pub(super) use together::{Pair, Role, Together, footing};
+pub(super) use voice::Engine;
 
 /// How near, in metres, someone must stand to be spoken to.
 const REACH: f32 = 2.2;
@@ -102,6 +112,16 @@ enum Typed {
     Touch(usize),
     /// The left button of the mouse, wherever the pointer is.
     Click,
+    /// Open or close the blade target menu mid-conversation (`Y` or button).
+    BladeToggle(Option<char>),
+    /// Move the blade target highlight (`Up` / `Down`).
+    BladeMove(isize),
+    /// Commit a blade strike on target slot `0..PLACES.len()`.
+    BladePick(usize),
+    /// Close the blade target menu without striking (`Esc` or `Y`).
+    BladeCancel,
+    /// Abort the blade menu and type the pending `'y'` + next text into chat.
+    BladeAbortWithText(String),
 }
 
 /// What the player can do without a word, as the row that Tab opens has it.
@@ -185,6 +205,10 @@ pub(super) struct Entry {
     marks: Vec<(usize, Mark)>,
     /// The pause being held: before which letter, and for how long so far.
     held: Option<(usize, f32)>,
+    /// How much pain the voice has to get past, 1 for a fresh wound.
+    pub strain: f32,
+    /// Word-anchored body-language beats emitted by the conversation LLM.
+    pub body: Vec<chronicles_mind::dialogue::BodyBeat>,
 }
 
 impl Entry {
@@ -197,6 +221,8 @@ impl Entry {
             gesture: String::new(),
             marks: Vec::new(),
             held: None,
+            strain: 0.,
+            body: Vec::new(),
         }
     }
 
@@ -210,6 +236,8 @@ impl Entry {
             shown: 0.,
             marks,
             held: None,
+            strain: 0.,
+            body: Vec::new(),
         }
     }
 
@@ -526,7 +554,7 @@ impl Session {
         partner: usize,
         conversation: Conversation,
     ) -> Result<Self, String> {
-        let name = RESIDENTS[partner].name.to_owned();
+        let name = roster::name(partner);
         let Some(p) = society.get(&conversation.npc) else {
             return Err(format!("{name} tidak ada di desa"));
         };
@@ -540,7 +568,7 @@ impl Session {
             intro += &format!(" Ia tampak {}.", feeling.name().get(Lang::Id));
         }
         Ok(Self {
-            narration: default(),
+            narration: voice::Playback::chosen(),
             speaker: voice::Speaker::new(
                 society.seed,
                 &npc.0,
@@ -612,6 +640,7 @@ impl Session {
         let line = self.log.len();
         let leaving = self.leaving;
         if let Some(last) = self.log.last_mut().filter(|e| !e.done() && !leaving) {
+            self.narration.live = self.live;
             let heard = last.npc
                 && sounds.is_some_and(|bus| {
                     self.narration
@@ -947,6 +976,148 @@ impl Session {
         let entry = self.speaking_line().filter(|e| e.holding().is_none())?;
         Some(entry.articulation(entry.shown))
     }
+
+    /// Synchronized neural body intent + 150-300 ms speech stress lookahead
+    /// driven by the conversation LLM's `body` script (with contextual fallback
+    /// from `act_cue`/`mood` when offline or listening).
+    pub(super) fn speech_sync(
+        &self,
+        mood: &chronicles_motion::person::Mood,
+        act_cue: Cue,
+        act_strength: f32,
+        active_act: Option<chronicles_motion::act::Act>,
+        who_seed: u64,
+    ) -> chronicles_motion::neural::NeuralDrive {
+        use chronicles_motion::neural::{BodyIntent, NeuralDrive};
+        let talking_entry = self.speaking_line().filter(|e| e.holding().is_none());
+        let talking = talking_entry.is_some();
+
+        // Compute current word position and upcoming stress lookahead (~150-300 ms ahead).
+        let (word_pos, lookahead, beats) = if let Some(entry) = talking_entry {
+            let chars: Vec<char> = entry.text.chars().collect();
+            let at = (entry.shown as usize).min(chars.len());
+            let word_pos = {
+                let mut words = 0.0_f32;
+                let mut in_word = false;
+                for &ch in &chars[..at] {
+                    if ch.is_alphanumeric() {
+                        in_word = true;
+                    } else if in_word {
+                        words += 1.0;
+                        in_word = false;
+                    }
+                }
+                if in_word {
+                    words + 0.5
+                } else {
+                    words
+                }
+            };
+            let ahead_end = (at + 7).min(chars.len());
+            let ahead_start = (at + 1).min(ahead_end);
+            let mut look = 0.0_f32;
+            let mut run_len = 0_usize;
+            for &ch in &chars[ahead_start..ahead_end] {
+                if ch.is_alphanumeric() {
+                    run_len += 1;
+                } else {
+                    if matches!(ch, '!' | '?') {
+                        look = look.max(0.95);
+                    } else if matches!(ch, ',' | ';' | ':') {
+                        look = look.max(0.55);
+                    } else if ch == '.' {
+                        look = look.max(0.45);
+                    }
+                    run_len = 0;
+                }
+            }
+            if run_len >= 4 {
+                look = look.max(0.75);
+            } else if run_len >= 2 {
+                look = look.max(0.35);
+            }
+            (word_pos, look, entry.body.as_slice())
+        } else {
+            let last_body = self
+                .log
+                .last()
+                .filter(|e| e.npc)
+                .map_or(&[][..], |e| e.body.as_slice());
+            (0.0, 0.0, last_body)
+        };
+
+        let base_intent = match active_act {
+            Some(act) => BodyIntent::from_act(act, mood, act_strength.max(0.35)),
+            None => BodyIntent::from_keywords(cue_keyword(act_cue)),
+        };
+
+        let intent = if !beats.is_empty() {
+            // Anticipate the upcoming beat slightly (+0.35 word) like real human speakers.
+            let target_w = word_pos + 0.35;
+            let beat_to_intent = |b: &chronicles_mind::dialogue::BodyBeat| {
+                let kw = BodyIntent::from_keywords(&b.tone);
+                BodyIntent {
+                    valence: base_intent.valence * 0.55 + kw.valence * 0.45,
+                    arousal: (b.energy * 0.72 + kw.arousal * 0.28).clamp(0.0, 1.0),
+                    dominance: (kw.dominance * 0.65 + b.height * 0.35).clamp(-1.0, 1.0),
+                    openness: (b.open * 0.72 + kw.openness * 0.28).clamp(-1.0, 1.0),
+                    toward: (b.lean * 0.72 + kw.toward * 0.28).clamp(-1.0, 1.0),
+                    reach: (b.reach * 0.75 + kw.reach * 0.25).clamp(0.0, 1.0),
+                    height: (b.height * 0.72 + kw.height * 0.28).clamp(-1.0, 1.0),
+                    tempo: (0.65 + 0.9 * b.energy).clamp(0.45, 1.65),
+                    symmetry: (b.asym * 0.72 + kw.symmetry * 0.28).clamp(-1.0, 1.0),
+                    tension: (b.tension * 0.75 + kw.tension * 0.25).clamp(0.0, 1.0),
+                }
+                .clamped()
+            };
+            let mut prev = &beats[0];
+            let mut next = &beats[0];
+            for b in beats {
+                if f32::from(b.w) <= target_w {
+                    prev = b;
+                    next = b;
+                } else {
+                    next = b;
+                    break;
+                }
+            }
+            let raw = if prev.w == next.w {
+                beat_to_intent(prev)
+            } else {
+                let span = (f32::from(next.w) - f32::from(prev.w)).max(1.0);
+                let t = ((target_w - f32::from(prev.w)) / span).clamp(0.0, 1.0);
+                beat_to_intent(prev).lerp(beat_to_intent(next), t)
+            };
+            base_intent.lerp(raw, 0.80)
+        } else {
+            base_intent
+        };
+
+        let turn_seed = who_seed ^ ((self.log.len() as u64).wrapping_mul(0x9E37_79B9));
+        NeuralDrive {
+            intent,
+            lookahead,
+            expressiveness: self.show.clamp(0.35, 1.0),
+            blend: 1.0,
+            talking,
+            seed: turn_seed,
+        }
+    }
+}
+
+fn cue_keyword(cue: Cue) -> &'static str {
+    match cue {
+        Cue::Smile | Cue::Laugh => "warm smile laugh",
+        Cue::Angry => "angry tense sharp",
+        Cue::Afraid | Cue::Surprised => "recoil shock afraid",
+        Cue::Sad | Cue::Cry => "sad heavy slump",
+        Cue::Worried => "wary tense",
+        Cue::Think => "think ponder",
+        Cue::Shy => "shy guarded",
+        Cue::Disgust => "dismiss recoil",
+        Cue::Proud => "proud tall",
+        _ => "calm",
+    }
 }
 
 /// The local voice, started on first need on a thread of its own.
@@ -1119,6 +1290,8 @@ pub(super) struct Talk {
     held_clock: bool,
     /// The resident whose dossier the voice has already read.
     primed: Option<usize>,
+    /// Dwell timer before priming the nearby NPC, avoiding passerby thrashing.
+    near_dwell: (Option<usize>, f32),
     /// A resident coming over, or waiting beside the player, to ask something.
     pub caller: Option<usize>,
 }
@@ -1130,23 +1303,84 @@ impl Talk {
     }
 }
 
+/// Reset all transient resident-index social/conversation state when swapping
+/// worlds (World Creation) or loading a save so stale indices can never panic.
+pub(super) fn reset_transient(world: &mut World) {
+    if world.contains_resource::<Talk>() {
+        world.insert_resource(Talk::default());
+    }
+    if world.contains_resource::<chat::Chats>() {
+        world.insert_resource(chat::Chats::default());
+    }
+    if world.contains_resource::<Together>() {
+        world.insert_resource(Together::default());
+    }
+    if world.contains_resource::<ailing::Ailing>() {
+        world.insert_resource(ailing::Ailing::default());
+    }
+    if world.contains_resource::<alarm::Alarm>() {
+        world.insert_resource(alarm::Alarm::default());
+    }
+    if world.contains_resource::<blade::Blade>() {
+        world.insert_resource(blade::Blade::default());
+    }
+    if world.contains_resource::<cries::Cries>() {
+        world.insert_resource(cries::Cries::default());
+    }
+    if world.contains_resource::<hail::Hail>() {
+        world.insert_resource(hail::Hail::default());
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_seed_and_reset_stale_chat(world: &mut World, a: usize, b: usize) -> (Option<usize>, Option<usize>) {
+    world.insert_resource(Talk::default());
+    world.insert_resource(Together::default());
+    world.insert_resource(ailing::Ailing::default());
+    world.insert_resource(alarm::Alarm::default());
+    world.insert_resource(blade::Blade::default());
+    world.insert_resource(cries::Cries::default());
+    world.insert_resource(hail::Hail::default());
+
+    let mut chats = chat::Chats::default();
+    let mut engine = world.remove_resource::<SimulationSession>().unwrap().0;
+    let ctrl = world.remove_resource::<direct::Control>().unwrap();
+    let mut folk = world.remove_resource::<folk::Folk>().unwrap();
+    chats.send(&mut folk, &mut engine, &ctrl.area, [a, b], 0);
+    let before = chats.meets(a);
+    world.insert_resource(folk);
+    world.insert_resource(ctrl);
+    world.insert_resource(SimulationSession(engine));
+    world.insert_resource(chats);
+
+    reset_transient(world);
+    let after = world.resource::<chat::Chats>().meets(a);
+    (before, after)
+}
+
 /// The logic of talking. Presentation lives in [`Scene`].
 pub(super) struct Conversations;
 
 impl Plugin for Conversations {
     fn build(&self, app: &mut App) {
+        voice::warm();
         app.add_event::<KeyboardInput>()
             .init_resource::<Talk>()
             .init_resource::<Speech>()
             .init_resource::<Seeds>()
+            .init_resource::<Voices>()
+            .init_resource::<Booth>()
             .init_resource::<hail::Hail>()
             .init_resource::<chat::Chats>()
             .init_resource::<Together>()
             .init_resource::<ailing::Ailing>()
             .init_resource::<alarm::Alarm>()
+            .init_resource::<blade::Blade>()
+            .init_resource::<cries::Cries>()
             .add_systems(
                 PreUpdate,
-                capture
+                (capture, blade::choose)
+                    .chain()
                     .after(bevy::input::InputSystem)
                     .before(bevy::ui::UiSystem::Focus),
             )
@@ -1160,13 +1394,16 @@ impl Plugin for Conversations {
                         hail::call,
                         chat::tend,
                         together::tend,
+                        blade::tend,
                         ailing::tend,
+                        cries::tend,
                     )
                         .chain()
                         .after(identity::request)
                         .before(advance_simulation)
                         .run_if(resource_exists::<folk::Folk>)
-                        .run_if(resource_exists::<direct::Control>),
+                        .run_if(resource_exists::<direct::Control>)
+                        .run_if(creation::closed),
                     stage::play
                         .after(advance_simulation)
                         .before(figure::animate),
@@ -1180,6 +1417,7 @@ impl Plugin for Conversations {
 /// them, so typing never walks, saves or switches anything.
 fn capture(
     mut talk: ResMut<Talk>,
+    blade: Res<blade::Blade>,
     mut events: EventReader<KeyboardInput>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mouse: Option<ResMut<ButtonInput<MouseButton>>>,
@@ -1195,8 +1433,68 @@ fn capture(
         MouseScrollUnit::Pixel => w.delta.y / 40.,
     });
     let mut open = talk.session.as_ref().is_some_and(|s| s.reaching);
+    let mut blade_open = blade.menu.is_some();
+    let input_empty = talk.session.as_ref().is_some_and(|s| s.input.is_empty());
+    let mut queued_text = false;
     for e in events.read() {
         if !e.state.is_pressed() {
+            continue;
+        }
+        if blade_open {
+            match &e.logical_key {
+                Key::Escape => {
+                    blade_open = false;
+                    talk.typed.push(Typed::BladeCancel);
+                }
+                Key::Enter => {
+                    blade_open = false;
+                    talk.typed.push(Typed::BladePick(blade.pick));
+                }
+                Key::ArrowUp => {
+                    talk.typed.push(Typed::BladeMove(-1));
+                }
+                Key::ArrowDown => {
+                    talk.typed.push(Typed::BladeMove(1));
+                }
+                Key::Backspace => {
+                    blade_open = false;
+                    talk.typed.push(Typed::BladeCancel);
+                }
+                Key::Space => {
+                    blade_open = false;
+                    queued_text = true;
+                    talk.typed.push(Typed::BladeAbortWithText(" ".into()));
+                }
+                _ => match &e.text {
+                    Some(text) if !ctrl => {
+                        if let Some(digit) = text
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=blade::PLACES.len()).contains(n))
+                        {
+                            blade_open = false;
+                            talk.typed.push(Typed::BladePick(digit - 1));
+                        } else if text.eq_ignore_ascii_case("y") {
+                            blade_open = false;
+                            talk.typed.push(Typed::BladeCancel);
+                        } else {
+                            blade_open = false;
+                            queued_text = true;
+                            talk.typed.push(Typed::BladeAbortWithText(text.to_string()));
+                        }
+                    }
+                    _ => {}
+                },
+            }
+            continue;
+        }
+        if let Key::Character(c) = &e.logical_key
+            && c.eq_ignore_ascii_case("y")
+            && (ctrl || (input_empty && !open && !queued_text))
+        {
+            blade_open = true;
+            let pending = (!ctrl && input_empty).then(|| c.chars().next().unwrap_or('y'));
+            talk.typed.push(Typed::BladeToggle(pending));
             continue;
         }
         let typed = match &e.logical_key {
@@ -1214,13 +1512,19 @@ fn capture(
                 turned -= 1.;
                 continue;
             }
-            Key::Space => Typed::Text(" ".into()),
+            Key::Space => {
+                queued_text = true;
+                Typed::Text(" ".into())
+            }
             _ => match &e.text {
                 Some(text) if !ctrl => {
                     let digit = text.parse::<usize>().ok().filter(|_| open);
                     match digit.filter(|n| (1..=TOUCHES.len()).contains(n)) {
                         Some(n) => Typed::Touch(n - 1),
-                        None => Typed::Text(text.to_string()),
+                        None => {
+                            queued_text = true;
+                            Typed::Text(text.to_string())
+                        }
                     }
                 }
                 _ => continue,
@@ -1242,7 +1546,7 @@ fn capture(
 }
 
 /// Add typed text to the line, kept to the font, with single spaces.
-fn type_into(input: &mut String, text: &str) {
+pub(super) fn type_into(input: &mut String, text: &str, longest: usize) {
     for c in text.chars() {
         let piece = if c.is_whitespace() {
             " ".to_owned()
@@ -1251,7 +1555,7 @@ fn type_into(input: &mut String, text: &str) {
         };
         for c in piece.chars() {
             let doubled = c == ' ' && (input.is_empty() || input.ends_with(' '));
-            if !doubled && input.chars().count() < LONGEST {
+            if !doubled && input.chars().count() < longest {
                 input.push(c);
             }
         }
@@ -1268,7 +1572,7 @@ fn spot(engine: &SimulationEngine, index: usize) -> Option<Vec2> {
 
 /// Offer the nearest living resident in reach, and open a conversation when
 /// the player presses Enter.
-#[allow(clippy::too_many_arguments)] // Bevy system parameters
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 fn approach(
     keys: Res<ButtonInput<KeyCode>>,
     mut talk: ResMut<Talk>,
@@ -1281,7 +1585,14 @@ fn approach(
     mut clock: Option<ResMut<Time<Virtual>>>,
     mut hail: ResMut<hail::Hail>,
     (together, mut ailing): (Res<Together>, ResMut<ailing::Ailing>),
+    (voices, booth, time, real): (
+        Res<Voices>,
+        Res<Booth>,
+        Res<Time>,
+        Option<Res<Time<Real>>>,
+    ),
 ) {
+    let dt = real.map_or(time.delta_secs(), |r| r.delta_secs()).min(0.1);
     // The model loads as soon as the world is up, so it is ready by the
     // first conversation instead of keeping the first listener waiting.
     speech.wake();
@@ -1295,6 +1606,7 @@ fn approach(
         || control.aim.is_some()
         || control.pending.is_some()
         || together.carries(me)
+        || together.stabs(me)
         || ailing.lies(me)
         || !identity::alive(engine, &direct::actor(me))
     {
@@ -1303,10 +1615,11 @@ fn approach(
     let Some(here) = spot(engine, me) else { return };
     // Someone who came over to ask comes first, then the nearest.
     let caller = talk.caller;
-    talk.near = (0..RESIDENTS.len())
+    talk.near = (0..roster::len())
         .filter(|&i| i != me && identity::alive(engine, &direct::actor(i)))
         // Whoever lies there needs a hand and not a word.
         .filter(|&i| !ailing.lies(i) || ailing.needs(i))
+        .filter(|&i| !ailing.dying(i))
         .filter(|&i| ailing.tends(i).is_none() && ailing.tends(me).is_none())
         .filter_map(|i| spot(engine, i).map(|p| (i, p.distance(here))))
         .filter(|(_, d)| *d <= REACH)
@@ -1316,17 +1629,27 @@ fn approach(
                 .then(a.1.total_cmp(&b.1))
         })
         .map(|(i, _)| i);
-    let Some(partner) = talk.near else { return };
+    let Some(partner) = talk.near else {
+        talk.near_dwell = (None, 0.);
+        return;
+    };
+    if talk.near_dwell.0 == Some(partner) {
+        talk.near_dwell.1 += dt;
+    } else {
+        talk.near_dwell = (Some(partner), 0.);
+    }
     if ailing.lies(partner) {
         if keys.just_pressed(KeyCode::Enter) {
             ailing.kneel(me, partner);
             talk.near = None;
+            talk.near_dwell = (None, 0.);
         }
         return;
     }
-    // Someone is in reach: while the player decides, the voice reads who
-    // they are, so the first answer comes quickly.
-    if talk.primed != Some(partner)
+    // Someone is in reach: once the player lingers briefly, the voice reads who
+    // they are so the first answer comes quickly without thrashing on passersby.
+    if talk.near_dwell.1 >= 0.55
+        && talk.primed != Some(partner)
         && matches!(speech.state(), VoiceState::Ready(_))
         && let (Some(npc), Some(player)) = (
             folk.society.get(folk.mind(partner)),
@@ -1339,7 +1662,7 @@ fn approach(
     if !keys.just_pressed(KeyCode::Enter) {
         return;
     }
-    let crowd = (0..RESIDENTS.len())
+    let crowd = (0..roster::len())
         .filter(|&i| i != me && i != partner)
         .filter_map(|i| spot(engine, i))
         .any(|p| p.distance(here) <= REACH * 2.);
@@ -1353,6 +1676,13 @@ fn approach(
         &talk.weary,
     ) {
         Ok(mut session) => {
+            if talk.primed == Some(partner) {
+                session.read = true;
+            }
+            if let Some(tone) = Tone::of(&folk, &voices, partner) {
+                session.speaker = tone.speaker;
+            }
+            session.narration.engine = booth.engine;
             if let Some(errand) = calling {
                 hail::open(&mut folk, &mut session, errand, &speech);
                 hail.answered();
@@ -1379,7 +1709,7 @@ fn begin(
     audience: f32,
     weary: &[(CharacterId, i64)],
 ) -> Result<Session, String> {
-    let name = RESIDENTS[partner].name.to_owned();
+    let name = roster::name(partner);
     let npc = folk.mind(partner).clone();
     let player = folk.mind(me).clone();
     let society = &mut folk.society;
@@ -1672,7 +2002,8 @@ fn commit(
             age: 0.,
         });
     }
-    let said = Entry::performed(&outcome.performance, plain(&outcome.gesture));
+    let mut said = Entry::performed(&outcome.performance, plain(&outcome.gesture));
+    said.body = outcome.body.clone();
     let live = std::mem::take(&mut s.live);
     s.raw.clear();
     match s.log.last_mut().filter(|e| live && e.npc) {
@@ -1688,6 +2019,7 @@ fn commit(
             entry.text = said.text;
             entry.marks = said.marks;
             entry.gesture = said.gesture;
+            entry.body = said.body;
         }
         None => {
             s.log.push(said);
@@ -1754,7 +2086,7 @@ fn command(s: &mut Session, folk: &mut folk::Folk, speech: &Speech, line: &str) 
         "minta" | "ask" => {
             use chronicles_mind::favour;
             let people: Vec<CharacterId> =
-                (0..RESIDENTS.len()).map(|i| folk.mind(i).clone()).collect();
+                (0..roster::len()).map(|i| folk.mind(i).clone()).collect();
             let reach = favour::Reach {
                 people: &people,
                 market: true,
@@ -1941,6 +2273,7 @@ fn reach(s: &mut Session, me: usize, player: bool, together: &mut Together, dt: 
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn converse(
     mut talk: ResMut<Talk>,
+    mut blade: ResMut<blade::Blade>,
     sound: Option<Res<soundscape::Sound>>,
     mut folk: ResMut<folk::Folk>,
     speech: Res<Speech>,
@@ -1948,8 +2281,11 @@ fn converse(
     real: Option<Res<Time<Real>>>,
     mut clock: Option<ResMut<Time<Virtual>>>,
     mut together: ResMut<Together>,
+    ailing: Res<ailing::Ailing>,
     player: Res<market::Player>,
     buttons: Query<(&Interaction, &look::Reach)>,
+    kill_btn: Query<&Interaction, With<look::KillButton>>,
+    aim_rows: Query<(&Interaction, &aim::Row)>,
 ) {
     let dt = real.map_or(time.delta_secs(), |r| r.delta_secs()).min(0.1);
     speech.poll();
@@ -1985,18 +2321,76 @@ fn converse(
         c.age += dt;
     }
     s.chips.retain(|c| c.age < 4.5);
+    let mut struck_in_talk = false;
     for mut typed in std::mem::take(&mut talk.typed) {
         if typed == Typed::Click {
-            let over = buttons.iter().find(|(i, _)| **i != Interaction::None);
-            typed = match over {
-                Some((_, look::Reach(None))) => Typed::Reach,
-                Some((_, look::Reach(Some(n)))) if s.reaching => Typed::Touch(*n),
-                _ => continue,
-            };
+            if blade.menu.is_some()
+                && let Some((_, row)) = aim_rows.iter().find(|(i, _)| **i != Interaction::None)
+            {
+                typed = Typed::BladePick(row.0);
+            } else if kill_btn.iter().any(|i| *i != Interaction::None) {
+                typed = Typed::BladeToggle(None);
+            } else {
+                let over = buttons.iter().find(|(i, _)| **i != Interaction::None);
+                typed = match over {
+                    Some((_, look::Reach(None))) => Typed::Reach,
+                    Some((_, look::Reach(Some(n)))) if s.reaching => Typed::Touch(*n),
+                    _ => continue,
+                };
+            }
         }
         let still = s.waiting.is_none() && !s.ended;
         match typed {
             Typed::Click => {}
+            Typed::BladeToggle(pending) => {
+                if blade.menu.is_some() {
+                    blade.menu = None;
+                    blade.pending_char = None;
+                    blade.in_talk = false;
+                } else if !s.leaving
+                    && !ailing.lies(s.partner)
+                    && blade.strike.is_none()
+                    && blade.asked_none()
+                {
+                    s.reaching = false;
+                    blade.menu = Some(s.partner);
+                    blade.pending_char = pending;
+                    blade.in_talk = true;
+                }
+            }
+            Typed::BladeMove(delta) => {
+                let len = blade::PLACES.len() as isize;
+                blade.pick = (blade.pick as isize + delta).rem_euclid(len) as usize;
+            }
+            Typed::BladeCancel => {
+                blade.menu = None;
+                blade.pending_char = None;
+                blade.in_talk = false;
+            }
+            Typed::BladeAbortWithText(text) => {
+                let prefix = blade.pending_char.take();
+                blade.menu = None;
+                blade.in_talk = false;
+                if (s.waiting.is_none() || s.live) && !s.ended {
+                    if let Some(ch) = prefix {
+                        type_into(&mut s.input, &ch.to_string(), LONGEST);
+                    }
+                    type_into(&mut s.input, &text, LONGEST);
+                }
+            }
+            Typed::BladePick(k) => {
+                blade.commit(s.partner, k);
+                if let Some(w) = s.waiting.take()
+                    && let Some(t) = w.ticket
+                {
+                    speech.cancel(t);
+                }
+                if let Some(bus) = sound.as_deref().map(soundscape::Sound::speech) {
+                    s.narration.stop(bus);
+                }
+                struck_in_talk = true;
+                break;
+            }
             Typed::Reach => s.reaching = !s.reaching && still,
             Typed::Touch(n) => {
                 s.reaching = false;
@@ -2029,7 +2423,7 @@ fn converse(
             // The next line can be typed while the reply is being spoken.
             Typed::Text(text) if (s.waiting.is_none() || s.live) && !s.ended => {
                 s.reaching = false;
-                type_into(&mut s.input, &text)
+                type_into(&mut s.input, &text, LONGEST)
             }
             Typed::Text(_) => {}
             Typed::Send => {
@@ -2060,6 +2454,21 @@ fn converse(
                 }
             }
         }
+    }
+    if struck_in_talk {
+        talk.session = None;
+        talk.depth = 0.;
+        if std::mem::take(&mut talk.held_clock)
+            && let Some(clock) = clock.as_deref_mut()
+        {
+            clock.unpause();
+        }
+        return;
+    }
+    if s.leaving {
+        blade.menu = None;
+        blade.pending_char = None;
+        blade.in_talk = false;
     }
     // The person thinks it over for as long as their wits need, then speaks
     // the reply as the voice writes it. The voice answers, fails, or takes
@@ -2108,8 +2517,10 @@ fn converse(
         if heard.is_some() && waiting.heard.is_none() {
             waiting.heard = Some(waiting.since);
         }
-        // Whoever is being kissed answers afterwards.
-        if waiting.since >= s.pause && !together.hush(s.partner) || s.leaving {
+        // Whoever is being kissed answers afterwards. Streamed AI words appear
+        // promptly instead of stalling behind the full slow-wit pause.
+        let ready_live = heard.is_some() && waiting.since >= s.pause.min(0.75);
+        if (waiting.since >= s.pause || ready_live) && !together.hush(s.partner) || s.leaving {
             match (waiting.answer.take(), heard) {
                 (Some(spoken), _) => {
                     commit(
@@ -2418,11 +2829,11 @@ mod tests {
         for key in [
             "S", "e", "l", "a", "m", "a", "t", " ", " ", "p", "a", "g", "i", "\u{2026}",
         ] {
-            type_into(&mut line, key);
+            type_into(&mut line, key, LONGEST);
         }
         assert_eq!(line, "Selamat pagi...");
         let mut long = String::new();
-        type_into(&mut long, &"a".repeat(LONGEST + 9));
+        type_into(&mut long, &"a".repeat(LONGEST + 9), LONGEST);
         assert_eq!(long.len(), LONGEST);
     }
 
@@ -3006,5 +3417,71 @@ mod tests {
 
     fn direct_mind(app: &App, i: usize) -> CharacterId {
         app.world().resource::<folk::Folk>().mind(i).clone()
+    }
+
+    #[test]
+    fn speech_sync_interpolates_llm_body_beats_and_anticipates_stress() {
+        let mut app = village();
+        let npc = direct_mind(&app, 1);
+        let player = direct_mind(&app, 0);
+        let society = &mut app.world_mut().resource_mut::<folk::Folk>().society;
+        society.player = Some(player.clone());
+        let place = society.get(&npc).unwrap().place;
+        society.set_place(&player, place);
+        let conv = Conversation::begin(society, &npc, 0.0).unwrap();
+        let mut s = Session::new(society, 1, conv).unwrap();
+        let mut e = Entry {
+            npc: true,
+            text: "Halo kawan, lihatlah badai besar datang!".into(),
+            gesture: String::new(),
+            shown: 1.0,
+            marks: Vec::new(),
+            held: None,
+            strain: 0.0,
+            body: vec![
+                chronicles_mind::dialogue::BodyBeat {
+                    w: 0,
+                    tone: "warm open".into(),
+                    energy: 0.35,
+                    open: 0.8,
+                    reach: 0.3,
+                    lean: 0.1,
+                    tension: 0.1,
+                    height: 0.2,
+                    asym: 0.2,
+                },
+                chronicles_mind::dialogue::BodyBeat {
+                    w: 4,
+                    tone: "wary tense point".into(),
+                    energy: 0.9,
+                    open: -0.5,
+                    reach: 0.9,
+                    lean: -0.3,
+                    tension: 0.85,
+                    height: 0.1,
+                    asym: -0.8,
+                },
+            ],
+        };
+        s.log.push(e.clone());
+        let mood = chronicles_motion::person::Mood::default();
+        let early = s.speech_sync(&mood, Cue::Smile, 0.7, None, 42);
+        assert!(early.talking);
+        assert!(early.lookahead > 0.0, "lookahead should anticipate upcoming word");
+        assert!(early.intent.openness > 0.2);
+
+        // Advance shown playhead past word 4 -> intent shifts toward tense pointing beat.
+        e.shown = 32.0;
+        *s.log.last_mut().unwrap() = e;
+        let late = s.speech_sync(&mood, Cue::Worried, 0.8, None, 42);
+        assert!(late.talking);
+        assert!(
+            late.intent.tension > early.intent.tension + 0.25,
+            "tension should rise at beat w=4: early={} late={}",
+            early.intent.tension,
+            late.intent.tension
+        );
+        assert!(late.intent.reach > early.intent.reach + 0.2);
+        let _ = player;
     }
 }

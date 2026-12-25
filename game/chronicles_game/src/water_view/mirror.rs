@@ -57,10 +57,10 @@ impl Plugin for Reflections {
     }
 }
 
-fn extent(window: &Window) -> Extent3d {
+fn extent(window: &Window, max_dim: f32) -> Extent3d {
     let w = window.physical_width().max(1);
     let h = window.physical_height().max(1);
-    let scale = (800. / w.max(h) as f32).min(0.5);
+    let scale = (max_dim / w.max(h) as f32).min(0.5);
     Extent3d {
         width: ((w as f32 * scale).round() as u32).max(1),
         height: ((h as f32 * scale).round() as u32).max(1),
@@ -83,7 +83,7 @@ fn setup(
         Shader::from_wgsl(source, "chronicles_mirror.wgsl"),
     );
     let mut image = Image::new_fill(
-        extent(&window),
+        extent(&window, 560.0),
         TextureDimension::D2,
         &[0; 4],
         TextureFormat::Bgra8UnormSrgb,
@@ -117,7 +117,10 @@ type NewFoliage<'w, 's> = Query<
         &'static Mesh3d,
         &'static MeshMaterial3d<breeze::Foliage>,
     ),
-    Added<MeshMaterial3d<breeze::Foliage>>,
+    (
+        Added<MeshMaterial3d<breeze::Foliage>>,
+        Without<landscape::FarChunk>,
+    ),
 >;
 
 // Child lifetime and transform follow streamed terrain, canopies and falling
@@ -177,6 +180,8 @@ fn sync(
     weather: Res<weather::Weather>,
     mut scenery: ResMut<Assets<Scenery>>,
     talk: Option<Res<crate::talk::Talk>>,
+    (settings, editor): (Option<Res<settings::Settings>>, Option<Res<studio::Editor>>),
+    mut parity: Local<(u32, Vec3, Vec3)>,
 ) {
     let conditions=weather.surface_conditions();
     if scenery.iter().any(|(_,s)|s.extension.storm!=weather.storm || s.extension.conditions!=conditions) {
@@ -187,15 +192,36 @@ fn sync(
     }
     let (eye, lens, layers) = *main;
     let (transform, projection, camera) = &mut *mirror;
+    let quality = settings
+        .as_deref()
+        .map_or(settings::LodQuality::Medium, |s| s.lod_quality);
     // A settled conversation shot holds still: its last reflection will do,
     // and the graphics card is left to the voice.
-    camera.is_active = layers.intersects(&RenderLayers::layer(0))
+    let eligible = layers.intersects(&RenderLayers::layer(0))
         && !control.dry_window(terrain::focus(&rig,Some(&view)))
-        && !talk.is_some_and(|t| t.depth >= 0.99);
-    if !camera.is_active {
+        && !talk.is_some_and(|t| t.depth >= 0.99)
+        && !editor.is_some_and(|e| e.open);
+    if !eligible {
+        camera.is_active = false;
         return;
     }
-    let size = extent(&window);
+    parity.0 = parity.0.wrapping_add(1);
+    let moved = eye.translation.distance_squared(parity.1) > 0.35 * 0.35
+        || (*eye.forward()).dot(parity.2) < 0.998;
+    let half_rate = matches!(quality, settings::LodQuality::Low | settings::LodQuality::Medium);
+    if half_rate && !moved && parity.0 % 2 != 0 {
+        camera.is_active = false;
+        return;
+    }
+    parity.1 = eye.translation;
+    parity.2 = *eye.forward();
+    camera.is_active = true;
+    let max_dim = match quality {
+        settings::LodQuality::Low => 384.0,
+        settings::LodQuality::Medium => 560.0,
+        settings::LodQuality::High => 800.0,
+    };
+    let size = extent(&window, max_dim);
     if images
         .get(&target.0)
         .is_some_and(|img| img.texture_descriptor.size != size)
@@ -204,7 +230,7 @@ fn sync(
     }
     let center = view.landmark().unwrap_or(rig.target);
     let z=center.z.round() as i32;
-    let x=terrain::LAND.river(center.z).round() as i32;
+    let x=terrain::land().river(center.z).round() as i32;
     let plane=if !planet::home(center.x as i32,z) {
         let g=control.global(center.x.round() as i32,z);
         let mut plane=terrain::WATER;
@@ -218,7 +244,7 @@ fn sync(
     }
     else if (center.x-x as f32).abs()<18. && control.water.depth(x,z)>0. {
         control.earth.vertex(x,z)+control.water.depth(x,z)
-    } else {terrain::LAND.stage(center.z)};
+    } else {terrain::land().stage(center.z)};
     if let Ok(handle) = surface.single() {
         if materials
             .get(&handle.0)
@@ -283,7 +309,7 @@ mod tests {
 
     #[test]
     fn reflected_eye_preserves_width_and_reverses_screen_height() {
-        for plane in [terrain::WATER, terrain::LAND.stage(relief::FALL - 2.)] {
+        for plane in [terrain::WATER, terrain::land().stage(relief::FALL - 2.)] {
             let eye = Transform::from_xyz(3., 11., 16.).looking_at(Vec3::Y * plane, Vec3::Y);
             let reflected = mirrored(&eye, plane);
             let p = Vec3::new(1., plane, 2.);

@@ -1227,6 +1227,7 @@ impl Conversation {
                     reading: None,
                     reply: format!("{face} {told}"),
                     gesture: String::new(),
+                    body: Vec::new(),
                 });
             }
             Matter::Care => &[
@@ -1403,6 +1404,7 @@ impl Conversation {
             reading: None,
             reply,
             gesture: String::new(),
+            body: Vec::new(),
         })
     }
 }

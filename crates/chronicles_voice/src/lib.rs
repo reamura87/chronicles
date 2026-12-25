@@ -128,9 +128,9 @@ impl Default for Settings {
             model: None,
             // The first answer also loads the model from disk.
             timeout: Duration::from_secs(120),
-            temperature: 0.7,
-            context: 8192,
-            max_tokens: 400,
+            temperature: 0.62,
+            context: 4096,
+            max_tokens: 220,
             launch: true,
             home: None,
             gguf: None,
@@ -274,6 +274,8 @@ pub struct VoiceTurn {
     pub reply: String,
     /// A brief third-person stage direction, or empty.
     pub gesture: String,
+    /// Word-anchored expressive body beats driving the neural motion model.
+    pub body: Vec<chronicles_mind::dialogue::BodyBeat>,
 }
 
 impl VoiceTurn {
@@ -299,6 +301,12 @@ impl VoiceTurn {
             reading,
             reply: self.reply.trim().to_owned(),
             gesture: tidy_gesture(&self.gesture),
+            body: self
+                .body
+                .into_iter()
+                .take(3)
+                .map(chronicles_mind::dialogue::BodyBeat::clamped)
+                .collect(),
         }
     }
 }
@@ -448,9 +456,10 @@ fn string_field(text: &str, key: &str) -> Option<(String, bool)> {
 /// The keys of an answer, in the order the model writes them. The gesture
 /// and the reply come first so they can be shown while the reading of the
 /// line is still being written.
-pub const ANSWER_KEYS: [&str; 9] = [
-    "gesture",
+pub const ANSWER_KEYS: [&str; 10] = [
     "reply",
+    "gesture",
+    "body",
     "acts",
     "register",
     "sincerity",
@@ -468,9 +477,11 @@ pub fn schema_text() -> &'static str {
     TEXT.get_or_init(|| {
         let acts: Vec<&str> = Act::ALL.iter().map(|a| a.key()).collect();
         let acts = serde_json::to_string(&acts).unwrap_or_else(|_| "[]".into());
+        let beat = r#"{"type":"object","properties":{"w":{"type":"integer"},"tone":{"type":"string","maxLength":36},"energy":{"type":"number"},"open":{"type":"number"},"reach":{"type":"number"},"lean":{"type":"number"},"tension":{"type":"number"},"height":{"type":"number"},"asym":{"type":"number"}},"required":["w","tone","energy","open","reach","lean","tension","height","asym"],"additionalProperties":false}"#;
         let kinds = [
-            r#"{"type":"string","maxLength":90}"#.to_owned(),
-            r#"{"type":"string"}"#.to_owned(),
+            r#"{"type":"string","maxLength":220}"#.to_owned(),
+            r#"{"type":"string","maxLength":55}"#.to_owned(),
+            format!(r#"{{"type":"array","items":{beat},"maxItems":3}}"#),
             format!(r#"{{"type":"array","items":{{"type":"string","enum":{acts}}},"maxItems":4}}"#),
             r#"{"type":"number"}"#.to_owned(),
             r#"{"type":"number"}"#.to_owned(),
@@ -508,7 +519,7 @@ pub fn encode(body: &Value) -> String {
         .replace(&format!("\"{SCHEMA_SLOT}\""), schema_text())
 }
 
-const ANSWER_FORMAT: &str = "Answer with one JSON object only, with the keys gesture, reply, acts, \
+const ANSWER_FORMAT: &str = "Answer with one JSON object only, with the keys reply, gesture, body, acts, \
 register, sincerity, hostility, argument, sarcasm and denies, in that order.";
 
 /// Read a model's answer. Tolerates reasoning blocks, code fences, text
@@ -619,6 +630,47 @@ fn turn_from_value(v: &Value) -> VoiceTurn {
         .map(|k| text(k))
         .find(|r| !r.trim().is_empty())
         .unwrap_or_default();
+    let body = v
+        .get("body")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let f = |k: &str| {
+                        obj.get(k)
+                            .and_then(|x| x.as_f64().map(|n| n as f32).or_else(|| x.as_str()?.trim().parse().ok()))
+                            .unwrap_or(0.0)
+                    };
+                    let w = obj
+                        .get("w")
+                        .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|n| n.max(0.0) as u64)))
+                        .unwrap_or(0) as u16;
+                    let tone = obj
+                        .get("tone")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    Some(
+                        chronicles_mind::dialogue::BodyBeat {
+                            w,
+                            tone,
+                            energy: f("energy"),
+                            open: f("open"),
+                            reach: f("reach"),
+                            lean: f("lean"),
+                            tension: f("tension"),
+                            height: f("height"),
+                            asym: f("asym"),
+                        }
+                        .clamped(),
+                    )
+                })
+                .take(3)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     VoiceTurn {
         acts,
         register: number("register"),
@@ -629,6 +681,7 @@ fn turn_from_value(v: &Value) -> VoiceTurn {
         denies: flag("denies"),
         reply: clean_reply(&reply),
         gesture: text("gesture"),
+        body,
     }
 }
 
@@ -652,7 +705,118 @@ fn clean_reply(text: &str) -> String {
     if t.len() > 2 && t.starts_with(quotes) && t.ends_with(quotes) {
         t = t.trim_matches(quotes);
     }
-    t.trim().to_owned()
+    trim_verbose(t.trim())
+}
+
+/// Gracefully keep spoken replies concise (at most 2 sentences / 38 spoken words)
+/// while preserving `[cue]` tags intact and never cutting mid-tag.
+fn trim_verbose(text: &str) -> String {
+    let mut spoken_words = 0usize;
+    let mut sentence_ends: Vec<(usize, usize)> = Vec::new();
+    let mut in_tag = false;
+    let mut in_word = false;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_tag {
+            if b == b']' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_tag = true;
+            in_word = false;
+            i += 1;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        if ch.is_whitespace() {
+            in_word = false;
+        } else {
+            if !in_word {
+                spoken_words += 1;
+                in_word = true;
+            }
+            if matches!(ch, '.' | '!' | '?') {
+                // Skip ellipses ("..." or "..") so dramatic pauses aren't treated as sentence breaks.
+                let prev_dot = i > 0 && bytes[i - 1] == b'.';
+                let next_dot = bytes.get(i + 1) == Some(&b'.');
+                let after = text[i + clen..].chars().next();
+                let at_end = after.is_none() || after.is_some_and(char::is_whitespace);
+                if !(ch == '.' && (prev_dot || next_dot)) && at_end {
+                    sentence_ends.push((i + clen, spoken_words));
+                }
+            }
+        }
+        i += clen;
+    }
+
+    if spoken_words <= 38 && sentence_ends.len() <= 2 {
+        return text.to_owned();
+    }
+
+    if let Some(&(first_end, first_words)) = sentence_ends.first()
+        && first_words >= 22
+    {
+        return text[..first_end].trim_end().to_owned();
+    }
+    if let Some(&(second_end, second_words)) = sentence_ends.get(1)
+        && second_words <= 40
+    {
+        return text[..second_end].trim_end().to_owned();
+    }
+    if let Some(&(first_end, _)) = sentence_ends.first() {
+        return text[..first_end].trim_end().to_owned();
+    }
+
+    // Single oversized run-on sentence: cut at a clean clause or word boundary <= 35 spoken words.
+    let mut words = 0usize;
+    let mut in_tag = false;
+    let mut in_word = false;
+    let mut last_punct = 0usize;
+    let mut last_space = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if in_tag {
+            if ch == ']' {
+                in_tag = false;
+            }
+            continue;
+        }
+        if ch == '[' {
+            in_tag = true;
+            in_word = false;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if in_word {
+                last_space = idx;
+                in_word = false;
+            }
+        } else {
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+            if matches!(ch, ',' | ';') {
+                last_punct = idx;
+            }
+            if words >= 36 {
+                break;
+            }
+        }
+    }
+    let cut = if last_punct > text.len() / 2 {
+        last_punct
+    } else if last_space > 0 {
+        last_space
+    } else {
+        return text.to_owned();
+    };
+    format!("{}.", text[..cut].trim_end_matches([',', ';', ' ']))
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
@@ -1155,6 +1319,8 @@ pub struct Voice {
     up: Option<Result<(), VoiceError>>,
     /// Lines with a lower id are no longer wanted.
     cancelled: Arc<AtomicU64>,
+    /// Player lines queued for the worker so stale primes are skipped immediately.
+    pending_lines: Arc<AtomicU64>,
     next: u64,
     worker: Option<JoinHandle<()>>,
     /// The llama.cpp server this voice started, stopped when it is dropped.
@@ -1219,6 +1385,8 @@ impl Voice {
         let (outbox, done) = mpsc::channel::<Note>();
         let cancelled = Arc::new(AtomicU64::new(0));
         let dropped = cancelled.clone();
+        let pending_lines = Arc::new(AtomicU64::new(0));
+        let waiting_lines = pending_lines.clone();
         let mut client = Client::new(endpoint.clone(), settings.clone());
         let worker = std::thread::Builder::new()
             .name("chronicles-voice".into())
@@ -1229,6 +1397,7 @@ impl Voice {
                         // Every line asked of a server that never came up gets the reason.
                         while let Ok(work) = inbox.recv() {
                             if let Work::Line(job) = work {
+                                waiting_lines.fetch_sub(1, Ordering::SeqCst);
                                 if outbox.send(Note::Done(job.id, Err(e.clone()))).is_err() {
                                     break;
                                 }
@@ -1245,12 +1414,19 @@ impl Voice {
                     let job = match work {
                         // Reading ahead is only worth it while nothing else
                         // waits: a later person or a line supersedes it.
-                        Work::Prime { .. } if !queued.is_empty() => continue,
+                        Work::Prime { .. }
+                            if !queued.is_empty() || waiting_lines.load(Ordering::SeqCst) > 0 =>
+                        {
+                            continue;
+                        }
                         Work::Prime { system, dossier } => {
                             client.prime(&system, &dossier);
                             continue;
                         }
-                        Work::Line(job) => job,
+                        Work::Line(job) => {
+                            waiting_lines.fetch_sub(1, Ordering::SeqCst);
+                            job
+                        }
                     };
                     let wanted = || job.id >= dropped.load(Ordering::SeqCst);
                     let result = if wanted() {
@@ -1278,6 +1454,7 @@ impl Voice {
             heard: BTreeMap::new(),
             up: None,
             cancelled,
+            pending_lines,
             next: 0,
             worker,
             server: None,
@@ -1297,11 +1474,13 @@ impl Voice {
             dossier: dossier.to_owned(),
             moment: moment.to_owned(),
         };
+        self.pending_lines.fetch_add(1, Ordering::SeqCst);
         if self
             .jobs
             .as_ref()
             .is_none_or(|tx| tx.send(Work::Line(job)).is_err())
         {
+            self.pending_lines.fetch_sub(1, Ordering::SeqCst);
             self.ready.insert(id, Err(VoiceError::Closed));
         }
         Ticket(id)
@@ -1444,7 +1623,7 @@ mod tests {
         let body = json!({"response_format": {"schema": SCHEMA_SLOT}, "x": 1});
         let text = encode(&body);
         let at = |key: &str| text.find(&format!("\"{key}\":{{")).unwrap();
-        assert!(at("gesture") < at("reply") && at("reply") < at("acts"));
+        assert!(at("reply") < at("gesture") && at("gesture") < at("acts"));
         assert!(at("acts") < at("register") && at("sarcasm") < at("denies"));
         let back: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
@@ -1452,7 +1631,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            9
+            10
         );
         assert_eq!(schema()["type"], "object");
     }
@@ -1497,5 +1676,51 @@ mod tests {
         assert!(
             same_model("qwen3:4b:latest", "qwen3:4b") || same_model("mistral:latest", "mistral")
         );
+    }
+
+    #[test]
+    fn verbose_replies_are_trimmed_to_two_concise_sentences_preserving_cue_tags() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.max_tokens, 220);
+        assert!(schema_text().contains(r#""maxLength":220"#));
+        assert!(schema_text().contains(r#""body":"#));
+
+        let short = "[smile] Pagi cerah. Kau mau ke sungai?";
+        assert_eq!(clean_reply(short), short);
+
+        let verbose = "[smile] Pagi ini udara sangat dingin. [worried] Aku khawatir api kita padam. Selain itu kemarin aku melihat jejak babi hutan dekat bukit sana. Nanti sore kita mungkin harus berburu lagi.";
+        assert_eq!(
+            clean_reply(verbose),
+            "[smile] Pagi ini udara sangat dingin. [worried] Aku khawatir api kita padam."
+        );
+    }
+
+    #[test]
+    fn parse_answer_reads_and_clamps_llm_body_beats_with_backward_compat() {
+        let with_body = r#"{
+            "reply": "[smile] Lihatlah bukit sana, indah sekali!",
+            "gesture": "menunjuk bukit",
+            "body": [
+                {"w": 0, "tone": "wide warm open", "energy": 1.8, "open": 0.9, "reach": 0.8, "lean": 0.3, "tension": -0.5, "height": 0.4, "asym": 0.2},
+                {"w": 3, "tone": "sharp point", "energy": 0.7, "open": 0.2, "reach": 1.0, "lean": 0.5, "tension": 0.6, "height": 0.2, "asym": -0.8}
+            ],
+            "acts": ["greet"],
+            "register": 0.2,
+            "sincerity": 0.9,
+            "hostility": 0.0,
+            "argument": 0.0,
+            "sarcasm": false,
+            "denies": false
+        }"#;
+        let parsed = parse_answer(with_body).unwrap();
+        assert_eq!(parsed.body.len(), 2);
+        assert_eq!(parsed.body[0].w, 0);
+        assert_eq!(parsed.body[0].energy, 1.0, "energy clamped to <= 1.0");
+        assert_eq!(parsed.body[0].tension, 0.0, "tension clamped to >= 0.0");
+        assert_eq!(parsed.body[1].tone, "sharp point");
+
+        let legacy = r#"{"reply": "Baik.", "gesture": "", "acts": ["agree"], "register": 0, "sincerity": 0.8, "hostility": 0, "argument": 0, "sarcasm": false, "denies": false}"#;
+        let old_parsed = parse_answer(legacy).unwrap();
+        assert!(old_parsed.body.is_empty());
     }
 }

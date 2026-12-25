@@ -1,0 +1,19 @@
+CMU Graphics Lab Motion Capture Database (BVH mirror: una-dinosauria/cmu-mocap)
+Source: http://mocap.cs.cmu.edu/
+Mirror: https://github.com/una-dinosauria/cmu-mocap
+
+License & GPL-3.0 Compatibility:
+These motion capture files are provided free of charge by the Carnegie Mellon
+University Graphics Lab for use in commercial and non-commercial research,
+education, and interactive applications (including open-source GPL-3.0 games).
+
+Restriction: The raw motion capture data itself may not be resold or
+redistributed as a standalone mocap product.
+
+Categories included in assets/mocap/cmu/:
+- Conversation, explaining & arguing (Subjects 18, 19, 80)
+- Idle, standing & waiting (Subjects 40, 77, 111, 113, 137, 140, 141)
+- Social greetings, wave, point, shrug, bow & handshake (Subjects 13, 14, 18, 19, 79, 111, 113, 141)
+- Emotions: happy, laugh, sad, cry, scared, cold, think (Subjects 13, 14, 74, 79, 80, 142)
+- Daily life & work: chop, dig, drink, sweep, stretch/yawn (Subjects 79, 111, 113, 141)
+- Expressive locomotion: casual, angry, proud, sad, happy, old walks (Subjects 17, 82, 137)

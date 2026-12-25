@@ -1,6 +1,7 @@
 //! Temporary presentation only. Looking around never writes vision,
 //! camera zoom, selected identity, or movement into simulation state.
 use super::*;
+use bevy::pbr::CascadeShadowConfig;
 use bevy::render::camera::ScalingMode;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 
@@ -37,6 +38,7 @@ pub struct View {
     frame: Option<u8>,
     clock:f32,
     pub blink_preview:bool,
+    blink_pulse:f32,
     overview:bool,
     survey:u8,
 }
@@ -46,7 +48,7 @@ enum Mode { #[default] Iso, Shoulder, Portrait }
 
 #[allow(clippy::too_many_arguments)] // independent Bevy inputs
 pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res<Time>, mut view:ResMut<View>,control:Option<Res<direct::Control>>,
-    windows:Query<&Window>, mouse:Option<Res<ButtonInput<MouseButton>>>,
+    windows:Query<&Window>, mouse:Option<Res<ButtonInput<MouseButton>>>, cinema:Option<Res<cinema::Cinema>>,
     scroll:Option<Res<AccumulatedMouseScroll>>, motion:Option<Res<AccumulatedMouseMotion>>) {
     let mode=if editor.open { Mode::Portrait } else if keys.pressed(KeyCode::KeyT) {Mode::Shoulder}
         else if keys.pressed(KeyCode::KeyI) {Mode::Portrait}
@@ -59,6 +61,16 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
     }
     view.overview=mode==Mode::Iso && keys.pressed(KeyCode::F3);
     view.blink_preview=mode==Mode::Portrait && keys.pressed(KeyCode::KeyB);
+    if mode!=Mode::Portrait {
+        view.blink_pulse=0.;
+    } else if keys.just_pressed(KeyCode::KeyB) {
+        view.blink_pulse=0.001;
+    } else if view.blink_pulse>0. {
+        view.blink_pulse+=time.delta_secs().min(0.1);
+        if view.blink_pulse>=0.28 {
+            view.blink_pulse=0.;
+        }
+    }
     view.full_length=mode==Mode::Portrait && (keys.pressed(KeyCode::ShiftLeft) || editor.full);
     view.hair_panel=editor.hair_panel();
     view.eye_detail=editor.eye_detail() && !view.full_length;
@@ -105,7 +117,12 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
     } else if mode!=Mode::Iso {
         let axis=|a,b| (i32::from(keys.pressed(a))-i32::from(keys.pressed(b))) as f32;
         view.yaw+=axis(KeyCode::ArrowRight,KeyCode::ArrowLeft)*time.delta_secs()*1.8;
-        view.pitch=(view.pitch+axis(KeyCode::ArrowDown,KeyCode::ArrowUp)*time.delta_secs()).clamp(-0.22,1.15);
+        let mut tilt=axis(KeyCode::ArrowDown,KeyCode::ArrowUp)*time.delta_secs();
+        if cinema.is_some_and(|c|c.held()) && let Some(motion)=motion {
+            view.yaw-=motion.delta.x*0.0026;
+            tilt+=motion.delta.y*0.0021;
+        }
+        view.pitch=(view.pitch+tilt).clamp(-0.22,1.15);
     }
 }
 
@@ -137,14 +154,14 @@ impl View {
     }
     pub fn landmark(&self)->Option<Vec3> {
         let (x,z)=match self.survey {
-            1=>(terrain::LAND.river(relief::FALL),relief::FALL),
-            2=>(terrain::LAND.river(110.),110.),
+            1=>(terrain::land().river(relief::FALL),relief::FALL),
+            2=>(terrain::land().river(110.),110.),
             3=>(-55.,-21.),
             4=>(-18.,9.),
-            5=>(terrain::LAND.river(13.)-1.5,13.),
+            5=>(terrain::land().river(13.)-1.5,13.),
             _=>return None,
         };
-        Some(Vec3::new(x,terrain::LAND.height(x,z)+if self.survey==1 {3.7} else {1.8},z))
+        Some(Vec3::new(x,terrain::land().height(x,z)+if self.survey==1 {3.7} else {1.8},z))
     }
     pub fn portrait(&self)->bool {self.mode==Mode::Portrait}
     /// The whole figure is in the picture, and not only the face.
@@ -155,15 +172,22 @@ impl View {
     }
     /// Whether the stride is shown frame by frame.
     pub fn framed(&self)->bool {self.frame.is_some()}
+    /// Blink eyelid closure (0..=1) while holding or tapping `B` in Studio/Portrait.
+    pub fn blink_closure(&self)->f32 {
+        if self.blink_preview {1.}
+        else if self.blink_pulse>0. {figure::closure(self.blink_pulse)}
+        else {0.}
+    }
 }
 
 #[allow(clippy::type_complexity)] // Bevy system parameters
-pub fn sync((control,survey,cut,mut held):(Res<direct::Control>,Option<Res<WaterSurvey>>,Option<Res<talk::Cut>>,Local<bool>),
+pub fn sync((control,survey,cut,cinema,settings,mut held):(Res<direct::Control>,Option<Res<WaterSurvey>>,Option<Res<talk::Cut>>,Option<Res<cinema::Cinema>>,Option<Res<settings::Settings>>,Local<bool>),
     rig:Res<CameraRig>, view:Res<View>, player:Res<market::Player>, selection:Res<ResidentSelection>,
     roots:Query<(&ResidentVisual,&Transform,&figure::Pose),Without<Camera3d>>,
     mut camera:Query<(&mut Transform,&mut Projection),water_view::mirror::MainCamera>,
 ) {
     let Ok((mut t,mut projection))=camera.single_mut() else {return};
+    let cam_far=settings.as_deref().map_or(1000.,settings::Settings::camera_far);
     // A conversation takes the camera for its own shot. Its far plane stops
     // where its fog closes, so the world behind is not drawn at all.
     if let Some(c)=cut.as_deref() && let Some((shot,fov))=c.shot {
@@ -178,6 +202,15 @@ pub fn sync((control,survey,cut,mut held):(Res<direct::Control>,Option<Res<Water
     // After a conversation every view starts again from its own lens.
     if std::mem::take(&mut *held) {
         *projection=Projection::Perspective(PerspectiveProjection {fov: 41_f32.to_radians(), near:0.035, ..default()});
+    }
+    if view.mode==Mode::Iso && !view.overview && view.survey==0 && survey.is_none()
+        && let Some((shot,fov))=cinema.and_then(|c|c.shot) {
+        *t=shot;
+        match &mut *projection {
+            Projection::Perspective(p)=>{p.fov=fov;p.near=0.05;p.far=cam_far;}
+            other=>*other=Projection::Perspective(PerspectiveProjection {fov,near:0.05,far:cam_far,..default()}),
+        }
+        return;
     }
     if view.mode==Mode::Iso {
         let active=direct::actor(player.index);
@@ -249,8 +282,8 @@ pub fn sync((control,survey,cut,mut held):(Res<direct::Control>,Option<Res<Water
     *t=Transform::from_translation(eye).with_rotation(rotation*direction);
     let fov=2.*(tangent/zoom.max(1.)).atan();
     match &mut *projection {
-        Projection::Perspective(p)=>p.fov=fov,
-        other=>*other=Projection::Perspective(PerspectiveProjection {fov,near:0.035,..default()}),
+        Projection::Perspective(p)=>{p.fov=fov;p.far=cam_far;}
+        other=>*other=Projection::Perspective(PerspectiveProjection {fov,near:0.035,far:cam_far,..default()}),
     }
 }
 
@@ -261,32 +294,152 @@ fn basis_direction(offset:Vec2, tangent:f32)->Quat {
 #[derive(Component)]
 pub struct PortraitFill;
 
-pub fn lighting(view:Res<View>,mut fog:Query<&mut DistanceFog>, mut cameras:Query<(&Transform,&mut Camera),water_view::mirror::MainCamera>,
+/// The wall behind whoever sits for a portrait: grey, lighter behind them.
+#[derive(Component)]
+pub struct Backdrop;
+/// How far from the camera it stands.
+const WALL:f32=15.;
+
+impl Backdrop {
+    pub fn mesh()->Mesh {
+        const N:usize=24;
+        let mut m=Plane3d::new(Vec3::Z,Vec2::new(16.,9.)).mesh().subdivisions(N as u32).build();
+        let colors:Vec<[f32;4]>=m.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|p|p.as_float3()).expect("a plane has points")
+            .iter().map(|&[x,y,_]| {
+                let far=Vec2::new(x/8.6,(y-0.5)/5.6).length();
+                let light=(-far*far).exp();
+                let floor=0.030*(-((y+4.6)/1.9).powi(2)).exp();
+                (Vec3::new(0.038,0.041,0.048)+Vec3::new(0.150,0.150,0.156)*light+floor).extend(1.).to_array()
+            }).collect();
+        m.insert_attribute(Mesh::ATTRIBUTE_COLOR,colors);
+        m
+    }
+}
+
+type Behind=(With<Backdrop>,Without<Camera3d>,Without<DirectionalLight>);
+
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+pub fn lighting(view:Res<View>,cinema:Option<Res<cinema::Cinema>>,settings:Option<Res<settings::Settings>>,mut fog:Query<&mut DistanceFog>, mut cameras:Query<(&Transform,&mut Camera),water_view::mirror::MainCamera>,
     mut lights:Query<(&mut DirectionalLight,&mut Transform),Without<Camera3d>>,
-    fill:Query<Entity,With<PortraitFill>>) {
+    fill:Query<Entity,With<PortraitFill>>,
+    mut wall:Query<(&mut Transform,&mut Visibility),Behind>) {
     let Ok((camera,mut lens))=cameras.single_mut() else {return};
     let portrait=view.mode==Mode::Portrait;
+    for (mut at,mut seen) in &mut wall {
+        seen.set_if_neq(if portrait {Visibility::Inherited} else {Visibility::Hidden});
+        if portrait {*at=Transform::from_translation(camera.translation+camera.forward()*WALL).with_rotation(camera.rotation);}
+    }
     if let Ok(mut fog)=fog.single_mut(){
-        let focus=if view.overview && view.survey==0 {72.} else if view.mode==Mode::Iso {33.} else {6.};
-        fog.falloff=FogFalloff::Linear {start:focus-4.,end:focus+68.};
+        let focus=if view.overview && view.survey==0 {72.} else if view.mode==Mode::Iso && cinema.is_none_or(|c|c.shot.is_none()) {33.} else {6.};
+        let (start,end)=settings.as_deref().map_or((focus-4.,focus+68.),|s|s.fog_bounds(focus));
+        fog.falloff=FogFalloff::Linear {start,end};
     }
     lens.clear_color=if portrait {
-        ClearColorConfig::Custom(Color::srgb(0.15,0.18,0.19))
+        ClearColorConfig::Custom(Color::srgb(0.20,0.21,0.225))
     } else {ClearColorConfig::Default};
     if let Ok(id)=fill.single()
         && let Ok((mut light,mut transform))=lights.get_mut(id) {
-        light.illuminance=if portrait {4050.} else {0.};
+        light.illuminance=if portrait {1700.} else {0.};
         transform.rotation=camera.rotation*Quat::from_rotation_y(0.40)*Quat::from_rotation_x(0.10);
     }
 }
 
-pub fn hint(view:Res<View>, mut hud:Query<&mut Text,With<SimulationHud>>) {
+// How far a shadow is moved off what casts it. Usually that is two
+// centimetres, more than there is between a fringe and the forehead.
+pub const CLOSE:f32=0.0025;
+
+/// Fast horizontal behind-camera / view-cone culling helper for perspective play.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CameraCull {
+    eye_xz: Vec2,
+    fwd_xz: Vec2,
+}
+
+impl CameraCull {
+    pub fn from_camera(
+        camera: (&Transform, &Projection),
+        view: &View,
+        editor: Option<&studio::Editor>,
+    ) -> Option<Self> {
+        if !matches!(camera.1, Projection::Perspective(_))
+            || view.portrait()
+            || view.overview
+            || view.survey != 0
+            || editor.is_some_and(|e| e.open)
+        {
+            return None;
+        }
+        Some(Self {
+            eye_xz: camera.0.translation.xz(),
+            fwd_xz: camera.0.forward().xz().normalize_or(Vec2::NEG_Y),
+        })
+    }
+
+    /// True when `pos_xz` lies more than `margin` metres strictly behind the camera plane.
+    pub fn behind(&self, pos_xz: Vec2, margin: f32) -> bool {
+        (pos_xz - self.eye_xz).dot(self.fwd_xz) < -margin
+    }
+
+    /// True when `pos_xz` lies outside a widened forward horizontal cone.
+    pub fn outside_cone(&self, pos_xz: Vec2, tan_half: f32, pad: f32) -> bool {
+        let rel = pos_xz - self.eye_xz;
+        let along = rel.dot(self.fwd_xz);
+        along < -pad || (along > 0.0 && rel.perp_dot(self.fwd_xz).abs() > along * tan_half + pad)
+    }
+}
+
+/// While somebody is looked at closely all of the sun's shadow map goes to
+/// them, so that single strands of their hair cast shadows.
+#[allow(clippy::too_many_arguments)]
+pub fn shade(view:Res<View>, selection:Res<ResidentSelection>, camera:Query<&Transform,water_view::mirror::MainCamera>,
+    roots:Query<(&ResidentVisual,&Transform)>,
+    (settings, talk): (Option<Res<settings::Settings>>, Option<Res<talk::Talk>>),
+    mut sun:Query<(&mut DirectionalLight,&mut CascadeShadowConfig),With<daylight::KeyLight>>,
+    mut before:Local<Option<(f32,CascadeShadowConfig)>>) {
+    let Ok((mut light,mut config))=sun.single_mut() else {return};
+    let active=direct::actor(selection.0);
+    let face=roots.iter().find(|(r,_)|r.0==active).map(|(_,t)|t.translation+Vec3::Y*1.6*t.scale.y);
+    if let (true,Some(face),Ok(camera))=(view.portrait(),face,camera.single()) {
+        if before.is_none() {*before=Some((light.shadow_depth_bias,config.clone()));}
+        let far=camera.translation.distance(face);
+        let bounds=vec![far+0.35,far+2.4];
+        if config.bounds.len()!=2 || (config.bounds[0]-bounds[0]).abs()>0.005 {
+            config.minimum_distance=(far-0.5).max(0.05);
+            config.bounds=bounds;
+            light.shadow_depth_bias=CLOSE;
+        }
+    } else {
+        if let Some((bias,old))=before.take() {
+            light.shadow_depth_bias=bias;
+            *config=old;
+        }
+        if !talk.is_some_and(|t| t.still()) {
+            let quality = settings
+                .as_deref()
+                .map_or(settings::LodQuality::Medium, |s| s.lod_quality);
+            let desired: &[f32] = match quality {
+                settings::LodQuality::Low => &[14.0, 48.0],
+                settings::LodQuality::Medium => &[12.0, 32.0, 72.0],
+                settings::LodQuality::High => &[14.0, 42.0, 105.0],
+            };
+            if config.bounds.as_slice() != desired {
+                config.minimum_distance = 0.1;
+                config.overlap_proportion = 0.2;
+                config.bounds = desired.to_vec();
+            }
+        }
+    }
+}
+
+pub fn hint(view:Res<View>, cinema:Option<Res<cinema::Cinema>>, mut hud:Query<&mut Text,With<SimulationHud>>) {
     if let Ok(mut text)=hud.single_mut() {
         let text=text.bypass_change_detection();
         text.0.push_str(match view.mode {
             Mode::Iso if view.survey!=0=>"\nScenery   F10 Next   Esc Return",
             Mode::Iso if view.overview=>"\nTerrain overview   Release F3",
-            Mode::Iso=>"\nIsometric   T View   I Portrait\nF2 Studio    F3 Terrain   F10 Scenery",
+            Mode::Iso if cinema.as_ref().is_some_and(|c|c.held())=>"\nMouse Look   Wheel Zoom   Esc Pointer\nT View   I Portrait   K High view   F2 Studio",
+            Mode::Iso if cinema.as_ref().is_some_and(|c|c.on)=>"\nClick to look with the mouse   Wheel Zoom\nT View   I Portrait   K High view   F2 Studio",
+            Mode::Iso=>"\nIsometric   T View   I Portrait   K Film\nF2 Studio    F3 Terrain   F10 Scenery",
             Mode::Shoulder=>"\nThird person   Arrows to look",
             Mode::Portrait if view.blink_preview=>"\nPortrait   Blink preview",
             Mode::Portrait if view.full_length=>"\nFull body   G Walk   . Step",
@@ -305,7 +458,9 @@ pub fn isolate(view:Res<View>, selection:Res<ResidentSelection>,
     }
     let inspected=direct::actor(selection.0);
     for (resident,mut visible,pose) in &mut roots {
-        let next=if view.mode==Mode::Portrait && resident.0!=inspected || pose.buried() {
+        let next=if view.mode==Mode::Portrait && resident.0!=inspected
+            || pose.buried()
+            || (view.mode!=Mode::Portrait && pose.lod>=3) {
             Visibility::Hidden
         } else { Visibility::Inherited };
         if *visible!=next { *visible=next; }
@@ -321,5 +476,29 @@ mod tests {
         assert!((boom(origin,-Vec3::Z,3.42)-1.92).abs()<0.001);
         assert_eq!(boom(origin,Vec3::Z,3.42),3.42);
         assert_eq!(boom(origin+Vec3::X,-Vec3::Z,3.42),3.42);
+    }
+
+    #[test]
+    fn camera_cull_hides_behind_and_preserves_in_front() {
+        let cam_tf = Transform::from_xyz(0.0, 4.0, 0.0).looking_to(Vec3::NEG_Z, Vec3::Y);
+        let persp = Projection::Perspective(PerspectiveProjection::default());
+        let ortho = Projection::Orthographic(OrthographicProjection::default_3d());
+        let view = View::default();
+
+        let cull = CameraCull::from_camera((&cam_tf, &persp), &view, None).expect("active in perspective play");
+        assert!(cull.behind(Vec2::new(0.0, 30.0), 10.0));
+        assert!(!cull.behind(Vec2::new(0.0, -30.0), 10.0));
+        assert!(!cull.behind(Vec2::new(0.0, 5.0), 10.0));
+        assert!(cull.outside_cone(Vec2::new(50.0, -10.0), 1.25, 10.0));
+        assert!(!cull.outside_cone(Vec2::new(5.0, -25.0), 1.25, 10.0));
+
+        assert!(CameraCull::from_camera((&cam_tf, &ortho), &view, None).is_none());
+        let portrait = View { mode: Mode::Portrait, ..View::default() };
+        assert!(CameraCull::from_camera((&cam_tf, &persp), &portrait, None).is_none());
+        let overview = View { overview: true, ..View::default() };
+        assert!(CameraCull::from_camera((&cam_tf, &persp), &overview, None).is_none());
+        let mut editor = studio::Editor::default();
+        editor.open = true;
+        assert!(CameraCull::from_camera((&cam_tf, &persp), &view, Some(&editor)).is_none());
     }
 }

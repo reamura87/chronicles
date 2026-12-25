@@ -1,0 +1,9 @@
+# A storm, up close.
+0.0  at 0 60
+0.2  key Insert
+0.3  keys F11 2
+0.8  cam 0.5 0.08 11 0.2 0.12 14 14
+2.0  rec rain
+2.0  hold KeyS 1.5
+14.0 cut
+14.2 end

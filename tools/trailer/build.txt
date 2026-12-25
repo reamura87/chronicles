@@ -1,0 +1,13 @@
+# A house: its plan, and how it goes up.
+0.0  scale 1
+0.0  keys F11 6
+0.7  key Insert
+0.8  at 60 60
+1.0  cam -1.0 0.09 30 -1.1 0.09 30 1
+1.5  rec build
+2.0  key KeyB
+4.5  key KeyR
+5.5  key Enter
+6.0  cam -1.1 0.09 32 -0.75 0.13 40 36
+42.0 cut
+42.2 end

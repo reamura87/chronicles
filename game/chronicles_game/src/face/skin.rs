@@ -20,6 +20,8 @@ struct Sample {
     /// Where it is on the face at rest, seen from the front, in millimetres
     /// from between the eyes.
     plain: Vec2,
+    /// See [`THIN`].
+    thin: f32,
 }
 
 impl Sample {
@@ -29,6 +31,7 @@ impl Sample {
         self.uv += v.uv * w;
         self.arm += v.arm * w;
         self.plain += v.plain * w;
+        self.thin += v.thin * w;
     }
 }
 
@@ -60,6 +63,75 @@ static CARRIED: LazyLock<Vec<body::Blend>> = LazyLock::new(|| {
     let cage: Vec<_> = body::carriers().collect();
     refine(&cage, &WHOLE.quads)
 });
+
+/// Millimetres of flesh that leave about a third of the light.
+const FLESH: f32 = 6.;
+/// How much light comes through the head at each point of its cage, straight
+/// from the other side: about a half through the rim of an ear, a little
+/// through the wings of the nose and none elsewhere. Measured on the face at
+/// rest, once for all residents.
+static THIN: LazyLock<Vec<f32>> = LazyLock::new(|| {
+    let at: Vec<_> = POINTS
+        .iter()
+        .map(|p| Vec3::new(p[0].into(), p[1].into(), p[2].into()) * 0.01)
+        .collect();
+    let mut normals = vec![Vec3::ZERO; at.len()];
+    let mut ears = Vec::new();
+    for q in anatomy::QUADS {
+        let q = q.map(usize::from);
+        let [a, b, c, d] = q.map(|i| at[i]);
+        let n = (c - a).cross(d - b);
+        for i in q {
+            normals[i] += n;
+        }
+        if (a + b + c + d).x.abs() > 4. * 58. {
+            ears.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    let through = |i: usize| {
+        let (p, n) = (at[i], normals[i].normalize_or(Vec3::Z));
+        let (x, y) = (p.x.abs(), p.y);
+        // The nose is hollow, which its skin does not show.
+        let front = ramp((p.z - 14.) / 12.);
+        let wing = 0.24 * gauss((x - 13.5) / 4.5, (y + 41.) / 6.5) * front;
+        let tip = 0.12 * gauss(x / 8., (y + 38.) / 7.) * front;
+        if x < 62. {
+            return wing.max(tip);
+        }
+        // Straight in, and a little to all sides, for the edges.
+        let side = n.any_orthonormal_vector();
+        let up = n.cross(side);
+        let ways = [Vec3::ZERO, side * 0.6, side * -0.6, up * 0.6, up * -0.6];
+        let sum: f32 = ways
+            .into_iter()
+            .map(|w| {
+                let way = (w - n).normalize();
+                let depth = ears
+                    .iter()
+                    .filter_map(|t| leaves(p + way * 0.05, way, t))
+                    .fold(f32::MAX, f32::min);
+                (-depth / FLESH).exp()
+            })
+            .sum();
+        sum / ways.len() as f32
+    };
+    (0..at.len()).map(through).collect()
+});
+
+/// How far it is along `way` to where that comes out through a triangle.
+fn leaves(from: Vec3, way: Vec3, [a, b, c]: &[Vec3; 3]) -> Option<f32> {
+    let (ab, ac) = (b - a, c - a);
+    let n = ab.cross(ac);
+    let facing = n.dot(way);
+    if facing <= 1e-6 {
+        return None;
+    }
+    let t = n.dot(a - from) / facing;
+    let p = from + way * t - a;
+    let (u, v) = (p.cross(ac).dot(n), ab.cross(p).dot(n));
+    let whole = n.length_squared();
+    (t > 0.1 && u >= 0. && v >= 0. && u + v <= whole).then_some(t)
+}
 
 fn topology(n: usize, quads: Vec<[u16; 4]>) -> Topology {
     let edges_base = n + quads.len();
@@ -230,8 +302,8 @@ impl Face {
         let flush = self.e.blush;
         let mut color = c.skin
             * (Vec3::ONE
-                - Vec3::new(0.30, 0.51, 0.48) * socket
-                - Vec3::new(-0.018, 0.185, 0.082) * blush * (1. + 1.3 * flush)
+                - Vec3::new(0.15, 0.25, 0.23) * socket
+                - Vec3::new(-0.012, 0.135, 0.072) * blush * (1. + 1.3 * flush)
                 - Vec3::new(0., 0.05, 0.045) * flush * mask)
             * (1. - 0.76 * nostril);
         let lid = POINTS[index][9] as f32 * 0.0001;
@@ -241,7 +313,7 @@ impl Face {
             0.49 * ramp(-lid * 1.43)
         };
         let crease = self.fold(x, y) * mask;
-        color *= Vec3::ONE - Vec3::new(0.38, 0.57, 0.50) * crease * (1. - 0.81 * blink);
+        color *= Vec3::ONE - Vec3::new(0.36, 0.50, 0.47) * crease * (1. - 0.81 * blink);
         let pad = self.under_eye(x, y) * mask;
         color *=
             Vec3::ONE + Vec3::new(0.11, 0.08, 0.09) * pad.x - Vec3::new(0.09, 0.14, 0.12) * pad.y;
@@ -271,6 +343,9 @@ impl Face {
             };
             color += Vec3::new(0.17, 0.12, 0.11) * band * gloss;
         }
+        // Hair keeps the light off the skin next to it.
+        let shaded = 0.24 * ramp((y - 28.) / 36.) + 0.17 * ramp((x - 50.) / 18.);
+        color *= Vec3::ONE - Vec3::new(0.86, 1.08, 1.06) * shaded.min(0.3) * mask;
         color.max(Vec3::ZERO)
     }
 
@@ -356,6 +431,7 @@ impl Face {
                     color: self.pigment(v, i, c, lip, blink).extend(ahead + wet),
                     uv: Vec2::new(u, blend(front, 0.83 + v.y / 1100., back)),
                     plain: Vec2::new(v.x, v.y),
+                    thin: THIN[i],
                 }
             })
             .collect();
@@ -366,7 +442,11 @@ impl Face {
                 Sample {
                     position,
                     arm,
-                    plain: Vec2::new(position.x * 1000., -200.),
+                    // Below the face, for the bones the shader draws.
+                    plain: Vec2::new(
+                        position.x * 1000. / if self.p.broad { 1.17 } else { 1. },
+                        (position.y * 1000. - 1616.).min(-200.),
+                    ),
                     ..default()
                 }
             }));
@@ -376,7 +456,9 @@ impl Face {
             &*HEAD
         };
         self.thicken(&mut cage);
-        let points = subdivide(&cage, topology);
+        let mut points = subdivide(&cage, topology);
+        let mut shade = Vec::new();
+        let mut bony = Vec::new();
         // Reserve room for both brows up front. A clone would reallocate
         // and copy the entire index buffer on the first brow stroke.
         if !MOTION {
@@ -384,16 +466,29 @@ impl Face {
                 .reserve(topology.indices.len() + 2 * (30 * 3 + 32 * 2) * 6);
             m.indices.extend_from_slice(&topology.indices);
         }
-        let mut normals = vec![Vec3::ZERO; points.len()];
-        // One area normal per subdivided quad. The arbitrary diagonal
-        // must not contribute twice to the shading on a curved cheek.
-        for quad in topology.indices.chunks_exact(6) {
-            let [a, b, c, d] = [quad[0], quad[1], quad[2], quad[5]].map(|i| i as usize);
-            let n = (points[c].position - points[a].position)
-                .cross(points[d].position - points[b].position);
-            for i in [a, b, c, d] {
-                normals[i] += n;
-            }
+        let mut normals = outward(&points, topology);
+        if body_mode.is_some() {
+            // Bones show through the skin once it is as fine as it gets.
+            shade = points
+                .iter_mut()
+                .zip(&normals)
+                .enumerate()
+                .map(|(i, (v, n))| {
+                    if v.position.y > 1.47 || of_head(i) {
+                        return 0.;
+                    }
+                    let n = n.normalize_or(Vec3::Z);
+                    let (out, dark) = body::relief(v.position, n, v.arm, self.p, &build);
+                    v.position += n * out;
+                    dark
+                })
+                .collect();
+            normals = outward(&points, topology);
+            bony = points
+                .iter()
+                .zip(&normals)
+                .map(|(v, n)| body::bony(v.position, n.normalize_or(Vec3::Z), v.arm, &build))
+                .collect();
         }
         let capacity = points.len() + 660;
         m.xyz.reserve(capacity);
@@ -411,6 +506,7 @@ impl Face {
             }
             m.colors.push(v.color.to_array());
             m.plain.push(v.plain.to_array());
+            m.thin.push(v.thin);
             m.uv.push(
                 Surface::Complexion
                     .variant(self.p.skin_type())
@@ -418,14 +514,11 @@ impl Face {
             );
         }
         if let Some(study) = body_mode {
-            paint_body(m, &points, self.p, c, study);
-            if !study {
-                body::boots(m, self.p, c);
-            }
+            paint_body(m, &points, [&shade, &bony], self.p, c, study);
+            m.arm = points.iter().map(|v| v.arm).collect();
         }
         if !MOTION {
-            // Nothing runs down a boot or the clothes, nor down a brow, where
-            // the same channel holds the tone of the hair.
+            // Nothing runs down a brow, where the same channel holds the tone of the hair.
             for color in &mut m.colors[points.len()..] {
                 color[3] = 0.;
             }
@@ -471,7 +564,38 @@ fn relax_neck(cage: &mut [Sample]) {
     }
 }
 
-fn paint_body(m: &mut Paint, points: &[Sample], p: Profile, c: &Palette, study: bool) {
+/// One area normal per subdivided quad. The arbitrary diagonal must not
+/// contribute twice to the shading on a curved cheek.
+fn outward(points: &[Sample], topology: &Topology) -> Vec<Vec3> {
+    let mut normals = vec![Vec3::ZERO; points.len()];
+    for quad in topology.indices.chunks_exact(6) {
+        let [a, b, c, d] = [quad[0], quad[1], quad[2], quad[5]].map(|i| i as usize);
+        let n = (points[c].position - points[a].position)
+            .cross(points[d].position - points[b].position);
+        for i in [a, b, c, d] {
+            normals[i] += n;
+        }
+    }
+    normals
+}
+
+/// Whether a point of the whole skin is one of the head's own.
+fn of_head(i: usize) -> bool {
+    let faces = POINTS.len() + body::POINTS.len();
+    let edges = faces + HEAD.quads.len() + body::QUADS.len();
+    i < POINTS.len()
+        || (faces..faces + HEAD.quads.len()).contains(&i)
+        || (edges..edges + HEAD.edges.len()).contains(&i)
+}
+
+fn paint_body(
+    m: &mut Paint,
+    points: &[Sample],
+    [shade, bony]: [&[f32]; 2],
+    p: Profile,
+    c: &Palette,
+    study: bool,
+) {
     // Weld before subdivision and normal accumulation. Only split UVs
     // where a triangle crosses an atlas boundary. Both copies receive
     // identical normals and joint weights throughout the gait cycle.
@@ -500,6 +624,7 @@ fn paint_body(m: &mut Paint, points: &[Sample], p: Profile, c: &Palette, study: 
                     m.blend.push(m.blend[i]);
                     m.uv.push([0.; 2]);
                     m.colors.push([0.; 4]);
+                    m.plain.push(m.plain[i]);
                     m.xyz.len() - 1
                 }),
                 None => {
@@ -514,9 +639,12 @@ fn paint_body(m: &mut Paint, points: &[Sample], p: Profile, c: &Palette, study: 
                     s.variant(p.skin_type()).uv(0.5 + v.position.x, 0.04),
                 )
             } else {
-                body::pigment(v.position, v.arm, p, c, s, study)
+                {
+                    let (tint, uv) = body::pigment(v.position, v.arm, p, c, s);
+                    (tint * (1. - shade[i]), uv)
+                }
             };
-            m.colors[k] = tint.extend(1.).to_array();
+            m.colors[k] = tint.extend(1. + 0.5 * bony[i]).to_array();
             m.uv[k] = uv;
             *j = k as u32;
         }
@@ -598,7 +726,10 @@ pub(in super::super) fn update_head(target: &mut Mesh, m: Paint, p: Profile) {
         target.attribute_mut(Mesh::ATTRIBUTE_TANGENT)
     {
         for (i, j) in changes {
+            // How thin the flesh is there stays as it was.
+            let thin = dst[j][3];
             dst[j] = Paint::indexed_tangent(m.normals[i]);
+            dst[j][3] = thin;
         }
     }
 }
@@ -618,6 +749,24 @@ mod tests {
         }
         assert_eq!(seam.len(), 46);
         assert!(seam.into_iter().all(|i| HEAD.border[i as usize]));
+    }
+
+    #[test]
+    fn light_comes_through_ears_and_a_little_through_the_nose() {
+        assert!(THIN.iter().all(|t| (0. ..0.95).contains(t)));
+        let most = |inside: &dyn Fn(f32, f32, f32) -> bool| {
+            let all = POINTS.iter().zip(THIN.iter());
+            all.filter(|(p, _)| inside(p[0] as f32 * 0.01, p[1] as f32 * 0.01, p[2] as f32 * 0.01))
+                .map(|(_, &t)| t)
+                .fold(0., f32::max)
+        };
+        // Both ears, the nose, and neither a cheek nor the back of the head.
+        assert!(most(&|x, _, _| x > 68.) > 0.4);
+        assert!(most(&|x, _, _| x < -68.) > 0.4);
+        assert!((0.1..0.3).contains(&most(&|x, y, z| x.abs() < 20. && y < -30. && z > 20.)));
+        assert!(most(&|x, y, z| (30. ..58.).contains(&x.abs()) && y > -60. && z > 0.) < 0.02);
+        assert!(most(&|x, _, _| x.abs() < 55.) < 0.5);
+        assert!(most(&|x, _, z| x.abs() < 60. && z < -60.) < 0.02);
     }
 
     #[test]

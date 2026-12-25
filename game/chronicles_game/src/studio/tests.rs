@@ -16,22 +16,40 @@ fn holding_control_frames_both_eyes_then_restores_the_portrait() {
             .single(world)
             .unwrap()
     };
+    // Those that are worn.
+    let skins = |app: &mut App| {
+        let world = app.world_mut();
+        let mut worn = world.query::<&MeshMaterial3d<portrait::Portrait>>();
+        let all = worn.iter(world).map(|m| m.0.id());
+        all.collect::<std::collections::HashSet<_>>().len()
+    };
+    // From afar all residents share one material for their hair and one for
+    // their eyes. The skin of each is their own, for the colour and the tears
+    // that only they have.
+    let shared = 2 + RESIDENTS.len();
+    for _ in 0..2 {
+        // The camera has no place yet in the first frame.
+        keys(&mut app, &[], 0);
+    }
+    assert_eq!(skins(&mut app), shared);
     keys(&mut app, &[KeyCode::F2], 0);
     let initial = camera(&mut app);
-    // All residents share one material for their hair, one for their eyes and
-    // the same three textures, even at the highest magnification. The skin of
-    // each is their own, for the colour and the tears that only they have.
-    assert_eq!(
-        app.world().resource::<Assets<portrait::Portrait>>().len(),
-        2 + RESIDENTS.len()
-    );
-    assert_eq!(app.world().resource::<Assets<Image>>().len(), 3);
+    // All have the same four textures, one of them of cloth.
+    assert_eq!(app.world().resource::<Assets<Image>>().len(), 4);
     keys(&mut app, &[KeyCode::ControlLeft], 0);
     let close = camera(&mut app);
     assert!(initial.translation.distance(close.translation) > 0.15);
+    // Who is near has pupils and an iris of their own as well.
+    assert!((shared + 1..=shared + RESIDENTS.len()).contains(&skins(&mut app)));
     keys(&mut app, &[], 0);
     assert!(initial.translation.distance(camera(&mut app).translation) < 0.0001);
     assert!(app.world().resource::<Edits>().0.is_empty());
+    // It is given back when they are near no more.
+    keys(&mut app, &[KeyCode::F2], 0);
+    for _ in 0..200 {
+        keys(&mut app, &[], 16);
+    }
+    assert_eq!(skins(&mut app), shared);
 }
 
 #[test]
@@ -198,7 +216,7 @@ fn legacy_save_keeps_all_five_styles_and_neutral_proportions() {
         let payload = serde_json::to_vec(&BTreeMap::from([(direct::actor(0), old)])).unwrap();
         let edits: Edits = serde_json::from_slice(&payload).unwrap();
         let v = edits.0[&direct::actor(0)];
-        assert_eq!(profile::choice(v[6], profile::CUTS.len()), n as usize);
+        assert_eq!(profile::cut(v[6]), n as usize);
         assert_eq!(
             &v[profile::LEGACY_COUNT..],
             &[50; COUNT - profile::LEGACY_COUNT]
@@ -241,15 +259,27 @@ fn saved_faces_keep_their_original_lips_and_new_edits_round_trip() {
     let mut saved: Edits = serde_json::from_slice(&payload).unwrap();
     let v = saved.0.get_mut(&id).unwrap();
     assert_eq!(&v[..profile::CORNER_COUNT], old.as_slice());
-    assert_eq!(&v[profile::LIP_SHAPE..], &[50; 6]);
+    let lips = profile::LIP_SHAPE..profile::LIP_SHAPE + 6;
+    assert!(v[profile::LIP_SHAPE..].iter().all(|&x| x == 50));
     let count = choice_count(profile::LIP_SHAPE).unwrap();
     assert_eq!(
         profile::LIP_SHAPES[profile::choice(v[profile::LIP_SHAPE], count)],
         "Natural"
     );
-    v[profile::LIP_SHAPE..].copy_from_slice(&[profile::slot(2, count), 70, 22, 95, 30, 82]);
+    v[lips].copy_from_slice(&[profile::slot(2, count), 70, 22, 95, 30, 82]);
     let bytes = serde_json::to_vec(&saved).unwrap();
     assert!(saved == serde_json::from_slice::<Edits>(&bytes).unwrap());
+}
+
+#[test]
+fn older_faces_keep_the_clothes_they_were_born_to_like() {
+    let id = direct::actor(1);
+    let bytes = serde_json::to_vec(&BTreeMap::from([(id.clone(), vec![39u8; 51])])).unwrap();
+    let saved: Edits = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved.0[&id][profile::OUTFIT], 50);
+    let mut p = profile::generate(preview_engine(true).world(), profile::SEED)[&id];
+    p.edit(saved.0[&id]);
+    assert_eq!(profile::OUTFITS[0][p.outfit()], "Own choice");
 }
 
 #[test]
@@ -273,7 +303,7 @@ fn sections_cover_every_setting_once_and_choices_round_trip() {
         .flat_map(|s| s.1.iter().copied())
         .collect();
     ids.sort();
-    assert_eq!(ids, (0..COUNT + life::ROWS).collect::<Vec<_>>());
+    assert_eq!(ids, (0..=moves::FIELD).collect::<Vec<_>>());
     for n in [
         profile::SKINS.len(),
         profile::CUTS.len(),
@@ -310,7 +340,11 @@ fn wheel_and_arrows_edit_the_visible_row_without_replacing_the_rig() {
             .collect::<Vec<_>>()
     };
     let original = rigs(&mut app);
-    assert_eq!(original.len(), 6, "the skin and the belt of three people");
+    assert_eq!(
+        original.len(),
+        9,
+        "the skin, the clothes and the waist of three people"
+    );
     keys(&mut app, &[KeyCode::PageDown], 16);
     app.world_mut()
         .resource_mut::<AccumulatedMouseScroll>()
@@ -330,12 +364,174 @@ fn wheel_and_arrows_edit_the_visible_row_without_replacing_the_rig() {
         .resource_mut::<ButtonInput<MouseButton>>()
         .reset_all();
     let data = |a: &App| a.world().resource::<Edits>().0[&direct::actor(0)];
-    assert_eq!(data(&app)[profile::CHEST], 19);
+    assert_eq!(data(&app)[profile::MUSCLE], 19);
     keys(&mut app, &[KeyCode::ArrowRight], 16);
-    assert_eq!(data(&app)[profile::CHEST], 21);
+    assert_eq!(data(&app)[profile::MUSCLE], 21);
     keys(&mut app, &[KeyCode::PageDown], 16);
     let old = data(&app)[6];
     keys(&mut app, &[KeyCode::ArrowRight], 16);
     assert_ne!(data(&app)[6], old);
     assert_eq!(original, rigs(&mut app));
+}
+
+#[test]
+fn the_body_page_shows_somebody_who_lives_and_goes_where_they_are_told() {
+    use chronicles_motion::bone::{self, CHEST, FOOT};
+    let mut app = direct_app();
+    app.init_resource::<Assets<Image>>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>();
+    let i = app.world().resource::<ResidentSelection>().0;
+    let at = |a: &mut App, b: usize| {
+        let w = a.world_mut();
+        let mut all = w.query::<(&crate::ResidentVisual, &figure::Pose)>();
+        let (_, pose) = all.iter(w).find(|r| r.0.0 == direct::actor(i)).unwrap();
+        pose.joint(b)
+    };
+    // How far the farthest of these joints goes in so many frames.
+    let sway = |a: &mut App, frames: usize| {
+        let all = [CHEST, bone::of(0, FOOT), bone::of(1, bone::HAND)];
+        let from = all.map(|b| at(a, b));
+        let mut far = [0_f32; 3];
+        for _ in 0..frames {
+            keys(a, &[], 33);
+            for (far, (b, from)) in far.iter_mut().zip(all.into_iter().zip(from)) {
+                *far = far.max(at(a, b).distance(from));
+            }
+        }
+        far
+    };
+    keys(&mut app, &[KeyCode::F2], 16);
+    keys(&mut app, &[KeyCode::PageDown], 16);
+    assert_eq!(app.world().resource::<Editor>().fields()[0], moves::FIELD);
+    let [breath, _, hand] = sway(&mut app, 240);
+    assert!(breath > 0.001 && hand > 0.10, "{breath} {hand}");
+    let choose = |a: &mut App, i| {
+        a.world_mut().resource_mut::<Editor>().movement = i;
+        sway(a, 60);
+    };
+    choose(&mut app, 1);
+    let still = sway(&mut app, 40);
+    assert!(still.iter().all(|far| *far < 0.004), "{still:?}");
+    for (k, least) in [(2, 0.25), (3, 0.45)] {
+        choose(&mut app, k);
+        let [_, foot, _] = sway(&mut app, 50);
+        assert!(foot > least, "{:?}: {foot}", moves::Move::nth(k));
+    }
+    // An expression brings its own movement, and nothing of this is saved.
+    app.world_mut().resource_mut::<Editor>().expression = 1;
+    assert!(app.world().resource::<Editor>().moves().is_none());
+    assert!(app.world().resource::<Edits>().0.is_empty());
+}
+
+#[test]
+fn procedural_studio_hotkeys_work_for_all_residents() {
+    let (roster, engine, _control, _village, folk) =
+        roster::build_procedural_world(0x1357_2468, roster::DEFAULT_PROCEDURAL_NPCS);
+    roster.activate();
+    let count = roster.entries.len();
+    assert!(count > RESIDENTS.len());
+
+    let mut sexes = BTreeMap::new();
+    for i in 0..count {
+        let is_male =
+            folk.society.get(folk.mind(i)).unwrap().sex == chronicles_mind::soul::Sex::Male;
+        sexes.insert(roster.entries[i].id.clone(), is_male);
+    }
+    let mut cast = figure::Cast::default();
+    cast.profiles = profile::build_with_sex(engine.world(), roster.world_seed, &Edits::default(), &sexes);
+
+    let mut app = App::new();
+    app.insert_resource(Time::<()>::default())
+        .insert_resource(ButtonInput::<KeyCode>::default())
+        .insert_resource(SimulationSession(engine))
+        .insert_resource(folk)
+        .insert_resource(roster)
+        .insert_resource(cast)
+        .insert_resource(ResidentSelection(0))
+        .insert_resource(Editor::default())
+        .insert_resource(Edits::default())
+        .insert_resource(viewpoint::View::default())
+        .add_systems(Startup, spawn)
+        .add_systems(Update, (roster::sync_active, input, viewpoint::look, draw).chain());
+    app.edit_schedule(Update, |s| {
+        s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
+    });
+    app.update();
+
+    let step = |app: &mut App, pressed: &[KeyCode], ms: u64| {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        for &k in pressed {
+            keys.press(k);
+        }
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(ms));
+        app.update();
+    };
+
+    // Open Studio with F2
+    step(&mut app, &[KeyCode::F2], 16);
+    assert!(app.world().resource::<Editor>().open);
+
+    // Tab cycles past RESIDENTS.len() (3) without panicking and shows roster name
+    for expected in 1..=4 {
+        step(&mut app, &[KeyCode::Tab], 16);
+        assert_eq!(app.world().resource::<ResidentSelection>().0, expected);
+    }
+    let title_text = {
+        let w = app.world_mut();
+        w.query::<(&panel::Element, &Text)>()
+            .iter(w)
+            .find_map(|(el, text)| matches!(el, panel::Element::Title).then(|| text.0.clone()))
+            .unwrap()
+    };
+    assert!(
+        title_text.contains(&roster::name(4)),
+        "expected title '{title_text}' to contain procedural name '{}'",
+        roster::name(4)
+    );
+
+    // U toggles anatomy for an adult procedural NPC
+    let adult_idx = (0..count)
+        .find(|&i| {
+            let s = app.world().resource::<SimulationSession>();
+            let f = app.world().resource::<folk::Folk>();
+            adult(s, Some(f), i)
+        })
+        .expect("procedural world should have at least one adult");
+    app.world_mut().resource_mut::<ResidentSelection>().0 = adult_idx;
+    step(&mut app, &[KeyCode::KeyU], 16);
+    assert_eq!(
+        app.world().resource::<Editor>().anatomy,
+        Some(direct::actor(adult_idx))
+    );
+    step(&mut app, &[KeyCode::KeyU], 16);
+    assert_eq!(app.world().resource::<Editor>().anatomy, None);
+
+    // G from Face tab switches to full-body Walk, and tapping G again toggles it off
+    app.world_mut().resource_mut::<Editor>().section(0);
+    assert!(!app.world().resource::<Editor>().full);
+    step(&mut app, &[KeyCode::KeyG], 16);
+    {
+        let ed = app.world().resource::<Editor>();
+        assert!(ed.full);
+        assert_eq!(ed.moves(), Some(Move::Walk));
+    }
+    step(&mut app, &[KeyCode::KeyG], 16);
+    assert_eq!(app.world().resource::<Editor>().moves(), Some(Move::Own));
+
+    // Tapping W triggers a sustained wind gust across subsequent frames
+    step(&mut app, &[KeyCode::KeyW], 16);
+    assert!(app.world().resource::<Editor>().gust);
+    step(&mut app, &[], 200);
+    assert!(app.world().resource::<Editor>().gust);
+
+    // Tapping B triggers a sustained blink pulse across subsequent frames
+    step(&mut app, &[KeyCode::KeyB], 16);
+    step(&mut app, &[], 80);
+    assert!(app.world().resource::<viewpoint::View>().blink_closure() > 0.5);
+
+    roster::Roster::classic().activate();
 }

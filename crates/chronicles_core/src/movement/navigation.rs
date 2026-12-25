@@ -53,6 +53,219 @@ impl WalkArea {
         None
     }
 
+    /// Return a complete axis-aligned multi-leg waypoint sequence from `start`
+    /// to `end` using zero-allocation 1/2/3-leg fast paths before a single
+    /// bounded local flood fallback (`max_pad` clamped to `8..=48`, grid ≤ 256 KB).
+    pub fn route(&self, start: Point, end: Point, max_pad: i32) -> Option<Vec<Point>> {
+        if !self.bounds.contains(start) || !self.open(end) {
+            return None;
+        }
+        if start == end {
+            return Some(Vec::new());
+        }
+        // Fast path 1: single straight leg.
+        if (start.x == end.x || start.z == end.z) && self.clear_segment(start, end) {
+            return Some(vec![end]);
+        }
+        // Fast path 1b: 2-leg Manhattan elbow.
+        for corner in [
+            Point {
+                x: end.x,
+                z: start.z,
+            },
+            Point {
+                x: start.x,
+                z: end.z,
+            },
+        ] {
+            if corner != start
+                && corner != end
+                && self.clear_segment(start, corner)
+                && self.clear_segment(corner, end)
+            {
+                return Some(vec![corner, end]);
+            }
+        }
+        // Fast path 2: 3-leg Z-bypass around a house or grove (zero heap BFS).
+        let push_z = |m1: Point, m2: Point| -> Option<Vec<Point>> {
+            if !self.bounds.contains(m1)
+                || !self.bounds.contains(m2)
+                || m1 == start
+                || m1 == m2
+                || m2 == end
+            {
+                return None;
+            }
+            let leg1 = (start.x == m1.x) != (start.z == m1.z);
+            let leg2 = (m1.x == m2.x) != (m1.z == m2.z);
+            let leg3 = (m2.x == end.x) != (m2.z == end.z);
+            if leg1
+                && leg2
+                && leg3
+                && self.clear_segment(start, m1)
+                && self.clear_segment(m1, m2)
+                && self.clear_segment(m2, end)
+            {
+                return Some(vec![m1, m2, end]);
+            }
+            None
+        };
+        let mx = (start.x + end.x) / 2;
+        let mz = (start.z + end.z) / 2;
+        for (m1, m2) in [
+            (
+                Point {
+                    x: mx,
+                    z: start.z,
+                },
+                Point { x: mx, z: end.z },
+            ),
+            (
+                Point {
+                    x: start.x,
+                    z: mz,
+                },
+                Point { x: end.x, z: mz },
+            ),
+            (
+                Point {
+                    x: start.x.saturating_add(24),
+                    z: start.z,
+                },
+                Point {
+                    x: start.x.saturating_add(24),
+                    z: end.z,
+                },
+            ),
+            (
+                Point {
+                    x: start.x.saturating_sub(24),
+                    z: start.z,
+                },
+                Point {
+                    x: start.x.saturating_sub(24),
+                    z: end.z,
+                },
+            ),
+            (
+                Point {
+                    x: start.x,
+                    z: start.z.saturating_add(24),
+                },
+                Point {
+                    x: end.x,
+                    z: start.z.saturating_add(24),
+                },
+            ),
+            (
+                Point {
+                    x: start.x,
+                    z: start.z.saturating_sub(24),
+                },
+                Point {
+                    x: end.x,
+                    z: start.z.saturating_sub(24),
+                },
+            ),
+        ] {
+            if let Some(path) = push_z(m1, m2) {
+                return Some(path);
+            }
+        }
+        // Bounded single-pass flood fallback.
+        let pad = max_pad.clamp(8, 48);
+        let lo = Point {
+            x: start.x.min(end.x).saturating_sub(pad).max(self.bounds.min.x),
+            z: start.z.min(end.z).saturating_sub(pad).max(self.bounds.min.z),
+        };
+        let hi = Point {
+            x: start.x.max(end.x).saturating_add(pad).min(self.bounds.max.x),
+            z: start.z.max(end.z).saturating_add(pad).min(self.bounds.max.z),
+        };
+        self.flood_route(start, end, lo, hi)
+    }
+
+    fn flood_route(&self, start: Point, end: Point, lo: Point, hi: Point) -> Option<Vec<Point>> {
+        let width = usize::try_from(hi.x.abs_diff(lo.x)).ok()?.checked_add(1)?;
+        let height = usize::try_from(hi.z.abs_diff(lo.z)).ok()?.checked_add(1)?;
+        let size = width.checked_mul(height)?;
+        if size > 262_144 {
+            return None;
+        }
+        let index = |x: i32, z: i32| (z - lo.z) as usize * width + (x - lo.x) as usize;
+        let mut previous = vec![0_u8; size];
+        for r in &self.obstacles {
+            let (left, right) = (r.min.x.max(lo.x), r.max.x.min(hi.x));
+            if left > right {
+                continue;
+            }
+            for z in r.min.z.max(lo.z)..=r.max.z.min(hi.z) {
+                previous[index(left, z)..=index(right, z)].fill(255);
+            }
+        }
+        let mut queue = VecDeque::from([start]);
+        previous[index(start.x, start.z)] = 255;
+        let directions = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+        while let Some(p) = queue.pop_front() {
+            for (i, (dx, dz)) in directions.iter().enumerate() {
+                let Some(x) = p.x.checked_add(*dx) else {
+                    continue;
+                };
+                let Some(z) = p.z.checked_add(*dz) else {
+                    continue;
+                };
+                let q = Point { x, z };
+                if x < lo.x || x > hi.x || z < lo.z || z > hi.z || previous[index(x, z)] != 0 {
+                    continue;
+                }
+                previous[index(x, z)] = i as u8 + 1;
+                if q == end {
+                    let mut corners = vec![end];
+                    let mut at = end;
+                    let mut last_dir = previous[index(at.x, at.z)];
+                    while at != start {
+                        let code = previous[index(at.x, at.z)];
+                        if code != last_dir {
+                            corners.push(at);
+                            last_dir = code;
+                        }
+                        let (dx, dz) = directions[usize::from(code - 1)];
+                        at.x -= dx;
+                        at.z -= dz;
+                    }
+                    corners.reverse();
+                    // Dedupe any accidental zero-length or collinear segment.
+                    let mut out = Vec::with_capacity(corners.len());
+                    let mut prev = start;
+                    for wp in corners {
+                        if wp == prev {
+                            continue;
+                        }
+                        if let Some(&last_wp) = out.last() {
+                            let before = if out.len() >= 2 {
+                                out[out.len() - 2]
+                            } else {
+                                start
+                            };
+                            if (before.x == last_wp.x && last_wp.x == wp.x)
+                                || (before.z == last_wp.z && last_wp.z == wp.z)
+                            {
+                                *out.last_mut().unwrap() = wp;
+                                prev = wp;
+                                continue;
+                            }
+                        }
+                        out.push(wp);
+                        prev = wp;
+                    }
+                    return Some(out);
+                }
+                queue.push_back(q);
+            }
+        }
+        None
+    }
+
     fn flood(&self,start:Point,end:Point,speed:u32,lo:Point,hi:Point)->Option<Point> {
         let width=usize::try_from(hi.x.abs_diff(lo.x)).ok()?.checked_add(1)?;
         let height=usize::try_from(hi.z.abs_diff(lo.z)).ok()?.checked_add(1)?;
@@ -133,5 +346,36 @@ mod tests {
         assert_eq!(at,p(4,0));
         area.obstacles[0].max.z=6;
         assert_eq!(area.next_leg(p(-4,0),at,3),None);
+    }
+
+    #[test]
+    fn route_returns_valid_multi_leg_path_around_obstacle() {
+        let p = |x, z| Point { x, z };
+        let mut area = WalkArea {
+            bounds: WalkRect {
+                min: p(-40, -40),
+                max: p(40, 40),
+            },
+            obstacles: vec![WalkRect {
+                min: p(-2, -10),
+                max: p(2, 10),
+            }],
+        };
+        let start = p(-10, 0);
+        let end = p(10, 0);
+        let waypoints = area.route(start, end, 32).expect("detour route");
+        assert_eq!(waypoints.last().copied(), Some(end));
+        let mut prev = start;
+        for wp in waypoints {
+            assert_eq!(prev.x == wp.x, prev.z != wp.z, "non-cardinal leg {prev:?}->{wp:?}");
+            assert!(area.clear_segment(prev, wp), "blocked leg {prev:?}->{wp:?}");
+            prev = wp;
+        }
+        // Fully walled-off end must return None quickly.
+        area.obstacles.push(WalkRect {
+            min: p(0, -40),
+            max: p(0, 40),
+        });
+        assert_eq!(area.route(start, end, 32), None);
     }
 }

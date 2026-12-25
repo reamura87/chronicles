@@ -3,7 +3,7 @@
 use super::*;
 use ground_art::Finish;
 use biome::Zone;
-use terrain::{LAND,SIDE,WATER,Biome,smooth};
+use terrain::{land,SIDE,WATER,Biome,smooth};
 use bevy::render::render_resource::PrimitiveTopology;
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
@@ -187,19 +187,19 @@ impl Batch {
 
     fn grass(&mut self,x:i32,z:i32,earth:&terrain::Earth,zone:Zone) {
         let (soil,density,length,flower)=zone.flora();
-        if LAND.hash(x,z,30)>=density {return;}
-        let patch=LAND.noise(x as f32,z as f32,4.2,101);
-        let meadow=LAND.noise(x as f32,z as f32,3.5,111);
+        if land().hash(x,z,30)>=density {return;}
+        let patch=land().noise(x as f32,z as f32,4.2,101);
+        let meadow=land().noise(x as f32,z as f32,3.5,111);
         for clump in 0..(3+(patch*7.) as u64) {
-            let u=x as f32+LAND.hash(x,z,131+clump*3);
-            let v=z as f32+LAND.hash(x,z,132+clump*3);
+            let u=x as f32+land().hash(x,z,131+clump*3);
+            let v=z as f32+land().hash(x,z,132+clump*3);
             let y=earth.height(u,v);
-            if y<WATER || LAND.ocean(u,v)<4. || LAND.outer_depth(u.round() as i32,v.round() as i32,y)>0. || LAND.path(u,v)<0.93 || u.hypot(v)<2. || earth.steps(x,z)!=0 {continue;}
+            if y<WATER || land().ocean(u,v)<4. || land().outer_depth(u.round() as i32,v.round() as i32,y)>0. || land().path(u,v)<0.93 || u.hypot(v)<2. || earth.steps(x,z)!=0 {continue;}
             let base=Vec3::new(u,y-0.017,v);
-            let tint=LAND.hash(x,z,133+clump*3);
+            let tint=land().hash(x,z,133+clump*3);
             let sun=Vec3::new(0.137,0.264,0.046);
             let c=soil.lerp(sun,0.43)*(0.47+0.43*tint+0.26*patch);
-            if clump==0 && patch>0.39 && y>LAND.stage(v)+0.21 {
+            if clump==0 && patch>0.39 && y>land().stage(v)+0.21 {
                 understory(self,zone,base,tint,earth);
             }
             let height=(0.107+0.098*patch+0.066*tint)*length;
@@ -225,7 +225,7 @@ fn ground(x:i32,z:i32,earth:&terrain::Earth,zone:Option<Zone>)->(Vec3,Vec3,Vec3)
         grass=grass.lerp(Vec3::new(0.84,0.87,0.93),smooth((h-2.3)*0.65));
     }
     if !region.bare() {
-        grass=match LAND.biome(u,v,h) {
+        grass=match land().biome(u,v,h) {
             Biome::Bank=>grass.lerp(Vec3::new(0.51,0.39,0.199),0.58),
             Biome::Grove=>grass*0.77,
             _=>grass,
@@ -240,34 +240,34 @@ fn ground(x:i32,z:i32,earth:&terrain::Earth,zone:Option<Zone>)->(Vec3,Vec3,Vec3)
         }
         grass=grass.lerp(pigment/8.,0.83);
     }
-    if v>20. {
-        let beach=1.-smooth((LAND.ocean(u,v)-2.)/5.);
+    if !land().is_classic() || v>20. {
+        let beach=1.-smooth((land().ocean(u,v)-2.)/5.);
         grass=grass.lerp(Vec3::new(0.83,0.667,0.39),beach);
     }
     if !region.bare() && !matches!(region,Zone::Alpine | Zone::Taiga | Zone::Savanna) {
-        let dapples=LAND.noise(u,v,2.36,396);
-        let shade=LAND.noise(u,v,7.2,391);
+        let dapples=land().noise(u,v,2.36,396);
+        let shade=land().noise(u,v,7.2,391);
         let forest=Vec3::new(0.027,0.089,0.047);
         grass=grass.lerp(forest,0.34+0.48*shade);
         grass=grass.lerp(Vec3::new(0.29,0.255,0.101),smooth((dapples-0.59)*3.6)*0.64);
-        grass*=0.59+0.46*dapples+0.15*LAND.hash(x,z,392);
+        grass*=0.59+0.46*dapples+0.15*land().hash(x,z,392);
     }
-    let trail=LAND.path(u,v).min((u.hypot(v)-1.5).max(0.));
+    let trail=if land().is_classic() {land().path(u,v).min((u.hypot(v)-1.5).max(0.))} else {999.};
     let path=if region==Zone::Polar {grass*0.76} else {Vec3::new(0.38,0.278,0.151)};
     let color=path.lerp(grass,smooth((trail-0.22)/0.88));
-    let strata=0.81+0.12*(h*4.2+u*0.19).sin()+0.19*LAND.noise(u,v,1.8,910);
+    let strata=0.81+0.12*(h*4.2+u*0.19).sin()+0.19*land().noise(u,v,1.8,910);
     let cliff=if region==Zone::Badlands {Vec3::new(0.64,0.25,0.105)} else {Vec3::new(0.235,0.243,0.231)};
     let mut color=color.lerp(cliff*strata,smooth((0.89-n.y)*5.));
     // The stain follows the long-term waterline even while the river recedes.
-    let above=h-LAND.stage(v);
+    let above=h-land().stage(v);
     if above<0.43 && trail>0.9 && region!=Zone::Polar {
-        let silt=LAND.noise(u,v,1.38,374);
+        let silt=land().noise(u,v,1.38,374);
         let deposit=Vec3::new(0.073,0.064,0.049).lerp(Vec3::new(0.213,0.174,0.096),silt);
         let bank=deposit.lerp(Vec3::new(0.044,0.107,0.029),smooth((silt-0.47)*3.));
         color=color.lerp(bank,1.-smooth((above-0.04)/0.38));
     }
     let color=if earth.steps(x,z)!=0 {Vec3::new(0.35,0.176,0.075)} else {color};
-    let light=0.71+0.28*LAND.noise(u,v,3.6,23)+0.16*LAND.hash(x,z,24);
+    let light=0.71+0.28*land().noise(u,v,3.6,23)+0.16*land().hash(x,z,24);
     (Vec3::new(u,h,v),n,color*light)
 }
 
@@ -283,10 +283,10 @@ fn root_chunks(node:chronicles_core::harvest::NodeId)->impl Iterator<Item=(i32,i
 // A footfall and the visible terrain must agree even after paving or digging.
 fn finish(x:i32,z:i32,paved:bool,earth:&terrain::Earth,zone:Option<Zone>,height:f32,up:f32)->Finish {
     let (u,v)=(x as f32+0.5,z as f32+0.5);
-    let lane=LAND.path(u,v).min(u.hypot(v)-1.4);
+    let lane=if land().is_classic() {land().path(u,v).min(u.hypot(v)-1.4)} else {999.};
     if paved || (lane<0.6 && u.hypot(v)<4.8) {
         Finish::Setts
-    } else if LAND.ocean(u,v)<5. || biome::at(zone,u,v).bare() || lane<0.85 || earth.steps(x,z)!=0 || height< -0.05 {
+    } else if land().ocean(u,v)<5. || biome::at(zone,u,v).bare() || lane<0.85 || earth.steps(x,z)!=0 || height< -0.05 {
         Finish::Earth
     } else if up<0.78 {Finish::Crag} else {Finish::Meadow}
 }
@@ -313,7 +313,7 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
     // Shade root zones in world coordinates, including trees across seams.
     for i in cx-1..=cx+1 {
         for j in cz-1..=cz+1 {
-            for prop in LAND.props(i,j) {
+            for prop in land().props(i,j) {
                 if removed.contains(&prop.id()){continue;}
                 let x=scene_units(prop.x)- (cx*SIDE) as f32;
                 let z=scene_units(prop.z)- (cz*SIDE) as f32;
@@ -337,7 +337,7 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
             let finish=finish(x,z,paved,earth,zone,grid[k].0.y,grid[k].1.y);
             for idx in indices {
                 let (p,n,c)=grid[idx];
-                let tint=Vec3::new(0.34,0.32,0.27)*(0.8+0.39*LAND.hash(x,z,71));
+                let tint=Vec3::new(0.34,0.32,0.27)*(0.8+0.39*land().hash(x,z,71));
                 let tint=if paved {tint} else {c};
                 m.vertex(p,n,tint*1.09);
                 m.uv.push(ground_art::uv(finish,x,z,p));
@@ -352,19 +352,19 @@ fn build(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,earth:&
                 let heights=[earth.vertex(x,z),earth.vertex(x+1,z),earth.vertex(x,z+1),earth.vertex(x+1,z+1)];
                 let lo=heights.into_iter().fold(f32::INFINITY,f32::min);
                 let hi=heights.into_iter().fold(f32::NEG_INFINITY,f32::max);
-                if hi-lo>1.18 && lo>WATER && ((x as f32)-LAND.river(z as f32)).abs()>LAND.width(z as f32)+0.5 {
+                if hi-lo>1.18 && lo>WATER && ((x as f32)-land().river(z as f32)).abs()>land().width(z as f32)+0.5 {
                     cliff(&mut m,x,z,heights,region);
                 } else if hi-lo<0.87 && !paving.0.contains(&(x,z)) {
                     m.grass(x,z,earth,region);
-                    let stage=LAND.stage(z as f32);
-                    if hi>stage-0.14 && lo<stage+0.27 && LAND.path(x as f32+0.5,z as f32+0.5)>0.97 {
+                    let stage=land().stage(z as f32);
+                    if hi>stage-0.14 && lo<stage+0.27 && land().path(x as f32+0.5,z as f32+0.5)>0.97 {
                         riverbank(&mut m,x,z,earth,region,heights);
                     }
                 }
             }
         }
     }
-    for prop in LAND.props(cx,cz) {
+    for prop in land().props(cx,cz) {
         if !removed.contains(&prop.id()) {
             let region=eco.zone(zone,scene_units(prop.x),scene_units(prop.z));
             m.feature(eco.tree(prop),earth,Some(region));
@@ -402,7 +402,7 @@ fn frontier(c:&direct::Control,key:(i32,i32))->Batch {
         let base=if patch[k].2 {Vec3::new(0.24,0.20,0.13)}else{zone.flora().0};
         let color=base.lerp(Vec3::new(0.69,0.53,0.30),shore)
             .lerp(Vec3::new(0.31,0.29,0.27),smooth((0.88-n.y)*3.));
-        let pigment=color*(0.77+0.35*LAND.hash(g.x,g.y,9063));
+        let pigment=color*(0.77+0.35*land().hash(g.x,g.y,9063));
         grid.push((p,n,pigment,zone));
     }}
     for j in 0..16 {for i in 0..16 {
@@ -418,9 +418,9 @@ fn frontier(c:&direct::Control,key:(i32,i32))->Batch {
             m.uv.push(ground_art::uv(mat,x,z,p));
         }
         if c.rushing() || root.y<WATER {continue;}
-        let r=LAND.hash(g.x,g.y,9623);
+        let r=land().hash(g.x,g.y,9623);
         if r<0.06 {
-            let a=0.11+0.26*LAND.hash(g.x,g.y,9624);
+            let a=0.11+0.26*land().hash(g.x,g.y,9624);
             rock(&mut m,root,Vec3::new(a,a*0.74,a*1.14),Vec3::new(0.34,0.32,0.26),r*80.,zone);
         } else if !channel && root.y>0.32 && n.y>0.74 && r<zone.flora().1 {
             let start=m.vertex_count();
@@ -453,36 +453,118 @@ pub(crate) fn parallel<T: Sync, R: Send + 'static>(
     out.into_iter().map(|(_, r)| r).collect()
 }
 
+#[derive(Component)]
+pub(crate) struct FarChunk;
+
 #[derive(Resource, Default)]
 pub struct Chunks {
+    seed:u64,
     terrain_age:(u64,u64),
     origin:IVec2,
     fast:bool,
+    wood_radius:i32,
     ecology:ecology::Ecosystem,
     zone:Option<Zone>,
     earth:terrain::Earth,
     paving:terrain::Paving,
     removed:gathering::Sites,
     pub(super) live:BTreeMap<(i32,i32),Entity>,
+    detail:BTreeMap<(i32,i32),bool>,
     pub(super) material:Option<Handle<breeze::Foliage>>,
     toppled:std::collections::BTreeSet<(chronicles_core::harvest::NodeId,u64,[i16;2])>,
 }
 
+impl Chunks {
+    pub(super) fn is_far(&self, key: (i32, i32)) -> Option<bool> {
+        self.detail.get(&key).map(|&near| !near)
+    }
+}
+
+/// Lightweight 4x4 coarse mesh (32 triangles) for distant horizon chunks (`dist > 2`).
+/// Skips grass, flowers, pebbles, cliffs, riverbank scatter, and trees to save VRAM.
+fn build_far(c: &direct::Control, key: (i32, i32)) -> Batch {
+    const STEP: i32 = 4;
+    const CELLS: usize = (SIDE / STEP) as usize;
+    const GRID: usize = CELLS + 1;
+    let mut m = Batch::default();
+    let (x0, z0) = (key.0 * SIDE, key.1 * SIDE);
+    let home = c.is_home_tile(key);
+    let mut grid = Vec::with_capacity(GRID * GRID);
+    for j in 0..=CELLS {
+        for i in 0..=CELLS {
+            let x = x0 + i as i32 * STEP;
+            let z = z0 + j as i32 * STEP;
+            let v = if home {
+                ground(x, z, &c.earth, c.zone())
+            } else {
+                let g = c.global(x, z);
+                let sample = c.surface(g);
+                let site = sample.site;
+                let h = if planet::home(g.x, g.y) {
+                    c.earth.vertex(g.x, g.y)
+                } else {
+                    site.bed
+                };
+                let zone = c.zone().unwrap_or(site.zone());
+                let shore = 1. - smooth((h - WATER) / 1.35);
+                let base = if sample.channel {
+                    Vec3::new(0.24, 0.20, 0.13)
+                } else {
+                    zone.flora().0
+                };
+                let color = base
+                    .lerp(Vec3::new(0.69, 0.53, 0.30), shore)
+                    * (0.77 + 0.35 * land().hash(g.x, g.y, 9063));
+                (Vec3::new(x as f32, h, z as f32), Vec3::Y, color)
+            };
+            grid.push(v);
+        }
+    }
+    for j in 0..CELLS {
+        for i in 0..CELLS {
+            let k = j * GRID + i;
+            let (a, b, d, e) = (grid[k], grid[k + GRID], grid[k + 1], grid[k + 1 + GRID]);
+            let n1 = (b.0 - a.0).cross(d.0 - a.0).normalize_or(Vec3::Y);
+            for (p, _, col) in [a, b, d] {
+                m.vertex(p, n1, col);
+                m.uv.push(ground_art::NEUTRAL);
+            }
+            let n2 = (b.0 - d.0).cross(e.0 - d.0).normalize_or(Vec3::Y);
+            for (p, _, col) in [d, b, e] {
+                m.vertex(p, n2, col);
+                m.uv.push(ground_art::NEUTRAL);
+            }
+        }
+    }
+    m
+}
+
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
-pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,view:Option<Res<viewpoint::View>>,mut images:Option<ResMut<Assets<Image>>>,
+pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Settings>>,talk:Option<Res<talk::Talk>>,mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,view:Option<Res<viewpoint::View>>,mut images:Option<ResMut<Assets<Image>>>,
     mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<breeze::Foliage>>) {
+    if talk.is_some_and(|t| t.still()) {
+        return;
+    }
     let (x,z)=terrain::focus(&rig,view.as_deref());
-    if chunks.zone!=control.zone() || chunks.origin!=control.origin || chunks.fast!=control.rushing() {
+    let radius=settings.as_deref().map_or(2,settings::Settings::chunk_radius);
+    let detail_radius=2_i32;
+    let wood_radius=settings.as_deref().map_or(2,|s|s.lod_quality.wood_radius());
+    let active_seed=terrain::land().0;
+    if chunks.seed!=active_seed || chunks.zone!=control.zone() || chunks.origin!=control.origin || chunks.fast!=control.rushing() || (settings.is_some() && chunks.wood_radius!=wood_radius) {
+        chunks.seed=active_seed;
         chunks.origin=control.origin;
         chunks.fast=control.rushing();
+        chunks.wood_radius=wood_radius;
         for entity in chunks.live.values() {commands.entity(*entity).despawn();}
         chunks.live.clear();
+        chunks.detail.clear();
         chunks.zone=control.zone();
     }
     let epoch=control.water.epoch();
     let age=(epoch.wear,epoch.growth);
     if chunks.terrain_age!=age {
         let plants=chunks.terrain_age.1!=age.1;
+        let mut drop=Vec::new();
         chunks.live.retain(|&key,entity|{
             if control.is_home_tile(key) {return true;}
             let g=control.tile_origin(key);
@@ -490,8 +572,10 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
             if !plants && !(-1..=SIDE+1).any(|z|(-1..=SIDE+1).any(|x|
                 control.surface(g+IVec2::new(x,z)).wear!=0.)) {return true;}
             commands.entity(*entity).despawn();
+            drop.push(key);
             false
         });
+        for key in drop {chunks.detail.remove(&key);}
         chunks.terrain_age=age;
     }
     let toppled=control.water.forest.toppled().collect();
@@ -503,12 +587,15 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
             .chain(chunks.removed.symmetric_difference(&control.removed).copied().flat_map(root_chunks))
             .chain(chunks.toppled.symmetric_difference(&toppled).flat_map(|&(id,_,_)|root_chunks(id)))
             .collect();
+        let mut drop=Vec::new();
         chunks.live.retain(|&key,entity|{
             let g=control.tile_origin(key);
             if !dirty.contains(&(g.x.div_euclid(16),g.y.div_euclid(16))){return true;}
             commands.entity(*entity).despawn();
+            drop.push(key);
             false
         });
+        for key in drop {chunks.detail.remove(&key);}
         chunks.earth=control.earth.clone();
         chunks.ecology=control.water.ecology.clone();
         chunks.paving=control.paving.clone();
@@ -518,21 +605,42 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
     let material=chunks.material.get_or_insert_with(||materials.add(breeze::Foliage {
         base:images.as_deref_mut().map(ground_art::material).unwrap_or_default(),extension:default()
     })).clone();
+    let mut drop=Vec::new();
     chunks.live.retain(|&(i,j),entity|{
-        if (i-x).abs().max((j-z).abs())<=2 {return true;}
+        if (i-x).abs().max((j-z).abs())<=radius {return true;}
         commands.entity(*entity).despawn();
+        drop.push((i,j));
         false
     });
-    let missing: Vec<(i32, i32)> = (x - 2..=x + 2)
-        .flat_map(|i| (z - 2..=z + 2).map(move |j| (i, j)))
-        .filter(|key| !chunks.live.contains_key(key))
+    for key in drop {chunks.detail.remove(&key);}
+    let mut missing: Vec<((i32, i32), bool)> = (x - radius..=x + radius)
+        .flat_map(|i| (z - radius..=z + radius).map(move |j| (i, j)))
+        .filter_map(|key| {
+            let near = (key.0 - x).abs().max((key.1 - z).abs()) <= detail_radius;
+            match chunks.detail.get(&key) {
+                Some(&cur) if cur == near => None,
+                _ => Some((key, near)),
+            }
+        })
         .collect();
+    if settings.is_some() {
+        missing.sort_by_key(|&((i, j), _)| (i - x).pow(2) + (j - z).pow(2));
+        missing.truncate(8);
+    }
+    for &(key, _) in &missing {
+        if let Some(old) = chunks.live.remove(&key) {
+            commands.entity(old).despawn();
+            chunks.detail.remove(&key);
+        }
+    }
     let zone = control.zone();
     let mut hidden=control.removed.clone();
     hidden.retain(|id|!control.water.ecology.sprouted(*id));
     hidden.extend(chunks.toppled.iter().map(|entry|entry.0));
-    let built = parallel(&missing, |&(i, j)| {
-        let mut batch = if !control.is_home_tile((i,j)) {
+    let built = parallel(&missing, |&((i, j), near)| {
+        let mut batch = if !near {
+            build_far(&control, (i, j))
+        } else if !control.is_home_tile((i,j)) {
             frontier(&control,(i,j))
         } else {build(
             i,
@@ -543,21 +651,58 @@ pub fn stream(control:Res<direct::Control>,mut commands:Commands,mut chunks:ResM
             zone,
             &control.water.ecology,
         )};
-        if !control.rushing() {vegetation::extra_wood(&mut batch,&control,(i,j));}
+        if near && !control.rushing() && (i-x).abs().max((j-z).abs())<=wood_radius {vegetation::extra_wood(&mut batch,&control,(i,j));}
         let stones = std::mem::take(&mut batch.stones);
         (batch.mesh(), stones)
     });
-    for ((i, j), (mesh, stones)) in missing.into_iter().zip(built) {
-        let id = commands
-            .spawn((
-                Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(material.clone()),
-                water_view::Obstacles(stones),
-                Transform::default(),
-                Name::new(format!("Region {i} {j}")),
-            ))
-            .id();
+    for (((i, j), near), (mesh, stones)) in missing.into_iter().zip(built) {
+        let mut ec = commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(material.clone()),
+            water_view::Obstacles(stones),
+            Transform::default(),
+            Name::new(format!("Region {i} {j}")),
+        ));
+        if !near {
+            ec.insert((FarChunk, bevy::pbr::NotShadowCaster));
+        }
+        let id = ec.id();
         chunks.live.insert((i, j), id);
+        chunks.detail.insert((i, j), near);
+    }
+}
+
+/// Hide terrain chunks strictly behind the perspective camera. Hiding the chunk
+/// root automatically hides its Canopy, Leaf fall, Windthrow, and Reflected children.
+pub fn cull_chunks(
+    chunks: Res<Chunks>,
+    view: Option<Res<viewpoint::View>>,
+    editor: Option<Res<studio::Editor>>,
+    camera: Query<(&Transform, &Projection), water_view::mirror::MainCamera>,
+    mut vis: Query<&mut Visibility>,
+) {
+    let cull = view.as_deref().and_then(|v| {
+        camera
+            .single()
+            .ok()
+            .and_then(|c| viewpoint::CameraCull::from_camera(c, v, editor.as_deref()))
+    });
+    for (&(cx, cz), &entity) in &chunks.live {
+        let Ok(mut v) = vis.get_mut(entity) else {
+            continue;
+        };
+        let pos_xz = Vec2::new(
+            (cx * SIDE) as f32 + SIDE as f32 * 0.5,
+            (cz * SIDE) as f32 + SIDE as f32 * 0.5,
+        );
+        let near = chunks.detail.get(&(cx, cz)).copied().unwrap_or(true);
+        let margin = if near { 18.0 } else { 14.0 };
+        let next = if cull.is_some_and(|c| c.behind(pos_xz, margin)) {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        v.set_if_neq(next);
     }
 }
 
@@ -671,7 +816,7 @@ mod tests {
         let bank=||{
             let mut batch=Batch::default();
             for z in 10..18 {
-                let center=LAND.river(z as f32).floor() as i32;
+                let center=land().river(z as f32).floor() as i32;
                 for x in center-4..=center+4 {
                     let heights=[earth.vertex(x,z),earth.vertex(x+1,z),earth.vertex(x,z+1),earth.vertex(x+1,z+1)];
                     if heights.iter().any(|&h|h<=WATER) && heights.iter().any(|&h|h>WATER) {
@@ -706,6 +851,74 @@ mod tests {
         assert_eq!(a.colors,b.colors);
         assert_eq!(a.positions.len(),a.normals.len());
         assert!(a.positions.iter().flatten().all(|n|n.is_finite()));
+    }
+
+    #[test]
+    fn outer_chunks_use_lean_far_lod_geometry() {
+        let c = direct::Control::default();
+        let far = build_far(&c, (4, 0));
+        let full = build(0, 0, &default(), &default(), &default(), None, &default());
+        assert_eq!(far.positions.len(), 96, "4x4 grid = 32 triangles = 96 vertices");
+        assert!(far.positions.len() * 10 < full.positions.len());
+        assert!(far.positions.iter().flatten().all(|n| n.is_finite()));
+        assert!(far.normals.iter().flatten().all(|n| n.is_finite()));
+
+        let mut app = App::new();
+        app.init_resource::<Chunks>()
+            .init_resource::<direct::Control>()
+            .insert_resource(settings::Settings {
+                render_distance: 320.0,
+                ..settings::Settings::default()
+            })
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<breeze::Foliage>>()
+            .insert_resource(CameraRig {
+                target: Vec3::ZERO,
+                distance: 19.0,
+            })
+            .add_systems(Update, stream);
+        // Pump enough frames for the 8-chunks/frame streaming budget to populate inner + outer rings.
+        for _ in 0..24 {
+            app.update();
+        }
+        let world = app.world();
+        let chunks = world.resource::<Chunks>();
+        assert_eq!(chunks.live.len(), 169);
+        for (&(cx, cz), &entity) in &chunks.live {
+            let is_far = world.get::<FarChunk>(entity).is_some();
+            assert_eq!(
+                is_far,
+                cx.abs().max(cz.abs()) > 2,
+                "chunk ({cx},{cz}) FarChunk mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn cull_chunks_hides_only_chunks_behind_perspective_camera() {
+        let mut app = App::new();
+        app.init_resource::<Chunks>()
+            .init_resource::<direct::Control>()
+            .init_resource::<viewpoint::View>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<breeze::Foliage>>()
+            .insert_resource(CameraRig {
+                target: Vec3::ZERO,
+                distance: 19.0,
+            })
+            .add_systems(Update, (stream, cull_chunks).chain());
+        app.world_mut().spawn((
+            Camera3d::default(),
+            Transform::from_xyz(0.0, 4.0, 0.0).looking_to(Vec3::NEG_Z, Vec3::Y),
+            Projection::Perspective(PerspectiveProjection::default()),
+        ));
+        app.update();
+        let world = app.world();
+        let chunks = world.resource::<Chunks>();
+        let front = chunks.live[&(0, -2)];
+        let back = chunks.live[&(0, 2)];
+        assert_eq!(world.get::<Visibility>(front), Some(&Visibility::Inherited));
+        assert_eq!(world.get::<Visibility>(back), Some(&Visibility::Hidden));
     }
 }
 
@@ -747,10 +960,10 @@ fn fern(out:&mut Batch,p:Vec3,t:f32,scale:f32) {
 // Low plants never block movement. Each rosette has a folded central vein.
 fn understory(out:&mut Batch,zone:Zone,p:Vec3,t:f32,earth:&terrain::Earth){
     use Zone::*;
-    let patch=LAND.noise(p.x,p.z,2.8,521);
+    let patch=land().noise(p.x,p.z,2.8,521);
     let tropical=matches!(zone,Rainforest|Tropical);
     if tropical || matches!(zone,WestEurope|Temperate|Wetland) {
-        let variety=LAND.hash((p.x*10.) as i32,(p.z*10.) as i32,522);
+        let variety=land().hash((p.x*10.) as i32,(p.z*10.) as i32,522);
         if variety<if tropical {0.37} else {0.12} {
             fern(out,p,t,(0.28+0.56*patch)*if tropical {1.} else {0.68});
             return;
@@ -788,15 +1001,15 @@ fn understory(out:&mut Batch,zone:Zone,p:Vec3,t:f32,earth:&terrain::Earth){
 // Deposition runs along the local contour. Leave gaps between exposed
 // shelves, loose gravel and sedges. These details are purely visual.
 fn riverbank(m:&mut Batch,x:i32,z:i32,earth:&terrain::Earth,zone:Zone,h:[f32;4]) {
-    let rand=|i:u64| LAND.hash(x,z,4700+i);
+    let rand=|i:u64| land().hash(x,z,4700+i);
     let slope=Vec2::new(h[1]+h[3]-h[0]-h[2],h[2]+h[3]-h[0]-h[1])*0.5;
     let inland=slope.try_normalize().unwrap_or(Vec2::X);
     let along=inland.perp();
     let center=Vec2::new(x as f32+0.5,z as f32+0.5);
-    let stage=LAND.stage(center.y);
+    let stage=land().stage(center.y);
     let drop=earth.height(center.x,center.y)-stage;
     let foot=center-inland*(drop/slope.length().max(0.1)).clamp(-0.46,0.46);
-    let patch=LAND.noise(foot.x,foot.y,2.35,472);
+    let patch=land().noise(foot.x,foot.y,2.35,472);
     let bare=matches!(zone,Zone::Polar|Zone::Badlands|Zone::Desert|Zone::Tundra);
     let slab=patch>0.54 && rand(0)>0.41;
     let centerline=foot+along*(rand(1)-0.5)*0.42;
@@ -815,7 +1028,7 @@ fn riverbank(m:&mut Batch,x:i32,z:i32,earth:&terrain::Earth,zone:Zone,h:[f32;4])
             let offset=if i==0 {0.} else if i==1 {-0.37} else {0.32};
             let q=toe+along*offset+inland*(rand(85+i)-0.5)*0.24;
             let p=place(q);
-            let depth=LAND.stage(q.y)-p.y;
+            let depth=land().stage(q.y)-p.y;
             if !(0.013..0.32).contains(&depth) {continue;}
             let size=if i==0 {0.22+0.21*rand(88)} else {0.085+0.125*rand(89+i)};
             let axes=Vec3::new(size,depth+size*(0.13+0.48*rand(92+i)),size*0.83);
@@ -829,7 +1042,7 @@ fn riverbank(m:&mut Batch,x:i32,z:i32,earth:&terrain::Earth,zone:Zone,h:[f32;4])
         let q=centerline+along*(rand(key)-0.5)*1.18+inland*(rand(key+1)-0.53)*0.89;
         let p=place(q);
         let r=0.034+0.16*rand(key+2).powi(3);
-        let level=p.y-LAND.stage(p.z);
+        let level=p.y-land().stage(p.z);
         if level+r*0.68<0. || level>0.31 || earth.steps(q.x.floor() as i32,q.y.floor() as i32)!=0 {continue;}
         let grey=Vec3::new(0.196,0.211,0.19).lerp(Vec3::new(0.29,0.217,0.139),rand(key+3));
         let stone=grey*(0.46+0.63*smooth((level+0.05)*7.)+0.23*rand(key+4));
@@ -840,7 +1053,7 @@ fn riverbank(m:&mut Batch,x:i32,z:i32,earth:&terrain::Earth,zone:Zone,h:[f32;4])
         let key=102+i*4;
         let q=foot+along*(rand(key)-0.5)*0.86+inland*(0.04+rand(key+1)*0.43);
         let p=place(q);
-        if !(-0.04..0.24).contains(&(p.y-LAND.stage(p.z))) {continue;}
+        if !(-0.04..0.24).contains(&(p.y-land().stage(p.z))) {continue;}
         let size=0.16+0.45*rand(key+2);
         let tint=Vec3::new(0.046,0.143,0.048).lerp(Vec3::new(0.29,0.315,0.073),rand(key+3));
         tuft(m,p-Vec3::Y*0.022,size,tint,rand(key),Grass::Sedge,earth);
@@ -858,7 +1071,7 @@ impl Batch {
         self.uv.resize(self.positions.len(),ground_art::NEUTRAL);
         for (p,mut color) in points.into_iter().zip(colors) {
             if wet && face.y>0.12 {
-                let patch=LAND.noise(p.x+0.4*p.y,p.z,0.53,379);
+                let patch=land().noise(p.x+0.4*p.y,p.z,0.53,379);
                 let amount=smooth((patch+0.56*face.y-0.77)*3.5);
                 color=color.lerp(Vec3::new(0.129,0.214,0.042)*(0.55+patch),amount*0.94);
             }
@@ -873,7 +1086,7 @@ impl Batch {
 
 
 fn cliff(m:&mut Batch,x:i32,z:i32,h:[f32;4],zone:Zone) {
-    let seed=LAND.hash(x,z,803);
+    let seed=land().hash(x,z,803);
     let stone=match zone {
         Zone::Badlands=>Vec3::new(0.56,0.203,0.093),
         Zone::Desert=>Vec3::new(0.62,0.42,0.23),
@@ -893,10 +1106,10 @@ fn cliff(m:&mut Batch,x:i32,z:i32,h:[f32;4],zone:Zone) {
         let wx=x as f32+u;
         let wz=z as f32+v;
         let edge=(u.min(1.-u).min(v.min(1.-v))*7.).clamp(0.,1.);
-        let fold=LAND.noise(wx,wz,3.7,1016);
+        let fold=land().noise(wx,wz,3.7,1016);
         let vein=(y*1.42+0.19*wx+0.087*wz+fold*0.7).rem_euclid(1.);
         let seam=smooth((vein-0.5).abs()*4.);
-        let fracture=LAND.noise(wx+y*0.12,wz-y*0.09,0.48,1018);
+        let fracture=land().noise(wx+y*0.12,wz-y*0.09,0.48,1018);
         let offset=edge*(0.08+0.24*fracture+0.15*seam);
         let p=Vec3::new(wx,y,wz)+(downhill+Vec3::Y*0.32)*offset;
         let tint=stone*(0.53+0.33*seam+0.3*fracture+0.12*fold);

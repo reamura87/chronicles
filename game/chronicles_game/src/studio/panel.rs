@@ -2,7 +2,7 @@
 //! Clicks, wheel input and rendering all use logical window coordinates.
 use super::*;
 
-pub(super) const SECTIONS: [(&str, &[usize]); 4] = [
+pub(super) const SECTIONS: [(&str, &[usize]); 5] = [
     (
         "Face",
         &[
@@ -45,11 +45,13 @@ pub(super) const SECTIONS: [(&str, &[usize]); 4] = [
     (
         "Body",
         &[
+            moves::FIELD,
+            profile::OUTFIT,
+            profile::MUSCLE,
             9,
             profile::HIPS,
             profile::CHEST,
             profile::BREAST,
-            profile::MUSCLE,
             profile::NECK,
             profile::TEXTURE,
             8,
@@ -62,6 +64,8 @@ pub(super) const SECTIONS: [(&str, &[usize]); 4] = [
     ),
     ("Hair", &[6, 7, profile::LENGTH, profile::VOLUME]),
     ("Life", &life::FIELDS),
+    // Drawn and read in `sound`.
+    ("Voice", &[]),
 ];
 const FIELDS: [&str; COUNT] = [
     "Nose height",
@@ -115,6 +119,7 @@ const FIELDS: [&str; COUNT] = [
     "Mouth width",
     "Cupid's bow",
     "Lip colour",
+    "Outfit",
 ];
 
 pub(super) const ORIGIN: Vec2 = Vec2::new(16., 32.);
@@ -123,9 +128,9 @@ pub(super) const WIDTH: f32 = 268.;
 pub(super) const STEP: f32 = 47.;
 const MAX: usize = 10;
 const W: f32 = 320.;
-const TOP: f32 = 126.;
-const TAB: f32 = 70.;
-const FOOT: f32 = 132.;
+pub(super) const TOP: f32 = 126.;
+const TAB: f32 = 56.;
+pub(super) const FOOT: f32 = 132.;
 
 pub(super) struct Layout {
     pub rows: usize,
@@ -270,9 +275,9 @@ pub fn spawn(mut commands: Commands) {
     for (i, (label, _)) in SECTIONS.iter().enumerate() {
         text(
             TabName(i),
-            X + i as f32 * TAB + 16.,
+            X + i as f32 * TAB + 5.,
             80.,
-            TAB - 18.,
+            TAB - 6.,
             20.,
             14.,
             LIGHT,
@@ -313,13 +318,13 @@ pub fn draw(
     )>,
     mut shown: Local<
         Option<(
-            bool,
+            (bool, f32),
             usize,
             usize,
             usize,
             usize,
             usize,
-            usize,
+            [usize; 2],
             profile::Profile,
             life::Values,
         )>,
@@ -336,14 +341,21 @@ pub fn draw(
     });
     let rows = layout.rows.min(fields.len());
     let visible = editor.open && !editor.eye_detail();
+    let window = windows.single().ok();
+    let foot = TOP
+        + if editor.section == sound::PAGE {
+            sound::Layout::new(window).height()
+        } else {
+            rows as f32 * STEP
+        };
     let state = (
-        visible,
+        (visible, foot),
         selection.0,
         editor.section,
         editor.first,
         editor.row,
         editor.expression,
-        rows,
+        [rows, editor.movement],
         p,
         lived,
     );
@@ -351,7 +363,6 @@ pub fn draw(
         return;
     }
     *shown = Some(state);
-    let foot = TOP + rows as f32 * STEP;
     for (&kind, mut node, mut text, fg, bg) in &mut elements {
         if matches!(kind, Root) {
             node.display = if visible {
@@ -372,7 +383,7 @@ pub fn draw(
                     .map_or_else(|| "Neutral".to_string(), |c| format!("{c:?}"));
                 text.as_mut().unwrap().0 = format!(
                     "CHARACTER STUDIO\n{}  /  {}",
-                    RESIDENTS[selection.0].name, cue
+                    roster::name(selection.0), cue
                 );
             }
             Tab(i) => bg.unwrap().0 = if i == editor.section { GOLD } else { LINE },
@@ -385,12 +396,16 @@ pub fn draw(
                 } else {
                     "Edit"
                 };
-                text.as_mut().unwrap().0 = format!(
-                    "{}-{} / {}   {detail}    PgUp/Dn Tabs",
-                    editor.first + 1,
-                    editor.first + rows,
-                    fields.len()
-                );
+                text.as_mut().unwrap().0 = if fields.is_empty() {
+                    "Enter Speak   R Random    PgUp/Dn Tabs".to_owned()
+                } else {
+                    format!(
+                        "{}-{} / {}   {detail}    PgUp/Dn Tabs",
+                        editor.first + 1,
+                        editor.first + rows,
+                        fields.len()
+                    )
+                };
             }
             Footer => node.top = Val::Px(foot + 34.),
             Scroll => {
@@ -399,7 +414,7 @@ pub fn draw(
                 } else {
                     Display::None
                 };
-                let unit = (rows as f32 * STEP - 12.) / fields.len() as f32;
+                let unit = (rows as f32 * STEP - 12.) / fields.len().max(1) as f32;
                 node.top = Val::Px(TOP + editor.first as f32 * unit);
                 node.height = Val::Px(rows as f32 * unit);
             }
@@ -444,10 +459,11 @@ pub fn draw(
                 let Some(&field) = fields.get(index) else {
                     continue;
                 };
-                let v = p
-                    .sliders
-                    .get(field)
-                    .map_or_else(|| lived[field - COUNT], |v| *v);
+                let v = match field {
+                    moves::FIELD => profile::slot(editor.movement, moves::CHOICES),
+                    COUNT.. => lived[field - COUNT],
+                    _ => p.sliders[field],
+                };
                 if matches!(field, profile::IRIS | profile::LIP_COLOUR)
                     && matches!(kind, Track(_) | Bar(_))
                 {
@@ -458,10 +474,12 @@ pub fn draw(
                 let active = editor.row == index;
                 match kind {
                     Name(_) => {
-                        let name = FIELDS
-                            .get(field)
-                            .unwrap_or_else(|| &life::NAMES[field - COUNT]);
-                        text.unwrap().0 = (*name).to_owned();
+                        let name = match field {
+                            moves::FIELD => moves::NAME,
+                            COUNT.. => life::NAMES[field - COUNT],
+                            _ => FIELDS[field],
+                        };
+                        text.unwrap().0 = name.to_owned();
                         fg.unwrap().0 = if active { GOLD } else { LIGHT };
                     }
                     Value(_) => {
@@ -480,6 +498,10 @@ pub fn draw(
                                     name.to_owned()
                                 }
                             }
+                            profile::OUTFIT => {
+                                profile::OUTFITS[usize::from(p.broad)][p.outfit()].to_owned()
+                            }
+                            moves::FIELD => moves::label(v).to_owned(),
                             COUNT.. => life::label(field, v),
                             _ => v.to_string(),
                         };

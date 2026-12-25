@@ -161,13 +161,13 @@ pub(super) fn note(talk: &mut Talk, text: String) {
     talk.notice = Some((text, -NOTE));
 }
 
-fn name(index: usize) -> &'static str {
-    RESIDENTS[index].name
+fn name(index: usize) -> String {
+    roster::name(index)
 }
 
 /// The resident a mind stands for, if it is one of them.
 fn resident(folk: &folk::Folk, mind: &CharacterId) -> Option<usize> {
-    (0..RESIDENTS.len()).find(|&i| folk.mind(i) == mind)
+    (0..roster::len()).find(|&i| folk.mind(i) == mind)
 }
 
 /// Where a caller stops: beside the player, on the side they come from.
@@ -369,13 +369,13 @@ fn choose(
 ) -> Option<(usize, Wish)> {
     let society = &folk.society;
     let alive = |i: usize| identity::alive(engine, &direct::actor(i));
-    let people: Vec<CharacterId> = (0..RESIDENTS.len())
+    let people: Vec<CharacterId> = (0..roster::len())
         .filter(|&i| alive(i))
         .map(|i| folk.mind(i).clone())
         .collect();
     let vendor = market::vendor(engine);
     let player = folk.mind(me);
-    (0..RESIDENTS.len())
+    (0..roster::len())
         .filter(|&i| i != me && alive(i) && folk.free(i))
         .filter(|&i| {
             !weary
@@ -414,7 +414,7 @@ fn deeds(
     let newest = purchases.iter().map(|p| p.sequence).max();
     let seen = *hail.seen.get_or_insert(newest.unwrap_or(0));
     hail.seen = newest.or(Some(seen)).map(|n| n.max(seen));
-    let buyer = CharacterId::from(RESIDENTS[me].id);
+    let buyer = roster::id(me);
     let bought = purchases
         .iter()
         .filter(|p| p.sequence > seen && p.buyer == buyer)

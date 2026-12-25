@@ -1129,6 +1129,8 @@ The project has progressed through these foundations:
 | 35 | Faces planned with every line, each person's own expressions from their seed, face changes and thinking pauses mid-reply | Local implementation |
 | 35.1 | Expression generator in the character studio: a seed for every expression of every resident, saved and used everywhere | Local implementation |
 | 36 | Bodies that feel, touch, fall ill and grow old: full rig, motion for every feeling, tears, touch between two, every sentence remembered, wounds, illness, weight and age | Local implementation |
+| 38 | Village architectural blueprints ("blue paper"), era & culture AI composer (`chronicles_build`), animated construction, enterable interiors & roof cutaway | Local implementation |
+| 39 | Random seeded procedural worlds with many living NPCs (`roster.rs`, `life.rs`), `world-<seed>.json` saves, crowd LOD, and `--debug-001` classic mode | Local implementation |
 | 33.9 | Global drainage, regional climate, persistent erosion and forest recruitment | Local implementation |
 | 32.12 | Leaf profiles, venation, riverbank plants and shallow water | Local implementation |
 | 32.11 | Open broadleaf crowns, woodland lighting, moss and river ripples | Local implementation |

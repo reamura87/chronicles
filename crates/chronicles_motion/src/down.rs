@@ -11,6 +11,7 @@ mod floor;
 use crate::{
     act::{Moment, Side},
     actor::Shake,
+    ail::Place,
     aim::{Aim, Laid, Pace},
     bone,
     gait::Way,
@@ -39,6 +40,11 @@ pub struct Down {
     pub up: Option<f32>,
     /// They will not get up again.
     pub gone: bool,
+    /// What brought them down is a wound there: they hold it as long as they
+    /// can, and lie there with open eyes.
+    pub wound: Option<Place>,
+    /// Seconds since such a one has died.
+    pub dead: Option<f32>,
 }
 
 /// The most somebody turns round on the way down.
@@ -117,11 +123,17 @@ impl Down {
 
     /// Whether there is any breath left in them.
     pub fn breathes(&self) -> bool {
+        if self.wound.is_some() {
+            return !self.gone;
+        }
         !(self.gone && self.age > self.lands() + STILL)
     }
 
     /// How far the lids are closed, from 0 to 1.
     pub fn lids(&self) -> f32 {
+        if self.wound.is_some() && self.up.is_none() {
+            return self.fades();
+        }
         let shut = |t: f32, from: f32, long: f32| smooth((t - from) / long);
         match self.up {
             None => {
@@ -143,8 +155,37 @@ impl Down {
         }
     }
 
+    /// The lids of somebody who bleeds to death: heavy, and heavier. What
+    /// lets go in the end does not close them.
+    fn fades(&self) -> f32 {
+        let rest = 0.30 + 0.16 * self.u(8);
+        let t = self.age;
+        let blink = |at: f32, long: f32| (1. - ((t - at) / long).abs()).max(0.);
+        let lies = t - self.lands();
+        let heavy = 0.12 + 0.34 * smooth(lies / 4.5);
+        let alive = heavy
+            .max(0.9 * blink(self.lands(), 0.18))
+            .max(blink(self.lands() + 1.5, 0.28))
+            .max(blink(self.lands() + 3.6, 0.45))
+            .max(blink(self.lands() + 6.1, 0.65));
+        match self.dead {
+            None if self.gone => rest,
+            None => alive.min(1.),
+            Some(d) => lerp(alive.min(1.), rest, smooth(d / 0.9)),
+        }
+    }
+
     /// How much they know of what is around them: 1 is all of it.
     pub fn awake(&self) -> f32 {
+        if self.wound.is_some() && self.up.is_none() {
+            let slips = 1. - 0.45 * smooth((self.age - self.sways()) / 5.);
+            let left = match self.dead {
+                None if self.gone => 0.,
+                None => 1.,
+                Some(d) => 1. - smooth(d / 0.8),
+            };
+            return slips * left;
+        }
         match self.up {
             None => 1. - smooth((self.age - 0.2) / (self.sways() - 0.4)),
             Some(t) => smooth((t - 1.2) / 2.5),
@@ -254,7 +295,10 @@ impl Course {
         a.shift.y -= 0.012 + 0.030 * smooth((t - 0.5) / 0.8);
         a.shrug(-0.02 * size, 0.05 * size);
         // Some still get a hand to the brow.
-        if d.u(6) < 0.5 {
+        if d.wound.is_some() {
+            a.bend(0.22 * size);
+            a.shift.y -= 0.050 * smooth((t - 0.35) / 0.8);
+        } else if d.u(6) < 0.5 {
             a.hands[hand] = Hold::On(
                 Side {
                     m,

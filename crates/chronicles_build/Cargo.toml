@@ -1,0 +1,13 @@
+[package]
+rust-version.workspace = true
+name = "chronicles_build"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Engine-independent architectural blueprints, era/culture architectural grammar, AI layout composer, and construction state."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chronicles_core = { path = "../chronicles_core" }
+chronicles_mind = { path = "../chronicles_mind" }

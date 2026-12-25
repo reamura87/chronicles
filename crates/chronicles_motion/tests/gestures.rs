@@ -294,3 +294,57 @@ fn nobody_stops_breathing_whatever_they_do() {
         );
     }
 }
+
+#[test]
+fn aim_morph_and_tell_phrases_blend_continuously_without_freezing() {
+    use chronicles_motion::aim::Aim;
+    let mut a = Aim::plainly();
+    let mut b = Aim::plainly();
+    b.pelvis.x = 0.24;
+    b.head.y = 0.42;
+    b.hang(0, |h| {
+        h.elbow = 1.4;
+        h.forward = 0.3;
+    });
+    let m0 = Aim::morph(&a, &b, 0., 0., [0., 0.]);
+    let m1 = Aim::morph(&a, &b, 1., 1., [1., 1.]);
+    let mid = Aim::morph(&a, &b, 0.5, 0.5, [0.5, 0.5]);
+    assert_eq!(m0.pelvis, a.pelvis);
+    assert_eq!(m1.pelvis, b.pelvis);
+    assert!((mid.pelvis.x - 0.12).abs() < 1e-5);
+    assert!((mid.head.y - 0.21).abs() < 1e-5);
+    a.weight = 0.0;
+    let _ = a;
+
+    // Continuous Tell across multiple phrases stays smooth with zero harsh jolts.
+    let run = play(true, 17, &[(Act::Tell, 99, 0.)], 8.0);
+    let hands = [0, 1].map(|k| jolt(&run, bone::of(k, bone::HAND), 60));
+    let pelvis = jolt(&run, bone::PELVIS, 60);
+    let head = jolt(&run, bone::HEAD, 60);
+    assert!(pelvis < 25., "Tell pelvis jolt too high: {pelvis:.1}");
+    assert!(head < 40., "Tell head jolt too high: {head:.1}");
+    assert!(hands[0].max(hands[1]) < 95., "Tell hand jolt too high: {hands:?}");
+
+    // Conversational A -> B direct transitions stay smooth and finite.
+    let pairs = [
+        (Act::Tell, Act::Point),
+        (Act::Point, Act::Tell),
+        (Act::ClaspHands, Act::Tell),
+        (Act::Shrug, Act::LeanIn),
+        (Act::Tell, Act::HandOnHeart),
+    ];
+    for (idx, (first, second)) in pairs.into_iter().enumerate() {
+        let cut = 1.6;
+        let run = play(idx % 2 == 0, 23 + idx as u64, &[(first, 11, 0.), (second, 29, cut)], 4.0);
+        let from = ((cut - 0.1) / DT) as usize;
+        let p = jolt(&run, bone::PELVIS, from);
+        let h = jolt(&run, bone::HEAD, from);
+        let hand = [0, 1]
+            .map(|k| jolt(&run, bone::of(k, bone::HAND), from))
+            .into_iter()
+            .fold(0., f32::max);
+        assert!(p < 30., "{first:?}->{second:?} pelvis jolt {p:.1}");
+        assert!(h < 50., "{first:?}->{second:?} head jolt {h:.1}");
+        assert!(hand < 125., "{first:?}->{second:?} hand jolt {hand:.1}");
+    }
+}

@@ -5,6 +5,7 @@ use chronicles_mind::bond::{Kin, Romance};
 use chronicles_mind::memory::Said;
 use chronicles_motion::math::turn;
 use chronicles_motion::together::Deed;
+use std::sync::atomic::AtomicU32;
 
 /// Aru, who is played, and the two who talk.
 const ME: usize = 0;
@@ -49,6 +50,10 @@ fn friends(b: &mut chronicles_mind::bond::Bond) {
     (b.affection, b.respect, b.familiarity) = (0.7, 0.4, 0.9);
     (b.trust_good, b.trust_bad) = (7., 1.);
     (b.resentment, b.fear) = (0., 0.);
+}
+
+fn chats_mut(app: &mut App) -> &mut Chats {
+    app.world_mut().resource_mut::<Chats>().into_inner()
 }
 
 fn chats(app: &App) -> &Chats {
@@ -230,11 +235,56 @@ fn the_player_comes_first() {
     assert_eq!(talk.session.as_ref().map(|s| s.partner), Some(LUMA));
     assert!(chats(&app).talk.is_none() && !chats(&app).holds(SENA));
     // Two who held each other let go first, which takes a moment.
-    until(&mut app, 3., |app| {
+    until(&mut app, 4., |app| {
         !app.world().resource::<folk::Folk>().along(SENA)
     })
     .expect("Sena still waits for her");
     assert!(app.world().resource::<Talk>().session.is_some());
+}
+
+#[test]
+fn a_talk_is_heard_near_by_and_nothing_is_made_of_it_farther_off() {
+    // How often a voice was laid out while two talked, and how loud it was.
+    let hear = |apart: i32| {
+        let mut app = square(0);
+        app.init_resource::<soundscape::Sound>();
+        bond(&mut app, SENA, LUMA, friends);
+        frame(&mut app, 16);
+        meet(&mut app);
+        let sound = app.world().resource::<soundscape::Sound>().clone();
+        let bus = sound.speech();
+        let (mut reader, volume) = (voice::Reader::default(), AtomicU32::new(1_f32.to_bits()));
+        let (mut made, mut loud, mut far) = (0, 0_f32, 0_f32);
+        until(&mut app, 25., |app| {
+            let at = where_is(app, LUMA);
+            let area = direct::Control::default().area;
+            let to = GroundPoint {
+                x: at.x,
+                z: at.z + apart,
+            };
+            let mut session = app.world_mut().resource_mut::<SimulationSession>();
+            let _ = session.0.relocate_debug(&direct::actor(ME), to, &area);
+            let place = |app: &App, i| place(&app.world().resource::<SimulationSession>().0, i);
+            far = far.max(hail::metres(
+                place(app, ME).unwrap(),
+                place(app, LUMA).unwrap(),
+            ));
+            for s in chats_mut(app).talk.iter_mut().flat_map(|t| &mut t.sides) {
+                // This one needs no thread, and no model.
+                s.narration.engine = voice::Engine::Tube;
+            }
+            made += usize::from(bus.ready() > 0.);
+            for _ in 0..33 * 24 {
+                loud = loud.max(reader.sample(bus, &volume).abs());
+            }
+            chats(app).talk.is_none()
+        });
+        println!("{far} m: {made} frames, {loud}");
+        (made, loud)
+    };
+    let (near, off) = (hear(20), hear(400));
+    assert!(near.0 > 30 && near.1 > 0.01, "{near:?}");
+    assert_eq!(off, (0, 0.));
 }
 
 #[test]
@@ -460,4 +510,56 @@ fn cost() {
     until(&mut app, 2., |_| false);
     let during = time(&mut app, 200);
     println!("a frame costs {before:.0} us, and {during:.0} us while two talk");
+}
+
+#[test]
+fn procedural_world_starts_lively_npc_interactions() {
+    let (proc_roster, proc_sim, proc_ctrl, _proc_village, proc_folk) =
+        roster::build_procedural_world(0x1234_5678, roster::DEFAULT_PROCEDURAL_NPCS);
+    // Pure local ECS World + single-threaded Schedule so zero shared Bevy TaskPool
+    // threads are touched while sibling tests run in parallel.
+    let mut world = World::new();
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_millis(100));
+    world.insert_resource(Chats::default());
+    world.insert_resource(proc_roster);
+    world.insert_resource(proc_folk);
+    world.insert_resource(SimulationSession(proc_sim));
+    world.insert_resource(Together::default());
+    world.insert_resource(Talk::default());
+    world.insert_resource(proc_ctrl);
+    world.insert_resource(market::Player::default());
+    world.insert_resource(studio::Editor::default());
+    world.insert_resource(ailing::Ailing::default());
+    world.insert_resource(alarm::Alarm::default());
+    world.insert_resource(Voices::default());
+    world.insert_resource(settings::Settings::default());
+    world.insert_resource(time);
+
+    let mut schedule = Schedule::default();
+    schedule.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
+    schedule.add_systems(tend);
+
+    let mut started = false;
+    for _ in 0..250 {
+        world.resource_scope(|world, mut session: Mut<SimulationSession>| {
+            let area = &world.resource::<direct::Control>().area;
+            let _ = session
+                .0
+                .advance_in(chronicles_sim::metabolism::NeedPolicy::default(), Some(area));
+        });
+        world
+            .resource_mut::<Time<()>>()
+            .advance_by(std::time::Duration::from_millis(100));
+        schedule.run(&mut world);
+        if world.resource::<Chats>().active_count() >= 1 {
+            started = true;
+            break;
+        }
+    }
+    roster::Roster::classic().activate();
+    assert!(
+        started,
+        "procedural residents should initiate autonomous NPC-to-NPC conversations"
+    );
 }

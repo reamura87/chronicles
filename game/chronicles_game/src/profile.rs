@@ -13,6 +13,7 @@ pub struct Profile {
     pub cloth: u8,
     pub seed: u64,
     pub origin: Origin,
+    pub era: chronicles_mind::era::Era,
     pub sliders: [u8;COUNT],
     /// What life has made of this body: how fat it is, or how thin, from -100
     /// to 100, and how many years it has lived. Neither is inborn or edited.
@@ -66,7 +67,9 @@ pub const MOUTH_WIDTH:usize=48;
 pub const CUPID_BOW:usize=49;
 pub const LIP_FORM_COUNT:usize=50;
 pub const LIP_COLOUR:usize=50;
-pub const COUNT:usize=51;
+pub const TINT_COUNT:usize=51;
+pub const OUTFIT:usize=51;
+pub const COUNT:usize=52;
 pub type Values=[u8;COUNT];
 
 // The central detents preserve the original inherited look.
@@ -74,6 +77,8 @@ pub type Values=[u8;COUNT];
 pub const EYES:[&str;9]=["Sharp","Hooded","Lifted","Cat eye","Almond","Doe","Round","Soft oval","Downturned"];
 pub const BROWS:[&str;5]=["Straight","Angled","Soft arch","High arch","Tapered"];
 pub const LIP_SHAPES:[&str;7]=["Slim","Rounded","Heart","Natural","Full","M-shaped","Upturned"];
+// Hers, then his. In the middle is what they were born to like.
+pub const OUTFITS:[[&str;5];2]=[["Dress","Pleats","Own choice","Tiers","Short top"],["Shirt","Vest","Own choice","Tunic","Open vest"]];
 pub const IRIS_PALETTE:[(&str,u32);12]=[
     ("Espresso",0x744439),("Chestnut",0x9c5042),("Copper",0xb9683c),("Amber",0xd3933c),
     ("Hazel",0x9a833e),("Moss",0x689355),("Jade",0x488d78),("Lagoon",0x369baf),
@@ -82,8 +87,25 @@ pub const IRIS_PALETTE:[(&str,u32);12]=[
 pub const IRIS_STOPS:usize=IRIS_PALETTE.len()+1;
 pub const INHERITED:usize=IRIS_STOPS/2;
 
-pub const CUTS:[&str;9]=["Swept crop","Short bob","Shoulder","Long layers","Coiled bun",
-    "High ponytail","Waves","Pixie","Twin tails"];
+/// By the number of the style. Those after the first nine came later.
+pub const CUTS:[&str;17]=["Swept crop","Short bob","Shoulder","Long layers","Coiled bun",
+    "High ponytail","Waves","Pixie","Twin tails",
+    "Spikes","Curtain bob","Long straight","Side braids","Low ponytail","Long waves",
+    "Tousled crop","Shoulder braid"];
+/// The first nine keep their places on the slider, so that a saved face keeps
+/// its hair, and every other one lies halfway between two of them.
+pub fn cut(value:u8)->usize {
+    let stop=choice(value,CUTS.len());
+    if stop%2==0 {stop/2} else {9+stop/2}
+}
+pub fn cut_slot(style:usize)->u8 {
+    slot(if style<9 {2*style} else {2*(style-9)+1},CUTS.len())
+}
+/// Whether a cut is too short to be moved out of the way.
+pub fn cropped(style:u8)->bool {matches!(style,0|7|9|15)}
+// What is worn, the commoner cuts more than once.
+const HERS:[u8;12]=[12,11,14,3,10,2,13,16,6,5,4,1];
+const HIS:[u8;8]=[9,15,0,7,9,15,0,2];
 pub const SKINS:[&str;5]=["Smooth","Soft","Natural","Dry","Rough"];
 pub fn choice(value:u8,count:usize)->usize {
     (usize::from(value.min(100))*(count-1)+50)/100
@@ -107,27 +129,34 @@ fn draw(seed: u64, id: &CharacterId, key: u64) -> u64 {
 }
 
 impl Profile {
-    fn founder(seed: u64, id: &CharacterId) -> Self {
+    fn founder_with_sex(seed: u64, id: &CharacterId, broad_override: Option<bool>) -> Self {
         let origin=Origin {lineage:(draw(seed,id,22)%2) as u32,region:draw(seed,id,23) as u32%3};
-        Self::from_origin(seed,id,origin)
+        Self::from_origin_sex(seed,id,origin,broad_override)
     }
 
+    #[cfg(test)]
     pub fn from_origin(seed:u64,id:&CharacterId,origin:Origin) -> Self {
+        Self::from_origin_sex(seed,id,origin,None)
+    }
+
+    pub fn from_origin_sex(seed:u64,id:&CharacterId,origin:Origin,broad_override:Option<bool>) -> Self {
         let personal=draw(seed ^ (u64::from(origin.lineage)<<32),id,29);
         let local=draw(personal ^ u64::from(origin.region),id,35);
         let feature=|k| (24+draw(personal,id,k)%53) as u8;
         let pick = |k, n: u64| (draw(seed,id,k) % n) as u8;
-        let style=((draw(local,id,8).wrapping_add(u64::from(origin.region)))%5) as u8;
+        let broad=broad_override.unwrap_or_else(||pick(0,2)==0);
+        let worn:&[u8]=if broad {&HIS} else {&HERS};
+        let style=worn[(draw(local,id,8).wrapping_add(u64::from(origin.region))%worn.len() as u64) as usize];
         let mut sliders=[50;COUNT];
         sliders[..6].copy_from_slice(&[feature(40),feature(41),feature(42),feature(43),feature(44),feature(45)]);
         sliders[15]=0;
-        sliders[6]=slot(style as usize,CUTS.len());
+        sliders[6]=cut_slot(style as usize);
         sliders[7]=pick(4,5)*12+5;
         sliders[8]=[16,54,28,43,78][pick(3,5) as usize];
         sliders[9]=pick(1,11)*6+20;
         sliders[10]=feature(46);
         sliders[11]=pick(2,5)*16+18;
-        Self { seed:personal,origin,sliders,broad: pick(0,2)==0, iris: pick(5,4),
+        Self { seed:personal,origin,era:chronicles_mind::era::Era::Medieval,sliders,broad, iris: pick(5,4),
             style, cloth: (draw(local,id,7)%5) as u8, weight: PLAIN.0, years: PLAIN.1 }
     }
 
@@ -137,7 +166,7 @@ impl Profile {
 
     pub fn edit(&mut self,values:Values) {
         self.sliders=values;
-        self.style=choice(values[6],CUTS.len()) as u8;
+        self.style=cut(values[6]) as u8;
     }
 
     pub fn neck(self)->f32 {self.value(NECK)*0.033}
@@ -157,6 +186,7 @@ impl Profile {
 
     pub fn eye_shape(self)->usize {choice(self.sliders[EYE_SHAPE],EYES.len())}
     pub fn lip_shape(self)->usize {choice(self.sliders[LIP_SHAPE],LIP_SHAPES.len())}
+    pub fn outfit(self)->usize {choice(self.sliders[OUTFIT],OUTFITS[0].len())}
     pub fn brow_shape(self)->usize {choice(self.sliders[BROW],BROWS.len())}
     pub fn iris_index(self,stop:usize)->usize {
         match stop.cmp(&INHERITED) {
@@ -179,6 +209,25 @@ pub fn generate(world:&WorldState,seed:u64)->std::collections::BTreeMap<Characte
 }
 
 pub fn build(world: &WorldState, seed: u64, edits:&studio::Edits) -> std::collections::BTreeMap<CharacterId, Profile> {
+    build_with_sex(world, seed, edits, &std::collections::BTreeMap::new())
+}
+
+pub fn build_with_sex(
+    world: &WorldState,
+    seed: u64,
+    edits: &studio::Edits,
+    sexes: &std::collections::BTreeMap<CharacterId, bool>,
+) -> std::collections::BTreeMap<CharacterId, Profile> {
+    build_with_sex_era(world, seed, edits, sexes, chronicles_mind::era::Era::Medieval)
+}
+
+pub fn build_with_sex_era(
+    world: &WorldState,
+    seed: u64,
+    edits: &studio::Edits,
+    sexes: &std::collections::BTreeMap<CharacterId, bool>,
+    era: chronicles_mind::era::Era,
+) -> std::collections::BTreeMap<CharacterId, Profile> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut parents = BTreeMap::<_,Vec<_>>::new();
     for (parent, children) in &world.parentage {
@@ -194,7 +243,8 @@ pub fn build(world: &WorldState, seed: u64, edits:&studio::Edits) -> std::collec
         if !parents.contains_key(id) { pending.insert(id); }
     }
     while let Some(id) = pending.pop_first() {
-        let mut p = Profile::founder(seed, id);
+        let mut p = Profile::founder_with_sex(seed, id, sexes.get(id).copied());
+        p.era = era;
         if let Some(family) = parents.get(id) {
             let source = |k| done[family[(draw(seed,id,k) % family.len() as u64) as usize]];
             p.iris = source(12).iris;
@@ -218,7 +268,11 @@ pub fn build(world: &WorldState, seed: u64, edits:&studio::Edits) -> std::collec
     }
     // Malformed cyclic legacy graphs must never lock up a rendering frame.
     for id in world.characters.keys() {
-        done.entry(id.clone()).or_insert_with(|| Profile::founder(seed,id));
+        done.entry(id.clone()).or_insert_with(|| {
+            let mut p = Profile::founder_with_sex(seed, id, sexes.get(id).copied());
+            p.era = era;
+            p
+        });
     }
     done
 }

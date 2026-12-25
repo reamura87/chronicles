@@ -5,15 +5,17 @@
 //! so that the noses pass each other and the taller one bows, and the last of
 //! the way each of them goes by where the other's face really is.
 use super::{
-    Common, Deed, Fit, Lies, Me, Partner, Plan, Seen, Shape, With, back, beside, settle, square,
+    Common, Deed, Fit, Lies, Me, Partner, Plan, Seen, Shape, With, back, beside, go_round, settle,
+    square,
 };
 use crate::{
     act::Moment,
+    actor::Shake,
     aim::{Aim, Pace},
     bone::{self, CHEST, HEAD},
     hand::{Hang, Hold, Touch},
     marks::{Marks, Spot},
-    math::{lerp, smooth, unit},
+    math::{lerp, reach, smooth, swell, unit},
     pose::Digits,
 };
 use glam::{Vec3, vec3};
@@ -42,17 +44,28 @@ impl Beats {
             },
             Deed::KissBrow => Self {
                 near: 0.45,
-                touch: 1.35 + 0.2 * u,
-                off: 2.35 + 0.9 * w + 0.2 * u + 0.3 * v,
+                touch: 1.70 + 0.2 * u,
+                off: 2.75 + 0.9 * w + 0.2 * u + 0.3 * v,
                 rest: 0.,
             },
             _ => Self {
                 near: 0.35,
-                touch: 1.05 + 0.15 * u,
-                off: 1.55 + 0.25 * w + 0.15 * u + 0.2 * v,
+                touch: 1.45 + 0.15 * u,
+                off: 2.05 + 0.25 * w + 0.15 * u + 0.2 * v,
                 rest: 0.,
             },
         }
+    }
+
+    /// The moment in the middle of a long kiss when the lips part a little and
+    /// find each other again: 0 to 1 and back.
+    fn again(&self, c: &Common, t: f32) -> f32 {
+        let long = self.off - self.touch;
+        if c.deed != Deed::KissLips || long < 1.5 {
+            return 0.;
+        }
+        let at = self.touch + long * (0.44 + 0.12 * c.u(10));
+        swell(t, at - 0.34, 0.34, at + 0.05, 0.40)
     }
 
     pub fn end(&self) -> f32 {
@@ -97,7 +110,7 @@ pub fn face(c: &Common, part: usize) -> Face {
     let own = 0.14 * (unit(c.seed, 58 + part as u64) - 0.5);
     let kissing = |from: f32, to: f32| smooth((t - from) / 0.34) * (1. - smooth((t - to) / 0.45));
     let gives = part == 0 || c.deed == Deed::KissLips;
-    let lips = kissing(b.touch - 0.40, b.off - 0.12) * open;
+    let lips = kissing(b.touch - 0.40, b.off - 0.12) * open * (1. - 0.45 * b.again(c, t));
     let lids = match c.deed {
         Deed::KissLips => {
             let until = if b.rest > 0. {
@@ -412,7 +425,7 @@ pub(super) fn play(
     w: &With,
     me: &Me,
     seen: &Seen,
-    a: &mut Aim,
+    (a, sh): (&mut Aim, &mut Shake),
     near: &mut Vec3,
     dt: f32,
 ) -> Moment {
@@ -447,11 +460,16 @@ pub(super) fn play(
     } else {
         0.050
     };
-    let to = |at: f32, long: f32| smooth((t - at) / long);
-    let apart = hover * (1. - to(b.touch - 0.42, 0.42));
+    let to = |at: f32, long: f32| reach((t - at) / long);
+    // First to where one feels the other's breath, and from there softly.
+    let soft = if c.deed == Deed::KissLips { 0.40 } else { 0. };
+    let waits = b.touch - 0.62;
+    let apart = hover * (1. - soft * to(waits - 0.55, 0.60) - (1. - soft) * to(waits + 0.08, 0.60));
+    let again = b.again(c, t);
+    let apart = apart + 0.0075 * again;
     let apart = apart
         + if b.rest > 0. {
-            0.022 * to(b.off - 0.10, 0.25) * (1. - to(b.off + 0.30, 0.45))
+            0.022 * to(b.off - 0.12, 0.42) * (1. - to(b.off + 0.30, 0.50))
         } else {
             0.050 * to(b.off - 0.05, 0.45)
         };
@@ -491,13 +509,31 @@ pub(super) fn play(
         a.shift += along * (-0.5 * apart);
         a.shift += vec3(near.x, near.y.min(0.), near.z);
         a.tiptoe += near.y.max(0.) / 0.10;
-        // Lips are not held still.
+        // Lips are not held still, and the breath is: it goes when they part.
+        let since = t - b.touch;
         if step == 2 {
             let much = to(b.touch, 0.5) * (1. - to(b.off - 0.3, 0.3)) * c.warmth;
-            let slow = TAU * (0.33 * (t - b.touch) + if w.part == 0 { 0. } else { 0.31 });
-            a.head.z += 0.030 * much * slow.sin();
-            a.head.x += 0.018 * much * (0.7 * slow).cos();
+            let slow = TAU * (0.33 * since + if w.part == 0 { 0. } else { 0.31 });
+            sh.head.z += 0.030 * much * slow.sin();
+            sh.head.x += 0.018 * much * (0.7 * slow).cos();
+            // After they parted for a moment the heads lie a little deeper to
+            // their sides.
+            sh.head.z += 0.022 * again * a.neck.z.signum();
+            let held = to(b.near + 0.15, 0.6) * (1. - to(b.off - 0.25, 0.5));
+            sh.breath += (0.42 - sh.breath) * 0.8 * held;
+        } else if resting {
+            // Forehead to forehead they rock a little, and breathe out.
+            let much =
+                c.warmth * smooth((t - b.off - 0.5) / 0.5) * (1. - smooth((out + 0.4) / 0.4));
+            let slow = TAU * (0.38 * (t - b.off) + c.u(11));
+            sh.head.y += 0.022 * much * slow.sin();
+            sh.head.z += 0.012 * much * slow.cos();
+            sh.breath += 0.35 * swell(t, b.off + 0.3, 0.45, b.off + 0.8, 0.9);
         }
+        // Dear ones draw each other closer, and sway with it.
+        let drawn = c.warmth * to(b.touch + 0.15, 0.8) * (1. - to(b.off - 0.1, 0.6));
+        let rock = 0.10 * drawn * (TAU * (0.19 * since + c.u(12))).sin();
+        a.weight += rock * if w.part == 0 { 1. } else { -1. };
         a.shrug(0.02, 0.06);
         hands(w, me, seen, fit, a, step);
     } else if step == 4 {
@@ -505,11 +541,12 @@ pub(super) fn play(
         a.bend(0.03);
         a.head += vec3(0.05, 0., 0.05 * (own(2) - 0.5));
         a.look = 0.95;
+        sh.head.x += 0.035 * swell(out, 0.75, 0.30, 1.05, 0.45);
         hands(w, me, seen, fit, a, step);
     }
     let pace = match step {
         1 => Pace::of(0.62)
-            .head(0., 0.60)
+            .head(0.04, 0.72)
             .hand(0, 0.06, 0.62)
             .hand(1, 0.14, 0.62),
         2 => Pace::of(0.74)
@@ -521,8 +558,8 @@ pub(super) fn play(
             .hand(0, 0., 0.5)
             .hand(1, 0., 0.5),
         // The hands let go of the back before the two straighten up.
-        4 => Pace::of(0.95)
-            .trunk(0.24, 0.90)
+        4 => Pace::of(1.05)
+            .trunk(0.24, 1.00)
             .hips(0.24, 0.90)
             .head(0.16, 0.85)
             .hand(0, 0., 0.60)
@@ -543,6 +580,10 @@ fn hands(w: &With, me: &Me, seen: &Seen, fit: &Fit, a: &mut Aim, step: u32) {
     let who = seen.who;
     let shoulder = |s: &crate::rig::Skeleton| s.at(0, bone::ARM).y;
     let tall = shoulder(me.skeleton) - seen.size * shoulder(&who.skeleton);
+    // A thumb goes over the skin there, slowly to and fro.
+    let slow = TAU * (0.42 * c.age + c.u(13));
+    let caress = smooth((c.age - 1.1) / 0.8) * (1. - smooth((c.parting() + 0.2) / 0.5));
+    let caress = caress * c.warmth * slow.sin();
     // The hand that goes to the face comes from the side the head leaves.
     let high = usize::from(c.u(9) < 0.68);
     let dear = c.deed == Deed::KissLips || c.warmth > 0.6;
@@ -560,14 +601,15 @@ fn hands(w: &With, me: &Me, seen: &Seen, fit: &Fit, a: &mut Aim, step: u32) {
             // jaw, the fingers behind the ear.
             let e = vec3(0.90 * x, lerp(-0.42, -0.16, smooth(-tall / 0.12)), 0.12);
             let contact = if c.deed == Deed::KissLips {
-                let m = who.marks.nape[on].by(0.006 * far, 0.004, 0.008);
+                let m = who.marks.nape[on].by(0.006 * far, 0.004 + 0.009 * caress, 0.008);
                 seen.on(
                     m.facing(vec3(0.80 * far, 0., -0.80)),
                     vec3(-0.80 * far, 0.42, -0.42),
                     Touch::Palm,
                 )
             } else {
-                seen.on(who.marks.jaw[on], vec3(0., 0.90, -0.44), Touch::Palm)
+                let m = who.marks.jaw[on].by(0., 0.004 * caress, 0.003 * caress);
+                seen.on(m, vec3(0., 0.90, -0.44), Touch::Palm)
             };
             Some(contact.gap(0.004).elbow(e.x, e.y, e.z, 1.6))
         } else if w.part == 0 && !dear {
@@ -589,11 +631,14 @@ fn hands(w: &With, me: &Me, seen: &Seen, fit: &Fit, a: &mut Aim, step: u32) {
             } else {
                 // Round the waist, as far as the arm goes.
                 let [px, y] = fit.palms[k];
-                let spot = back(who, far * px, y - 0.075);
+                let spot = back(who, far * px, y - 0.075 + 0.016 * caress);
                 let e = Lies::Under.elbow(x);
-                seen.on(spot, Lies::Under.along(far), Touch::Palm)
+                let rests = seen
+                    .on(spot, Lies::Under.along(far), Touch::Palm)
                     .gap(0.004)
-                    .elbow(e.x, e.y, e.z, 0.9)
+                    .elbow(e.x, e.y, e.z, 0.9);
+                let comes = reach((c.age - Beats::of(c).near - 0.05) / 0.90);
+                go_round(seen, fit, k, &rests, 1. - comes, 0.)
             })
         } else if dear || k == high {
             // The smaller one holds on to the shoulders.
@@ -609,7 +654,7 @@ fn hands(w: &With, me: &Me, seen: &Seen, fit: &Fit, a: &mut Aim, step: u32) {
                     vec3(far * 0.10, 0.80, -0.58),
                     Touch::Palm,
                 )
-                .gap(0.004)
+                .gap(0.017)
                 .elbow(0.60 * x, -0.78, 0.10, 0.7),
             )
         } else {
@@ -633,7 +678,8 @@ fn hands(w: &With, me: &Me, seen: &Seen, fit: &Fit, a: &mut Aim, step: u32) {
             // Round a waist the fingers follow it.
             let round = contact.spot.at.y < who.skeleton.rest[CHEST].y - 0.05;
             a.hands[k] = Hold::On(contact);
-            a.digits[k] = Digits::cup().lerp(&Digits::flat(), if round { -0.15 } else { 0.4 });
+            let holds = if round { -0.15 } else { 0.4 } + 0.12 * caress;
+            a.digits[k] = Digits::cup().lerp(&Digits::flat(), holds);
         }
     }
     a.first = high;

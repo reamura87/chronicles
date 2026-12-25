@@ -582,3 +582,23 @@ fn hips_ride_smoothly_whatever_the_ground_does() {
         }
     }
 }
+
+#[test]
+fn who_has_stood_about_for_long_keeps_the_feet_and_sets_off_well() {
+    for (broad, seed) in [(false, 3), (true, 4), (false, 8), (true, 15)] {
+        for wait in [1500, 1730, 1990] {
+            let mut w = Walk::new(broad, seed, level);
+            let run: Vec<Frame> = (0..wait + 120)
+                .map(|i| w.step(Vec2::new(0., if i < wait { 0. } else { 1.4 }), 0., 8.))
+                .collect();
+            let (slip, deep) = slides(&run);
+            let who = format!("broad {broad} seed {seed} after {wait}");
+            assert!(
+                slip < 0.35,
+                "{who}: a foot that is down slides at {slip} m/s"
+            );
+            assert!(deep < 0.010, "{who}: a sole {deep} under the ground");
+            assert!(jolt(&run) < 45., "{who}: the hips jolt with {}", jolt(&run));
+        }
+    }
+}

@@ -20,7 +20,7 @@
 //! Presentation only: the simulation knows nothing of it and nothing of it is
 //! saved.
 use super::style::{Persona, lead, mix, unit, weeping};
-use bevy::prelude::Vec3;
+use bevy::prelude::{Quat, Vec3};
 use chronicles_mind::dialogue::perform::Cue;
 pub(super) use chronicles_motion::act::Act as Gesture;
 pub(super) use chronicles_motion::person::Doing;
@@ -622,6 +622,15 @@ pub(super) fn studio(cue: Cue, hair: Hairdo, stiff: f32) -> Showing {
     }
 }
 
+/// Whether somebody's hair allows this gesture.
+pub(super) fn can(act: Gesture, hair: Hairdo) -> bool {
+    match act {
+        TuckHair => hair.side,
+        TwirlHair => hair.strand,
+        _ => true,
+    }
+}
+
 /// The gesture in a few words.
 pub(super) fn name(act: Gesture) -> &'static str {
     match act {
@@ -682,6 +691,7 @@ pub(super) fn name(act: Gesture) -> &'static str {
         Rock => "Rocks to and fro",
         Cower => "Cowers",
         Tend => "Kneels down to help",
+        Pet => "Pets an animal",
         Tell => "Talks with the hands",
     }
 }
@@ -727,6 +737,15 @@ pub(super) struct Move {
 }
 
 impl Gestures {
+    /// As if nothing had moved them before. The numbers go on, so the body
+    /// still passes smoothly out of what it was doing.
+    pub fn anew(&mut self) {
+        *self = Self {
+            turn: self.turn,
+            ..Self::default()
+        };
+    }
+
     /// What they are doing.
     pub fn doing(&self) -> Option<&Doing> {
         self.now.as_ref()
@@ -802,8 +821,8 @@ impl Gestures {
         }
         if let Some(d) = self.now {
             let over = match d.act {
-                // The hands sink soon after the last word.
-                Tell => self.hush > 0.45,
+                // Keep arms fluid through brief breathing pauses between sentences.
+                Tell => self.hush > 0.95,
                 // Long after anybody would have finished it is over whatever
                 // the body says: it may have been walking all the while.
                 _ => done(d.turn) || d.age > 30.,
@@ -812,8 +831,21 @@ impl Gestures {
             let past = d.act != Tell && self.from != face && self.free(&d);
             if over || past {
                 self.laughed |= self.from == face && d.laughter().is_some();
-                self.now = None;
-                self.rest = self.rest.max(self.pause(who, s));
+                // Direct A -> B hand-off while talking or queued: zero dead-idle pause!
+                let queued = self.next.and_then(|(act, _)| {
+                    let near = nearness(act).filter(|_| s.clear);
+                    let far = near.zip(s.apart).is_some_and(|(n, apart)| apart > n + 0.16);
+                    (!s.walking && self.since >= 0.65 && !far).then_some(act)
+                });
+                if let Some(next_act) = queued {
+                    self.begin(who, s, next_act);
+                } else if s.talking && !s.walking && d.act != Tell && self.since >= 0.65 {
+                    self.begin(who, s, Tell);
+                } else {
+                    self.now = None;
+                    let scale = if s.talking { 0.45 } else { 1.0 };
+                    self.rest = self.rest.max(self.pause(who, s) * scale);
+                }
             }
         } else if self.next.is_none() && self.rest <= 0. {
             // The same feeling, and it goes on.
@@ -844,15 +876,20 @@ impl Gestures {
             }
         }
         let idle = self.now.is_none() && self.next.is_none() && !s.walking;
-        if idle && s.talking && self.talk > 0.25 {
-            // Some talk with their hands all the time, others hardly ever.
+        if idle && s.talking && self.talk > 0.10 {
+            // Keep speakers alive with hand motion; less expressive characters
+            // use gentler low-strength motion instead of freezing like a statue.
             let keen = 0.35 + 0.5 * unit(who.seed, 930, 0);
             self.words += 1;
-            if unit(who.seed ^ s.variant, 931, self.words) < keen {
-                self.begin(who, s, Tell);
+            let show_talk = if unit(who.seed ^ s.variant, 931, self.words) < keen {
+                *s
             } else {
-                self.talk = -2.;
-            }
+                Showing {
+                    strength: (s.strength * 0.48).clamp(0.22, 0.55),
+                    ..*s
+                }
+            };
+            self.begin(who, &show_talk, Tell);
         }
         out.act = self.now;
         if let Some(d) = &self.now {
@@ -994,6 +1031,80 @@ pub(super) fn place(home: Vec3, other: Vec3, apart: Option<f32>) -> Vec3 {
         return Vec3::ZERO;
     };
     to / far * (far - apart).clamp(-0.6, 1.5)
+}
+
+/// Where the player and whoever they speak to stand if the world has them too
+/// near each other to talk, or even in one place: each goes a step back, and
+/// the other one goes all the way if there is no room behind the first.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Room {
+    /// Where the world has the two, the player first.
+    homes: [Vec3; 2],
+    /// How far from there the player stands.
+    pub back: Vec3,
+    /// From the player to the other one.
+    pub way: Vec3,
+    /// And how far that was when they made it.
+    pub near: f32,
+}
+
+impl Room {
+    /// `shown` is where they are drawn, `near` how far from each other they
+    /// want to be, and `open` tells whether somebody can stand there.
+    pub fn between(
+        homes: [Vec3; 2],
+        shown: [Vec3; 2],
+        near: f32,
+        open: &dyn Fn(Vec3) -> bool,
+    ) -> Option<Self> {
+        let gap = |[a, b]: [Vec3; 2]| (b - a).with_y(0.);
+        let lack = near - gap(homes).length();
+        if lack <= 0. {
+            return None;
+        }
+        // They part the way they are seen to stand.
+        let ways = [gap(shown), gap(homes)];
+        let clear = ways.into_iter().find(|w| w.length() > 0.10);
+        let way = clear.unwrap_or(ways[0]).normalize_or(Vec3::Z);
+        let shares = [if lack > 0.3 { 0.5 } else { 0. }, 0., 0.5, 1.];
+        let turns = [
+            0.,
+            0.5,
+            -0.5,
+            1.,
+            -1.,
+            1.6,
+            -1.6,
+            2.3,
+            -2.3,
+            std::f32::consts::PI,
+        ];
+        let all = turns.into_iter().flat_map(|t| {
+            let way = Quat::from_rotation_y(t) * way;
+            shares.map(|s| Self {
+                homes,
+                back: -way * s * lack,
+                way,
+                near,
+            })
+        });
+        let fits =
+            |r: &Self| open(r.other(near)) && (r.back == Vec3::ZERO || open(homes[0] + r.back));
+        let mut all = all.peekable();
+        // Shut in from all sides they still do not stand in each other.
+        let first = all.peek().copied();
+        all.find(fits).or(first)
+    }
+
+    /// Where the other one stands who wants to be `near`.
+    pub fn other(&self, near: f32) -> Vec3 {
+        self.homes[0] + self.back + self.way * near
+    }
+
+    /// Whether the world still has them where it had them.
+    pub fn holds(&self, homes: [Vec3; 2]) -> bool {
+        (0..2).all(|k| (self.homes[k] - homes[k]).with_y(0.).length() < 0.05)
+    }
 }
 
 #[cfg(test)]

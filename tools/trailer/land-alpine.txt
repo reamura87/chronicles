@@ -1,0 +1,9 @@
+# Another part of the planet.
+0.0  place Alpine
+0.0  keys F11 6
+0.7  key Insert
+1.0  cam 0.9 0.08 17 0.5 0.12 24 5
+1.2  hold KeyW 5
+2.0  rec land-alpine
+5.0  cut
+5.2  end

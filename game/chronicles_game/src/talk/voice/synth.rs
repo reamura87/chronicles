@@ -25,6 +25,43 @@ impl Resonator {
     }
 }
 
+/// How far speech rises and falls about the resting pitch.
+const SPAN: f32 = 2.5;
+
+/// A band raised by `gain` about `hz`, after Bristow-Johnson's cookbook.
+#[derive(Clone, Copy, Default)]
+struct Edge {
+    b: [f32; 3],
+    a: [f32; 2],
+    z: [f32; 2],
+}
+
+impl Edge {
+    fn new(hz: f32, decibels: f32) -> Self {
+        let gain = 10f32.powf(decibels / 40.);
+        let (sin, cos) = (std::f32::consts::TAU * hz / RATE as f32).sin_cos();
+        let alpha = sin / (2. * 0.9);
+        let norm = (1. + alpha / gain).recip();
+        Self {
+            b: [
+                (1. + alpha * gain) * norm,
+                -2. * cos * norm,
+                (1. - alpha * gain) * norm,
+            ],
+            a: [-2. * cos * norm, (1. - alpha / gain) * norm],
+            z: [0.; 2],
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, x: f32) -> f32 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
 fn random(state: &mut u32) -> f32 {
     *state ^= *state << 13;
     *state ^= *state >> 17;
@@ -45,7 +82,7 @@ struct Mucosa {
 impl Mucosa {
     #[inline]
     fn advance(&mut self, lower: f32, upper: f32, rate: f32) {
-        self.lower += 0.54 * (lower - self.lower);
+        self.lower += 0.32 * (lower - self.lower);
         self.middle += rate * (self.lower - self.middle);
         self.upper += rate * (0.52 * self.middle + 0.48 * upper - self.upper);
     }
@@ -82,7 +119,6 @@ struct Folds {
     lower_speed: f32,
     upper_speed: f32,
     flow: f32,
-    last_pulse: f32,
     mean_flow: f32,
     gap: f32,
     jitter: f32,
@@ -106,10 +142,10 @@ impl Folds {
             self.drive = shape.drive;
             self.lower_speed = 0.84 * shape.drive;
         }
-        self.gap += (shape.gap - self.gap) * 0.047;
+        self.gap += (shape.gap - self.gap) * 0.024;
         // Smooth the square root of transglottal pressure across the
         // 10 ms controller boundaries before differentiating the flow.
-        self.drive += (shape.drive - self.drive) * 0.035;
+        self.drive += (shape.drive - self.drive) * 0.0177;
         // Compensate for the rise in natural frequency at tighter closure.
         let dt = step * std::f32::consts::TAU * shape.tuning * (1. + self.jitter);
         let spring = 0.32 * (self.upper - self.lower);
@@ -128,7 +164,7 @@ impl Folds {
         self.upper += dt * self.upper_speed;
         if previous <= 0. && self.lower > 0. {
             self.jitter = 0.51 * self.jitter + random(rng) * shape.jitter;
-            self.shimmer = 0.56 * self.shimmer + random(rng) * 0.04;
+            self.shimmer = 0.56 * self.shimmer + random(rng) * (0.008 + 1.6 * shape.jitter);
         }
         self.cover.advance(self.lower, self.upper, shape.wave_rate);
         let (jet, pressure) = self.cover.jet(self.gap, self.drive);
@@ -136,10 +172,12 @@ impl Folds {
         // A diverging exit sheds a noisier jet as the lower edge
         // closes. No jet aspiration survives sustained contact.
         let divergence = (self.cover.upper - self.cover.lower).clamp(0., 1.);
-        let hiss = jet * (0.085 + 0.18 * divergence);
-        self.aspiration += (hiss - self.aspiration) * 0.25;
+        let hiss = jet * (0.004 + 0.020 * divergence);
+        self.aspiration += (hiss - self.aspiration) * 0.134;
         // Air inertia delays the peak. Radiate the flow derivative.
-        let slope = (jet - self.flow) / (0.20 + 0.77 * jet);
+        // Firm folds shut with a snap that rings through the high
+        // resonances. Loose ones let the flow die away.
+        let slope = (jet - self.flow) / (shape.snap + 0.77 * jet + dt);
         self.flow += dt * slope;
         slope * (0.65 + self.shimmer)
     }
@@ -153,6 +191,7 @@ struct Phonation {
     drive: f32,
     air: f32,
     jitter: f32,
+    snap: f32,
 }
 
 // Normalized pressure and air supply, integrated in 10 ms units.
@@ -200,6 +239,7 @@ pub(super) struct Synth {
     noise: u32,
     pub(super) speaker: Speaker,
     pitch: f32,
+    aim: f32,
     folds: Folds,
     jet: Resonator,
     side: Resonator,
@@ -212,6 +252,7 @@ pub(super) struct Synth {
     emphasis: f32,
     phrase: f32,
     tract: Tract,
+    edge: Edge,
     warmth: f32,
     glottal_low: f32,
     murmur: f32,
@@ -233,6 +274,7 @@ impl Synth {
             noise: ((speaker.seed ^ (speaker.seed >> 32)) as u32).max(1),
             speaker,
             pitch: speaker.base,
+            aim: speaker.base,
             folds: Folds::default(),
             jet: Resonator::default(),
             side: Resonator::default(),
@@ -243,7 +285,13 @@ impl Synth {
             emphasis: 0.,
             airway: Airway::new(),
             phrase: 0.,
-            tract: Tract::new(speaker.tract),
+            tract: Tract::new(speaker.tract, speaker.nasal),
+            // The narrow tube just over the folds gathers the third to
+            // the fifth resonance into one clear band.
+            edge: Edge::new(
+                2_650. * speaker.tract.iter().sum::<f32>() / 3.,
+                6.5 * speaker.ring,
+            ),
             warmth: 0.,
             glottal_low: 0.,
             murmur: 0.,
@@ -286,10 +334,12 @@ impl Synth {
         }
         self.air_gain = gain;
         self.tract.reset();
+        self.edge.z = [0.; 2];
         if phrase_break {
             self.folds = Folds::default();
             self.phrase = 0.;
             self.pitch += (self.speaker.base - self.pitch) * 0.12;
+            self.aim = self.pitch;
         }
         self.onset_pitch = 0.;
         self.emphasis *= 0.85;
@@ -331,6 +381,10 @@ impl Synth {
             duration,
             ..
         } = g;
+        let g = Gesture {
+            at: index as f32,
+            ..g
+        };
         let t = (index as f32 + 0.5) / duration;
         let remaining = duration - index as f32 - 1.;
         let bridge = c == ' ';
@@ -354,35 +408,51 @@ impl Synth {
         // Short F0 perturbation from fold tension across a release.
         self.onset_pitch *= 0.75;
         if stop && index as f32 <= g.release && index as f32 + 1. > g.release && !closed {
-            self.onset_pitch = if p.voice > 0. { -0.023 } else { 0.047 };
+            // As measured by Birkholz and Zhang for `VocalTractLab`.
+            self.onset_pitch = if p.voice > 0. { -0.045 } else { 0.080 };
         }
         let melody = delivery.pitch
             + self.onset_pitch
-            + delivery.range
+            // High vowels lie a little higher, as the tongue pulls the folds.
+            + 0.022 * p.tongue.height * p.voice
+            + SPAN
+                * delivery.range
                 * (contour.base
                     + (contour.end - contour.base) * t
-                    + 0.16 * self.emphasis
+                    + 0.20 * self.emphasis
                     + 0.075 * (air.lung - 0.89)
                     - 0.03 * spent
-                    - 0.044
+                    - 0.085
                     - 0.09 * (1. - attack))
             + self.drift * self.speaker.vibrato
-            + (0.004 + 0.036 * delivery.tremor) * (self.time * 33.7 * self.speaker.vibrato).sin();
-        let f0 = self.speaker.base * (1. + melody).clamp(0.65, 1.54);
+            + (0.004 + 0.036 * delivery.tremor) * (self.time * 33.7 * self.speaker.vibrato).sin()
+            // Flutter of a living muscle, after Klatt and Klatt (1990).
+            + 0.0035
+                * self.speaker.rough
+                * ((self.time * 79.8).sin() + (self.time * 44.6).sin() + (self.time * 29.5).sin());
+        let f0 = self.speaker.base * (1. + melody).clamp(0.58, 2.1);
+        // The muscles of the throat take a moment to follow, and neither
+        // start nor stop with a jerk.
         let start = self.pitch;
-        self.pitch += (f0 - self.pitch) * 0.31;
+        self.aim += (f0 - self.aim) * 0.50;
+        self.pitch += (self.aim - self.pitch) * 0.55;
+        // Low and nearly out of breath, the folds no longer beat evenly.
+        let creak = self.speaker.creak
+            * ease((-melody - 0.10) / 0.20)
+            * (1. - 0.7 * delivery.air.min(1.4) / 1.4);
         // Gesture overlap in units of 10 ms. Short phones do not need to
         // reach a steady vowel before the tongue starts moving again.
         let width = if vowel(c) && matches!(after, 'w' | 'y' | 'l' | 'm' | 'n' | 'ŋ' | 'ɲ') {
-            4.6
+            5.4
         } else if vowel(c) {
-            3.7
+            4.8
         } else if stop {
-            1.7
+            2.
         } else {
-            2.8
+            3.2
         };
         let lead = ease(1. - remaining / width);
+        self.tract.smile += (0.045 * delivery.smile - self.tract.smile) * 0.1;
         self.tract.move_to(g, lead, stress);
         let release = index as f32 - g.release;
         let popping = stop && !closed && release + 1. > 0.;
@@ -410,12 +480,14 @@ impl Synth {
         let drive = air.drive();
         let gain = (0.25 + 0.75 * drive)
             * (0.74 + 0.26 * delivery.effort)
-            * (0.77 + 0.23 * self.emphasis + 0.075 * arch)
+            * (0.60 + 0.40 * self.emphasis + 0.10 * arch)
+            * 1.12
             * (0.80 + 0.20 * attack);
         let jet_pressure = if stop { trapped } else { air.oral };
         let jet_drive = (0.52 + 0.74 * jet_pressure.sqrt()).min(1.36);
         let tail = if sil {
-            1. - 0.94 * ease(1. - remaining / 3.)
+            // The voice dies away, it is not switched off.
+            1. - 0.95 * ease(1. - remaining / (0.45 * duration).clamp(2.5, 5.5))
         } else if g.link && next.voice > 0.4 {
             1. - 0.23 * lead
         } else if g.link {
@@ -446,15 +518,26 @@ impl Synth {
                 * tail
         };
 
-        let breath = p.breath * gain * tail * if c == 'h' { 0.50 + 0.42 * arch } else { 1. };
+        let breath = p.breath
+            * gain
+            * tail
+            * if c == 'h' {
+                0.50 + 0.42 * arch
+            } else if p.voice > 0.5 {
+                // The beating folds carry nearly all the air of a vowel.
+                0.35
+            } else {
+                1.
+            };
 
         let aspirated = if stop && !closed {
             (match c {
-                'p' => 0.12,
-                't' => 0.15,
-                'k' => 0.18,
-                'c' => 0.085,
-                _ => 0.046,
+                // Hardly any breath follows these sounds in Indonesian.
+                'p' => 0.06,
+                't' => 0.07,
+                'k' => 0.09,
+                'c' => 0.05,
+                _ => 0.025,
             }) * gain
                 * jet_drive
         } else {
@@ -469,14 +552,18 @@ impl Synth {
             + 0.09 * slack;
         let shape = Phonation {
             gap,
-            // Faster wave transmission in taut tissue. Fixed 12 kHz
-            // mechanics keep the delay independent of render timing.
-            wave_rate: 0.20 + 0.038 * delivery.tension - 0.035 * slack
-                + 0.08 * (1. - self.speaker.closure),
+            // Faster wave transmission in taut tissue.
+            wave_rate: 0.105 + 0.021 * delivery.tension - 0.019 * slack
+                + 0.044 * (1. - self.speaker.closure),
             tuning: 0.99 + 0.14 * (gap - 0.4),
             drive: drive.min(1.4),
             air: delivery.air * (1. + 0.34 * spent + 0.46 * (1. - attack) + 0.67 * slack),
-            jitter: 0.008 + delivery.tremor * 0.014 + 0.012 * slack,
+            jitter: 0.0028 * self.speaker.rough
+                + delivery.tremor * 0.009
+                + 0.005 * slack
+                + 0.035 * creak,
+            snap: (0.075 + 0.10 * (gap - 0.31) + 0.05 * slack - 0.03 * delivery.tension)
+                .clamp(0.03, 0.2),
         };
         // Drive a separate noise jet after the exact release time. A short
         // labial burst, dorsal double release and affrication have different
@@ -487,9 +574,9 @@ impl Synth {
             self.side = Resonator::default();
         }
         let release_gain = if stop {
-            gain * jet_drive
+            0.42 * gain * jet_drive
         } else {
-            gain * jet_drive * (0.42 + 0.53 * arch) * if p.voice > 0. { 0.72 } else { 1. }
+            0.60 * gain * jet_drive * (0.42 + 0.53 * arch) * if p.voice > 0. { 0.72 } else { 1. }
         };
         let tap_center = duration * 0.44 - index as f32;
         // Weak low-frequency radiation through the walls of the closed
@@ -499,28 +586,17 @@ impl Synth {
         } else {
             0.
         };
-        let tilt = 0.30 + 0.09 * delivery.tension + 0.06 * stress - 0.15 * slack;
+        let tilt = 0.40 + 0.09 * delivery.tension + 0.06 * stress - 0.15 * slack;
         let pre_emphasis = if matches!(c, 'k' | 'g') { 0.24 } else { 0.68 };
         let mut pcm = [0.; BLOCK];
         let mut power = 0.;
-        // Integrate the slower tissue motion once per sample pair.
-        // Interpolate the pulse, keeping hiss and tract waves at 24 kHz.
-        const {
-            assert!(BLOCK % 2 == 0);
-        }
         let mut flow_sum = 0.;
         for (i, x) in pcm.iter_mut().enumerate() {
             let f = (i + 1) as f32 / BLOCK as f32;
             let noise = random(&mut self.noise);
-            let pulse = if i % 2 == 0 {
-                let step = (start + (self.pitch - start) * f) * (2. / RATE as f32);
-                let next_pulse = self.folds.advance(step, shape, &mut self.noise);
-                flow_sum += self.folds.flow;
-                let previous = std::mem::replace(&mut self.folds.last_pulse, next_pulse);
-                0.5 * (previous + next_pulse)
-            } else {
-                self.folds.last_pulse
-            };
+            let step = (start + (self.pitch - start) * f) / RATE as f32;
+            let pulse = self.folds.advance(step, shape, &mut self.noise);
+            flow_sum += self.folds.flow;
             let pulse = pulse + noise * shape.air * self.folds.aspiration;
             // The tongue briefly seals against the ridge for an intervocalic r.
             let gap = if c == 'r' {
@@ -528,7 +604,7 @@ impl Synth {
             } else {
                 1.
             };
-            self.glottal_low += (pulse - self.glottal_low) * 0.095;
+            self.glottal_low += (pulse - self.glottal_low) * 0.15;
             let source = self.glottal_low + tilt * (pulse - self.glottal_low);
             let v = source * gap * (self.voice + (voice - self.voice) * f);
             let turbulence = noise
@@ -539,6 +615,8 @@ impl Synth {
                     } else {
                         0.
                     });
+            // Open folds let some of the sound down into the chest.
+            self.tract.glottis = 0.79 - 0.17 * self.folds.flow.min(1.4);
             let tube = self.tract.tick(v + turbulence * 0.47, f);
             let jet = if turbulent {
                 let envelope = g.envelope(release + f, remaining + 1. - f);
@@ -558,13 +636,13 @@ impl Synth {
                 0.75 * tube + jet + self.glottal_low * (self.murmur + (murmur - self.murmur) * f);
             self.warmth += (y - self.warmth) * (self.speaker.brightness * 0.85);
             self.roll += (self.warmth - self.roll) * 0.075;
-            let sample = self.warmth - 0.20 * self.roll;
+            let sample = 0.94 * self.edge.tick(self.warmth - 0.20 * self.roll);
             *x = sample / (1. + sample.abs());
             power += *x * *x;
         }
 
         self.time += 0.01;
-        self.folds.mean_flow = flow_sum * (2. / BLOCK as f32);
+        self.folds.mean_flow = flow_sum / BLOCK as f32;
         self.voice = voice;
         self.murmur = murmur;
         self.breath = breath + if popping { aspirated } else { 0. };
@@ -601,7 +679,7 @@ impl Synth {
             round: self.round,
             energy: self.energy,
             attack: self.accent,
-            pitch: ((self.pitch / self.speaker.base - 1.) * 3.7).clamp(-1., 1.),
+            pitch: ((self.pitch / self.speaker.base - 1.) * 2.6).clamp(-1., 1.),
             ..Default::default()
         }
     }
@@ -663,15 +741,16 @@ mod tests {
             let mut seed = 17;
             let shape = Phonation {
                 gap: 0.40,
-                wave_rate: 0.20,
+                wave_rate: 0.105,
                 tuning: 0.99,
                 drive: 1.,
                 air: 1.,
                 jitter: 0.,
+                snap: 0.08,
             };
             let mut cycles = 0;
             let mut closed = 0;
-            let rate = RATE / 2;
+            let rate = RATE;
             for sample in 0..2 * rate {
                 let before = folds.lower;
                 let pulse = folds.advance(hz / rate as f32, shape, &mut seed);
@@ -699,17 +778,18 @@ mod tests {
         for drive in [1.4, 0., 1.] {
             let shape = Phonation {
                 gap: 0.23,
-                wave_rate: 0.20,
+                wave_rate: 0.105,
                 tuning: 0.97,
                 drive,
                 air: 1.,
                 jitter: 0.025,
+                snap: 0.08,
             };
             let mut peak = 0f32;
-            for i in 0..2400 {
-                let pulse = folds.advance(325. * 2. / RATE as f32, shape, &mut seed);
+            for i in 0..4800 {
+                let pulse = folds.advance(325. / RATE as f32, shape, &mut seed);
                 assert!(pulse.is_finite() && folds.flow >= 0.);
-                if i >= 2000 {
+                if i >= 4000 {
                     peak = peak.max(folds.lower.abs()).max(folds.upper.abs());
                 }
             }

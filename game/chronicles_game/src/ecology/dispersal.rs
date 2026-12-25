@@ -9,7 +9,7 @@ impl Ecosystem {
             && self.colonies.windows(2).all(|w| w[0] < w[1])
             && self.colonies.iter().all(|id| {
                 id.source == Source::Tree
-                    && id.seed == LAND.0
+                    && id.seed == land().0
                     && id.x.unsigned_abs() < planet::EAST as u32
                     && id.z.unsigned_abs() < planet::POLE as u32
             })
@@ -36,8 +36,8 @@ impl Ecosystem {
                 x: id.x,
                 z: id.z,
                 rock: false,
-                size: 0.8 + 0.42 * LAND.hash(id.x, id.z, 8321),
-                tint: LAND.hash(id.x, id.z, 8322),
+                size: 0.8 + 0.42 * land().hash(id.x, id.z, 8321),
+                tint: land().hash(id.x, id.z, 8322),
             })
     }
     pub fn count(&self) -> usize {
@@ -52,7 +52,7 @@ fn drift(c: &direct::Control, mut p: IVec2, salt: u64) -> Option<IVec2> {
         return drift_surface(|q|c.surface(q), p, salt);
     }
     for n in 0..24 {
-        if p.abs().max_element() >= terrain::HALF - 1 || LAND.ocean(p.x as f32, p.y as f32) <= 0. {
+        if p.abs().max_element() >= terrain::HALF - 1 || land().ocean(p.x as f32, p.y as f32) <= 0. {
             return None;
         }
         let i = hydro::index(p.x, p.y);
@@ -64,12 +64,12 @@ fn drift(c: &direct::Control, mut p: IVec2, salt: u64) -> Option<IVec2> {
             Vec2::new(x as f32, z as f32).normalize()
         } else {
             let v = p.y as f32;
-            if (p.x as f32 - LAND.river(v)).abs() > LAND.width(v) + 1. {
+            if (p.x as f32 - land().river(v)).abs() > land().width(v) + 1. {
                 return None;
             }
-            Vec2::new(LAND.river(v + 1.) - LAND.river(v), 1.).normalize()
+            Vec2::new(land().river(v + 1.) - land().river(v), 1.).normalize()
         };
-        let eddy = (LAND.hash(p.x, p.y, salt + n) - 0.5) * 1.55;
+        let eddy = (land().hash(p.x, p.y, salt + n) - 0.5) * 1.55;
         let next = p + (dir + dir.perp() * eddy).round().as_ivec2();
         if c.earth.vertex(next.x, next.y)
             > c.earth.vertex(p.x, p.y) + c.water.litres[i] as f32 / 1000. + 0.4
@@ -87,7 +87,7 @@ pub(super) fn drift_world(time: hydro::world::Epoch, p: IVec2, salt: u64) -> Opt
     drift_surface(|q|time.at(q.x,q.y),p,salt)
 }
 fn drift_surface(sample:impl Fn(IVec2)->hydro::world::Sample,mut p:IVec2,salt:u64)->Option<IVec2>{
-    let side = if LAND.hash(p.x, p.y, salt) > 0.5 {
+    let side = if land().hash(p.x, p.y, salt) > 0.5 {
         1.
     } else {
         -1.
@@ -108,7 +108,7 @@ fn drift_surface(sample:impl Fn(IVec2)->hydro::world::Sample,mut p:IVec2,salt:u6
             return None;
         }
         let direction = water.flow.normalize();
-        let cross = side * (0.19 + 0.39 * LAND.hash(p.x, p.y, salt.wrapping_add(n)));
+        let cross = side * (0.19 + 0.39 * land().hash(p.x, p.y, salt.wrapping_add(n)));
         residual += direction + direction.perp() * cross;
         let delta = residual.round();
         residual -= delta;
@@ -127,8 +127,8 @@ fn wind_target(id: NodeId, front: weather::Front, salt: u64) -> IVec2 {
         climate::circulation(planet::latitude(p.y))
     };
     let q = air.normalize_or_zero();
-    let offset = q * (3. + (air.length() * 11.).min(45.) * LAND.hash(id.x, id.z, salt))
-        + q.perp() * (LAND.hash(id.z, id.x, salt + 1) - 0.5) * 4.;
+    let offset = q * (3. + (air.length() * 11.).min(45.) * land().hash(id.x, id.z, salt))
+        + q.perp() * (land().hash(id.z, id.x, salt + 1) - 0.5) * 4.;
     let out = p + offset.round().as_ivec2();
     IVec2::new(planet::wrap(out.x), out.y)
 }
@@ -140,10 +140,10 @@ fn viable(c: &direct::Control, p: IVec2, front: weather::Front) -> bool {
     let (zone, temp, moist) = if planet::home(p.x, p.y) {
         let pt = p.as_vec2();
         if pt.length() < 12.
-            || LAND.path(pt.x, pt.y) < 2.
+            || land().path(pt.x, pt.y) < 2.
             || c.water.at(p.x, p.y) > 16
             || c.earth.steps(p.x, p.y) != 0
-            || LAND.ocean(pt.x, pt.y) < 2.
+            || land().ocean(pt.x, pt.y) < 2.
         {
             return false;
         }
@@ -217,7 +217,7 @@ pub(super) fn scatter(c: &mut direct::Control, engine: &SimulationEngine, front:
         }
         let salt = epoch.wrapping_mul(128) + n as u64 * 3;
         let id =
-            sources[(LAND.hash(n as i32, 1, salt) * sources.len() as f32) as usize % sources.len()];
+            sources[(land().hash(n as i32, 1, salt) * sources.len() as f32) as usize % sources.len()];
         let mut p = wind_target(id, front, salt);
         if !planet::home(p.x, p.y) || c.water.at(p.x, p.y) >= 12 {
             let Some(bank) = drift(c, p, salt) else {
@@ -229,7 +229,7 @@ pub(super) fn scatter(c: &mut direct::Control, engine: &SimulationEngine, front:
             continue;
         }
         let node = NodeId {
-            seed: LAND.0,
+            seed: land().0,
             x: p.x * 10 + 3,
             z: p.y * 10 + 3,
             source: Source::Tree,
@@ -294,7 +294,7 @@ mod tests {
         let c = direct::Control::default();
         let front = weather::Front::new(&c.water);
         let id = NodeId {
-            seed: LAND.0,
+            seed: land().0,
             x: -planet::EAST + 2,
             z: 0,
             source: Source::Tree,

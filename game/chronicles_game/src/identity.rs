@@ -107,14 +107,14 @@ pub(super) fn request(
                 let warning = if kind == Transition::Voluntary {
                     "Switch disables achievements"
                 } else { "Continue after death" };
-                player.feedback = format!("{warning}\nEnter: {}   Esc: cancel", RESIDENTS[target].name);
+                player.feedback = format!("{warning}\nEnter: {}   Esc: cancel", roster::name(target));
             }
             Err(msg) => player.feedback = msg.into(),
         }
     } else if keys.just_pressed(KeyCode::Enter) {
         let Some((index, kind)) = control.pending.take().filter(|(i, _)| *i == target) else { return };
             player.feedback = confirm(engine, &mut player, &mut control, index, kind)
-                .map(|()| format!("Now playing {}", RESIDENTS[index].name))
+                .map(|()| format!("Now playing {}", roster::name(index)))
                 .unwrap_or_else(|e| e);
     }
 }

@@ -92,12 +92,12 @@ impl Face {
     pub(super) fn brows(&self, m: &mut Paint, c: &Palette, forehead: &[u32]) {
         let shape = self.p.brow_shape();
         let weight = 1. + 0.58 * self.p.value(profile::BROW_WEIGHT);
-        let ink = c.hair * 0.38 + tone(0x301a19);
+        let ink = c.hair * 0.42 + tone(0x2f1710) * 0.75;
         for side in [-1., 1.] {
-            const COUNT: usize = 30;
+            const COUNT: usize = 24;
             // Every row of the strip lies on the skin: a brow drawn down bends
             // over the ridge, which would come through a flat one.
-            const ROWS: usize = 3;
+            const ROWS: usize = 4;
             let mut anchors = Vec::with_capacity((COUNT + 1) * (ROWS + 1));
             for k in 0..=COUNT {
                 let t = k as f32 / COUNT as f32;
@@ -109,7 +109,7 @@ impl Face {
                     4 => 6.6 * t + 1.1 * (PI * t).sin() - 2.8 * t.powi(8),
                     _ => 5.6 * (PI * t * 0.81).sin() - 3.9 * t.powi(4),
                 };
-                let y = 14.8
+                let y = (if self.p.broad { 14.1 } else { 12.9 })
                     + arch
                     + self.p.value(2) * 3.
                     + self.p.value(profile::BROW_HEIGHT) * 4.
@@ -117,7 +117,7 @@ impl Face {
                     + self.e.brow * 5.8
                     + side * self.e.skew * 3.1
                     + self.e.inner * 6.4 * (1. - t).powi(2);
-                let w = (if self.p.broad { 3.4 } else { 2.18 })
+                let w = (if self.p.broad { 3.7 } else { 2.95 })
                     * weight
                     * ramp((t + 0.05) * 8.)
                     * (1. - t.powf(if shape == 4 { 0.91 } else { 1.8 }));
@@ -141,14 +141,12 @@ impl Face {
                 p
             };
 
-            // The brow bed carries skin colour and hair value. Fine strands
-            // use the same strip and keep their full hair chroma.
+            // The shader draws the hairs of the brow on this bed. The alpha
+            // only tells it apart from the few hairs that stand off the skin.
             let bed = m.colors.len();
-            patch(m, Surface::Hair, COUNT, ROWS, |u, v| {
-                (point(u, v), c.skin)
-            });
+            patch(m, Surface::Hair, COUNT, ROWS, |u, v| (point(u, v), ink));
             for color in &mut m.colors[bed..] {
-                color[3] = ink.x.min(0.48);
+                color[3] = 0.25;
             }
             // Comb from the bulb towards the tail. A constant strand count
             // keeps the brow range stable for the welded head update.
@@ -158,9 +156,8 @@ impl Face {
                 let u = 0.024 + 0.89 * (k + 0.29 * phase) / 32.;
                 patch(m, Surface::Hair, 1, 2, |s, t| {
                     let sweep = 0.022 + 0.082 * u + 0.014 * phase;
-                    let a = u + sweep * t * (0.72 + 0.28 * t)
-                        + (s - 0.5) * 0.0062 * (1. - 0.96 * t);
-                    let b = 0.23 + 0.13 * phase + (0.69 - 0.42 * u) * (1.55 - 0.55 * t) * t;
+                    let a = u + sweep * t * (0.72 + 0.28 * t) + (s - 0.5) * 0.0034 * (1. - 0.9 * t);
+                    let b = 0.27 + 0.13 * phase + (0.55 - 0.34 * u) * (1.55 - 0.55 * t) * t;
                     let p = point(a, b) + Vec3::Z * 0.00016;
                     (p, ink.lerp(c.skin, 0.12 + 0.18 * t * t + 0.08 * phase))
                 });
@@ -209,8 +206,9 @@ impl Face {
                     ((r[k] + r[k + 1]) * 9. - r[k.saturating_sub(1)] - r[(k + 2).min(28)]) / 16.
                 })
             });
+            let first = m.xyz.len();
             let eye = self.eyes[usize::from(side > 0.)];
-            let radius = self.size * (6.62 + 1.24 * self.p.value(profile::IRIS_SIZE));
+            let radius = self.size * (6.72 + 1.24 * self.p.value(profile::IRIS_SIZE));
             let at = |row: &[Vec3; 57], u: f32| {
                 let k = (u * 56.).min(56.);
                 let i = (k as usize).min(55);
@@ -257,14 +255,16 @@ impl Face {
                     let mut p = bottom[i].lerp(top[i], v);
                     let r = (p - eye.pivot).xy().length() / self.size;
                     let (edge, arch, ..) = columns[i];
-                    p.z += 4. * v * (1. - v)
+                    p.z += 4.
+                        * v
+                        * (1. - v)
                         * (1. - blink)
                         * arch
                         * (0.45 + (edge - cornea(r)).max(0.) * 0.42);
                     p
                 };
                 let seen = |p: Vec3| {
-                    let offset = ((inverse * (p - eye.pivot)).xy() - Vec2::Y * 0.65) / radius;
+                    let offset = ((inverse * (p - eye.pivot)).xy() - Vec2::Y * 1.15) / radius;
                     surface.iris_uv(iris, offset)
                 };
                 m.xyz.reserve(57 * 9);
@@ -278,7 +278,7 @@ impl Face {
                     // lower waterline move with both lids through a blink.
                     let upper = ramp((v - 0.43) * 1.75);
                     let lower = ramp(1. - v * 3.8);
-                    let shade = (0.68 - 0.32 * upper - 0.18 * v.powi(8) - 0.18 * lower)
+                    let shade = (0.65 - 0.36 * upper - 0.17 * v.powi(6) - 0.17 * lower)
                         * (1. - 0.33 * blink * blink);
                     let wash = Vec3::new(1., 1. - 0.12 * lower, 1. - 0.10 * lower) * shade;
                     for (i, &(_, _, tint, ..)) in columns.iter().enumerate() {
@@ -356,11 +356,11 @@ impl Face {
                     let offset = Vec3::new(
                         side * 0.64 * arch * u.powi(3) * v,
                         sign * width * (v - 0.26),
-                        0.15 + (if upper { 0.32 } else { 0.15 }) * roll * arch + 0.25 * v - 0.20 * feather,
+                        0.15 + (if upper { 0.32 } else { 0.15 }) * roll * arch + 0.25 * v
+                            - 0.20 * feather,
                     );
                     let line = ink.lerp(c.skin, if upper { 0.014 } else { 0.29 });
-                    let water =
-                        c.skin * Vec3::new(0.78, 0.54 - 0.15 * sore, 0.53 - 0.13 * sore);
+                    let water = c.skin * Vec3::new(0.78, 0.54 - 0.15 * sore, 0.53 - 0.13 * sore);
                     let mut tint = line.lerp(
                         water,
                         if upper {
@@ -369,15 +369,22 @@ impl Face {
                             0.28 + 0.46 * (1. - ramp(v * 2.1))
                         },
                     );
-                    let skin = c.skin * if upper { Vec3::new(0.51, 0.35, 0.34) } else { Vec3::new(0.77, 0.59, 0.58) };
+                    let skin = c.skin
+                        * if upper {
+                            Vec3::new(0.51, 0.35, 0.34)
+                        } else {
+                            Vec3::new(0.77, 0.59, 0.58)
+                        };
                     tint = tint.lerp(skin, feather);
                     tint = tint.lerp(water, 0.64 * (1. - arch));
                     (world(p + offset), tint)
                 });
+                // Each ribbon carries a tuft of three lashes, drawn by the
+                // shader, whose tips lean together.
                 let count = if upper {
-                    30. + 13. * density
+                    42. + 16. * density
                 } else {
-                    17. + 7. * density
+                    22. + 8. * density
                 };
                 let count = count.round() as usize;
                 for k in 0..count {
@@ -389,31 +396,41 @@ impl Face {
                     let root = at(row, u)
                         + Vec3::Z * 0.465
                         + Vec3::Y * sign * if upper { 0.57 } else { 0.25 };
-                    let len = if upper { 5.96 } else { 2.62 };
+                    let len = if upper { 5.3 } else { 2.0 } * if self.p.broad { 0.72 } else { 1. };
                     let len = len
                         * length
                         * (0.24 + 0.77 * ramp((u - 0.18) * 2.2))
                         * (0.96 + 0.22 * variation)
                         * (1. - 0.47 * ramp((u - 0.81) * 6.));
-                    let width = if upper { 0.51 } else { 0.29 };
+                    let width = if upper { 1.45 } else { 0.80 };
+                    let tuft = m.colors.len();
                     let spread = (u - 0.29) * 1.12 + 0.14 * jitter;
                     // A flat strip supplies strand coordinates to the shader.
                     // Keep a small ribbon at the tip for subpixel coverage.
                     patch(m, Surface::Glass, 1, 5, |s, t| {
                         let curl = if upper {
-                            0.24 + (0.54 + 0.09 * jitter) * t - 1.13 * blink
+                            0.14 + (0.52 + 0.10 * jitter) * t - 1.03 * blink
                         } else {
                             -0.92 + 0.21 * t
                         };
                         let sweep = spread * (0.56 + 0.52 * t) + 0.12 * variation * (1. - t);
                         let offset = Vec3::new(side * sweep, curl, 1.05 - 0.32 * t) * len * t;
-                        let taper = (s - 0.5) * width * (1. + 0.44 * density) * (1. - 0.78 * t);
+                        let taper = (s - 0.5) * width * (1. + 0.30 * density) * (1. - 0.25 * t);
                         let tint =
                             ink.lerp(c.skin, if upper { 0.07 * t * t } else { 0.11 + 0.19 * t });
                         (world(root + offset + Vec3::X * taper), tint)
                     });
+                    for color in &mut m.colors[tuft..] {
+                        color[3] = 0.05 + 0.9 * (0.5 + 0.5 * variation);
+                    }
                 }
             }
+            // From these and the normal the shader knows how the eye is
+            // turned, and looks through the cornea at the iris behind it.
+            let (right, up) = (eye.rotation * Vec3::X, eye.rotation * Vec3::Y);
+            let leans = m.normals[first..].iter();
+            let turned = leans.map(|&n| right.extend(up.dot(n.into())).to_array());
+            m.across.extend(turned);
         }
     }
 

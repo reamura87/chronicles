@@ -12,9 +12,11 @@
 //! a talk with the player. The language model is not asked: it would take the
 //! graphics card from the world, which goes on around them.
 //!
-//! Whoever stands by reads over their heads what they say (`look`). Two who
-//! have something to say about somebody do not say it while anybody is near
-//! enough to hear it.
+//! Whoever stands by reads over their heads what they say (`look`), and hears
+//! it if nobody else is speaking: there is one voice at a time in the world,
+//! and this one is made with the least work, the fainter and duller the
+//! farther off they are. Two who have something to say about somebody do not
+//! say it while anybody is near enough to hear it.
 //!
 //! The player always comes first. Two who talk stop when the player speaks to
 //! one of them, and nobody stops to talk in dangerous weather or at night.
@@ -24,7 +26,6 @@
 use super::style::unit;
 use super::*;
 
-const COUNT: usize = RESIDENTS.len();
 /// Seconds of play before the first of them stop to talk.
 const FIRST: f32 = 40.;
 /// Seconds between one talk and the next.
@@ -43,6 +44,9 @@ const WAITS: f32 = 3.6;
 const THERE: f32 = 2.0;
 /// Metres within which somebody hears what they say.
 const EARSHOT: f32 = 3.5;
+/// Metres within which the player begins to hear a voice, and beyond which it
+/// is lost again.
+const HEARS: [f32; 2] = [12., 16.];
 /// The share of a line after which it is clear what it is about.
 const CLEAR: f32 = 0.72;
 /// Seconds a line can still be read once it is said.
@@ -83,6 +87,8 @@ struct Two {
 pub(crate) struct Chats {
     coming: Option<Coming>,
     talk: Option<Two>,
+    extra_coming: Vec<Coming>,
+    extra_talks: Vec<Two>,
     /// Seconds since the last talk ended, and until the next look.
     calm: f32,
     look: f32,
@@ -94,6 +100,8 @@ impl Default for Chats {
         Self {
             coming: None,
             talk: None,
+            extra_coming: Vec::new(),
+            extra_talks: Vec::new(),
             calm: QUIET - FIRST,
             look: LOOK,
             looks: 0,
@@ -114,20 +122,37 @@ impl Chats {
     pub fn holds(&self, i: usize) -> bool {
         self.talk.as_ref().is_some_and(|t| t.who.contains(&i))
             || self.coming.as_ref().is_some_and(|c| c.who.contains(&i))
+            || self.extra_talks.iter().any(|t| t.who.contains(&i))
+            || self.extra_coming.iter().any(|c| c.who.contains(&i))
     }
 
     /// What goes on in `i`, and whom they talk with.
     pub fn side(&self, i: usize) -> Option<(&Session, usize)> {
-        let t = self.talk.as_ref()?;
-        let k = t.who.iter().position(|w| *w == i)?;
-        Some((&t.sides[k], t.who[1 - k]))
+        self.talk
+            .iter()
+            .chain(self.extra_talks.iter())
+            .find_map(|t| {
+                let k = t.who.iter().position(|w| *w == i)?;
+                Some((&t.sides[k], t.who[1 - k]))
+            })
     }
 
     /// Whom `i` is about to talk with.
     pub fn meets(&self, i: usize) -> Option<usize> {
-        let c = self.coming.as_ref()?;
-        let k = c.who.iter().position(|w| *w == i)?;
-        Some(c.who[1 - k])
+        self.coming
+            .iter()
+            .chain(self.extra_coming.iter())
+            .find_map(|c| {
+                let k = c.who.iter().position(|w| *w == i)?;
+                Some(c.who[1 - k])
+            })
+    }
+
+    fn active_count(&self) -> usize {
+        usize::from(self.talk.is_some())
+            + usize::from(self.coming.is_some())
+            + self.extra_talks.len()
+            + self.extra_coming.len()
     }
 
     /// The first of the two goes over to the other.
@@ -144,31 +169,35 @@ impl Chats {
         };
         let target = hail::beside(area, to, from);
         if folk.seek(engine, area, who[0], target) {
-            let [a, b] = who.map(|i| RESIDENTS[i].name);
+            let [a, b] = who.map(roster::name);
             info!("talk: {a} goes over to {b}");
-            self.coming = Some(Coming {
+            let coming = Coming {
                 who,
                 matters,
                 walked: 0.,
                 target,
-            });
+            };
+            if self.coming.is_none() && self.talk.is_none() {
+                self.coming = Some(coming);
+            } else {
+                self.extra_coming.push(coming);
+            }
         }
     }
 
     /// What they say, the newest line first.
     pub(super) fn captions(&self) -> Vec<Caption<'_>> {
-        let Some(t) = &self.talk else {
-            return Vec::new();
-        };
         let mut out: Vec<(f32, Caption)> = Vec::new();
-        for (who, s) in t.who.into_iter().zip(&t.sides) {
-            let Some(entry) = s.log.iter().rfind(|e| e.npc) else {
-                continue;
-            };
-            let past = if entry.done() { s.quiet } else { 0. };
-            let shows = ((READ + 0.5 - past) / 0.5).clamp(0., 1.);
-            if shows > 0. {
-                out.push((past, Caption { who, entry, shows }));
+        for t in self.talk.iter().chain(self.extra_talks.iter()) {
+            for (who, s) in t.who.into_iter().zip(&t.sides) {
+                let Some(entry) = s.log.iter().rfind(|e| e.npc) else {
+                    continue;
+                };
+                let past = if entry.done() { s.quiet } else { 0. };
+                let shows = ((READ + 0.5 - past) / 0.5).clamp(0., 1.);
+                if shows > 0. {
+                    out.push((past, Caption { who, entry, shows }));
+                }
             }
         }
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -183,12 +212,12 @@ impl Chats {
 
     /// For the debug panel.
     pub fn describe(&self) -> Option<String> {
-        let names = |who: [usize; 2]| who.map(|i| RESIDENTS[i].name).join(" + ");
+        let names = |who: [usize; 2]| who.map(roster::name).join(" + ");
         if let Some(t) = &self.talk {
             let step = match &t.step {
                 Step::Rests(_) => "rest".to_owned(),
-                Step::Says(k, s) => format!("{}: {:?}", RESIDENTS[t.who[*k]].name, s.stance),
-                Step::Answers(k, _) => format!("{} answers", RESIDENTS[t.who[1 - *k]].name),
+                Step::Says(k, s) => format!("{}: {:?}", roster::name(t.who[*k]), s.stance),
+                Step::Answers(k, _) => format!("{} answers", roster::name(t.who[1 - *k])),
                 Step::Ends(_) => "end".to_owned(),
             };
             return Some(format!("chat: {}  {step}", names(t.who)));
@@ -199,7 +228,37 @@ impl Chats {
     }
 }
 
+/// The way to the player's ears, if there is one, and how many metres it is.
+type Ears<'a> = Option<(&'a voice::Channel, f32)>;
+
+/// Goes on with a line, aloud if the player is near enough.
+fn talks(s: &mut Session, ears: Ears, busy: bool, dt: f32) {
+    let speaks = s.narration.current().is_some();
+    let sounds = ears.filter(|(bus, far)| {
+        if speaks {
+            *far < HEARS[1]
+        } else {
+            *far < HEARS[0] && bus.free()
+        }
+    });
+    match (sounds, ears) {
+        (Some((_, far)), _) => s.narration.aside = Some(far),
+        (None, Some((bus, _))) if speaks => s.narration.stop(bus),
+        _ => {}
+    }
+    s.goes(sounds.map(|(bus, _)| bus), busy, dt);
+}
+
 impl Two {
+    /// Whatever is being said breaks off.
+    fn hush(&mut self, bus: Option<&voice::Channel>) {
+        if let Some(bus) = bus {
+            for s in &mut self.sides {
+                s.narration.stop(bus);
+            }
+        }
+    }
+
     fn new(
         folk: &mut folk::Folk,
         who: [usize; 2],
@@ -234,6 +293,7 @@ impl Two {
         folk: &mut folk::Folk,
         together: &mut Together,
         alone: bool,
+        ears: Ears,
         dt: f32,
     ) -> bool {
         for s in &mut self.sides {
@@ -253,14 +313,14 @@ impl Two {
                 }
                 None => Step::Ends(0.9),
             },
-            Step::Says(k, saying) => self.tells(k, saying, folk, together, dt),
+            Step::Says(k, saying) => self.tells(k, saying, folk, together, ears, dt),
             Step::Answers(k, saying) => {
                 let rest = 0.25 + 0.6 * self.draw(1);
                 let teller = self.who[k];
                 let [a, b] = self.sides.each_mut();
                 let (a, b) = if k == 0 { (a, b) } else { (b, a) };
-                a.goes(None, false, dt);
-                b.goes(None, busy, dt);
+                talks(a, ears, false, dt);
+                talks(b, ears, busy, dt);
                 reach(b, teller, false, together, dt);
                 if b.leaving {
                     // Two who go somewhere together do not stand and talk.
@@ -273,7 +333,7 @@ impl Two {
             }
             Step::Ends(t) => {
                 for s in &mut self.sides {
-                    s.goes(None, false, dt);
+                    talks(s, ears, false, dt);
                 }
                 Step::Ends(t - dt)
             }
@@ -292,6 +352,7 @@ impl Two {
         saying: among::Saying,
         folk: &mut folk::Folk,
         together: &mut Together,
+        ears: Ears,
         dt: f32,
     ) -> Step {
         let nods = self.draw(2);
@@ -305,7 +366,7 @@ impl Two {
             })
         };
         let (before, _) = told(a);
-        a.goes(None, false, dt);
+        talks(a, ears, false, dt);
         b.quiet += dt;
         let (now, rest) = told(a);
         // Whoever listens shows it now and then.
@@ -386,12 +447,20 @@ pub(super) fn tend(
         Res<alarm::Alarm>,
     ),
     (day, speed): (Option<Res<daylight::Day>>, Option<Res<SimulationSpeed>>),
+    (sound, voices, settings): (
+        Option<Res<soundscape::Sound>>,
+        Res<Voices>,
+        Option<Res<settings::Settings>>,
+    ),
     time: Res<Time>,
 ) {
     let engine = &mut session.0;
+    let bus = sound.as_deref().map(soundscape::Sound::speech);
     let (chats, folk) = (&mut *chats, &mut *folk);
     let me = player.index;
     let area = &control.area;
+    let procedural = roster::is_procedural();
+    let chat_disabled = procedural && settings.as_deref().is_some_and(|s| !s.npc_chat_active);
     let partner = talk.session.as_ref().map(|s| s.partner);
     // Whoever is with somebody goes back to their own day.
     let leave = |folk: &mut folk::Folk,
@@ -404,25 +473,54 @@ pub(super) fn tend(
             }
         }
     };
+    let limit = roster::len().min(folk.minds_slice().len());
     let gone = |engine: &SimulationEngine, i: usize| {
-        i == me
+        i >= limit
+            || i == me
             || partner == Some(i)
             || ailing.busy(i)
             || !identity::alive(engine, &direct::actor(i))
     };
+    let stop_all_invalid = chat_disabled || folk.danger();
     let who = chats.talk.as_ref().map(|t| t.who);
     if let Some(who) = who.or(chats.coming.as_ref().map(|c| c.who))
-        && (who.iter().any(|&i| gone(engine, i)) || folk.danger())
+        && (who.iter().any(|&i| gone(engine, i)) || stop_all_invalid)
     {
         info!(
             "talk: {} part",
-            who.map(|i| RESIDENTS[i].name).join(" and ")
+            who.map(roster::name).join(" and ")
         );
+        if let Some(t) = &mut chats.talk {
+            t.hush(bus);
+        }
         (chats.talk, chats.coming, chats.calm) = (None, None, 0.);
         leave(folk, engine, &together, who);
     }
+    chats.extra_talks.retain_mut(|t| {
+        if t.who.iter().any(|&i| gone(engine, i)) || stop_all_invalid {
+            t.hush(bus);
+            leave(folk, engine, &together, t.who);
+            false
+        } else {
+            true
+        }
+    });
+    chats.extra_coming.retain(|c| {
+        if c.who.iter().any(|&i| gone(engine, i)) || stop_all_invalid {
+            leave(folk, engine, &together, c.who);
+            false
+        } else {
+            true
+        }
+    });
     // The world stands still for the player's own talk, and so do they.
     if talk.session.is_some() || editor.open || engine.is_paused() {
+        if let Some(t) = &mut chats.talk {
+            t.hush(bus);
+        }
+        for t in &mut chats.extra_talks {
+            t.hush(bus);
+        }
         return;
     }
     let hurry = speed.map_or(1., |s| f32::from(s.0.max(1)));
@@ -431,20 +529,42 @@ pub(super) fn tend(
         return;
     }
     // Somebody who was saved on their way to another one has forgotten why.
-    for i in 0..COUNT {
+    let count = roster::len().min(folk.minds_slice().len());
+    for i in 0..count {
         let ours = chats.holds(i) || ailing.helps(i) || alarm.runs(i) || together.leads(i);
         if folk.seeking(i) && talk.caller != Some(i) && !ours {
             folk.release(engine, area, i);
         }
     }
 
+    // In procedural mode, route voice audio only to the single active talk closest to player.
+    let closest_talk = if hurry == 1. {
+        let me_pos = place(engine, me);
+        chats
+            .talk
+            .iter()
+            .chain(chats.extra_talks.iter())
+            .filter_map(|t| {
+                let d = hail::metres(me_pos?, place(engine, t.who[0])?);
+                Some((d, t.who))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(d, who)| (who, d))
+    } else {
+        None
+    };
+
     if let Some(t) = &mut chats.talk {
         let near = |i: usize| {
             let (a, b) = (place(engine, i), place(engine, t.who[0]));
             a.zip(b).is_some_and(|(a, b)| hail::metres(a, b) < EARSHOT)
         };
-        let alone = !(0..COUNT).any(|i| !t.who.contains(&i) && near(i));
-        if !t.goes(folk, &mut together, alone, dt) {
+        let alone = !(0..count).any(|i| !t.who.contains(&i) && near(i));
+        let ears = closest_talk
+            .filter(|(w, _)| *w == t.who)
+            .and_then(|(_, d)| bus.map(|b| (b, d)));
+        if !t.goes(folk, &mut together, alone, ears, dt) {
+            t.hush(bus);
             let (who, seed) = (t.who, t.seed);
             let warm = t
                 .sides
@@ -452,7 +572,6 @@ pub(super) fn tend(
                 .all(|s| !s.ended && s.stance.is_none_or(|x| !x.is_hostile()));
             chats.talk = None;
             chats.calm = 0.;
-            // Who came over holds out the hand.
             let minds = who.map(|i| folk.mind(i).clone());
             if warm
                 && !who.iter().any(|&i| together.busy(i))
@@ -463,13 +582,53 @@ pub(super) fn tend(
             }
             leave(folk, engine, &together, who);
         }
-        return;
+        if !procedural {
+            return;
+        }
     }
+
+    // Tick any concurrent procedural conversations.
+    let mut extras = std::mem::take(&mut chats.extra_talks);
+    extras.retain_mut(|t| {
+        let near = |i: usize| {
+            let (a, b) = (place(engine, i), place(engine, t.who[0]));
+            a.zip(b).is_some_and(|(a, b)| hail::metres(a, b) < EARSHOT)
+        };
+        let alone = !(0..count).any(|i| !t.who.contains(&i) && near(i));
+        let ears = closest_talk
+            .filter(|(w, _)| *w == t.who)
+            .and_then(|(_, d)| bus.map(|b| (b, d)));
+        if !t.goes(folk, &mut together, alone, ears, dt) {
+            t.hush(bus);
+            let (who, seed) = (t.who, t.seed);
+            let warm = t
+                .sides
+                .iter()
+                .all(|s| !s.ended && s.stance.is_none_or(|x| !x.is_hostile()));
+            let minds = who.map(|i| folk.mind(i).clone());
+            if warm
+                && !who.iter().any(|&i| together.busy(i))
+                && let Some((warmth, seconds)) =
+                    among::strolls(&mut folk.society, &minds[0], &minds[1], seed)
+            {
+                together.stroll(who, warmth, seconds);
+            }
+            leave(folk, engine, &together, who);
+            false
+        } else {
+            true
+        }
+    });
+    chats.extra_talks = extras;
 
     if let Some(mut c) = chats.coming.take() {
         let [a, b] = c.who;
         let (Some(from), Some(to)) = (place(engine, a), place(engine, b)) else {
-            return leave(folk, engine, &together, c.who);
+            leave(folk, engine, &together, c.who);
+            if !procedural {
+                return;
+            }
+            return;
         };
         c.walked += dt;
         let far = hail::metres(from, to);
@@ -480,30 +639,105 @@ pub(super) fn tend(
             folk.take(engine, a);
             let seed = hash_str(&format!("{} {} {}", folk.society.day, chats.looks, a));
             chats.talk = Two::new(folk, c.who, c.matters, 0.1, seed);
+            for (s, &i) in chats
+                .talk
+                .iter_mut()
+                .flat_map(|t| t.sides.iter_mut().zip(&t.who))
+            {
+                if let Some(tone) = Tone::of(folk, &voices, i) {
+                    s.speaker = tone.speaker;
+                }
+            }
             match &chats.talk {
                 Some(_) => info!(
                     "talk: {} stops to talk with {}",
-                    RESIDENTS[a].name, RESIDENTS[b].name
+                    roster::name(a), roster::name(b)
                 ),
                 None => leave(folk, engine, &together, c.who),
             }
-            return;
+            if !procedural {
+                return;
+            }
+        } else if c.walked > WALK {
+            chats.calm = if procedural { 0.5 * 10. } else { 0.5 * QUIET };
+            leave(folk, engine, &together, c.who);
+            if !procedural {
+                return;
+            }
+        } else {
+            if hail::metres(c.target, to) > 1.8 {
+                c.target = hail::beside(area, to, from);
+                folk.seek(engine, area, a, c.target);
+            }
+            chats.coming = Some(c);
+            if !procedural {
+                return;
+            }
+        }
+    }
+
+    // Advance concurrent procedural approaches.
+    let mut extra_coming = std::mem::take(&mut chats.extra_coming);
+    let mut started = Vec::new();
+    extra_coming.retain_mut(|c| {
+        let [a, b] = c.who;
+        let (Some(from), Some(to)) = (place(engine, a), place(engine, b)) else {
+            leave(folk, engine, &together, c.who);
+            return false;
+        };
+        c.walked += dt;
+        let far = hail::metres(from, to);
+        if far < WAITS && !folk.along(b) {
+            folk.take(engine, b);
+        }
+        if far < THERE && (from == c.target || c.walked > 0.7 * WALK || far < 1.5) {
+            folk.take(engine, a);
+            let seed = hash_str(&format!("{} {} {}", folk.society.day, chats.looks, a));
+            if let Some(mut two) = Two::new(folk, c.who, c.matters, 0.1, seed) {
+                for (s, &i) in two.sides.iter_mut().zip(&two.who) {
+                    if let Some(tone) = Tone::of(folk, &voices, i) {
+                        s.speaker = tone.speaker;
+                    }
+                }
+                info!(
+                    "talk: {} stops to talk with {}",
+                    roster::name(a), roster::name(b)
+                );
+                started.push(two);
+            } else {
+                leave(folk, engine, &together, c.who);
+            }
+            return false;
         }
         if c.walked > WALK {
-            chats.calm = 0.5 * QUIET;
-            return leave(folk, engine, &together, c.who);
+            leave(folk, engine, &together, c.who);
+            return false;
         }
         if hail::metres(c.target, to) > 1.8 {
             c.target = hail::beside(area, to, from);
             folk.seek(engine, area, a, c.target);
         }
-        chats.coming = Some(c);
+        true
+    });
+    chats.extra_coming = extra_coming;
+    chats.extra_talks.extend(started);
+
+    if chat_disabled || (procedural && talk.near.is_some()) {
         return;
     }
 
+    let (quiet_gap, stops_prob, far_limit, max_active) = if procedural {
+        (10.0_f32, 0.78_f32, 38.0_f32, 3_usize)
+    } else {
+        (QUIET, STOPS, FAR, 1_usize)
+    };
+    if procedural && chats.calm < 0.0 && chats.active_count() == 0 {
+        // Trigger first lively procedural interaction within ~6 seconds instead of 40 s.
+        chats.calm = quiet_gap - 6.0;
+    }
     chats.calm += dt;
     chats.look -= dt;
-    if chats.look > 0. || chats.calm < QUIET {
+    if chats.active_count() >= max_active || chats.look > 0. || chats.calm < quiet_gap {
         return;
     }
     chats.look = LOOK;
@@ -513,7 +747,7 @@ pub(super) fn tend(
         return;
     }
     let well = |i: usize| identity::alive(engine, &direct::actor(i)) && !ailing.busy(i);
-    let free = |i: usize| i != me && folk.free(i) && !together.busy(i) && well(i);
+    let free = |i: usize| i != me && folk.free(i) && !chats.holds(i) && !together.busy(i) && well(i);
     let draw = |part: u64| {
         unit(
             folk.society.seed ^ chats.looks,
@@ -521,31 +755,65 @@ pub(super) fn tend(
             part,
         )
     };
-    let found = (0..COUNT)
-        .flat_map(|a| (a + 1..COUNT).map(move |b| [a, b]))
-        .filter(|who| who.iter().all(|&i| free(i)))
-        .filter_map(|who| {
-            let [a, b] = who.map(|i| place(engine, i));
-            let (a, b) = (a?, b?);
-            let near = hail::metres(a, b) <= FAR;
-            let [x, y] = who.map(|i| folk.mind(i));
-            let (chance, matters) = among::inclined(&folk.society, x, y).filter(|_| near)?;
-            let part = (who[0] * COUNT + who[1]) as u64;
+    // Fast spatial pre-filter keeps NPC-to-NPC pairing lean for large crowds.
+    let positions: Vec<Option<GroundPoint>> = (0..count).map(|i| place(engine, i)).collect();
+    let free_flags: Vec<bool> = (0..count).map(free).collect();
+    let me_pos = positions.get(me).copied().flatten();
+    let mut candidates: Vec<(f32, [usize; 2], usize)> = Vec::new();
+    for a in 0..count {
+        if !free_flags[a] {
+            continue;
+        }
+        let Some(pa) = positions[a] else { continue };
+        for b in (a + 1)..count {
+            if !free_flags[b] {
+                continue;
+            }
+            let Some(pb) = positions[b] else { continue };
+            if hail::metres(pa, pb) > far_limit {
+                continue;
+            }
+            let Some((chance, matters)) = among::inclined(&folk.society, folk.mind(a), folk.mind(b)) else {
+                continue;
+            };
+            let part = (a * count + b) as u64;
+            if draw(part * 2 + 1) >= stops_prob * chance {
+                continue;
+            }
             let outgoing = |i: usize| {
                 folk.society
                     .get(folk.mind(i))
                     .map_or(0.5, |p| p.traits.extraversion)
             };
-            let first = 0.5 + 0.8 * (outgoing(who[0]) - outgoing(who[1]));
-            let who = if draw(part * 2) < first {
-                who
+            let first = 0.5 + 0.8 * (outgoing(a) - outgoing(b));
+            let pair = if draw(part * 2) < first {
+                [a, b]
             } else {
-                [who[1], who[0]]
+                [b, a]
             };
-            (draw(part * 2 + 1) < STOPS * chance).then_some((who, matters))
-        })
-        .next();
-    let Some((who, matters)) = found else { return };
+            let mid_dist = me_pos.map_or(0.0, |mp| {
+                let mid = GroundPoint {
+                    x: (pa.x + pb.x) / 2,
+                    z: (pa.z + pb.z) / 2,
+                };
+                hail::metres(mp, mid)
+            });
+            candidates.push((mid_dist, pair, matters));
+            if !procedural {
+                break;
+            }
+        }
+        if !procedural && !candidates.is_empty() {
+            break;
+        }
+    }
+    if procedural {
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let Some((_, who, matters)) = candidates.into_iter().next() else {
+        return;
+    };
+    chats.calm = 0.;
     chats.send(folk, engine, area, who, matters);
 }
 

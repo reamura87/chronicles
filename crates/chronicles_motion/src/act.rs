@@ -94,12 +94,14 @@ pub enum Act {
     Cower,
     /// Down beside somebody who lies there.
     Tend,
+    /// Gently crouching/leaning to stroke an animal.
+    Pet,
     /// The hands that go with words. It ends when the words do.
     Tell,
 }
 
 impl Act {
-    pub const ALL: [Act; 58] = [
+    pub const ALL: [Act; 59] = [
         Act::Chuckle,
         Act::CoverMouth,
         Act::HoldBelly,
@@ -157,6 +159,7 @@ impl Act {
         Act::Rock,
         Act::Cower,
         Act::Tend,
+        Act::Pet,
         Act::Tell,
     ];
 
@@ -3197,81 +3200,214 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
             let s = if s == 1 { 10 + u32::from(x > 0.4) } else { s };
             (s, pace)
         }
+        Act::Pet => {
+            // Smoothly crouches or bends to the animal's height (`w.lies`),
+            // braces the free hand on the knee when low, and strokes gently
+            // along the animal's head/back with relaxed open fingers.
+            let target = w.lies.unwrap_or(Vec3::new(0.06 * lead.x, 0.56, 0.56));
+            let crouch = ((0.96 - target.y) * 0.68).clamp(0.06, 0.50);
+            let lean = (0.58 - crouch * 0.45).clamp(0.18, 0.46);
+            let (s, x) = moment(t, &[0., 0.52, 2.75, 3.35]);
+            over = t > 3.65;
+            let on = |at: Vec3| {
+                let from = Vec3::new(lead.x * 0.16, 0., 0.08);
+                let along = (at - from).with_y(0.).normalize_or(Vec3::Z);
+                let spot = Spot {
+                    bone: OPEN,
+                    at,
+                    out: Vec3::new(0.0, 0.96, -0.28).normalize(),
+                };
+                Contact::new(spot, along, Touch::Palm).elbow(lead.x * 0.65, -0.45, 0.08, 0.55)
+            };
+            let posture = |a: &mut Aim, depth: f32, bow: f32| {
+                a.shift.y -= depth;
+                a.shift.z += 0.04 * (depth / 0.50);
+                a.pelvis.x += 0.08 + 0.14 * bow;
+                a.waist.x += 0.24 + 0.24 * bow;
+                a.chest.x += 0.18 + 0.14 * bow;
+                a.knees = 0.20 * (depth / 0.50);
+                a.weight = 0.14 * way;
+                a.feet = [Vec2::new(-0.115, -0.02), Vec2::new(0.115, 0.06 * way)];
+                a.turns = [-0.20, 0.20];
+                a.shrug(0.04, 0.10);
+                a.look = 0.95;
+            };
+            match s {
+                0 => {
+                    posture(a, crouch * 0.85, lean * 0.75);
+                    a.head += Vec3::new(0.22, 0.0, 0.04 * way);
+                    a.hands[k] = Hold::On(on(target + Vec3::new(0.0, 0.12, -0.04)));
+                    a.digits[k] = Digits::loose();
+                    if crouch > 0.22 {
+                        a.hands[o] = Hold::On(other.knees().gap(0.008));
+                        a.digits[o] = Digits::loose();
+                    }
+                }
+                1 => {
+                    // Rhythmic warm stroking wave: forward -> press down gently -> pull back.
+                    let wave = (x * 5.2).sin();
+                    let lift = (x * 5.2).cos().max(0.0) * 0.032;
+                    posture(a, crouch, lean);
+                    a.waist.x += 0.032 * wave;
+                    a.chest.x += 0.028 * wave;
+                    a.head += Vec3::new(0.24 + 0.04 * wave, 0.03 * way, 0.09 * way);
+                    let stroke = Vec3::new(0.022 * lead.x * wave, lift, -0.085 * wave);
+                    a.hands[k] = Hold::On(on(target + stroke));
+                    a.digits[k] = Digits::cup();
+                    if crouch > 0.22 {
+                        a.hands[o] = Hold::On(other.knees().gap(0.006));
+                        a.digits[o] = Digits::loose();
+                    }
+                }
+                2 => {
+                    // Rise softly back up, hand lifting away.
+                    posture(a, crouch * 0.35, lean * 0.35);
+                    a.head += Vec3::new(0.08, 0.02 * way, 0.03 * way);
+                    a.hands[k] = Hold::On(on(target + Vec3::new(0.0, 0.20, -0.10)));
+                    a.digits[k] = Digits::loose();
+                }
+                _ => {
+                    a.bend(0.04);
+                    a.head += Vec3::new(0.04, 0.02 * way, 0.02 * way);
+                    a.look = 0.8;
+                }
+            }
+            let pace = match s {
+                0 => Pace {
+                    head: [0.02, 0.55],
+                    trunk: [0.04, 0.72],
+                    hips: [0.03, 0.72],
+                    hands: [[0.10, 0.52], [0.16, 0.65]],
+                },
+                1 => Pace::of(0.55).hand(k, 0.0, 0.22),
+                2 => Pace {
+                    head: [0.06, 0.78],
+                    trunk: [0.04, 0.78],
+                    hips: [0.05, 0.85],
+                    hands: [[0.08, 0.58], [0.12, 0.62]],
+                },
+                _ => Pace::of(0.85),
+            };
+            (s, pace)
+        }
         Act::Tell => {
             over = false;
             let (n, x) = phrase(seed, t);
-            let draw = |key: u64| unit(seed, 900 + key + 16 * u64::from(n));
-            // Most people talk with one hand and bring in the other for what
-            // matters. Now and then both go down for a phrase.
-            let rest = n > 0 && draw(0) < 0.20;
-            let both_hands = !rest && draw(1) < 0.20 + 0.25 * g;
-            let turned = if n > 0 && draw(2) < 0.22 { o } else { k };
-            let beat = w.stress;
-            let size = 0.72 + 0.34 * g;
-            // Each phrase leans a little its own way.
-            let to = signed(seed, 903 + 16 * u64::from(n));
-            a.weight = 0.55 * way + 0.2 * to;
-            a.bend(0.025 + 0.02 * g).twist(0.05 * to).lean(0.02 * to);
-            a.head += Vec3::new(0.01, 0.03 * to, 0.05 * to);
-            a.look = 0.9;
-            a.toward = 0.15;
-            for i in 0..2 {
-                if rest || !(both_hands || i == turned) {
-                    // One that holds a wound goes on doing it.
-                    if matches!(a.hands[i], Hold::On(_)) {
-                        continue;
-                    }
-                    // The hand that waits is not quite let go.
-                    a.hang(i, |h| {
-                        h.elbow += if rest { 0.10 } else { 0.22 };
-                        h.forward += 0.04;
-                    });
-                    continue;
-                }
-                let own = if i == turned { 1. } else { 0.84 };
-                let shape = draw(4);
-                // Held open, held on edge, or turned down to weigh a thing.
-                let (roll, inward, wrist) = if shape < 0.46 {
-                    (-0.95 + 0.25 * draw(5), -0.20 + 0.30 * draw(6), [-0.20, 0.])
-                } else if shape < 0.82 {
-                    (-0.10 + 0.25 * draw(5), 0.12 + 0.20 * draw(6), [-0.05, 0.10])
-                } else {
-                    (0.55 + 0.25 * draw(5), 0.02 + 0.2 * draw(6), [-0.18, 0.])
-                };
-                let late = smooth(x / 0.5);
-                a.hang(i, |h| {
-                    h.forward = (0.15 + 0.17 * draw(7)) * size + 0.05 * beat;
-                    h.out = 0.10 + 0.10 * draw(8) * own + 0.015 * beat;
-                    h.inward = inward * own;
-                    // The beat falls: the forearm drops and is caught.
-                    h.elbow = (1.32 + 0.30 * draw(9)) * size.min(1.02) * own
-                        - (0.15 + 0.06 * g) * beat
-                        + 0.03 * drift(20 + i as u64, 0.6) * late;
-                    h.roll = roll;
-                    h.wrist = [wrist[0] + 0.24 * beat, wrist[1]];
-                    h.plumb = 0.35;
-                });
-                a.girdle[i][0] += 0.030 * own;
-                a.girdle[i][1] += (0.045 + 0.02 * beat) * own;
-                a.digits[i] = if shape < 0.46 {
-                    Digits::offer().lerp(&Digits::loose(), 0.35)
-                } else if shape < 0.82 {
-                    Digits::loose().lerp(&Digits::flat(), 0.35)
-                } else {
-                    Digits::pinch().lerp(&Digits::loose(), 0.45)
-                };
-                // The fingers open a little on the beat.
-                for finger in &mut a.digits[i].bend[1..5] {
-                    finger[1] -= 0.10 * beat;
-                }
+            let cur = tell_phrase(a, w, seed, n, x, g, way, k, o);
+            const BLEND: f32 = 0.48;
+            if n > 0 && x < BLEND {
+                let prev_len = 1.5 + 1.5 * unit(seed, 899 + 16 * u64::from(n - 1));
+                let prev = tell_phrase(a, w, seed, n - 1, prev_len, g, way, k, o);
+                let u = (x / BLEND).clamp(0., 1.);
+                let w_head = crate::math::reach((u / 0.78).clamp(0., 1.));
+                let w_body = crate::math::reach(u);
+                let mut w_hands = [0.; 2];
+                w_hands[k] = crate::math::reach(((u - 0.04) / 0.92).clamp(0., 1.));
+                w_hands[o] = crate::math::reach(((u - 0.10) / 0.90).clamp(0., 1.));
+                *a = Aim::morph(&prev, &cur, w_body, w_head, w_hands);
+            } else {
+                *a = cur;
             }
-            let pace = Pace::of(if n == 0 { 0.62 } else { 0.72 })
-                .hand(turned, 0.02, 0.56)
-                .hand(1 - turned, 0.09, 0.62);
-            (n, pace)
+            let pace = Pace::of(0.55)
+                .hand(k, 0.0, 0.50)
+                .hand(o, 0.05, 0.55);
+            (0, pace)
         }
     };
     Moment { step, pace, over }
+}
+
+/// Evaluates one conversational `Act::Tell` phrase as a pure stack `Aim` so
+/// consecutive phrases morph smoothly without dropping arms to rest in between.
+#[allow(clippy::too_many_arguments)]
+fn tell_phrase(
+    base: &Aim,
+    w: &Who,
+    seed: u64,
+    n: u32,
+    x: f32,
+    g: f32,
+    way: f32,
+    k: usize,
+    o: usize,
+) -> Aim {
+    let mut a = *base;
+    let draw = |key: u64| unit(seed, 900 + key + 16 * u64::from(n));
+    let rest = n > 0 && draw(0) < 0.20;
+    let both_hands = !rest && draw(1) < 0.20 + 0.25 * g;
+    let turned = if n > 0 && draw(2) < 0.22 { o } else { k };
+    let beat = w.stress;
+    let size = 0.72 + 0.34 * g;
+    let to = signed(seed, 903 + 16 * u64::from(n));
+    let drift = |key: u64, rate: f32| wander(seed, key, w.clock, rate);
+
+    a.weight = 0.55 * way + 0.2 * to + 0.04 * drift(41, 0.21);
+    a.bend(0.025 + 0.02 * g + 0.008 * drift(42, 0.27))
+        .twist(0.05 * to + 0.015 * drift(43, 0.19))
+        .lean(0.02 * to + 0.010 * drift(44, 0.23));
+    a.head += Vec3::new(
+        0.01 + 0.014 * drift(45, 0.33),
+        0.03 * to + 0.018 * drift(46, 0.24),
+        0.05 * to + 0.012 * drift(47, 0.29),
+    );
+    a.look = 0.9;
+    a.toward = 0.15;
+    for i in 0..2 {
+        if rest || !(both_hands || i == turned) {
+            // One that holds a wound goes on doing it.
+            if matches!(a.hands[i], Hold::On(_)) {
+                continue;
+            }
+            // Soft lowered conversational ready-pose so arms never snap stiffly down.
+            let ready_elbow = if rest { 0.42 } else { 0.48 };
+            let ready_fwd = if rest { 0.07 } else { 0.09 };
+            a.hang(i, |h| {
+                h.elbow = h.elbow.max(ready_elbow) + 0.03 * drift(50 + i as u64, 0.37);
+                h.forward = h.forward.max(ready_fwd) + 0.015 * drift(52 + i as u64, 0.31);
+                h.out = h.out.max(0.06);
+                h.plumb = 0.55;
+            });
+            a.digits[i] = Digits::loose();
+            continue;
+        }
+        let own = if i == turned { 1. } else { 0.84 };
+        let shape = draw(4);
+        let (roll, inward, wrist) = if shape < 0.46 {
+            (-0.95 + 0.25 * draw(5), -0.20 + 0.30 * draw(6), [-0.20, 0.])
+        } else if shape < 0.82 {
+            (-0.10 + 0.25 * draw(5), 0.12 + 0.20 * draw(6), [-0.05, 0.10])
+        } else {
+            (0.55 + 0.25 * draw(5), 0.02 + 0.2 * draw(6), [-0.18, 0.])
+        };
+        let late = smooth(x / 0.5);
+        a.hang(i, |h| {
+            h.forward = (0.15 + 0.17 * draw(7)) * size + 0.05 * beat + 0.02 * drift(24 + i as u64, 0.43);
+            h.out = 0.10 + 0.10 * draw(8) * own + 0.015 * beat + 0.012 * drift(26 + i as u64, 0.35);
+            h.inward = inward * own;
+            h.elbow = (1.32 + 0.30 * draw(9)) * size.min(1.02) * own
+                - (0.15 + 0.06 * g) * beat
+                + 0.04 * drift(20 + i as u64, 0.55) * late;
+            h.roll = roll + 0.08 * drift(28 + i as u64, 0.41);
+            h.wrist = [
+                wrist[0] + 0.24 * beat + 0.06 * drift(30 + i as u64, 0.58),
+                wrist[1] + 0.04 * drift(32 + i as u64, 0.47),
+            ];
+            h.plumb = 0.35;
+        });
+        a.girdle[i][0] += 0.030 * own;
+        a.girdle[i][1] += (0.045 + 0.02 * beat) * own;
+        a.digits[i] = if shape < 0.46 {
+            Digits::offer().lerp(&Digits::loose(), 0.35)
+        } else if shape < 0.82 {
+            Digits::loose().lerp(&Digits::flat(), 0.35)
+        } else {
+            Digits::pinch().lerp(&Digits::loose(), 0.45)
+        };
+        for finger in &mut a.digits[i].bend[1..5] {
+            finger[1] -= 0.10 * beat;
+        }
+    }
+    a
 }
 
 /// The hand that goes to a place that hurts, for somebody who favours `own`.

@@ -17,7 +17,7 @@ pub(super) fn rock(m: &mut Batch, base: Vec3, axes: Vec3, stone: Vec3, phase: f3
     } else {
         (8, 3)
     };
-    let wet = 1. - smooth((base.y - LAND.stage(base.z) + 0.04) * 3.4);
+    let wet = 1. - smooth((base.y - land().stage(base.z) + 0.04) * 3.4);
     let arid = matches!(
         zone,
         Zone::Desert | Zone::Badlands | Zone::Polar | Zone::Savanna | Zone::Tundra
@@ -88,8 +88,8 @@ pub(super) fn rock(m: &mut Batch, base: Vec3, axes: Vec3, stone: Vec3, phase: f3
     for ((p, uv), sum) in surface.into_iter().zip(normals) {
         let n = sum.try_normalize().unwrap_or(Vec3::Y);
         let q = p - base;
-        let fine = LAND.noise(p.x - p.y * 0.37, p.z + p.y, 0.081, 681);
-        let mottling = LAND.noise(p.x + p.y * 0.71, p.z, 0.32, 682);
+        let fine = land().noise(p.x - p.y * 0.37, p.z + p.y, 0.081, 681);
+        let mottling = land().noise(p.x + p.y * 0.71, p.z, 0.32, 682);
         let seam = (q.y * 22. + q.x * 4.1 + q.z * 3.3 + fine + seed).sin();
         let shade = 0.53 + 0.49 * smooth(q.y / axes.y + 0.34);
         let mut color = stone * (0.62 + 0.42 * mottling + 0.27 * fine + 0.079 * seam);
@@ -99,7 +99,7 @@ pub(super) fn rock(m: &mut Batch, base: Vec3, axes: Vec3, stone: Vec3, phase: f3
                 Vec3::new(0.083, 0.162, 0.037).lerp(Vec3::new(0.28, 0.313, 0.077), fine * fine);
             color = color.lerp(moss, cover * 0.92);
         }
-        let damp = wet * (1. - smooth((p.y - LAND.stage(p.z) + 0.013) * 13.));
+        let damp = wet * (1. - smooth((p.y - land().stage(p.z) + 0.013) * 13.));
         m.vertex(p, n, color * shade * (1. - 0.38 * damp));
         m.uv.push(uv);
     }
@@ -135,7 +135,7 @@ pub(super) fn tuft(
         Grass::Lavender => (8, 7, 0.008, 0.039),
     };
     let rand = |salt: u64| {
-        LAND.hash(
+        land().hash(
             (p.x * 100.).round() as i32,
             (p.z * 100.).round() as i32,
             7200 + salt,

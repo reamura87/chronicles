@@ -1,7 +1,7 @@
 //! A random-access drainage model. Downhill edges are shared at global
 //! lattice nodes. Only a moving window of metre samples lives in the game.
 use crate::{
-    terrain::{LAND, WATER, smooth},
+    terrain::{land, WATER, smooth},
     weather::{Kind, Pattern},
     *,
 };
@@ -97,7 +97,7 @@ impl super::Water {
 // Upwind relief adds a local rain shadow, even on an unvisited continent.
 pub fn climate_at(x: i32, z: i32, s: planet::Site, tick: u64) -> biome::Climate {
     let lat = planet::latitude(z);
-    let ocean = climate::Ocean::sample(*LAND, tick);
+    let ocean = climate::Ocean::sample(land(), tick);
     let mut c = s.seasonal(x, z, ocean);
     let wind = climate::circulation(lat).normalize_or_zero();
     let mut lift = 0.0_f32;
@@ -164,7 +164,7 @@ fn weather_at(
     mode: Pattern,
 ) -> Kind {
     let lat = planet::latitude(z);
-    let ocean = climate::Ocean::sample(*LAND, tick);
+    let ocean = climate::Ocean::sample(land(), tick);
     let slot = tick / 180;
     let pressure = |k| planet::field(x, z, 370, k + 8244);
     let mut front = pressure(slot).lerp(pressure(slot + 1), smooth((tick % 180) as f32 / 180.))
@@ -222,7 +222,7 @@ fn nodes(base: IVec2) -> [Node; N] {
     let mut nodes = std::array::from_fn(|i| {
         let grid = IVec2::new((i % WIDTH) as i32 - R, (i / WIDTH) as i32 - R);
         let p = base + grid * SPAN;
-        let jitter = |key| (LAND.hash(planet::wrap(p.x), p.y, key) * 40.) as i32 - 20;
+        let jitter = |key| (land().hash(planet::wrap(p.x), p.y, key) * 40.) as i32 - 20;
         let pos = p + IVec2::new(jitter(9301), jitter(9302));
         let s = planet::site(pos.x, pos.y);
         Node {
@@ -312,7 +312,7 @@ impl Runoff {
         let samples = periods.min(24);
         for k in 0..samples {
             let t = k * PERIOD + PERIOD / 2;
-            let local = s.seasonal(x, p.y, climate::Ocean::sample(*LAND, t));
+            let local = s.seasonal(x, p.y, climate::Ocean::sample(land(), t));
             energy += match weather_at(x, p.y, s.zone(), local, t, Pattern::Auto) {
                 Kind::Storm => 1.8,
                 Kind::Rain => 0.72,
@@ -367,7 +367,7 @@ impl Basin {
                 continue;
             }
             let ab = end - a;
-            let bend = (LAND.hash(planet::wrap(n.pos.x), n.pos.y, 9394) - 0.5) * 19.;
+            let bend = (land().hash(planet::wrap(n.pos.x), n.pos.y, 9394) - 0.5) * 19.;
             reaches.push(Reach {
                 a,
                 ab,

@@ -1,0 +1,10 @@
+# A knife, and what comes of it.
+0.0  keys F11 6
+0.7  key Insert
+0.8  at 0 60
+0.8  bring 1 9 5
+1.6  rec knife
+2.0  key KeyY
+3.4  key Digit2
+34.0 cut
+34.2 end

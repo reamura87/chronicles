@@ -29,8 +29,16 @@ impl Default for Slot {
 
 fn path(world: &World) -> PathBuf {
     let name = if world.contains_resource::<direct::Control>() {
-        if terrain::LAND.0!=profile::SEED {
-            return world.resource::<Slot>().directory.join(format!("player-{}.json",terrain::LAND.0));
+        if let Some(r) = world.get_resource::<roster::Roster>()
+            && r.procedural
+        {
+            return world
+                .resource::<Slot>()
+                .directory
+                .join(format!("world-{}.json", r.world_seed));
+        }
+        if terrain::land().0!=profile::SEED {
+            return world.resource::<Slot>().directory.join(format!("player-{}.json",terrain::land().0));
         }
         "player.json"
     } else if market::enabled(&world.resource::<SimulationSession>().0) {
@@ -57,6 +65,9 @@ struct Session<E, V> {
     /// The expression seeds given in the studio. Everyone else has their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expressions: Option<talk::Seeds>,
+    /// The voices given there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voices: Option<talk::Voices>,
     /// Who has tied up their hair, or let it down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hair: Option<figure::Hairdos>,
@@ -69,6 +80,12 @@ struct Session<E, V> {
     /// The village's minds. Saves from before Stage 33.6 meet a fresh village.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     folk: Option<folk::Folk>,
+    /// Procedural village buildings & active construction sites (Stage 37).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    buildings: Option<chronicles_build::VillageLedger>,
+    /// Procedural world resident roster (omitted in classic `--debug-001` saves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster: Option<roster::Roster>,
     motor: Option<(GroundPoint, f64)>,
     #[serde(default)]
     wading: bool,
@@ -96,7 +113,17 @@ fn checksum(bytes: &[u8]) -> u64 {
 pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
     let engine = &world.resource::<SimulationSession>().0;
     let rig = world.resource::<CameraRig>();
-    let actor = |i: usize| RESIDENTS.get(i).map(|r| CharacterId::from(r.id)).ok_or("Unknown resident");
+    let active_roster = world
+        .get_resource::<roster::Roster>()
+        .filter(|r| r.procedural && world.contains_resource::<direct::Control>())
+        .cloned();
+    let actor = |i: usize| -> Result<CharacterId, &'static str> {
+        if let Some(r) = &active_roster {
+            r.entries.get(i).map(|e| e.id.clone()).ok_or("Unknown resident")
+        } else {
+            RESIDENTS.get(i).map(|r| CharacterId::from(r.id)).ok_or("Unknown resident")
+        }
+    };
     let data = Session {
         market_day: market::enabled(engine),
         engine,
@@ -108,6 +135,8 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
             .filter(|e|!e.0.is_empty()).cloned(),
         expressions: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<talk::Seeds>())
             .filter(|s|!s.is_empty()).cloned(),
+        voices: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<talk::Voices>())
+            .filter(|v|!v.is_empty()).cloned(),
         hair: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<figure::Hairdos>())
             .filter(|h|!h.0.is_empty()).cloned(),
         water:world.get_resource::<direct::Control>().map(|c|c.water.clone()),
@@ -116,6 +145,11 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         paving:world.get_resource::<direct::Control>().map(|c|&c.paving)
             .filter(|v|!v.0.is_empty()).cloned(),
         folk: world.get_resource::<direct::Control>().and_then(|_|world.get_resource::<folk::Folk>()).cloned(),
+        buildings: world.get_resource::<direct::Control>()
+            .and_then(|_| world.get_resource::<build::Village>())
+            .filter(|v| !v.ledger.is_empty())
+            .map(|v| v.ledger.clone()),
+        roster: active_roster,
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
         wading: world.get_resource::<direct::Control>().is_some_and(|c|
             engine.world().spatial_state(&direct::actor(world.resource::<market::Player>().index))
@@ -182,8 +216,26 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
             w.since=w.clock;
         }
     }
+    if data.roster.is_some() && envelope.format != DIRECT {
+        return Err("Wrong roster scenario");
+    }
+    let active_roster = match data.roster {
+        Some(r) if r.valid(&data.engine) => r,
+        Some(_) => return Err("Invalid roster"),
+        None => roster::Roster::classic(),
+    };
+    let saved_vendor = active_roster
+        .entries
+        .iter()
+        .find(|e| e.role == roster::LifeRole::Merchant)
+        .or_else(|| {
+            (!active_roster.procedural && active_roster.entries.len() > 2)
+                .then_some(&active_roster.entries[2])
+        })
+        .map(|e| &e.id);
+    let saved_market = saved_vendor.is_some_and(|s| data.engine.world().resources.stall(s).is_some());
     if data.market_day != market::enabled(&world.resource::<SimulationSession>().0)
-        || data.market_day != market::enabled(&data.engine)
+        || data.market_day != saved_market
         || data.engine.ticks_per_day() != day_ticks
     {
         return Err("Wrong scenario");
@@ -195,16 +247,22 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         return Err("Invalid controls");
     }
     let state = data.engine.world();
-    if state.characters.len() != RESIDENTS.len() { return Err("Wrong population"); }
-    for resident in &RESIDENTS {
-        let id = CharacterId::from(resident.id);
-        if !state.characters.contains_key(&id) || state.spatial_state(&id).is_none()
-            || (data.market_day && state.resources.balance(&id).is_none())
+    if state.characters.len() != active_roster.entries.len() { return Err("Wrong population"); }
+    for resident in &active_roster.entries {
+        let id = &resident.id;
+        if !state.characters.contains_key(id) || state.spatial_state(id).is_none()
+            || (data.market_day && state.resources.balance(id).is_none())
         {
             return Err("Missing resident data");
         }
     }
-    let index = |id: &CharacterId| RESIDENTS.iter().position(|r| r.id == id.0).ok_or("Unknown resident");
+    let index = |id: &CharacterId| {
+        active_roster
+            .entries
+            .iter()
+            .position(|r| &r.id == id)
+            .ok_or("Unknown resident")
+    };
     let player = index(&data.player)?;
     let selected = index(&data.selected)?;
     if let Some(edits)=&data.looks
@@ -214,6 +272,10 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     if let Some(seeds)=&data.expressions
         && (envelope.format!=DIRECT || seeds.who().any(|id|index(id).is_err())) {
         return Err("Invalid expressions");
+    }
+    if let Some(voices)=&data.voices
+        && (envelope.format!=DIRECT || voices.who().any(|id|index(id).is_err())) {
+        return Err("Invalid voices");
     }
     if let Some(hair)=&data.hair
         && (envelope.format!=DIRECT || hair.0.iter().any(|id|index(id).is_err())) {
@@ -229,15 +291,25 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     };
     let trip = match (envelope.format.as_str(), data.trip) {
         (LEGACY, None) => travel::Trip::Auto,
-        (FORMAT | DIRECT | V2 | DIRECT_V1, Some(trip)) if trip.valid(&data.engine, player) => trip,
+        (FORMAT | DIRECT | V2 | DIRECT_V1, Some(trip))
+            if trip.valid_in(&data.engine, player, saved_market, &data.player) =>
+        {
+            trip
+        }
         _ => return Err("Invalid destination"),
     };
     if data.earth.is_some() && envelope.format!=DIRECT {return Err("Wrong earthworks scenario");}
     if data.water.is_some() && envelope.format!=DIRECT {return Err("Wrong water scenario");}
     if data.folk.is_some() && envelope.format!=DIRECT {return Err("Wrong village scenario");}
+    if data.buildings.is_some() && envelope.format!=DIRECT {return Err("Wrong building scenario");}
+    let buildings_ledger = data.buildings.unwrap_or_default();
+    if !buildings_ledger.valid() {return Err("Invalid buildings");}
+    let building_obstacles = buildings_ledger.walk_obstacles();
     let village = match data.folk {
-        Some(village) => Some(village.restored()?),
-        None if world.contains_resource::<folk::Folk>() => Some(folk::Folk::new(&data.engine)),
+        Some(village) => Some(village.restored(active_roster.entries.len())?),
+        None if world.contains_resource::<folk::Folk>() && !active_roster.procedural => {
+            Some(folk::Folk::new(&data.engine))
+        }
         None => None,
     };
     let mut water=data.water.unwrap_or_default();
@@ -255,17 +327,17 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
             let key=terrain::chunk(scene_units(id.x),scene_units(id.z));
             (-terrain::CHUNKS..terrain::CHUNKS).contains(&key.0)
                 && (-terrain::CHUNKS..terrain::CHUNKS).contains(&key.1)
-                && terrain::LAND.anchors(key.0,key.1).iter().any(|p|p.id()==id)
+                && terrain::land().anchors(key.0,key.1).iter().any(|p|p.id()==id)
         }) {return Err("Unknown harvest site");}
         if !water.ecology.valid(&catalog) {return Err("Invalid ecosystem");}
-        let area=direct::area(removed,&earth,&water);
+        let area=direct::area_with_buildings(removed,&earth,&water,&building_obstacles);
         let (direction, fraction) = data.motor.ok_or("Missing movement")?;
         let p = state.spatial_state(&data.player).ok_or("Missing player")?.position();
         if !planet::bounds().open(p) || p.x==planet::EAST {return Err("Outside planet");}
         let allowed=if p.x.abs().max(p.z.abs())>terrain::LIMIT || control.on_sea(p) {
             true
         }else if data.wading {
-            !area.open(p) && water.clock>0 && direct::navigation(removed,&earth,None).open(p)
+            !area.open(p) && water.clock>0 && direct::navigation_with_buildings(removed,&earth,None,&building_obstacles).open(p)
         }else {area.open(p)};
         if !data.market_day || trip != travel::Trip::Hold || !allowed
             || direction.x.unsigned_abs() > 1 || direction.z.unsigned_abs() > 1
@@ -280,6 +352,8 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     if let Some((direction, fraction)) = data.motor {
         let mut control = world.resource_mut::<direct::Control>();
         control.area=rebuilt.expect("validated direct movement");
+        control.building_obstacles=building_obstacles;
+        control.building_floors.clear();
         control.origin=planet::origin(state.spatial_state(&data.player).expect("validated player").position());
         control.fast=0;
         control.removed=removed.clone();
@@ -302,9 +376,21 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     }
     world.insert_resource(data.looks.unwrap_or_default());
     world.insert_resource(data.expressions.unwrap_or_default());
+    world.insert_resource(data.voices.unwrap_or_default());
     world.insert_resource(data.hair.unwrap_or_default());
+    if let Some(mut v) = world.get_resource_mut::<build::Village>() {
+        v.replace_ledger(buildings_ledger);
+    }
+    if let Some(mut f) = world.get_resource_mut::<fauna::Flock>() {
+        f.mark_dirty();
+    }
     if let Some(village) = village {
         world.insert_resource(village);
+    }
+    active_roster.activate();
+    world.insert_resource(active_roster);
+    if let Some(mut cast) = world.get_resource_mut::<figure::Cast>() {
+        cast.invalidate();
     }
     world.insert_resource(SimulationSession(data.engine));
     world.insert_resource(data.vision);
@@ -313,6 +399,7 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     world.insert_resource(SimulationSpeed(data.speed));
     world.insert_resource(TickAccumulator(data.remainder));
     world.insert_resource(CameraRig { target: Vec3::from_array(data.target), distance: data.distance });
+    talk::reset_transient(world);
     Ok(())
 }
 
@@ -321,6 +408,9 @@ pub(super) fn ordinary_frame(keys: Res<ButtonInput<KeyCode>>) -> bool {
 }
 
 pub(super) fn handle(world: &mut World) {
+    if world.get_resource::<creation::Creation>().is_some_and(|c| c.open) {
+        return;
+    }
     let keys = world.resource::<ButtonInput<KeyCode>>();
     let message = if keys.just_pressed(KeyCode::F9) {
         read_slot(world).and_then(|bytes| restore(world, &bytes)).map(|()| "Loaded")
@@ -441,6 +531,34 @@ mod tests {
     }
 
     #[test]
+    fn voices_are_saved_and_strangers_or_seeds_too_long_are_refused() {
+        let mut app = crate::tests::direct_app();
+        let older = encode(app.world()).unwrap();
+        assert!(!String::from_utf8_lossy(&older).contains("voices"));
+        let mut voices = talk::Voices::default();
+        voices.put(&direct::actor(1), Some(482_913));
+        app.insert_resource(voices.clone());
+        let saved = encode(app.world()).unwrap();
+        restore(app.world_mut(), &older).unwrap();
+        assert!(app.world().resource::<talk::Voices>().is_empty());
+        restore(app.world_mut(), &saved).unwrap();
+        assert_eq!(*app.world().resource::<talk::Voices>(), voices);
+        let mut envelope: Envelope = serde_json::from_slice(&saved).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
+        for (bad, why) in [
+            (serde_json::json!({"chr_stranger":7}), "Invalid voices"),
+            (serde_json::json!({RESIDENTS[1].id:1_000_000}), "Invalid session"),
+        ] {
+            let mut damaged = data.clone();
+            damaged["voices"] = bad;
+            envelope.payload = serde_json::to_string(&damaged).unwrap();
+            envelope.checksum = checksum(envelope.payload.as_bytes());
+            assert_eq!(restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()), Err(why));
+            assert_eq!(*app.world().resource::<talk::Voices>(), voices);
+        }
+    }
+
+    #[test]
     fn who_has_tied_up_their_hair_is_saved_and_strangers_are_refused() {
         let mut app = crate::tests::direct_app();
         let older = encode(app.world()).unwrap();
@@ -495,5 +613,116 @@ mod tests {
         restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()).unwrap();
         let engine = &app.world().resource::<SimulationSession>().0;
         assert_eq!(lived(&app), serde_json::to_string(&folk::Folk::new(engine)).unwrap());
+    }
+
+    #[test]
+    fn village_buildings_round_trip_and_invalid_ones_are_refused() {
+        let mut app = crate::tests::direct_app();
+        let older = encode(app.world()).unwrap();
+        assert!(!String::from_utf8_lossy(&older).contains("buildings"));
+
+        crate::tests::keys(&mut app, &[KeyCode::KeyB], 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        let expected = app.world().resource::<build::Village>().ledger.clone();
+        assert_eq!(expected.len(), 1);
+
+        let saved = encode(app.world()).unwrap();
+        restore(app.world_mut(), &older).unwrap();
+        assert!(app.world().resource::<build::Village>().ledger.is_empty());
+
+        restore(app.world_mut(), &saved).unwrap();
+        assert_eq!(app.world().resource::<build::Village>().ledger, expected);
+
+        let mut envelope: Envelope = serde_json::from_slice(&saved).unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
+        data["buildings"]["buildings"]["1"]["progress"] = serde_json::json!(2.5);
+        envelope.payload = serde_json::to_string(&data).unwrap();
+        envelope.checksum = checksum(envelope.payload.as_bytes());
+        assert_eq!(
+            restore(app.world_mut(), &serde_json::to_vec(&envelope).unwrap()),
+            Err("Invalid buildings")
+        );
+        assert_eq!(app.world().resource::<build::Village>().ledger, expected);
+    }
+
+    #[test]
+    fn procedural_world_and_added_npc_round_trip_in_world_save() {
+        let mut app = crate::tests::direct_app();
+        let (mut proc_roster, mut proc_sim, proc_ctrl, proc_village, mut proc_folk) =
+            roster::build_procedural_world(0x2026_0399, 8);
+        let msg = roster::add_new_npc(
+            &mut proc_roster,
+            &mut proc_sim,
+            &mut proc_folk,
+            &proc_ctrl,
+            &proc_village,
+        )
+        .expect("spawn extra villager");
+        assert!(msg.contains("Warga baru hadir"));
+        let expected_roster = proc_roster.clone();
+        let expected_len = expected_roster.entries.len();
+        assert_eq!(expected_len, 9);
+
+        app.world_mut().insert_resource(proc_roster);
+        app.world_mut().insert_resource(SimulationSession(proc_sim));
+        app.world_mut().insert_resource(proc_ctrl);
+        app.world_mut().insert_resource(proc_village);
+        app.world_mut().insert_resource(proc_folk);
+
+        let save_file = path(app.world());
+        assert!(
+            save_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == format!("world-{}.json", 0x2026_0399_u64))
+        );
+        let saved = encode(app.world()).unwrap();
+        assert!(String::from_utf8_lossy(&saved).contains("roster"));
+
+        // Restore into a fresh classic app (rescaled to live DAY clock) and verify all 9 procedural NPCs return.
+        roster::Roster::classic().activate();
+        let mut fresh = crate::tests::direct_app();
+        fresh
+            .world_mut()
+            .resource_mut::<SimulationSession>()
+            .0
+            .rescale_day(DAY)
+            .expect("valid world clock");
+        restore(fresh.world_mut(), &saved).unwrap();
+        assert_eq!(
+            *fresh.world().resource::<roster::Roster>(),
+            expected_roster
+        );
+        assert_eq!(
+            fresh
+                .world()
+                .resource::<SimulationSession>()
+                .0
+                .world()
+                .characters
+                .len(),
+            expected_len
+        );
+        assert_eq!(
+            fresh.world().resource::<folk::Folk>().minds_slice().len(),
+            expected_len
+        );
+
+        // Damaged roster is rejected without mutating live state.
+        let mut envelope: Envelope = serde_json::from_slice(&saved).unwrap();
+        let mut data: serde_json::Value = serde_json::from_str(&envelope.payload).unwrap();
+        data["roster"]["entries"].as_array_mut().unwrap().pop();
+        envelope.payload = serde_json::to_string(&data).unwrap();
+        envelope.checksum = checksum(envelope.payload.as_bytes());
+        assert_eq!(
+            restore(fresh.world_mut(), &serde_json::to_vec(&envelope).unwrap()),
+            Err("Invalid roster")
+        );
+        assert_eq!(
+            *fresh.world().resource::<roster::Roster>(),
+            expected_roster
+        );
+        // Reset thread-local mirror back to classic so sibling tests stay isolated.
+        roster::Roster::classic().activate();
     }
 }

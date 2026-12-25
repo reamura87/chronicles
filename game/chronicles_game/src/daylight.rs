@@ -156,6 +156,7 @@ pub(crate) fn illuminate(
     preview: Res<SunPreview>,
     weather: Res<weather::Weather>,
     view: Res<viewpoint::View>,
+    settings: Option<Res<settings::Settings>>,
     mut ambient: ResMut<AmbientLight>,
     mut clear: ResMut<ClearColor>,
     camera: Single<(&Transform, &Projection, &mut DistanceFog), water_view::mirror::MainCamera>,
@@ -171,7 +172,11 @@ pub(crate) fn illuminate(
     let d = if let Some(hour) = preview.hour() {
         Day::sample(u64::from(hour), 24, 0.)
     } else if view.portrait() {
-        Day::sample(60, 120, 0.)
+        // The lamp stands to one side, so that every form has its shade.
+        Day {
+            sun: Vec3::new(-0.46, 0.66, 0.60).normalize(),
+            ..Day::sample(60, 120, 0.)
+        }
     } else {
         *day
     };
@@ -194,7 +199,11 @@ pub(crate) fn illuminate(
     let horizon = horizon.lerp(grey, cloud * 0.86) + Vec3::splat(flash * 0.24);
     let (eye, projection, mut fog) = camera.into_inner();
     clear.0 = rgb(horizon);
-    fog.color = rgb(horizon * 0.80).with_alpha(0.54 + 0.16 * d.twilight);
+    let base_alpha = 0.54 + 0.16 * d.twilight;
+    let clear_alpha = settings
+        .as_deref()
+        .map_or(base_alpha, |s| s.clear_fog_alpha(base_alpha));
+    fog.color = rgb(horizon * 0.80).with_alpha(clear_alpha);
     fog.directional_light_color = rgb(horizon).with_alpha(0.13);
     if mist > 0.001 {
         let center = view
@@ -238,7 +247,16 @@ pub(crate) fn illuminate(
     };
     transform.look_to(-Vec3::new(dir.x, dir.y.max(0.11), dir.z), Vec3::Y);
     light.illuminance *= 1. - 0.87 * cloud;
+    if view.portrait() {
+        // A wide soft lamp, whiter than the sun.
+        let c = light.color.to_linear();
+        light.color = c.mix(&LinearRgba::rgb(0.97, 0.94, 0.91), 0.80).into();
+        ambient.brightness *= 1.30;
+    }
     rim.illuminance = (430. + 910. * d.light) * (1. - 0.37 * cloud) + 11300. * flash;
+    if view.portrait() {
+        rim.illuminance *= 1.3;
+    }
     rim.color = rgb(d.palette(
         Vec3::new(0.46, 0.59, 0.95),
         Vec3::new(0.74, 0.83, 1.),

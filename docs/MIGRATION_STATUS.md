@@ -20,7 +20,7 @@ The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust 
 - [x] Bevy 3D application entry point
 
 ## Current stage
-Stage 36 — Bodies that feel, touch, fall ill and grow old.
+Stage 39 — Seeded procedural worlds with many living NPCs, world save files, crowd LOD, and `--debug-001` classic mode.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -700,6 +700,151 @@ Tests:
 - `chronicles_game`: 191 pass. New: every face has a few kinds and only the head moves for a nod; every face of every person stays within the rig; each person smiles their own smile and laughs their own laugh; laughter and sobs move the jaw only between words; the shy look away and back and a thinker's eyes wander; a nod moves the head and then stops; a reply waits at its pauses and changes face where it is written; the listener changes face mid-reply and stops to think with closed lips; the new rig controls move what they name and nothing at rest.
 - `cargo test --workspace` passes. `cargo clippy --workspace --all-targets -- -D warnings` reports only `manual_range_contains` in `hydro/lod.rs:37`, which predates this stage.
 - In the game (`--capture-talk`, RTX 3050 laptop, Qwen3-4B), Sena began both replies in 0.8–1.0 s after a 1.07 s pause. The first reply went calm, grateful, curious, a 0.6 s thought, then on.
+
+## Stage 39 — Seeded procedural worlds, living NPCs, world saves, crowd LOD, and `--debug-001`
+
+Owner request: default gameplay should generate a random seeded world without Aru/Sena/Luma, populated with many living NPCs that have their own daily lives, persist extra NPCs inside the world save file, prioritize optimization, and keep the classic Aru/Sena/Luma world behind `--debug-001`.
+
+- `game/chronicles_game/src/terrain.rs`: `is_debug_001()` and random clock-seeded `LAND` generation (explicit `--seed` still overrides; `--debug-001` & preview/test flags keep `profile::SEED`).
+- `game/chronicles_game/src/roster.rs` (new): dynamic `Roster`, `LifeRole`, `ResidentEntry`, thread-local race-free mirror (`sync_active`), `build_procedural_world` (default 16 residents, 4–5 completed procedural houses, distinct era/culture/names with zero Aru/Sena/Luma), and `add_new_npc` (`Insert` key).
+- `game/chronicles_game/src/life.rs` (new): autonomous daily routines (`Sleep`, `Morning`, `Work`, `Social`, `Evening`) evaluated every 20 ticks; builders visit active construction sites, others work/socialize and return inside their procedural homes at night.
+- Dynamic `Vec` refactor across `folk.rs`, `blood.rs`, `stride.rs`, `growth.rs`, `figure.rs`, `market.rs`, `needs.rs`, `direct.rs`, `identity.rs`, `travel.rs`, `build/mod.rs`, `studio.rs`, `studio/generator.rs`, and `talk/*` (replacing hardcoded 3-resident arrays).
+- Crowd performance LOD in `figure.rs`, `hair_motion.rs`, `body_motion.rs`, `tears.rs`, `growth.rs`, and `talk/chat.rs`: distance tiers (0 near full detail, 1 mid staggered 2×, 2 far staggered 4×, 3 culled), max 2 concurrent body-growth tasks, and spatial pre-filter for NPC-to-NPC chats.
+- `save.rs`: optional `roster` field persisted to `saves/world-<seed>.json` for procedural worlds (omitted for classic `--debug-001` saves so existing byte-identity guarantees remain unchanged).
+- `main.rs`: default random procedural world startup, `--debug-001` classic Aru/Sena/Luma mode, `--residents N`, and `--profile-crowd` benchmark.
+
+## Stage 38 — Procedural architectural blueprints, AI composer, animated construction, and enterable interiors
+
+Owner request: procedural code-only village buildings designed first on an architectural blueprint ("blue paper") like *The Sims*, automatically arranged/adapted by AI to match era and culture (deferring resource costs for now), animated through era-appropriate construction phases before completion, with real walkable interiors for both player and NPCs — prioritizing optimization.
+
+- `crates/chronicles_build` (new, Bevy-free):
+  - `blueprint.rs`: 10 × 10 m grid `Blueprint`, `RoomKind`, `WallEdge`/`WallKind` (`Solid`, `Doorway`, `Window`, `Arch`), `RoofStyle`, interior & exterior `FixtureKind`, BFS connectivity validation, and decimetre `WalkRect` wall colliders with open 0.7 m doorways.
+  - `style.rs`: `ArchitecturalStyle` covering all 10 real-world `Era`s × 6 `CultureKey`s (foundations: earth ring, stilts, stone plinth, brick footing, concrete slab; scaffolding: sapling poles, timber poles, timber planks, steel tubular; roof profiles, glazing, palettes).
+  - `architect.rs`: deterministic AI architectural composer (`generate_house`, `adapt_to_era_culture`, `apply_proposal`) completing walls, exterior/interior doorways, era-appropriate windows, room furnishings with walkway clearance, exterior fixtures, and Indonesian architectural notes.
+  - `construction.rs`: 5-stage era-adapted construction progression (`SitePrep` → `Framing` → `WallsAndOpenings` → `Roofing` → `Finishing` → `Complete`) with site cordon during construction and open interior on completion.
+- `game/chronicles_game/src/build/` (new):
+  - `mod.rs`: `VillageBuild` plugin, `B` shortcut to open Blueprint Mode, live translucent 3D terrain ghost, shared material handles (1 opaque + 1 ghost pair), 12 Hz quantized mesh updates during construction (0 rebuilds once complete), O(1) Sims-style roof cutaway when inside, distance-culled shadowless interior lighting, `--build-preview`, and `--profile-build`.
+  - `mesh.rs`: code-only procedural `shell` + `roof` welded meshes (foundations, stilts/plinths, era scaffolding, timber/log/brick/modern walls, open hinged doors, shuttered/glazed windows, 5 roof profiles, interior furniture & exterior props).
+  - `ui.rs`: Prussian-blue Sims-style 10 × 10 drafting sheet + Era/Culture/Roof/Tool/AI panel with strict dirty-flag updates.
+  - `ai.rs`: optional non-blocking local LLM architectural consultant (falls back cleanly to deterministic AI when offline).
+- Integration: `direct.rs` & `planet.rs` (wall collision + elevated interior `ground_y`), `cinema.rs` (cursor release in Blueprint Mode + wall camera collision), `folk.rs` (NPCs shelter inside completed village buildings via doorways), and `save.rs` (backward-compatible optional `buildings` ledger).
+
+## Stage 37 — Feelings learned from actors, and voices with levels of detail
+
+Owner request: learn from recordings how anger, sorrow, joy and pain are spoken, keep the characters' own voices, and spend little on it, with levels of detail for voices.
+
+- **`tools/voice/acting.bin`** (155 kB): what six Indonesian actors share in six feelings, learned through the unchanged networks of Supertonic 3 from 491 recordings under CC BY 4.0. It is added to the voice of whoever speaks and costs no work while they do. See `tools/voice/README.md`.
+- Strong feelings break a line at every sign and are silent for longer. In a long sad line the silences went from 12% to about 28% of the time; the actors have 26%.
+- **Four levels of detail** (`Detail` in `voice/human.rs`), see FACE.md. Work for each second of speech on the development machine: 78 ms for residents among themselves, 102 ms for ordinary talk, 127 ms with feeling, 221 ms for tears, pain, terror and rage. Before, every phrase but the first took 221 ms.
+- **Residents who talk with each other are heard** within 12 m, one voice at a time. The player's talk and every cry take the word from them.
+
+- **Stabbed, and quieter.** The scream is 6.6 dB and the wounded line about 5.5 dB softer than before. The line stammers, breaks off, bubbles and is coughed through (`Blood` in `voice/strain.rs`). A recogniser no longer understands every word of it; the caption shows them.
+
+Open: whether the feelings sound natural is for the owner's ear. Laughter is the least clear (93% of the letters). The actors never recorded pain; it is mixed from fear and anger. A film in the public domain was searched for screams and gave none that could be told from its music, so the cry at a stab is unchanged.
+
+## Stage 36.9 — Room to talk, sound that stays, and a voice in pain
+
+Owner request: two who go through each other, the sound of the game that disappears after a stabbing, and a wounded voice that is hoarse, natural and strong.
+
+- **Talks opened from too near.** The one spoken to stepped back 0.6 m at most, and not at all if both stood in one place or something was behind them, while the player's figure went back to its own place. Now both make room (`bearing::Room`): each goes half the way, or one of them all of it, or to the side, wherever there is ground. From 0.34 m they are 1.17 m apart after a second.
+- **Silence after a stabbing.** One cry in six held a single sample that was no number, and the echo of the room kept it for good. The cry no longer makes one, and `Reader` and `Room` let none through.
+- **A voice in pain** (`voice/strain.rs`): see FACE.md. All voices are also about 1.6 dB stronger.
+- Kisses on a cheek or the forehead wait until the heads have arrived.
+- `--capture-knife` also takes `--gap=N` (a talk from N tenths of a metre) and `--deed=N`, with `--sena` and `--in-talk`.
+
+Recordings from games and films are not used: they belong to their makers and actors, and the repository is public under the GPL. The scream collections that were looked at (VIVAE, Nonspeech7k, Deeply) are for non-commercial use only, which does not go with the GPL either. (Stage 37 found two corpora of actors that are free, and trains without the model's own code.) Open: whether the voice is natural enough is for the owner's ear. By a rough measure a nose still sinks up to 2.5 cm into the forehead it kisses.
+
+## Stage 36.8 — A camera for the mouse, and blood that runs and is thrown
+
+Owner request: keep the film camera as the camera of the game, move it with the mouse and zoom with the wheel, a cry only at the stab, and blood as real as the tears that also splashes.
+
+- `cinema.rs`: the mouse takes the camera round the player and up and down, the wheel from 1.4 to 12 metres. It stops before the stone house, stalls, wells, beds and the ground. Trees and people do not stop it. In the close scenes the mouse takes over from the automatic angle.
+- The window keeps the pointer while the game is played. **Esc** gives it back, a click takes it again. Conversations and the studio free it by themselves. **K** still shows the view from above.
+- **WASD** goes by where the camera looks, at any angle, and slides along walls (`Control::roam`). In the view from above the keys mean what they did.
+- One cry when the blade goes in, then the spoken line, then silence.
+- Blood runs, drips, splashes and shines: see BODY.md.
+- `--capture-knife` also takes `--turns`, `--fine`, `--near`, `--face` and `--luma`.
+
+The whole scene took 42 to 48 s to play and photograph, as it did before; the splash itself has not been measured alone. Open: the mouse has been checked in tests and through a scripted camera, not by a hand in a running window. Blood in deep shade is very dark, and a crowd has not been measured.
+
+## Stage 36.7 — Closer touches, a camera like a film, and the knife
+
+Owner request: finer and smoother animation for two people, a cinematic camera and world while playing, and killing with a knife: a place to choose, blood, pain and feelings that depend on the character, a frightening aftermath, dead eyes, and blood that reaches the ground and the river. Blood only, no gore.
+
+- Hugs and kisses begin with a look and a hand, lean and sway together, and end in a slow letting go.
+- `cinema.rs`: a camera low behind the player that goes near when two people touch or a knife is drawn, slows time at the blow and looks for the side from which the victim's face is seen. **K** switches between it and the view from above.
+- `cinema/film.rs`: glow, split tones, grain, soft edges and depth of field. After a killing the colour drains except for red, the picture beats with the heart and doubles.
+- `soundscape/dread.rs`: the blow, the fall, heartbeat, ringing ears, breath and a low hum, all made in code.
+- `talk/blade.rs`, `blood.rs`, `together/stab.rs`: see BODY.md. `talk/cries.rs`, `voice/cry.rs`: see FACE.md.
+- `--capture-knife` plays it all and writes pictures to `target/knife-preview`. `--at-river`, `--only-love`, `--only-walk`, `--place=0..6` and `--no-film` change what it plays.
+
+Measured on the development machine (RTX 3050 laptop, development build): the blood takes 0.03 ms of a frame, 0.2 ms in the slowest twentieth. The same 1200 frames of the scene took 20.0 s with the film camera and 21.5 s without. The two show different pictures, so this only says that the film costs no more than it saves. A cry is ready about 0.28 s after it is asked for. Open: nobody but a measuring program has listened to the cries yet, the cries and voices are not accepted as natural, a crowd has not been measured, and a killing is remembered by those who saw it and they run, but nobody comes to judge it.
+
+## Stage 36.6 — Smoother hair, muscles and movement in the studio
+
+Owner request: hair as smooth and tidy as in the references, softer collar bones, belly muscles that follow the slider, and the body's movement back in the studio.
+
+- People in the studio breathe, gesture, walk and run again. Movement on the Body page chooses what they do.
+- Muscle tone shapes the belly, chest, back and arms in the mesh and draws the furrows between them in the skin shader. Fat and age cover them.
+- Outfit chooses the clothes. A short top and an open waistcoat with jeans are new and bare the belly. Residents keep what they were born to wear.
+- Hair is combed: even colour, finer strands, one band of light, fuller fringes without gaps, a closed parting and front locks cut in layers.
+
+Measured on the development machine (RTX 3050 laptop): building the hair takes 3.0 ms instead of 2.2 ms, once per change, with about a fifth more vertices. The graphics load in a portrait was 42 to 44 % against 40 to 43 % before, close to what two runs differ by. The skin shader takes 3 to 4 s to compile at the first start after a change, and the skin is missing until then. Open: a boot can cut through the leg of the jeans in a long stride, and crowds have not been measured.
+
+## Stage 36.5 — Clothes, proportions and hair
+
+Clothes are cut and sewn as a mesh of their own (`wear.rs`) from eight woven fabrics (`cloth.rs`) and no longer painted on the skin. The covered skin is left out. Shoulders, arms, waist, hips and legs have new proportions, the shoulder has a new joint table, and the head is five hundredths smaller. Collarbones, the notch between them, shoulder blades and knees show, less on the fat and more on the thin. Eight cuts of hair join the nine, among them braids with ribbons. Portraits have a side light and a grey backdrop. Saves are unchanged. Residents nobody edited look different, since their cut is drawn from a new list.
+
+Checked at −90 and 90 in weight and at 85 years, with every cut, in the studio and in a talk. The spiky and tousled cuts were then rebuilt as wedges that lie over the head like tiles and lift off it at their points, and thin shadows on skin are softened. Open: hands sometimes miss the cheeks by a few centimetres, and crowds have not been measured.
+
+## Stage 36.4 — Finer skin, eyes, lashes, brows and hair
+
+Owner request, with pictures of a character from another game as the measure: skin and proportions of that level of detail, more of it around the eyes, and finer, softer lashes, brows and hair. The pictures set the level, not the likeness. Everything still comes from the seed and the sliders.
+
+- `face/rig.rs`, `features.rs`, `skin.rs`: smaller eyes and irises, a slimmer nose with a round ridge, fuller lips and a narrower mouth, lower and wider brows, softer colour in the sockets, shade under the hair and under the upper lid.
+- `portrait.rs`: strands, lashes and brow hairs are drawn by the shader, for every sample of a pixel. Highlights along the strands, light under the skin, grain, uneven colour, the fold of the lid, fibres of the iris.
+- `face/hair.rs`, `hair_motion.rs`: tangents along the locks, also while they move. The cap on the skull has the material of the locks.
+- `surface.rs`: the neck ends in the tone of the body, which removes a jagged seam. A smaller pupil.
+- `studio.rs`: `--capture-portrait` also shows a man and two old people.
+- Median CPU work per update, on an i5-12450HX: head 1.77 to 1.90 ms, eyes 0.107 to 0.113 ms, building the hair 1.57 to 1.65 ms. Triangles of the hair are unchanged.
+- Hair and lashes cast shadows strand by strand (`portrait.rs`), in portraits (`viewpoint.rs`) and settled conversations (`talk/look.rs`), where the sun's shadow map now goes to the people. Light under the skin no longer turns blue where such a shadow ends.
+- The outline of the hair is round: the rows of a lock lie closer together over the head, and strands thin out at the rim. No triangle was added.
+- Not there yet beside the pictures: long locks still bend in visible steps where they hang, and a small dark gap can show at the hairline under a fringe.
+
+## Stage 36.3 — Voices learned from people
+
+Owner request, after no voice made by rule sounded natural enough: use an open AI voice, many voices blended by seed, expressive, optimised in Rust, and never out of step with text and animation. The owner approved the download of Supertonic 3 (Supertone, OpenRAIL-M, 401 MB).
+
+- `crates/chronicles_speech` (new): runs the model without ONNX Runtime. Its output differs from ONNX Runtime by less than 0.00012 at the most. Only `serde_json` is needed.
+- `talk/voice/human.rs` (new): a mixture of the model's voices for every seed, moods, phrases taken from a reply that is still being written, letter times for captions, lips and tongue. `stream.rs`: its place on the thread "npc voice". `voice.rs`, `room.rs`, `soundscape.rs`: the device gets 48 kHz.
+- `tools/voice/setup.ps1` and `README.md` (new). The model is not committed. Without it the game speaks as before.
+- The studio has the engine **AI**, which is the usual one once the model is there. `--voice-say` speaks lines into files. A conversation shows "Suara dibuat AI".
+- Measured on an i5-12450HX with four threads: a phrase is heard 0.12 to 0.17 s after its first sign has been written, up to 0.21 s while the game runs beside it. Eight steps need about a fifth of the time that the speech lasts. The model adds about 0.4 GB of memory.
+- An Indonesian recogniser misheard 0 to 2.4% of the letters in ordinary sentences, against about 22% with the engines by rule. Letters appear 20 ms from where it hears them, nine in ten within 50 ms. It cannot say whether a voice sounds natural. The owner listened to six people in seven moods on 23 December 2026: the voices stay for now, but are not yet as natural as wanted.
+- The recogniser, its scripts and its measurements are not part of the repository.
+
+## Stage 36.2 — Two more speech engines and a sound generator
+
+Owner request: speech that is clear, moves naturally and is neither halting nor singing, by code alone, compared fairly with the engine there is; and a page in the studio to give a voice by its seed and to hear it say what is typed.
+
+- `talk/voice/{spell,speech,mouth,formant,stream}.rs` (new): Indonesian spelling to sounds, planning by phrase, continuous movement, an LF source with moving resonances, and a hybrid with the tube. `talk/voice/{lab.rs,lab.html}` (new): `--voice-lab` writes the page to compare them on.
+- `talk/booth.rs`, `studio/sound.rs` (new): the voices given in the studio and the page **Voice**. `save.rs`: the optional `voices` field. `main.rs`: `--voice-lab` and `--capture-voice`.
+- The tube remained the engine of the game. `CHRONICLES_VOICE=forman` or the page **Voice** changes it.
+- Measured over eight calm sentences of a woman: the range of the pitch is 4.9 semitones instead of 12.1, and it turns 3.1 times a second instead of 6.2. Work is 0.35% of one core at 24 kHz, and the first block is ready 0.2 ms after the words, without the delay of the sound card. The hybrid needs four times as much and turns more often. Nobody but the owner can say whether it sounds natural.
+- A shouting woman first ran into the limiter with 8.5% of her samples. A soft compressor before it left 0.07%.
+
+## Stage 36.1 — The generator shows the body, and speech has a rhythm
+
+Owner request: see the body's movement in the expression generator, and a voice that sounds less like a robot.
+
+- `studio/generator.rs`, `studio.rs`: an expression is shown on the whole body. **Face**, **Body** and **Replay**, keys **H** and **P**. Another seed begins its movement at once.
+- `talk/voice/prosody.rs`: words differ in weight, length and height, and long sentences fall into groups.
+- The owner wants no speech model: voices stay procedural, each from the seed of its resident, and women and men must be told apart.
+- `talk/voice/tract.rs`: the length of throat and mouth varies freely between people. Before, it was rounded to one of two sizes, and some women had a man's. The wave now runs at the speaker's own rate.
+- `talk/voice/synth.rs`: the folds shut firmly, so that vowels ring up to 4 kHz where there was only hiss. Less hiss, softer bursts, a melody of 6 to 8 semitones instead of 3 to 4, soft endings, creak at the low end of a sentence. The folds move at the full 24 kHz, and high sounds leave through the lips instead of ringing on.
+- `talk/voice.rs`, `articulation.rs`: the tongue glides from sound to sound, open vowels last longer than close ones, neighbouring consonants share their time, and no two vowels last quite the same.
+- Measured beside samples of VocalTractLab (GPL-3.0), the owner's voices were clear but hardly moved. Lips and tongue now overlap from sound to sound, pitch and loudness move more, and feelings act on mouth, melody and endings, towards the manner of a voice actor.
+- `talk/voice/room.rs` (new): faint echoes from the ground and surroundings, a little different in each ear.
 
 ## Stage 36 — Bodies that feel, touch, fall ill and grow old
 

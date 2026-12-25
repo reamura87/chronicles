@@ -165,6 +165,10 @@ impl LipForm {
             },
             _ => Self::default(),
         };
+        let full = if p.broad { 0.35 } else { 1. };
+        form.upper += 1.45 * full;
+        form.width -= 0.075 * full;
+        form.lower += 1.75 * full;
         // Keep some travel at both ends even on a full or thin preset.
         let fullness = p.value(profile::LIP_VOLUME);
         let height = |base: f32, field, range: f32| {
@@ -234,7 +238,7 @@ impl Face {
         let open = (p.sliders[15] as f32 * 0.01).max(e.open);
         let smile = (e.smile + p.value(14) * 0.65).clamp(-1., 1.);
         let spacing = 32. + p.value(3) * 3.3;
-        let size = (if p.broad { 1.16 } else { 1.26 }) + p.value(10) * 0.14;
+        let size = (if p.broad { 1.07 } else { 1.14 }) + p.value(10) * 0.14;
         // Horizontal scale, opening, corner slope, taper and upper-lid peak.
         // All displacements below are evaluated on the rim and its neighbours.
         let (span, opening, tilt, contour, peak, hood) = match p.eye_shape() {
@@ -335,6 +339,14 @@ impl Face {
         let [base, variant, broad] = REST[i];
         let v = base.lerp(variant, self.mix);
         if self.p.broad { v.lerp(broad, 0.84) } else { v }
+    }
+
+    /// What the shader needs to draw the fold of the lids where [`Self::fold`]
+    /// bends the skin, and a number of their own between 0 and 1.
+    pub(in super::super) fn lids(&self) -> Vec4 {
+        let fold = self.p.value(profile::FOLD);
+        let own = ((self.p.seed >> 33) & 255) as f32 / 255.;
+        Vec4::new(9.18 + 2.76 * fold, self.hood, 0.80 + 0.30 * fold, own)
     }
 
     pub(super) fn fold(&self, x: f32, y: f32) -> f32 {
@@ -628,6 +640,11 @@ impl Face {
             q.y += 5.8 * ramp((-y - 13.) / 89.) * front;
             q.z += 1.6 * gauss(x / 20., (y + 96.) / 13.) * front;
         }
+        // The ridge of the nose is round, not an edge.
+        q.z -= 0.75 * gauss(x / 2.6, 0.) * ramp((y + 36.) / 10.) * ramp((16. - y) / 12.) * front;
+        // Slender wings and a small, defined tip. The bridge keeps its width.
+        let slim = if p.broad { 0.07 } else { 0.17 };
+        q.x *= 1. - slim * gauss(x / 17., (y + 39.) / 12.) * front;
         q
     }
 

@@ -43,6 +43,13 @@ impl Grid {
     }
 }
 
+/// How fast something that floats at a place is carried along, in metres a
+/// second.
+pub(crate) fn stream(c: &direct::Control, at: Vec2) -> Vec2 {
+    let v = Frame::new(c, 1., 0.).raw_current(at.x.round() as i32, at.y.round() as i32);
+    v.normalize_or_zero() * (v.length() / 42.).min(0.8)
+}
+
 impl<'a> Frame<'a> {
     fn new(c: &'a direct::Control, alpha: f32, time: f32) -> Self {
         Frame {
@@ -110,16 +117,16 @@ impl<'a> Frame<'a> {
         let g=self.c.global(x,z);
         if !planet::home(g.x,g.y) {return self.c.surface(g).flow;}
         let x=terrain::wrap(x);
-        if terrain::LAND.ocean(x as f32,z as f32)<0. {return Vec2::new(5.,-14.);}
+        if terrain::land().ocean(x as f32,z as f32)<0. {return Vec2::new(5.,-14.);}
         if x.abs().max(z.abs())>hydro::EXTENT {return Vec2::ZERO;}
         let [u,v]=self.c.motion.flux.get(index(x,z)).copied().unwrap_or_default();
         let [a,b]=self.c.motion.previous_flux.get(index(x,z)).copied().unwrap_or_default();
         let flux=Vec2::new(a as f32,b as f32).lerp(Vec2::new(u as f32,v as f32),self.alpha);
         // Sub-grid drift fades with the last water in the channel.
         let z=z as f32;
-        let river=terrain::LAND.river(z);
-        if (x as f32-river).abs()<terrain::LAND.width(z)+0.75 && z.abs()>1.5 {
-            let tangent=Vec2::new(terrain::LAND.river(z+0.5)-terrain::LAND.river(z-0.5),1.).normalize();
+        let river=terrain::land().river(z);
+        if (x as f32-river).abs()<terrain::land().width(z)+0.75 && z.abs()>1.5 {
+            let tangent=Vec2::new(terrain::land().river(z+0.5)-terrain::land().river(z-0.5),1.).normalize();
             flux+tangent*23.*terrain::smooth(self.depth(x,z as i32)/0.32)*(1.-terrain::smooth(flux.length()/22.))
         } else {flux}
     }
@@ -150,11 +157,11 @@ impl<'a> Frame<'a> {
         let deep = Vec3::new(0.018, 0.134, 0.166);
         let mut c = shallow.lerp(deep, (d * 2.1).min(1.))
             + Vec3::splat(0.016 * (1. + a.cos() * b.sin()) + 0.066 * speed * phase.sin().max(0.));
-        if x.abs()<=terrain::HALF && z < -R && (p.y - relief::FALL).abs() <= 2. {
+        if x.abs()<=terrain::HALF && z < -R && (p.y - terrain::land().fall_z()).abs() <= 2. {
             let foam = (0.5 + 0.5 * (a * 3. + phase).sin()) * 0.22 + 0.14;
             c = c.lerp(Vec3::new(0.74, 0.98, 1.), foam);
         }
-        if z>R && d<0.31 && planet::home(x,z) {
+        if (z>R || (!terrain::land().is_classic() && terrain::land().ocean(x as f32, z as f32) < 8.)) && d<0.31 && planet::home(x,z) {
             c=c.lerp(Vec3::new(0.53,0.69,0.59),0.56*(1.-d/0.31));
         }
         (Vec3::new(p.x,h,p.y),n,c)
@@ -164,12 +171,12 @@ impl<'a> Frame<'a> {
     // with tapered ends and a new travel distance each rendered frame.
     fn streak(&self,batch:&mut Batch,x:i32,z:i32,corners:&[(Vec3,Vec3,Vec3);4]) {
         let v=self.current(x,z);
-        if x.abs().max(z.abs())>R && terrain::LAND.hash(x,z,843)<0.67 {return;}
+        if x.abs().max(z.abs())>R && terrain::land().hash(x,z,843)<0.67 {return;}
         if v.length_squared()<1. || self.depth(x,z)<0.01 {return;}
         let dir=v.normalize();
         let side=Vec2::new(-dir.y,dir.x);
         let speed=(v.length()/100.).min(1.);
-        let seed=terrain::LAND.hash(x,z,107);
+        let seed=terrain::land().hash(x,z,107);
         let phase=(seed+self.time*0.95).fract();
         let middle=Vec2::splat(0.5)+dir*(phase-0.5)*0.65+side*(seed-0.5)*0.18;
         let pt=|p:Vec2|{
@@ -188,8 +195,8 @@ impl<'a> Frame<'a> {
 
     // Ribbons follow a parabolic arc from the lip to the receiving pool.
     fn cascade(&self,out:&mut Batch){
-        let z=relief::FALL;
-        let land=*terrain::LAND;
+        let z=terrain::land().fall_z();
+        let land=terrain::land();
         let lip_x=land.river(z-1.).round() as i32;
         let pool_x=land.river(z).round() as i32;
         let depth=self.depth(lip_x,z as i32-1);
@@ -250,8 +257,8 @@ impl<'a> Frame<'a> {
             }
             let blend=4.*wet*(1.-wet);
             if blend>0.0001 {
-                let coarse=terrain::LAND.noise(p.x,p.z,0.49,529);
-                let grain=terrain::LAND.noise(p.x,p.z,0.17,530);
+                let coarse=terrain::land().noise(p.x,p.z,0.49,529);
+                let grain=terrain::land().noise(p.x,p.z,0.17,530);
                 let ripple=0.006*(p.x*7.+p.z*11.-self.time*1.9).sin();
                 p.y+=blend*((coarse-0.5)*0.071+(grain-0.5)*0.039+ripple);
                 let depth=(p.y-floor).max(0.);
@@ -378,7 +385,8 @@ impl<'a> Frame<'a> {
             batch.append(part);
             levels.extend(part_levels);
         }
-        let falls=terrain::chunk(terrain::LAND.river(relief::FALL),relief::FALL);
+        let fz=terrain::land().fall_z();
+        let falls=terrain::chunk(terrain::land().river(fz),fz);
         if (falls.0-center.0).abs().max((falls.1-center.1).abs())<=2 {
             self.cascade(&mut batch);
         }
@@ -481,12 +489,13 @@ fn water_material(images:&mut Assets<Image>)->StandardMaterial {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Bevy system parameters
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 pub fn draw(
     mut commands: Commands,
     c: Res<direct::Control>,
     rig: Res<CameraRig>,
     view: Option<Res<viewpoint::View>>,
+    (time, editor, talk): (Option<Res<Time>>, Option<Res<studio::Editor>>, Option<Res<talk::Talk>>),
     obstacles: Query<&Obstacles>,
     clock: Res<TickAccumulator>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -495,12 +504,33 @@ pub fn draw(
     reflection: Res<mirror::Target>,
     weather: Res<weather::Weather>,
     surface: Query<&Mesh3d, With<Surface>>,
-    mut dry:Local<bool>,
+    mut dry: Local<bool>,
+    mut cache_state: Local<(f32, Option<(i32, i32)>)>,
+    spilt: Option<Res<figure::blood::Spilt>>,
 ) {
-    let center=terrain::focus(&rig,view.as_deref());
-    let empty=c.dry_window(center);
-    if empty && *dry && !surface.is_empty(){return;}
-    *dry=empty;
+    let center = terrain::focus(&rig, view.as_deref());
+    let empty = c.dry_window(center);
+    if !surface.is_empty()
+        && (editor.is_some_and(|e| e.open) || talk.is_some_and(|t| t.still()))
+    {
+        return;
+    }
+    if empty && *dry && !surface.is_empty() {
+        return;
+    }
+    if !surface.is_empty()
+        && cache_state.1 == Some(center)
+        && let Some(dt) = time.as_deref().map(Time::delta_secs)
+        && dt > 0.0
+    {
+        cache_state.0 += dt;
+        if cache_state.0 < 1.0 / 30.0 {
+            return;
+        }
+        cache_state.0 = 0.0;
+    }
+    cache_state.1 = Some(center);
+    *dry = empty;
     let alpha = (clock.0 / TICK_SECONDS).clamp(0., 1.);
     let interval=c.motion.interval.max(1);
     let frame = Frame::new(
@@ -522,16 +552,17 @@ pub fn draw(
     // Render-world-only meshes are moved into the renderer instead of cloned.
     mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
     let rain=if weather.rain()>0.01 {Vec4::new(weather.rain(),weather.time,0.,0.)}else{Vec4::ZERO};
+    let murk=spilt.map(|s|s.rows()).unwrap_or_default();
     if let Ok(handle) = surface.single() {
-        if materials.iter().any(|(_,m)|m.extension.weather!=rain) {
-            for (_,m) in materials.iter_mut(){m.extension.weather=rain;}
+        if materials.iter().any(|(_,m)|m.extension.weather!=rain || m.extension.murk!=murk) {
+            for (_,m) in materials.iter_mut(){m.extension.weather=rain;m.extension.murk=murk;}
         }
         meshes.insert(handle.0.id(), mesh);
         // Insert reports Added; flag Modified too so the old GPU allocation is freed.
         let _ = meshes.get_mut(&handle.0);
     } else {
         let material=light::Water{base:water_material(&mut images),extension:light::Reflection {
-            scene:reflection.0.clone(),plane:terrain::WATER,weather:rain,
+            scene:reflection.0.clone(),plane:terrain::WATER,weather:rain,murk,
         }};
         commands.spawn((Surface,Mesh3d(meshes.add(mesh)),MeshMaterial3d(materials.add(material)),
             Transform::default(),bevy::render::view::NoFrustumCulling,Name::new("Water")));

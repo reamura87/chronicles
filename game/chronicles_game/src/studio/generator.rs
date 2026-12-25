@@ -3,8 +3,9 @@
 //! the resident then holds in the world, in conversations and in the save.
 //!
 //! It stands next to the face sliders while they are open, and the resident
-//! wears the face chosen in it, so a seed is judged by the face it makes. In
-//! the full-length view the body does what the same seed has it do.
+//! wears the face chosen in it. Whoever wears one is seen from head to foot,
+//! because the same seed also decides what the body does. A button brings the
+//! face alone into view, and another lets the body begin again.
 use super::panel::{GOLD, INK, JADE, LIGHT, LINE, MUTED, ORIGIN, place};
 use super::*;
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
@@ -13,14 +14,14 @@ use talk::{FACES, Given, SEEDS, Seeds, natural};
 
 const W: f32 = 320.;
 const X: f32 = 16.;
-const TOP: f32 = 62.;
+const TOP: f32 = 84.;
 /// The faces stand in two columns: the plain face, then each expression.
 const CELLS: usize = FACES.len() + 1;
 const ROWS: usize = CELLS.div_ceil(2);
 /// The tallest and the shortest a row of the table may be.
-const PITCH: (f32, f32) = (24., 16.);
+const PITCH: (f32, f32) = (24., 15.);
 /// Everything but the table and the mix.
-const REST: f32 = 214.;
+const REST: f32 = 236.;
 /// What a seed makes of an expression, left out where the window is too short.
 const MIX: f32 = 93.;
 /// Two kinds of it and two habits. What the body does stands under them.
@@ -31,6 +32,11 @@ const PAST: usize = 200;
 /// What can be clicked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
+    /// The face alone, or the whole body.
+    Near,
+    Whole,
+    /// The movement from its beginning.
+    Replay,
     /// The plain face, then each expression.
     Face(usize),
     Less,
@@ -45,7 +51,10 @@ pub enum Target {
 
 use Target::*;
 
-const BUTTONS: [(Target, &str); 8] = [
+const BUTTONS: [(Target, &str); 11] = [
+    (Near, "Face"),
+    (Whole, "Body"),
+    (Replay, "Replay"),
     (Less, "-"),
     (Seed, ""),
     (More, "+"),
@@ -108,6 +117,9 @@ impl Layout {
         let row = self.under() + 30.;
         let last = self.last();
         let (x, y, w, h) = match target {
+            Near => (0., 55., 92., 22.),
+            Whole => (98., 55., 92., 22.),
+            Replay => (196., 55., 92., 22.),
             Face(i) => (
                 (i / ROWS) as f32 * 146.,
                 TOP + (i % ROWS) as f32 * self.pitch,
@@ -152,6 +164,8 @@ pub struct Generator {
     /// The face on show, and the real seconds it has been.
     shown: Option<(usize, Cue, u32)>,
     age: f32,
+    /// How often one has been begun.
+    begun: u32,
     hover: Option<Target>,
     wheel: f32,
     draws: u64,
@@ -161,6 +175,11 @@ impl Generator {
     /// Real seconds since the face on show began.
     pub fn age(&self) -> f32 {
         self.age
+    }
+
+    /// Changes whenever the body is to begin its movement anew.
+    pub fn begun(&self) -> u32 {
+        self.begun
     }
 
     fn keep(&mut self, who: usize, face: usize, given: Given) {
@@ -236,13 +255,15 @@ pub fn generate(
         return;
     }
     if keys.just_pressed(KeyCode::KeyQ) {
-        editor.expression = (editor.expression + CELLS - 1) % CELLS;
+        let last = (editor.expression + CELLS - 1) % CELLS;
+        editor.wear(last);
     }
     let here = (who, editor.expression);
     if editor.section != 0 || desk.typing.as_ref().is_some_and(|t| t.at != here) {
         desk.finish(&seeds);
     }
     desk.hover = None;
+    let mut again = false;
     if editor.section == 0 {
         let window = windows.single().ok();
         let layout = Layout::new(window);
@@ -256,6 +277,7 @@ pub fn generate(
             (KeyCode::KeyR, Random),
             (KeyCode::KeyZ, Back),
             (KeyCode::Delete, Reset),
+            (KeyCode::KeyP, Replay),
         ]
         .into_iter()
         .find(|(key, _)| keys.just_pressed(*key))
@@ -313,10 +335,13 @@ pub fn generate(
             }
         }
         match action {
-            Some(Face(i)) => editor.expression = i,
+            Some(Face(i)) => editor.wear(i),
+            Some(Near) => editor.frame(false),
+            Some(Whole) => editor.frame(true),
+            Some(Replay) => again = true,
             Some(Back) => {
                 if let Some(face) = desk.back(&mut seeds, who) {
-                    editor.expression = face;
+                    editor.wear(face);
                 }
                 next = seeds.clone();
             }
@@ -345,7 +370,10 @@ pub fn generate(
     let over = shown
         .and_then(|(_, cue, _)| talk::replay(cue))
         .is_some_and(|after| desk.age > after);
-    if desk.shown != shown || over {
+    if desk.shown != shown || again {
+        desk.begun = desk.begun.wrapping_add(1);
+    }
+    if desk.shown != shown || over || again {
         desk.shown = shown;
         desk.age = 0.;
     }
@@ -494,7 +522,7 @@ pub fn spawn_generator(mut commands: Commands) {
         12.,
         Left,
         MUTED,
-        "E Next   Q Previous   0-9 Type a seed\nR Random   Z Back   Del Reset   F5 Save",
+        "E Next  Q Previous  H Body  P Replay\n0-9 Seed  R Random  Z Back  Del Reset",
     );
 }
 
@@ -529,6 +557,7 @@ pub struct Shown {
     open: bool,
     who: usize,
     face: usize,
+    whole: bool,
     given: Given,
     typed: Option<String>,
     hover: Option<Target>,
@@ -562,6 +591,7 @@ pub fn draw_generator(
         open: editor.open && editor.section == 0 && !editor.eye_detail(),
         who,
         face: editor.expression,
+        whole: editor.full,
         given: seeds.given(&direct::actor(who)),
         typed: desk.typing.as_ref().map(|t| t.text.clone()),
         hover: desk.hover,
@@ -580,8 +610,8 @@ pub fn draw_generator(
     let layout = state.layout;
     let under = layout.under();
     let able = |target| match target {
-        Face(_) | RandomAll => true,
-        Less | Seed | More | Random => cue.is_some(),
+        Face(_) | RandomAll | Near | Whole => true,
+        Replay | Less | Seed | More | Random => cue.is_some(),
         Back => state.back,
         Reset => changed,
         ResetAll => !state.given.is_empty(),
@@ -619,7 +649,7 @@ pub fn draw_generator(
                 let count = state.given.len();
                 write(format!(
                     "EXPRESSION GENERATOR\n{}  /  {}",
-                    RESIDENTS[who].name,
+                    roster::name(who),
                     if count == 0 {
                         "all born with".to_owned()
                     } else {
@@ -632,6 +662,8 @@ pub fn draw_generator(
                 set(&mut node, layout.rect(target));
                 let fill = match target {
                     Face(i) if i == state.face => GOLD,
+                    Near if !state.whole => GOLD,
+                    Whole if state.whole => GOLD,
                     Face(_) => INK,
                     Seed => WELL,
                     Random if able(target) => JADE,
@@ -641,6 +673,8 @@ pub fn draw_generator(
                     bg.0 = match target {
                         Random if hover(target) => BRIGHT,
                         Face(i) if i == state.face => fill,
+                        Near if !state.whole => fill,
+                        Whole if state.whole => fill,
                         Seed => fill,
                         _ if hover(target) => HOVER,
                         _ => fill,
@@ -684,6 +718,8 @@ pub fn draw_generator(
                         paint(match target {
                             _ if !able(target) => DIM,
                             Random => INK,
+                            Near if !state.whole => INK,
+                            Whole if state.whole => INK,
                             _ => LIGHT,
                         });
                     }
@@ -813,22 +849,22 @@ pub(crate) fn capture_generator(
     }
     let name = match *frame {
         95 => {
-            editor.expression = of(Cue::Smile);
+            editor.wear(of(Cue::Smile));
             return;
         }
         216 => {
-            editor.expression = of(Cue::Angry);
+            editor.wear(of(Cue::Angry));
             return;
         }
         276 => {
-            editor.expression = of(Cue::Laugh);
+            editor.wear(of(Cue::Laugh));
             return;
         }
         312 => {
             if let Ok(mut window) = windows.single_mut() {
                 window.resolution.set(960., 540.);
             }
-            editor.expression = of(Cue::Sad);
+            editor.wear(of(Cue::Sad));
             return;
         }
         350 => {
@@ -1040,6 +1076,57 @@ mod tests {
             assert_eq!(seed(&app, 0, cue), born_with(&app, 0, cue));
         }
         assert!(app.world().resource::<Edits>().0.is_empty());
+    }
+
+    /// What somebody's body has begun, and what it is.
+    fn act(app: &mut App, who: usize) -> Option<(u32, chronicles_motion::act::Act)> {
+        let world = app.world_mut();
+        let mut poses = world.query::<(&ResidentVisual, &figure::Pose)>();
+        let (_, pose) = poses
+            .iter(world)
+            .find(|(r, _)| r.0 == direct::actor(who))
+            .unwrap();
+        pose.direction.act.map(|d| (d.turn, d.act))
+    }
+
+    #[test]
+    fn an_expression_brings_the_body_and_another_seed_moves_it_at_once() {
+        use KeyCode::*;
+        let mut app = studio();
+        let full = |app: &App| app.world().resource::<viewpoint::View>().full_length();
+        assert!(!full(&app));
+        click(&mut app, face_of(Cue::Laugh));
+        keys(&mut app, &[], 16);
+        assert!(full(&app), "a feeling is seen in the whole body");
+        let mut turn = act(&mut app, 0).expect("the seed moves the body").0;
+        let mut kinds = std::collections::BTreeSet::new();
+        for i in 0..12 {
+            // A drawn seed, the same one again by its key, and by its button.
+            match i % 3 {
+                0 => keys(&mut app, &[KeyR], 16),
+                1 => keys(&mut app, &[KeyP], 16),
+                _ => click(&mut app, Replay),
+            }
+            keys(&mut app, &[], 16);
+            let (now, kind) = act(&mut app, 0).unwrap();
+            assert!(now > turn, "it begins anew at once");
+            turn = now;
+            kinds.insert(format!("{kind:?}"));
+        }
+        assert!(kinds.len() > 1, "{kinds:?}");
+        // The face alone, for every expression, until the body is asked for.
+        click(&mut app, Near);
+        click(&mut app, face_of(Cue::Shy));
+        assert!(!full(&app));
+        keys(&mut app, &[PageDown], 16);
+        keys(&mut app, &[PageUp], 16);
+        assert!(!full(&app));
+        click(&mut app, Whole);
+        assert!(full(&app));
+        click(&mut app, Face(0));
+        assert!(!full(&app), "the plain face is shaped from close by");
+        click(&mut app, face_of(Cue::Angry));
+        assert!(full(&app));
     }
 
     #[test]

@@ -1,0 +1,1828 @@
+//! World Creation & Character Creation overlay (`F4`, shown automatically on
+//! fresh procedural launches unless `--debug-001` or `--skip-creation` is set).
+//!
+//! Lets the player:
+//! 1. Generate a world map from any numeric or text seed (with live deterministic
+//!    biome/height/culture preview).
+//! 2. Pick the starting civilization **Era** (defaults to **Paleolitikum** with
+//!    authentic prehistoric huts and hide/fur clothing) plus Culture & NPC count.
+//! 3. Create their character (name, sex, skin tone, hair style/color, iris color,
+//!    stature, build, and era-specific outfit) with live 3D preview right in the
+//!    middle of the screen.
+//!
+//! Performance discipline:
+//! - UI text & active styles update only when `ui_dirty` or resource changes.
+//! - Zero external assets or textures; shares Bevy's built-in font & UI batcher.
+//! - World rebuild runs strictly once when `Mulai Dunia` is pressed.
+
+use super::*;
+use bevy::input::ButtonState;
+use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use chronicles_mind::culture::{CULTURES, CultureKey, culture as culture_info};
+use chronicles_mind::era::Era;
+use chronicles_mind::lang::Lang;
+
+pub struct CreationPlugin;
+
+impl Plugin for CreationPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_event::<KeyboardInput>()
+            .init_resource::<Creation>()
+            .add_systems(Startup, spawn_ui)
+            .add_systems(
+                Update,
+                (
+                    handle_input,
+                    sync_live_preview,
+                    apply_new_world,
+                    sync_ui,
+                )
+                    .chain(),
+            );
+    }
+}
+
+/// Run condition mirroring `studio::closed`, `build::closed`, and `settings::closed`.
+pub(super) fn closed(creation: Option<Res<Creation>>) -> bool {
+    !creation.is_some_and(|c| c.open)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum InputFocus {
+    #[default]
+    None,
+    Seed,
+    Name,
+}
+
+#[derive(Resource, Clone, Debug)]
+pub struct Creation {
+    pub open: bool,
+    pub has_started: bool,
+    pub seed: u64,
+    pub seed_text: String,
+    pub era: Era,
+    pub culture: Option<CultureKey>,
+    pub resident_count: usize,
+    pub player_name: String,
+    pub player_male: bool,
+    pub skin_idx: usize,
+    pub hair_style: usize,
+    pub hair_color_idx: usize,
+    pub iris_idx: usize,
+    pub stature_idx: usize,
+    pub build_idx: usize,
+    pub outfit_idx: usize,
+    focus: InputFocus,
+    preview_dirty: bool,
+    map_dirty: bool,
+    launch_requested: bool,
+    ui_dirty: bool,
+    name_counter: u64,
+}
+
+impl Default for Creation {
+    fn default() -> Self {
+        let seed = terrain::land().0;
+        Self {
+            open: false,
+            has_started: false,
+            seed,
+            seed_text: seed.to_string(),
+            era: Era::Paleolithic,
+            culture: None,
+            resident_count: roster::DEFAULT_PROCEDURAL_NPCS,
+            player_name: "Bara".to_owned(),
+            player_male: true,
+            skin_idx: 2,
+            hair_style: 0,
+            hair_color_idx: 0,
+            iris_idx: 0,
+            stature_idx: 2,
+            build_idx: 2,
+            outfit_idx: 0,
+            focus: InputFocus::None,
+            preview_dirty: false,
+            map_dirty: true,
+            launch_requested: false,
+            ui_dirty: true,
+            name_counter: 1,
+        }
+    }
+}
+
+impl Creation {
+    pub fn startup(open: bool, seed: u64, era: Era, resident_count: usize) -> Self {
+        Self {
+            open,
+            has_started: !open,
+            seed,
+            seed_text: seed.to_string(),
+            era,
+            resident_count: resident_count.clamp(4, 24),
+            ui_dirty: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn build_sliders(&self) -> profile::Values {
+        let mut s = [50_u8; profile::COUNT];
+        s[6] = profile::cut_slot(self.hair_style % profile::CUTS.len());
+        s[7] = HAIR_COLORS[self.hair_color_idx % HAIR_COLORS.len()].1;
+        s[8] = SKIN_TONES[self.skin_idx % SKIN_TONES.len()].1;
+        s[9] = STATURES[self.stature_idx % STATURES.len()].1;
+        s[profile::MUSCLE] = BUILDS[self.build_idx % BUILDS.len()].1;
+        s[profile::IRIS] = profile::slot(
+            (self.iris_idx % profile::IRIS_PALETTE.len()) + usize::from(self.iris_idx % profile::IRIS_PALETTE.len() >= profile::INHERITED),
+            profile::IRIS_STOPS,
+        );
+        // Slots 0, 1, 3, 4 map directly to the 4 distinct outfits (skipping slot 2 "Own choice").
+        let outfit_slot = match self.outfit_idx % 4 {
+            0 => 0,
+            1 => 1,
+            2 => 3,
+            _ => 4,
+        };
+        s[profile::OUTFIT] = profile::slot(outfit_slot, profile::OUTFITS[0].len());
+        s[15] = 0;
+        s
+    }
+
+    fn effective_culture(&self) -> CultureKey {
+        let seed = parse_seed_text(&self.seed_text);
+        self.culture
+            .unwrap_or_else(|| CULTURES[(mix64(seed, 2, 13) as usize) % CULTURES.len()].key)
+    }
+}
+
+const SKIN_TONES: [(&str, u8); 6] = [
+    ("Cerah", 10),
+    ("Kuning Langsat", 26),
+    ("Sawo Matang", 46),
+    ("Cokelat Hangat", 64),
+    ("Sawo Gelap", 80),
+    ("Gelap", 95),
+];
+
+const HAIR_COLORS: [(&str, u8); 6] = [
+    ("Hitam", 5),
+    ("Cokelat Tua", 20),
+    ("Cokelat", 38),
+    ("Kemerahan", 58),
+    ("Pirang", 76),
+    ("Perak", 94),
+];
+
+const STATURES: [(&str, u8); 5] = [
+    ("Pendek", 22),
+    ("Agak Pendek", 36),
+    ("Sedang", 50),
+    ("Agak Tinggi", 66),
+    ("Tinggi", 82),
+];
+
+const BUILDS: [(&str, u8); 5] = [
+    ("Ramping", 22),
+    ("Proporsional", 38),
+    ("Atletis", 55),
+    ("Berisi", 70),
+    ("Kekar", 86),
+];
+
+const MALE_NAMES: [&str; 12] = [
+    "Bara", "Raka", "Tora", "Wira", "Kala", "Damar", "Jaka", "Surya", "Arga", "Nara", "Bima",
+    "Lingga",
+];
+const FEMALE_NAMES: [&str; 12] = [
+    "Tara", "Kira", "Maya", "Nusa", "Sari", "Rara", "Dipa", "Ayu", "Laras", "Senja", "Wulan",
+    "Ratna",
+];
+
+const NPC_COUNTS: [usize; 4] = [8, 12, 16, 20];
+
+fn mix64(seed: u64, a: u64, salt: u64) -> u64 {
+    let mut v = seed
+        ^ a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    v ^ (v >> 31)
+}
+
+/// Deterministically parse numeric seed or FNV-1a hash arbitrary seed text.
+pub(super) fn parse_seed_text(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return terrain::land().0;
+    }
+    let parsed = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u64>().ok()
+    };
+    let s = parsed.unwrap_or_else(|| {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for b in trimmed.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        mix64(h, trimmed.len() as u64, 0x5EED) & 0x7FFF_FFFF_FFFF
+    });
+    if s == 0 { 0x5EED_CAFE_1234 } else { s }
+}
+
+pub(super) fn parse_era_arg(raw: &str) -> Option<Era> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "paleolithic" | "paleolitikum" | "purba" => Some(Era::Paleolithic),
+        "neolithic" | "neolitikum" => Some(Era::Neolithic),
+        "bronze" | "bronzeage" | "perunggu" => Some(Era::BronzeAge),
+        "iron" | "ironage" | "besi" => Some(Era::IronAge),
+        "axial" | "axialage" | "aksial" => Some(Era::AxialAge),
+        "classical" | "klasik" => Some(Era::Classical),
+        "medieval" | "pertengahan" => Some(Era::Medieval),
+        "renaissance" | "renaisans" => Some(Era::Renaissance),
+        "industrial" | "industri" => Some(Era::Industrial),
+        "modern" => Some(Era::Modern),
+        _ => None,
+    }
+}
+
+fn format_year_id(year: i64) -> String {
+    if year < 0 {
+        format!("{} SM", -year)
+    } else {
+        format!("{} M", year)
+    }
+}
+
+fn era_summary_id(era: Era) -> &'static str {
+    match era {
+        Era::Paleolithic => "Desa pondok kulit & alang-alang, perapian batu, pakaian kulit & bulu purba.",
+        Era::Neolithic => "Gubuk beratap curam & lumbung awal, awal pertanian dan kain tenun sederhana.",
+        Era::BronzeAge => "Rumah bertumpuk batu & perunggu, perkampungan sungai & perdagangan awal.",
+        Era::IronAge => "Permukiman kayu & batu berpagar, pandai besi dan pakaian wol tebal.",
+        Era::AxialAge => "Balai desa dan rumah berteritisan, tradisi filsafat dan aturan adat awal.",
+        Era::Classical => "Rumah plester bertiang dengan atap limasan, tunik panjang & kota teratur.",
+        Era::Medieval => "Rumah rangka kayu beratap pelana, pasar desa & pakaian berjubah/rompi.",
+        Era::Renaissance => "Arsitektur jendela kaca & ornamen kota, zaman seni dan penjelajahan.",
+        Era::Industrial => "Bangunan bata bakar & cerobong asap, pabrik uap dan setelan kerja.",
+        Era::Modern => "Rumah beton datar berkaca lebar, gaya hidup dan pakaian kontemporer.",
+    }
+}
+
+fn outfit_label_id(era: Era, male: bool, idx: usize) -> &'static str {
+    if era == Era::Paleolithic {
+        let names = if male {
+            ["Jubah Bulu", "Rompi Pemburu", "Kulit Rusa", "Tunik Kulit"]
+        } else {
+            ["Kulit Rusa", "Tunik Kulit", "Jubah Bulu", "Rompi Pemburu"]
+        };
+        return names[idx % 4];
+    }
+    let names = if male {
+        ["Kemeja", "Rompi", "Tunik", "Rompi Terbuka"]
+    } else {
+        ["Gaun", "Rok Lipit", "Rok Bertingkat", "Atasan Pendek"]
+    };
+    names[idx % 4]
+}
+
+#[derive(Component)]
+struct CreationRoot;
+
+#[derive(Resource)]
+struct MapTexture(Handle<Image>);
+
+const MAP_SIZE: usize = 128;
+const MAP_HALF_M: f32 = 128.0;
+
+#[derive(Clone, Debug)]
+pub(super) struct MapStats {
+    pub river_side: &'static str,
+    pub mountain_dir: &'static str,
+    pub coast_dir: &'static str,
+    pub center_biome: &'static str,
+    pub center_h: f32,
+    pub village_count: usize,
+}
+
+/// Pure deterministic 2D topographic World Seed Map renderer (128x128 RGBA8, ~1.5 ms).
+/// Reads `Region(seed)` directly without mutating global terrain state.
+pub(super) fn render_seed_map(seed: u64) -> (Vec<u8>, MapStats) {
+    let region = terrain::Region(seed);
+    let classic = region.is_classic();
+    let mut heights = vec![0.0_f32; MAP_SIZE * MAP_SIZE];
+    let step = (MAP_HALF_M * 2.0) / MAP_SIZE as f32;
+
+    let sample_h = |wx: f32, wz: f32| -> f32 {
+        if classic {
+            region.height(wx, wz)
+        } else {
+            region.procedural_height(wx, wz)
+        }
+    };
+
+    for py in 0..MAP_SIZE {
+        let wz = -MAP_HALF_M + (py as f32 + 0.5) * step;
+        for px in 0..MAP_SIZE {
+            let wx = -MAP_HALF_M + (px as f32 + 0.5) * step;
+            heights[py * MAP_SIZE + px] = sample_h(wx, wz);
+        }
+    }
+
+    let g = if classic { None } else { Some(region.geo()) };
+    let mut rgba = vec![0_u8; MAP_SIZE * MAP_SIZE * 4];
+    for py in 0..MAP_SIZE {
+        let wz = -MAP_HALF_M + (py as f32 + 0.5) * step;
+        for px in 0..MAP_SIZE {
+            let wx = -MAP_HALF_M + (px as f32 + 0.5) * step;
+            let idx = py * MAP_SIZE + px;
+            let h = heights[idx];
+            let river_d = (wx - region.river(wz)).abs() - region.width(wz);
+            let lake_d = region.lake_distance(wx, wz);
+            let coast_d = region.coast(wx, wz);
+            let is_ocean = coast_d <= 0.0 || (h < terrain::WATER - 0.05 && coast_d < 10.0);
+            let is_fresh = river_d <= 0.25 || lake_d <= 0.2;
+
+            // Directional NW hillshade.
+            let hx = heights[py * MAP_SIZE + (px + 1).min(MAP_SIZE - 1)]
+                - heights[py * MAP_SIZE + px.saturating_sub(1)];
+            let hz = heights[(py + 1).min(MAP_SIZE - 1) * MAP_SIZE + px]
+                - heights[py.saturating_sub(1) * MAP_SIZE + px];
+            let n = Vec3::new(-hx, 2.6, -hz).normalize_or(Vec3::Y);
+            let shade = (0.60 + 0.55 * n.dot(Vec3::new(-0.55, 0.72, -0.42)).max(0.0)).clamp(0.45, 1.25);
+
+            let base_rgb: [f32; 3] = if is_ocean {
+                let depth = (-coast_d / 18.0).clamp(0.0, 1.0);
+                [
+                    0.15 * (1.0 - depth) + 0.05 * depth,
+                    0.46 * (1.0 - depth) + 0.19 * depth,
+                    0.60 * (1.0 - depth) + 0.36 * depth,
+                ]
+            } else if is_fresh {
+                [0.16, 0.56, 0.74]
+            } else if coast_d < 4.5 && h < terrain::WATER + 1.4 {
+                [0.82, 0.72, 0.49]
+            } else if h > 11.5 {
+                let snow = ((h - 11.5) / 5.0).clamp(0.0, 1.0);
+                [
+                    0.44 + 0.46 * snow,
+                    0.43 + 0.49 * snow,
+                    0.41 + 0.53 * snow,
+                ]
+            } else if h > 5.0 {
+                let t = ((h - 5.0) / 6.5).clamp(0.0, 1.0);
+                [
+                    0.48 * (1.0 - t) + 0.44 * t,
+                    0.44 * (1.0 - t) + 0.42 * t,
+                    0.29 * (1.0 - t) + 0.39 * t,
+                ]
+            } else {
+                let mut col = match region.biome(wx, wz, h) {
+                    terrain::Biome::Bank => [0.46, 0.52, 0.28],
+                    terrain::Biome::Grass => [0.34, 0.56, 0.24],
+                    terrain::Biome::Grove => [0.18, 0.39, 0.18],
+                    terrain::Biome::Ridge => [0.47, 0.44, 0.34],
+                };
+                if let Some(geo) = g {
+                    if geo.temp_bias > 2.8 && geo.moisture_bias < -0.04 {
+                        col = [col[0] * 1.32, col[1] * 1.05, col[2] * 0.65];
+                    } else if geo.temp_bias < -2.8 {
+                        col = [col[0] * 0.85, col[1] * 0.96, col[2] * 1.15];
+                    }
+                }
+                col
+            };
+
+            let mut rgb = if is_ocean || is_fresh {
+                base_rgb
+            } else {
+                let contour = ((h / 3.5).fract() - 0.5).abs();
+                let line = if contour > 0.465 && h > terrain::WATER + 0.4 { 0.83 } else { 1.0 };
+                [
+                    (base_rgb[0] * shade * line).clamp(0.0, 1.0),
+                    (base_rgb[1] * shade * line).clamp(0.0, 1.0),
+                    (base_rgb[2] * shade * line).clamp(0.0, 1.0),
+                ]
+            };
+
+            if !is_ocean && coast_d < 1.2 {
+                rgb = [0.90, 0.84, 0.66];
+            }
+            if px == 0 || py == 0 || px == MAP_SIZE - 1 || py == MAP_SIZE - 1 {
+                rgb = [0.62, 0.50, 0.32];
+            }
+
+            let o = idx * 4;
+            rgba[o] = (rgb[0] * 255.0) as u8;
+            rgba[o + 1] = (rgb[1] * 255.0) as u8;
+            rgba[o + 2] = (rgb[2] * 255.0) as u8;
+            rgba[o + 3] = 255;
+        }
+    }
+
+    let plot_px = |rgba: &mut [u8], mx: f32, mz: f32, r: i32, col: [u8; 3]| {
+        let cx = ((mx + MAP_HALF_M) / step) as i32;
+        let cy = ((mz + MAP_HALF_M) / step) as i32;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let x = cx + dx;
+                let y = cy + dy;
+                if (1..MAP_SIZE as i32 - 1).contains(&x) && (1..MAP_SIZE as i32 - 1).contains(&y) {
+                    let o = (y as usize * MAP_SIZE + x as usize) * 4;
+                    rgba[o] = col[0];
+                    rgba[o + 1] = col[1];
+                    rgba[o + 2] = col[2];
+                    rgba[o + 3] = 255;
+                }
+            }
+        }
+    };
+
+    let spots = roster::preview_village_spots(seed);
+    for pt in &spots {
+        plot_px(&mut rgba, pt.x, pt.y, 2, [42, 22, 12]);
+        plot_px(&mut rgba, pt.x, pt.y, 1, [242, 142, 58]);
+    }
+
+    let sx = (MAP_SIZE / 2) as i32;
+    let sy = (MAP_SIZE / 2) as i32;
+    for d in -4..=4_i32 {
+        for (x, y) in [(sx + d, sy), (sx, sy + d)] {
+            if (1..MAP_SIZE as i32 - 1).contains(&x) && (1..MAP_SIZE as i32 - 1).contains(&y) {
+                let o = (y as usize * MAP_SIZE + x as usize) * 4;
+                rgba[o] = 255;
+                rgba[o + 1] = 248;
+                rgba[o + 2] = 212;
+                rgba[o + 3] = 255;
+            }
+        }
+    }
+
+    let center_h = sample_h(0.0, 0.0);
+    let stats = MapStats {
+        river_side: g.as_ref().map_or("Timur", |geo| geo.river_side_id()),
+        mountain_dir: g.as_ref().map_or("Utara", |geo| geo.mountain_dir_id()),
+        coast_dir: g.as_ref().map_or("Selatan", |geo| geo.coast_dir_id()),
+        center_biome: region.biome(0.0, 0.0, center_h).name(),
+        center_h,
+        village_count: spots.len(),
+    };
+    (rgba, stats)
+}
+
+#[derive(Component, Clone, Copy)]
+enum Btn {
+    FocusSeed,
+    RandomSeed,
+    GenerateMap,
+    SelectEra(Era),
+    CulturePrev,
+    CultureNext,
+    SetNpcCount(usize),
+    FocusName,
+    RandomName,
+    SetSex(bool),
+    Cycle(Field, i8),
+    StartWorld,
+    Cancel,
+}
+
+#[derive(Component, Clone, Copy)]
+enum Field {
+    Skin,
+    HairStyle,
+    HairColor,
+    Iris,
+    Stature,
+    Build,
+    Outfit,
+}
+
+#[derive(Component, Clone, Copy)]
+struct ValueLabel(Field);
+
+#[derive(Component)]
+struct SeedTextLabel;
+
+#[derive(Component)]
+struct SeedBox;
+
+#[derive(Component)]
+struct NameTextLabel;
+
+#[derive(Component)]
+struct NameBox;
+
+#[derive(Component)]
+struct MapSummaryLabel;
+
+#[derive(Component)]
+struct EraDescLabel;
+
+#[derive(Component)]
+struct CultureLabel;
+
+#[derive(Component, Clone, Copy)]
+struct EraBtn(Era);
+
+#[derive(Component, Clone, Copy)]
+struct NpcCountBtn(usize);
+
+#[derive(Component, Clone, Copy)]
+struct SexBtn(bool);
+
+#[derive(Component)]
+struct CancelBtn;
+
+const CARD_BG: Color = Color::srgba(0.055, 0.068, 0.064, 0.90);
+const CARD_BORDER: Color = Color::srgba(0.56, 0.49, 0.36, 0.58);
+const BTN_BG: Color = Color::srgba(0.14, 0.16, 0.15, 0.94);
+const BTN_ACTIVE: Color = Color::srgba(0.60, 0.42, 0.22, 0.96);
+const BTN_START: Color = Color::srgba(0.24, 0.56, 0.36, 0.98);
+const INPUT_BG: Color = Color::srgba(0.09, 0.105, 0.10, 0.96);
+const INPUT_FOCUS: Color = Color::srgba(0.92, 0.72, 0.36, 0.95);
+const TEXT_MAIN: Color = Color::srgba(0.95, 0.94, 0.90, 1.0);
+const TEXT_MUTED: Color = Color::srgba(0.79, 0.78, 0.71, 0.92);
+const TEXT_GOLD: Color = Color::srgba(0.95, 0.80, 0.50, 1.0);
+
+fn spawn_ui(
+    mut commands: Commands,
+    mut images: Option<ResMut<Assets<Image>>>,
+    creation: Res<Creation>,
+) {
+    if talk::films() {
+        return;
+    }
+    let map_handle = images.as_deref_mut().map(|imgs| {
+        let (bytes, _) = render_seed_map(parse_seed_text(&creation.seed_text));
+        let img = Image::new(
+            Extent3d {
+                width: MAP_SIZE as u32,
+                height: MAP_SIZE as u32,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            bytes,
+            TextureFormat::Rgba8UnormSrgb,
+            default(),
+        );
+        let h = imgs.add(img);
+        commands.insert_resource(MapTexture(h.clone()));
+        h
+    });
+    commands
+        .spawn((
+            CreationRoot,
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect {
+                    left: Val::Px(14.0),
+                    right: Val::Px(14.0),
+                    top: Val::Px(38.0),
+                    bottom: Val::Px(14.0),
+                },
+                ..default()
+            },
+            Visibility::Hidden,
+            ZIndex(55),
+        ))
+        .with_children(|root| {
+            // Middle row: Left panel (World & Era) + open 3D viewport + Right panel (Character).
+            root.spawn(Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::FlexStart,
+                ..default()
+            })
+            .with_children(|mid| {
+                // LEFT PANEL: WORLD MAP & ERA
+                mid.spawn((
+                    Node {
+                        width: Val::Px(368.0),
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::all(Val::Px(12.0)),
+                        row_gap: Val::Px(6.5),
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BorderRadius::all(Val::Px(8.0)),
+                    BackgroundColor(CARD_BG),
+                    BorderColor(CARD_BORDER),
+                ))
+                .with_children(|left| {
+                    left.spawn((
+                        Text::new("PEMBUATAN DUNIA & ZAMAN"),
+                        TextFont {
+                            font_size: 13.5,
+                            ..default()
+                        },
+                        TextColor(TEXT_GOLD),
+                    ));
+
+                    // Seed input row
+                    left.spawn((
+                        Text::new("Seed Peta Dunia (angka / teks)"),
+                        TextFont {
+                            font_size: 11.0,
+                            ..default()
+                        },
+                        TextColor(TEXT_MUTED),
+                    ));
+                    left.spawn(Node {
+                        width: Val::Percent(100.0),
+                        column_gap: Val::Px(5.0),
+                        align_items: AlignItems::Center,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn((
+                            SeedBox,
+                            Button,
+                            Btn::FocusSeed,
+                            Node {
+                                flex_grow: 1.0,
+                                height: Val::Px(28.0),
+                                padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+                                align_items: AlignItems::Center,
+                                border: UiRect::all(Val::Px(1.5)),
+                                overflow: Overflow::clip(),
+                                ..default()
+                            },
+                            BorderRadius::all(Val::Px(5.0)),
+                            BackgroundColor(INPUT_BG),
+                            BorderColor(CARD_BORDER),
+                        ))
+                        .with_children(|b| {
+                            b.spawn((
+                                SeedTextLabel,
+                                Text::new(""),
+                                TextFont {
+                                    font_size: 12.0,
+                                    ..default()
+                                },
+                                TextColor(TEXT_MAIN),
+                            ));
+                        });
+                        spawn_btn(row, "Acak", Btn::RandomSeed, BTN_BG, 48.0, 28.0, 11.0);
+                        spawn_btn(row, "Generate", Btn::GenerateMap, BTN_ACTIVE, 70.0, 28.0, 10.5);
+                    });
+
+                    // Live 2D World Seed Map preview + geography legend
+                    left.spawn(Node {
+                        width: Val::Percent(100.0),
+                        column_gap: Val::Px(10.0),
+                        align_items: AlignItems::FlexStart,
+                        ..default()
+                    })
+                    .with_children(|map_row| {
+                        let mut frame = map_row.spawn((
+                            Node {
+                                width: Val::Px(156.0),
+                                height: Val::Px(156.0),
+                                border: UiRect::all(Val::Px(1.5)),
+                                overflow: Overflow::clip(),
+                                flex_shrink: 0.0,
+                                ..default()
+                            },
+                            BorderRadius::all(Val::Px(5.0)),
+                            BackgroundColor(Color::srgb(0.08, 0.14, 0.18)),
+                            BorderColor(CARD_BORDER),
+                        ));
+                        if let Some(h) = map_handle.clone() {
+                            frame.with_children(|f| {
+                                f.spawn((
+                                    ImageNode::new(h),
+                                    Node {
+                                        width: Val::Px(153.0),
+                                        height: Val::Px(153.0),
+                                        ..default()
+                                    },
+                                ));
+                            });
+                        }
+                        map_row.spawn(Node {
+                            flex_grow: 1.0,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(4.0),
+                            ..default()
+                        })
+                        .with_children(|info| {
+                            info.spawn((
+                                Text::new("PRATINJAU PETA DUNIA"),
+                                TextFont {
+                                    font_size: 10.5,
+                                    ..default()
+                                },
+                                TextColor(TEXT_GOLD),
+                            ));
+                            info.spawn((
+                                MapSummaryLabel,
+                                Text::new(""),
+                                TextFont {
+                                    font_size: 10.5,
+                                    ..default()
+                                },
+                                TextColor(TEXT_MAIN),
+                            ));
+                            info.spawn((
+                                Text::new("Arah: Atas=U  Kiri=B\nBawah=S  Kanan=T\n+ Spawn   Titik=Desa\nBiru=Air  Cokelat=Gn"),
+                                TextFont {
+                                    font_size: 9.8,
+                                    ..default()
+                                },
+                                TextColor(TEXT_MUTED),
+                            ));
+                        });
+                    });
+
+                    // Era picker (2 columns x 5 rows)
+                    left.spawn((
+                        Text::new("Pilih Zaman Peradaban"),
+                        TextFont {
+                            font_size: 11.5,
+                            ..default()
+                        },
+                        TextColor(TEXT_MUTED),
+                    ));
+                    left.spawn(Node {
+                        width: Val::Percent(100.0),
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: Val::Px(6.0),
+                        row_gap: Val::Px(5.0),
+                        ..default()
+                    })
+                    .with_children(|grid| {
+                        for era in Era::ALL {
+                            grid.spawn((
+                                EraBtn(era),
+                                Button,
+                                Btn::SelectEra(era),
+                                Node {
+                                    width: Val::Px(167.0),
+                                    height: Val::Px(25.0),
+                                    padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::SpaceBetween,
+                                    ..default()
+                                },
+                                BorderRadius::all(Val::Px(5.0)),
+                                BackgroundColor(BTN_BG),
+                            ))
+                            .with_children(|b| {
+                                b.spawn((
+                                    Text::new(era.name().get(Lang::Id)),
+                                    TextFont {
+                                        font_size: 11.0,
+                                        ..default()
+                                    },
+                                    TextColor(TEXT_MAIN),
+                                ));
+                                b.spawn((
+                                    Text::new(format_year_id(era.anchor_year())),
+                                    TextFont {
+                                        font_size: 9.5,
+                                        ..default()
+                                    },
+                                    TextColor(TEXT_MUTED),
+                                ));
+                            });
+                        }
+                    });
+
+                    left.spawn((
+                        EraDescLabel,
+                        Text::new(""),
+                        TextFont {
+                            font_size: 11.0,
+                            ..default()
+                        },
+                        TextColor(TEXT_GOLD),
+                    ));
+
+                    // Culture cycle row
+                    left.spawn(Node {
+                        width: Val::Percent(100.0),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn((
+                            Text::new("Budaya"),
+                            TextFont {
+                                font_size: 11.5,
+                                ..default()
+                            },
+                            TextColor(TEXT_MUTED),
+                        ));
+                        row.spawn(Node {
+                            column_gap: Val::Px(4.0),
+                            align_items: AlignItems::Center,
+                            ..default()
+                        })
+                        .with_children(|ctrl| {
+                            spawn_btn(ctrl, "<", Btn::CulturePrev, BTN_BG, 24.0, 24.0, 12.0);
+                            ctrl.spawn(Node {
+                                width: Val::Px(136.0),
+                                justify_content: JustifyContent::Center,
+                                ..default()
+                            })
+                            .with_children(|box_| {
+                                box_.spawn((
+                                    CultureLabel,
+                                    Text::new(""),
+                                    TextFont {
+                                        font_size: 11.0,
+                                        ..default()
+                                    },
+                                    TextColor(TEXT_MAIN),
+                                ));
+                            });
+                            spawn_btn(ctrl, ">", Btn::CultureNext, BTN_BG, 24.0, 24.0, 12.0);
+                        });
+                    });
+
+                    // Resident count row
+                    left.spawn(Node {
+                        width: Val::Percent(100.0),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn((
+                            Text::new("Jumlah Warga"),
+                            TextFont {
+                                font_size: 11.5,
+                                ..default()
+                            },
+                            TextColor(TEXT_MUTED),
+                        ));
+                        row.spawn(Node {
+                            column_gap: Val::Px(4.0),
+                            ..default()
+                        })
+                        .with_children(|grp| {
+                            for n in NPC_COUNTS {
+                                grp.spawn((
+                                    NpcCountBtn(n),
+                                    Button,
+                                    Btn::SetNpcCount(n),
+                                    Node {
+                                        width: Val::Px(36.0),
+                                        height: Val::Px(24.0),
+                                        justify_content: JustifyContent::Center,
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    },
+                                    BorderRadius::all(Val::Px(4.0)),
+                                    BackgroundColor(BTN_BG),
+                                ))
+                                .with_children(|b| {
+                                    b.spawn((
+                                        Text::new(n.to_string()),
+                                        TextFont {
+                                            font_size: 11.0,
+                                            ..default()
+                                        },
+                                        TextColor(TEXT_MAIN),
+                                    ));
+                                });
+                            }
+                        });
+                    });
+                });
+
+                // RIGHT PANEL: CHARACTER CREATION
+                mid.spawn((
+                    Node {
+                        width: Val::Px(322.0),
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::all(Val::Px(14.0)),
+                        row_gap: Val::Px(8.0),
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BorderRadius::all(Val::Px(8.0)),
+                    BackgroundColor(CARD_BG),
+                    BorderColor(CARD_BORDER),
+                ))
+                .with_children(|right| {
+                    right.spawn((
+                        Text::new("PEMBUATAN KARAKTER"),
+                        TextFont {
+                            font_size: 14.0,
+                            ..default()
+                        },
+                        TextColor(TEXT_GOLD),
+                    ));
+
+                    // Name input row
+                    right.spawn((
+                        Text::new("Nama Karakter"),
+                        TextFont {
+                            font_size: 11.5,
+                            ..default()
+                        },
+                        TextColor(TEXT_MUTED),
+                    ));
+                    right.spawn(Node {
+                        width: Val::Percent(100.0),
+                        column_gap: Val::Px(6.0),
+                        align_items: AlignItems::Center,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn((
+                            NameBox,
+                            Button,
+                            Btn::FocusName,
+                            Node {
+                                flex_grow: 1.0,
+                                height: Val::Px(30.0),
+                                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                                align_items: AlignItems::Center,
+                                border: UiRect::all(Val::Px(1.5)),
+                                overflow: Overflow::clip(),
+                                ..default()
+                            },
+                            BorderRadius::all(Val::Px(5.0)),
+                            BackgroundColor(INPUT_BG),
+                            BorderColor(CARD_BORDER),
+                        ))
+                        .with_children(|b| {
+                            b.spawn((
+                                NameTextLabel,
+                                Text::new(""),
+                                TextFont {
+                                    font_size: 12.5,
+                                    ..default()
+                                },
+                                TextColor(TEXT_MAIN),
+                            ));
+                        });
+                        spawn_btn(row, "Acak", Btn::RandomName, BTN_BG, 58.0, 30.0, 11.5);
+                    });
+
+                    // Sex toggle row
+                    right.spawn(Node {
+                        width: Val::Percent(100.0),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn((
+                            Text::new("Jenis Kelamin"),
+                            TextFont {
+                                font_size: 11.5,
+                                ..default()
+                            },
+                            TextColor(TEXT_MUTED),
+                        ));
+                        row.spawn(Node {
+                            column_gap: Val::Px(6.0),
+                            ..default()
+                        })
+                        .with_children(|grp| {
+                            for (is_male, label) in [(true, "Pria"), (false, "Wanita")] {
+                                grp.spawn((
+                                    SexBtn(is_male),
+                                    Button,
+                                    Btn::SetSex(is_male),
+                                    Node {
+                                        width: Val::Px(74.0),
+                                        height: Val::Px(26.0),
+                                        justify_content: JustifyContent::Center,
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    },
+                                    BorderRadius::all(Val::Px(4.0)),
+                                    BackgroundColor(BTN_BG),
+                                ))
+                                .with_children(|b| {
+                                    b.spawn((
+                                        Text::new(label),
+                                        TextFont {
+                                            font_size: 11.5,
+                                            ..default()
+                                        },
+                                        TextColor(TEXT_MAIN),
+                                    ));
+                                });
+                            }
+                        });
+                    });
+
+                    // Appearance selector rows
+                    for (label, field) in [
+                        ("Warna Kulit", Field::Skin),
+                        ("Gaya Rambut", Field::HairStyle),
+                        ("Warna Rambut", Field::HairColor),
+                        ("Warna Mata", Field::Iris),
+                        ("Tinggi Badan", Field::Stature),
+                        ("Bentuk Tubuh", Field::Build),
+                        ("Pakaian Zaman", Field::Outfit),
+                    ] {
+                        spawn_selector_row(right, label, field);
+                    }
+
+                    right.spawn((
+                        Text::new("Tips: klik kolom lalu ketik. Tekan Enter atau tombol Mulai Dunia untuk membangun peta."),
+                        TextFont {
+                            font_size: 10.5,
+                            ..default()
+                        },
+                        TextColor(TEXT_MUTED),
+                    ));
+                });
+            });
+
+            // Bottom center action bar
+            root.spawn(Node {
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(12.0),
+                ..default()
+            })
+            .with_children(|bar| {
+                bar.spawn((
+                    CancelBtn,
+                    Button,
+                    Btn::Cancel,
+                    Node {
+                        width: Val::Px(130.0),
+                        height: Val::Px(38.0),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BorderRadius::all(Val::Px(7.0)),
+                    BackgroundColor(BTN_BG),
+                    BorderColor(CARD_BORDER),
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        Text::new("Batal  (Esc)"),
+                        TextFont {
+                            font_size: 13.0,
+                            ..default()
+                        },
+                        TextColor(TEXT_MAIN),
+                    ));
+                });
+                bar.spawn((
+                    Button,
+                    Btn::StartWorld,
+                    Node {
+                        width: Val::Px(220.0),
+                        height: Val::Px(40.0),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BorderRadius::all(Val::Px(7.0)),
+                    BackgroundColor(BTN_START),
+                    BorderColor(Color::srgba(0.62, 0.90, 0.68, 0.7)),
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        Text::new("Mulai Dunia  (Enter)"),
+                        TextFont {
+                            font_size: 14.0,
+                            ..default()
+                        },
+                        TextColor(TEXT_MAIN),
+                    ));
+                });
+            });
+        });
+}
+
+fn spawn_btn(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    btn: Btn,
+    bg: Color,
+    w: f32,
+    h: f32,
+    font_size: f32,
+) {
+    parent
+        .spawn((
+            Button,
+            btn,
+            Node {
+                width: Val::Px(w),
+                height: Val::Px(h),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BorderRadius::all(Val::Px(4.0)),
+            BackgroundColor(bg),
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Text::new(label),
+                TextFont {
+                    font_size,
+                    ..default()
+                },
+                TextColor(TEXT_MAIN),
+            ));
+        });
+}
+
+fn spawn_selector_row(parent: &mut ChildSpawnerCommands, label: &str, field: Field) {
+    parent
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Text::new(label),
+                TextFont {
+                    font_size: 11.5,
+                    ..default()
+                },
+                TextColor(TEXT_MUTED),
+            ));
+            row.spawn(Node {
+                column_gap: Val::Px(4.0),
+                align_items: AlignItems::Center,
+                ..default()
+            })
+            .with_children(|ctrl| {
+                spawn_btn(ctrl, "<", Btn::Cycle(field, -1), BTN_BG, 24.0, 24.0, 12.0);
+                ctrl.spawn(Node {
+                    width: Val::Px(124.0),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                })
+                .with_children(|v| {
+                    v.spawn((
+                        ValueLabel(field),
+                        Text::new(""),
+                        TextFont {
+                            font_size: 11.0,
+                            ..default()
+                        },
+                        TextColor(TEXT_MAIN),
+                    ));
+                });
+                spawn_btn(ctrl, ">", Btn::Cycle(field, 1), BTN_BG, 24.0, 24.0, 12.0);
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn handle_input(
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut kb: EventReader<KeyboardInput>,
+    mut creation: ResMut<Creation>,
+    control: Option<Res<direct::Control>>,
+    (editor, talk, settings, planner): (
+        Option<Res<studio::Editor>>,
+        Option<Res<talk::Talk>>,
+        Option<Res<settings::Settings>>,
+        Option<Res<build::Planner>>,
+    ),
+    buttons: Query<(&Interaction, &Btn), Changed<Interaction>>,
+) {
+    if control.is_none() {
+        kb.clear();
+        return;
+    }
+    let blocked = editor.is_some_and(|e| e.open)
+        || talk.is_some_and(|t| t.session.is_some())
+        || settings.is_some_and(|s| s.open)
+        || planner.is_some_and(|p| p.open);
+    if blocked {
+        kb.clear();
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::F4) && !talk::films() {
+        if creation.open && creation.has_started {
+            creation.open = false;
+            creation.focus = InputFocus::None;
+        } else {
+            creation.open = true;
+            creation.preview_dirty = true;
+            creation.map_dirty = true;
+        }
+        creation.ui_dirty = true;
+        kb.clear();
+        return;
+    }
+
+    if !creation.open {
+        kb.clear();
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::Escape) {
+        if creation.focus != InputFocus::None {
+            creation.focus = InputFocus::None;
+            creation.ui_dirty = true;
+        } else if creation.has_started {
+            creation.open = false;
+            creation.ui_dirty = true;
+        }
+        keys.clear_just_pressed(KeyCode::Escape);
+        kb.clear();
+        return;
+    }
+
+    // Handle typed characters for Seed / Name boxes.
+    for ev in kb.read() {
+        if ev.state != ButtonState::Pressed {
+            continue;
+        }
+        match &ev.logical_key {
+            Key::Enter => {
+                if creation.focus != InputFocus::None {
+                    creation.focus = InputFocus::None;
+                } else {
+                    creation.launch_requested = true;
+                }
+                creation.ui_dirty = true;
+            }
+            Key::Backspace => match creation.focus {
+                InputFocus::Seed => {
+                    creation.seed_text.pop();
+                    creation.seed = parse_seed_text(&creation.seed_text);
+                    creation.map_dirty = true;
+                    creation.ui_dirty = true;
+                }
+                InputFocus::Name => {
+                    creation.player_name.pop();
+                    creation.ui_dirty = true;
+                }
+                InputFocus::None => {}
+            },
+            Key::Space => {
+                if creation.focus == InputFocus::Name && creation.player_name.len() < 18 {
+                    creation.player_name.push(' ');
+                    creation.ui_dirty = true;
+                }
+            }
+            Key::Character(txt) => match creation.focus {
+                InputFocus::Seed => {
+                    for ch in txt.chars() {
+                        if (ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+                            && creation.seed_text.len() < 20
+                        {
+                            creation.seed_text.push(ch);
+                        }
+                    }
+                    creation.seed = parse_seed_text(&creation.seed_text);
+                    creation.map_dirty = true;
+                    creation.ui_dirty = true;
+                }
+                InputFocus::Name => {
+                    for ch in txt.chars() {
+                        if ch.is_ascii_alphanumeric() && creation.player_name.len() < 18 {
+                            creation.player_name.push(ch);
+                        }
+                    }
+                    creation.ui_dirty = true;
+                }
+                InputFocus::None => {}
+            },
+            _ => {}
+        }
+    }
+
+    if keys.just_pressed(KeyCode::Enter) && creation.focus == InputFocus::None {
+        creation.launch_requested = true;
+        creation.ui_dirty = true;
+    }
+
+    for (interaction, btn) in &buttons {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        match *btn {
+            Btn::FocusSeed => {
+                creation.focus = InputFocus::Seed;
+            }
+            Btn::FocusName => {
+                creation.focus = InputFocus::Name;
+            }
+            Btn::RandomSeed | Btn::GenerateMap => {
+                let s = terrain::random_seed();
+                creation.seed = s;
+                creation.seed_text = s.to_string();
+                creation.map_dirty = true;
+                creation.focus = InputFocus::None;
+            }
+            Btn::RandomName => {
+                creation.name_counter = creation.name_counter.wrapping_add(1);
+                let pool = if creation.player_male { &MALE_NAMES } else { &FEMALE_NAMES };
+                let idx = (mix64(creation.seed, creation.name_counter, 43) as usize) % pool.len();
+                creation.player_name = pool[idx].to_owned();
+                creation.focus = InputFocus::None;
+            }
+            Btn::SelectEra(era) => {
+                creation.era = era;
+                creation.focus = InputFocus::None;
+                creation.preview_dirty = true;
+                creation.map_dirty = true;
+            }
+            Btn::CulturePrev => {
+                let cur = creation
+                    .culture
+                    .and_then(|k| CULTURES.iter().position(|c| c.key == k))
+                    .map_or(0, |i| i + 1);
+                let next = (cur + CULTURES.len()) % (CULTURES.len() + 1);
+                creation.culture = if next == 0 { None } else { Some(CULTURES[next - 1].key) };
+                creation.map_dirty = true;
+                creation.focus = InputFocus::None;
+            }
+            Btn::CultureNext => {
+                let cur = creation
+                    .culture
+                    .and_then(|k| CULTURES.iter().position(|c| c.key == k))
+                    .map_or(0, |i| i + 1);
+                let next = (cur + 1) % (CULTURES.len() + 1);
+                creation.culture = if next == 0 { None } else { Some(CULTURES[next - 1].key) };
+                creation.map_dirty = true;
+                creation.focus = InputFocus::None;
+            }
+            Btn::SetNpcCount(n) => {
+                creation.resident_count = n;
+                creation.focus = InputFocus::None;
+            }
+            Btn::SetSex(is_male) => {
+                if creation.player_male != is_male {
+                    creation.player_male = is_male;
+                    let pool = if is_male { &MALE_NAMES } else { &FEMALE_NAMES };
+                    if MALE_NAMES.contains(&creation.player_name.as_str())
+                        || FEMALE_NAMES.contains(&creation.player_name.as_str())
+                    {
+                        creation.player_name = pool[0].to_owned();
+                    }
+                    creation.preview_dirty = true;
+                }
+                creation.focus = InputFocus::None;
+            }
+            Btn::Cycle(field, delta) => {
+                let step = |idx: usize, len: usize, d: i8| -> usize {
+                    ((idx as isize + d as isize).rem_euclid(len as isize)) as usize
+                };
+                match field {
+                    Field::Skin => creation.skin_idx = step(creation.skin_idx, SKIN_TONES.len(), delta),
+                    Field::HairStyle => creation.hair_style = step(creation.hair_style, profile::CUTS.len(), delta),
+                    Field::HairColor => creation.hair_color_idx = step(creation.hair_color_idx, HAIR_COLORS.len(), delta),
+                    Field::Iris => creation.iris_idx = step(creation.iris_idx, profile::IRIS_PALETTE.len(), delta),
+                    Field::Stature => creation.stature_idx = step(creation.stature_idx, STATURES.len(), delta),
+                    Field::Build => creation.build_idx = step(creation.build_idx, BUILDS.len(), delta),
+                    Field::Outfit => creation.outfit_idx = step(creation.outfit_idx, 4, delta),
+                }
+                creation.focus = InputFocus::None;
+                creation.preview_dirty = true;
+            }
+            Btn::StartWorld => {
+                creation.focus = InputFocus::None;
+                creation.launch_requested = true;
+            }
+            Btn::Cancel => {
+                if creation.has_started {
+                    creation.open = false;
+                    creation.focus = InputFocus::None;
+                }
+            }
+        }
+        creation.ui_dirty = true;
+    }
+}
+
+/// Immediately mirror character/era/outfit tweaks onto the live 3D character
+/// standing in the middle of the viewport.
+#[allow(clippy::too_many_arguments)]
+fn sync_live_preview(
+    mut creation: ResMut<Creation>,
+    mut edits: Option<ResMut<studio::Edits>>,
+    mut roster_res: Option<ResMut<roster::Roster>>,
+    mut folk_res: Option<ResMut<folk::Folk>>,
+    mut cast: Option<ResMut<figure::Cast>>,
+    player: Option<Res<market::Player>>,
+) {
+    if !creation.open || !creation.preview_dirty {
+        return;
+    }
+    creation.preview_dirty = false;
+    let me = player.map_or(0, |p| p.index);
+    let my_id = direct::actor(me);
+
+    if let Some(edits) = edits.as_deref_mut() {
+        edits.0.insert(my_id, creation.build_sliders());
+    }
+    if let Some(r) = roster_res.as_deref_mut()
+        && r.era != creation.era
+    {
+        r.era = creation.era;
+        r.activate();
+    }
+    if let Some(f) = folk_res.as_deref_mut()
+        && me < f.minds_slice().len()
+    {
+        let mind_id = f.mind(me).clone();
+        if let Some(p) = f.society.get_mut(&mind_id) {
+            p.sex = if creation.player_male {
+                chronicles_mind::soul::Sex::Male
+            } else {
+                chronicles_mind::soul::Sex::Female
+            };
+        }
+    }
+    if let Some(c) = cast.as_deref_mut() {
+        c.invalidate();
+    }
+}
+
+/// Rebuild the entire world, terrain seed, era-authentic village, residents,
+/// and player character once the player clicks `Mulai Dunia`.
+fn apply_new_world(world: &mut World) {
+    let Some(req) = world.get_resource::<Creation>().filter(|c| c.launch_requested).cloned() else {
+        return;
+    };
+    let final_seed = parse_seed_text(&req.seed_text);
+    terrain::set_seed(final_seed);
+
+    let (new_roster, new_sim, new_ctrl, new_village, new_folk) =
+        roster::build_procedural_world_with_options(roster::WorldOptions {
+            seed: final_seed,
+            era: req.era,
+            culture: req.culture,
+            resident_count: req.resident_count,
+            player_name: Some(req.player_name.clone()),
+            player_male: Some(req.player_male),
+        });
+
+    let mut edits = studio::Edits::default();
+    if let Some(first) = new_roster.entries.first() {
+        edits.0.insert(first.id.clone(), req.build_sliders());
+    }
+
+    let mut weather = weather::Weather::default();
+    weather.start_clear(new_sim.tick() + 360);
+
+    if let Some(mut v) = world.get_resource_mut::<build::Village>() {
+        v.replace_ledger(new_village.ledger);
+    } else {
+        world.insert_resource(new_village);
+    }
+
+    new_roster.activate();
+    world.insert_resource(new_roster);
+    world.insert_resource(new_folk);
+    world.insert_resource(SimulationSession(new_sim));
+    let spawn_y = new_ctrl.earth.height(0.0, 0.0);
+    world.insert_resource(new_ctrl);
+    world.insert_resource(weather);
+    world.insert_resource(edits);
+    world.insert_resource(market::Player {
+        index: 0,
+        trip: travel::Trip::Hold,
+        feedback: String::new(),
+    });
+    world.insert_resource(ResidentSelection(0));
+    world.insert_resource(TickAccumulator(0.0));
+    world.insert_resource(talk::Seeds::default());
+    world.insert_resource(talk::Voices::default());
+    world.insert_resource(figure::Hairdos::default());
+    world.insert_resource(figure::blood::Spilt::default());
+    world.insert_resource(fauna::Petting::default());
+    if let Some(mut f) = world.get_resource_mut::<fauna::Flock>() {
+        f.mark_dirty();
+    }
+    talk::reset_transient(world);
+    world.insert_resource(CameraRig {
+        target: Vec3::new(0.0, spawn_y, 0.0),
+        distance: 19.0,
+    });
+    if let Some(mut cast) = world.get_resource_mut::<figure::Cast>() {
+        cast.invalidate();
+    }
+    if let Some(mut c) = world.get_resource_mut::<Creation>() {
+        c.seed = final_seed;
+        c.seed_text = final_seed.to_string();
+        c.open = false;
+        c.has_started = true;
+        c.launch_requested = false;
+        c.preview_dirty = false;
+        c.focus = InputFocus::None;
+        c.ui_dirty = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_ui(
+    mut creation: ResMut<Creation>,
+    mut images: Option<ResMut<Assets<Image>>>,
+    map_tex: Option<Res<MapTexture>>,
+    mut root: Query<&mut Visibility, With<CreationRoot>>,
+    mut cancel_vis: Query<&mut Visibility, (With<CancelBtn>, Without<CreationRoot>)>,
+    mut seed_box: Query<&mut BorderColor, (With<SeedBox>, Without<NameBox>)>,
+    mut name_box: Query<&mut BorderColor, (With<NameBox>, Without<SeedBox>)>,
+    mut seed_lbl: Query<&mut Text, (With<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
+    mut name_lbl: Query<&mut Text, (With<NameTextLabel>, Without<SeedTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
+    mut map_lbl: Query<&mut Text, (With<MapSummaryLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
+    mut era_desc: Query<&mut Text, (With<EraDescLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
+    mut cult_lbl: Query<&mut Text, (With<CultureLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<ValueLabel>)>,
+    mut val_lbls: Query<(&ValueLabel, &mut Text), (Without<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<CultureLabel>)>,
+    mut era_btns: Query<(&EraBtn, &mut BackgroundColor), (Without<NpcCountBtn>, Without<SexBtn>)>,
+    mut count_btns: Query<(&NpcCountBtn, &mut BackgroundColor), (Without<EraBtn>, Without<SexBtn>)>,
+    mut sex_btns: Query<(&SexBtn, &mut BackgroundColor), (Without<EraBtn>, Without<NpcCountBtn>)>,
+) {
+    if !creation.ui_dirty && !creation.is_changed() {
+        return;
+    }
+    creation.ui_dirty = false;
+
+    let vis = if creation.open {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    if let Ok(mut rv) = root.single_mut() {
+        rv.set_if_neq(vis);
+    }
+    if let Ok(mut cv) = cancel_vis.single_mut() {
+        cv.set_if_neq(if creation.open && creation.has_started {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+    if !creation.open {
+        return;
+    }
+
+    if let Ok(mut bc) = seed_box.single_mut() {
+        bc.0 = if creation.focus == InputFocus::Seed { INPUT_FOCUS } else { CARD_BORDER };
+    }
+    if let Ok(mut bc) = name_box.single_mut() {
+        bc.0 = if creation.focus == InputFocus::Name { INPUT_FOCUS } else { CARD_BORDER };
+    }
+    if let Ok(mut t) = seed_lbl.single_mut() {
+        t.0 = if creation.focus == InputFocus::Seed {
+            format!("{}|", creation.seed_text)
+        } else {
+            creation.seed_text.clone()
+        };
+    }
+    if let Ok(mut t) = name_lbl.single_mut() {
+        t.0 = if creation.focus == InputFocus::Name {
+            format!("{}|", creation.player_name)
+        } else {
+            creation.player_name.clone()
+        };
+    }
+    if creation.map_dirty {
+        creation.map_dirty = false;
+        let preview_seed = parse_seed_text(&creation.seed_text);
+        let (bytes, stats) = render_seed_map(preview_seed);
+        if let (Some(imgs), Some(tex)) = (images.as_deref_mut(), map_tex.as_deref())
+            && let Some(img) = imgs.get_mut(&tex.0)
+        {
+            img.data = Some(bytes);
+        }
+        if let Ok(mut t) = map_lbl.single_mut() {
+            let eff_c = culture_info(creation.effective_culture()).name.get(Lang::Id);
+            let village_tag = if creation.era == Era::Paleolithic {
+                format!("{} pondok purba", stats.village_count)
+            } else {
+                format!("{} bangunan", stats.village_count)
+            };
+            t.0 = format!(
+                "Seed: #{preview_seed}\nBioma: {} ({:.1} m)\nSungai: {}\nGunung: {}\nPantai: {}\nDesa: {village_tag}\nBudaya: {eff_c}",
+                stats.center_biome,
+                stats.center_h,
+                stats.river_side,
+                stats.mountain_dir,
+                stats.coast_dir,
+            );
+        }
+    }
+    if let Ok(mut t) = era_desc.single_mut() {
+        t.0 = era_summary_id(creation.era).to_owned();
+    }
+    if let Ok(mut t) = cult_lbl.single_mut() {
+        t.0 = match creation.culture {
+            None => format!("Auto ({})", culture_info(creation.effective_culture()).name.get(Lang::Id)),
+            Some(k) => culture_info(k).name.get(Lang::Id).to_owned(),
+        };
+    }
+    for (vl, mut t) in &mut val_lbls {
+        t.0 = match vl.0 {
+            Field::Skin => SKIN_TONES[creation.skin_idx % SKIN_TONES.len()].0.to_owned(),
+            Field::HairStyle => profile::CUTS[creation.hair_style % profile::CUTS.len()].to_owned(),
+            Field::HairColor => HAIR_COLORS[creation.hair_color_idx % HAIR_COLORS.len()].0.to_owned(),
+            Field::Iris => profile::IRIS_PALETTE[creation.iris_idx % profile::IRIS_PALETTE.len()].0.to_owned(),
+            Field::Stature => STATURES[creation.stature_idx % STATURES.len()].0.to_owned(),
+            Field::Build => BUILDS[creation.build_idx % BUILDS.len()].0.to_owned(),
+            Field::Outfit => outfit_label_id(creation.era, creation.player_male, creation.outfit_idx).to_owned(),
+        };
+    }
+    for (eb, mut bg) in &mut era_btns {
+        bg.0 = if eb.0 == creation.era { BTN_ACTIVE } else { BTN_BG };
+    }
+    for (nb, mut bg) in &mut count_btns {
+        bg.0 = if nb.0 == creation.resident_count { BTN_ACTIVE } else { BTN_BG };
+    }
+    for (sb, mut bg) in &mut sex_btns {
+        bg.0 = if sb.0 == creation.player_male { BTN_ACTIVE } else { BTN_BG };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_text_parser_is_deterministic_for_numbers_and_words() {
+        assert_eq!(parse_seed_text("123456"), 123456);
+        assert_eq!(parse_seed_text("0xCAFE"), 0xCAFE);
+        assert_eq!(parse_seed_text("NusantaraPurba"), parse_seed_text("NusantaraPurba"));
+        assert_ne!(parse_seed_text("NusantaraPurba"), parse_seed_text("LembahApi"));
+        assert_ne!(parse_seed_text("0"), 0);
+    }
+
+    #[test]
+    fn default_creation_starts_in_paleolithic_and_builds_prehistoric_village() {
+        let c = Creation::default();
+        assert_eq!(c.era, Era::Paleolithic);
+        assert_eq!(outfit_label_id(Era::Paleolithic, true, 0), "Jubah Bulu");
+        assert_eq!(outfit_label_id(Era::Paleolithic, false, 0), "Kulit Rusa");
+
+        let (r, eng, _ctrl, v, f) = roster::build_procedural_world_with_options(roster::WorldOptions {
+            seed: 0x2026_0001,
+            era: Era::Paleolithic,
+            culture: Some(CultureKey::RiverCurrent),
+            resident_count: 10,
+            player_name: Some("Bara".into()),
+            player_male: Some(true),
+        });
+        assert_eq!(r.era, Era::Paleolithic);
+        assert_eq!(r.entries.len(), 10);
+        assert_eq!(r.entries[0].name, "Bara");
+        assert!(v.ledger.len() >= 5);
+        for rec in v.ledger.buildings.values() {
+            assert_eq!(rec.blueprint.era, Era::Paleolithic);
+            assert!(
+                !rec.blueprint
+                    .cells
+                    .values()
+                    .any(|&k| matches!(k, chronicles_build::RoomKind::Porch | chronicles_build::RoomKind::Study))
+            );
+            assert!(
+                !rec.blueprint.fixtures.iter().any(|fx| matches!(
+                    fx.kind,
+                    chronicles_build::FixtureKind::Chimney | chronicles_build::FixtureKind::PorchSteps
+                ))
+            );
+        }
+        let me_person = f.society.get(f.mind(0)).unwrap();
+        assert_eq!(me_person.sex, chronicles_mind::soul::Sex::Male);
+
+        let profiles = profile::build_with_sex_era(
+            eng.world(),
+            r.world_seed,
+            &studio::Edits::default(),
+            &std::collections::BTreeMap::from([(r.entries[0].id.clone(), true)]),
+            r.era,
+        );
+        let p0 = profiles[&r.entries[0].id];
+        assert_eq!(p0.era, Era::Paleolithic);
+        assert!(p0.broad);
+        roster::Roster::classic().activate();
+    }
+
+    #[test]
+    fn paleolithic_outfits_build_valid_meshes_for_both_sexes() {
+        let mut c = Creation::default();
+        for is_male in [true, false] {
+            c.player_male = is_male;
+            for outfit_idx in 0..4 {
+                c.outfit_idx = outfit_idx;
+                let mut sliders = c.build_sliders();
+                sliders[profile::OUTFIT] = profile::slot(
+                    match outfit_idx {
+                        0 => 0,
+                        1 => 1,
+                        2 => 3,
+                        _ => 4,
+                    },
+                    profile::OUTFITS[0].len(),
+                );
+                let paleo = profile::Profile {
+                    broad: is_male,
+                    iris: 0,
+                    style: 0,
+                    cloth: outfit_idx as u8,
+                    seed: 0x1234_5678,
+                    origin: profile::Origin {
+                        lineage: 0,
+                        region: 0,
+                    },
+                    era: Era::Paleolithic,
+                    sliders,
+                    weight: profile::PLAIN.0,
+                    years: profile::PLAIN.1,
+                };
+                let medieval = profile::Profile {
+                    era: Era::Medieval,
+                    ..paleo
+                };
+                let (p_verts, p_idx, p_finite, pw_verts, pw_finite) = figure::outfit_mesh_stats(paleo);
+                let (m_verts, _, _, _, _) = figure::outfit_mesh_stats(medieval);
+                assert!(p_verts > 0);
+                assert!(p_idx > 0);
+                assert!(p_finite);
+                assert_ne!(
+                    p_verts, m_verts,
+                    "Paleolithic outfit {outfit_idx} (male={is_male}) should differ from Medieval"
+                );
+                assert!(pw_verts > 0);
+                assert!(pw_finite);
+            }
+        }
+    }
+
+    #[test]
+    fn shrinking_world_resets_transient_talk_and_prevents_folk_oob() {
+        let mut world = World::new();
+        let (r16, sim16, ctrl16, v16, f16) = roster::build_procedural_world(0xAAAA_1111, 16);
+        r16.activate();
+        world.insert_resource(r16);
+        world.insert_resource(SimulationSession(sim16));
+        world.insert_resource(ctrl16);
+        world.insert_resource(v16);
+        world.insert_resource(f16);
+        world.insert_resource(figure::blood::Spilt::default());
+
+        let (before, after) = talk::test_seed_and_reset_stale_chat(&mut world, 8, 9);
+        assert_eq!(before, Some(9));
+        assert_eq!(after, None);
+
+        // Rebuild down to 8 residents and verify out-of-range errand queries never panic.
+        let (r8, sim8, ctrl8, v8, f8) = roster::build_procedural_world(0xBBBB_2222, 8);
+        assert_eq!(f8.minds_slice().len(), 8);
+        assert!(!f8.along(8));
+        r8.activate();
+        world.insert_resource(r8);
+        world.insert_resource(SimulationSession(sim8));
+        world.insert_resource(ctrl8);
+        world.insert_resource(v8);
+        world.insert_resource(f8);
+        talk::reset_transient(&mut world);
+
+        assert!(!world.resource::<folk::Folk>().along(8));
+        roster::Roster::classic().activate();
+    }
+
+    #[test]
+    fn seed_map_preview_varies_across_seeds_and_marks_water_and_land() {
+        let (img_a, stats_a) = render_seed_map(0x1234_ABCD_5678);
+        let (img_b, stats_b) = render_seed_map(0xFEDC_BA98_4321);
+        assert_eq!(img_a.len(), MAP_SIZE * MAP_SIZE * 4);
+        assert_eq!(img_b.len(), MAP_SIZE * MAP_SIZE * 4);
+        assert!(stats_a.center_h > terrain::WATER);
+        assert!(stats_b.center_h > terrain::WATER);
+
+        let diff_px = img_a
+            .chunks_exact(4)
+            .zip(img_b.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            diff_px > MAP_SIZE * MAP_SIZE / 4,
+            "different seeds should yield distinctly different maps (diff_px={diff_px})"
+        );
+        let has_water = img_a
+            .chunks_exact(4)
+            .any(|p| p[2] > p[0].saturating_add(25) && p[2] > p[1]);
+        let has_land = img_a
+            .chunks_exact(4)
+            .any(|p| p[1] > p[2].saturating_add(15) && p[1] > 60);
+        assert!(has_water, "map preview should render water pixels");
+        assert!(has_land, "map preview should render land pixels");
+    }
+}

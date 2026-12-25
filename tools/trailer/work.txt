@@ -1,0 +1,8 @@
+# A tree is felled. Needs --harvest-preview.
+0.0  keys F11 6
+0.7  key Insert
+1.0  cam 1.6 0.10 24 1.0 0.10 21 9
+2.0  rec work
+2.6  hold KeyE 3
+9.0 cut
+9.2 end
