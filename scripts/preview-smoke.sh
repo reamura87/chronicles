@@ -23,11 +23,20 @@ wait_landscape() {
   done
   return 1
 }
+# Where the game was when it crashed, and what else was going on.
+ulimit -c unlimited
+crash() {
+  local core="/tmp/core.$pid"
+  test -s "$core" || return 0
+  gdb -batch -ex 'bt 40' -ex 'info registers rip rsp' -ex 'x/3i $pc' -ex 'thread apply all bt 6' \
+    "$binary" "$core" >preview-evidence/crash.txt 2>&1 || true
+  grep -Ev '^\[New LWP' preview-evidence/crash.txt | head -90
+}
 # The information panel starts hidden in play. Keep it open to read it.
 start_preview() {
 ( cd "$scratch" && exec nice -n 5 "$binary" --show-panel "$@" ) >>preview-evidence/game.log 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true; rm -rf "$scratch"; tail -40 preview-evidence/game.log' EXIT
+trap 'kill "$pid" 2>/dev/null || true; rm -rf "$scratch"; tail -40 preview-evidence/game.log; crash' EXIT
 for attempt in $(seq 1 60); do
   kill -0 "$pid"
   window=$(xdotool search --onlyvisible --pid "$pid" | head -1 || true)

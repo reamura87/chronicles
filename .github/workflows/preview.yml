@@ -55,7 +55,8 @@ jobs:
           WGPU_BACKEND: vulkan
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
-          sudo apt-get install --yes libxkbcommon-x11-0 xvfb xauth xdotool imagemagick tesseract-ocr mesa-vulkan-drivers
+          sudo apt-get install --yes libxkbcommon-x11-0 xvfb xauth xdotool imagemagick tesseract-ocr mesa-vulkan-drivers gdb
+          sudo sysctl -w kernel.core_pattern=/tmp/core.%p
           xvfb-run -a -s "-screen 0 1600x1000x24" bash scripts/preview-smoke.sh
 
       - name: Preserve preview evidence
