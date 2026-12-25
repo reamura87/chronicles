@@ -193,6 +193,13 @@ pub(super) struct Tears {
     tone: [f32; 2],
     /// See [`creases`].
     lines: [f32; 4],
+    /// The fold of their lids, and whose it is: an edit changes it.
+    lids: Vec4,
+    /// See [`Living::build`].
+    build: Vec4,
+    born: Option<Profile>,
+    /// See `blood`, which writes it.
+    pub(super) blood: blood::Rows,
     /// What their skin was last told.
     shown: Living,
 }
@@ -208,6 +215,10 @@ impl Tears {
             ways: None,
             tone: [0.; 2],
             lines: [0.; 4],
+            lids: Vec4::ZERO,
+            build: Vec4::ZERO,
+            born: None,
+            blood: default(),
             shown: default(),
         }
     }
@@ -367,6 +378,9 @@ impl Tears {
         // In steps nobody sees, so that the skin is not sent anew each frame.
         [l.tone.y, l.tone.z] = self.tone.map(|k| (k * 64.).round() / 64.);
         l.lines = Vec4::from(self.lines);
+        l.lids = self.lids;
+        l.build = self.build;
+        l.blood = self.blood;
         let Some(ways) = &self.ways else { return l };
         for (side, (e, way)) in self.eyes.iter().zip(ways.iter()).enumerate() {
             let w = &way.out;
@@ -409,12 +423,22 @@ pub(crate) fn weep(
 ) {
     let eye = cameras.iter().next().map(|t| t.translation);
     for (mut pose, children) in &mut roots {
+        if pose.lod >= 1 && !pose.direction.awake {
+            continue;
+        }
         let flow = pose.direction.tears;
         let worn = [pose.direction.pale, pose.direction.worn];
         let passed = pose.passed();
         let settled = pose.tears.fades(worn, passed);
         let old = body::build(pose.profile).old;
         pose.tears.lines = creases(old, &pose.face);
+        if pose.tears.born != Some(pose.profile) {
+            pose.tears.born = Some(pose.profile);
+            pose.tears.lids = face::Face::new(pose.profile).lids();
+            let p = pose.profile;
+            let broad = f32::from(u8::from(p.broad));
+            pose.tears.build = Vec4::new(body::definition(p), broad, 0., 0.);
+        }
         if flow == 0. && settled && pose.tears.dry() && pose.tears.shown == pose.tears.living() {
             continue;
         }
@@ -483,7 +507,7 @@ pub(crate) fn weep(
         [pose.face.wet, pose.face.sore] = pose.tears.eyes();
         let living = pose.tears.living();
         if living != pose.tears.shown
-            && near
+            && (near || living.blood != pose.tears.shown.blood)
             && let Some(skin) = skins.get_mut(&skin.0)
         {
             skin.extension.live(&living);

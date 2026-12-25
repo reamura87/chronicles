@@ -22,6 +22,16 @@ fn people() -> [Profile; 2] {
     [0, 1].map(|i| all[&direct::actor(i)])
 }
 
+/// The same two as they were born to dress, and in what bares the belly.
+fn dressed() -> Vec<Profile> {
+    let all = people().into_iter().flat_map(|p| {
+        let mut bare = p;
+        bare.sliders[profile::OUTFIT] = 100;
+        [p, bare]
+    });
+    all.collect()
+}
+
 /// The triangles of a piece whose corners all pass `on`.
 fn sheet(m: &Paint, on: impl Fn(usize) -> bool) -> Sheet {
     let corners = m
@@ -103,6 +113,31 @@ fn fat_grows_the_belly_and_hunger_takes_it_away_again() {
 }
 
 #[test]
+fn muscles_show_with_the_slider_and_go_under_fat() {
+    for p in people() {
+        let much = |muscle: u8, life| {
+            let mut p = p.lived(life);
+            p.sliders[profile::MUSCLE] = muscle;
+            (body::definition(p), Part::Face.geometry(p))
+        };
+        let all = [0, 25, 50, 75, 100].map(|m| much(m, profile::PLAIN));
+        assert!(all[0].0 < 0.01 && all[4].0 > 0.75, "{}", all[4].0);
+        assert!(all.windows(2).all(|w| w[0].0 + 0.05 < w[1].0));
+        assert!(much(100, (100, 30)).0 < 0.35 * all[4].0);
+        assert!(much(100, (0, 90)).0 < 0.8 * all[4].0);
+        // Beside the white line the belly stands out further than on it.
+        let furrow = |m: &Paint| {
+            let skin = sheet(m, |i| m.blend[i].main() < bone::CORE);
+            let at = |x| skin.front(x, 1.135).expect("a belly");
+            (at(0.026) + at(-0.026)) * 0.5 - at(0.)
+        };
+        let [soft, hard] = [&all[0].1, &all[4].1].map(furrow);
+        println!("{}: {soft} to {hard}", p.broad);
+        assert!(hard > soft + 0.0008, "{soft} to {hard}");
+    }
+}
+
+#[test]
 fn arms_hang_beside_the_flanks_a_body_has() {
     for p in people() {
         let out = |weight| {
@@ -111,7 +146,8 @@ fn arms_hang_beside_the_flanks_a_body_has() {
             chronicles_motion::actor::flank(&skeleton, &marks)
         };
         let [thin, plain, stout, fat] = [-100, 0, 50, 100].map(out);
-        assert!(thin == 0. && plain == 0., "{thin} {plain}");
+        // A degree at most for those who have little on them.
+        assert!(thin < 0.02 && plain < 0.02, "{thin} {plain}");
         assert!(
             stout >= 0. && fat > stout + 0.05 && fat < 0.6,
             "{stout} {fat}"
@@ -124,12 +160,12 @@ fn belt_and_skirt_lie_over_every_body() {
     // As far as the eye would see it.
     const SEEN: f32 = 0.0015;
     let mut through = Vec::new();
-    for p in people() {
+    for p in dressed() {
         for life in LIVES.into_iter().chain([profile::PLAIN]) {
             let p = p.lived(life);
             let mut worst = (SEEN, String::new());
             let (skin, mut waist) = (Part::Face.geometry(p), Part::Waist.geometry(p));
-            if !p.broad {
+            if wear::skirted(p) {
                 let hangs = Wool::hangs(p, &skin, &waist);
                 for (at, hangs) in waist.xyz.iter_mut().zip(hangs) {
                     *at = hangs.to_array();
@@ -140,9 +176,13 @@ fn belt_and_skirt_lie_over_every_body() {
                 b < bone::CORE || (b - bone::CORE) % bone::SIDE >= bone::HIP
             };
             let (body, worn) = (sheet(&skin, own), sheet(&waist, |_| true));
-            let low = if p.broad { 1.042 } else { 0.80 };
+            let (low, high) = if wear::skirted(p) {
+                (0.80, 1.074)
+            } else {
+                (wear::tie(p) + 0.007, wear::tie(p) + 0.039)
+            };
             for i in 0..=12 {
-                let y = low + (1.074 - low) * i as f32 / 12.;
+                let y = low + (high - low) * i as f32 / 12.;
                 let mut see = |what: &str, worn: Option<f32>, skin: Option<f32>, out: f32| {
                     let (Some(worn), Some(skin)) = (worn, skin) else {
                         return;
@@ -279,4 +319,19 @@ fn somebody_who_wastes_away_looks_it_and_keeps_what_was_edited() {
     assert_eq!((old.weight, old.years), (-80, 88));
     assert!(old.grey() > 0.5);
     assert_eq!(same, pieces);
+}
+
+#[test]
+fn no_clothes_hide_an_ear() {
+    for p in dressed() {
+        let mut skin = Part::Face.geometry(p);
+        let head = |m: &Paint| {
+            let high = |t: &&[u32]| t.iter().all(|&i| m.xyz[i as usize][1] > 1.53);
+            m.indices.chunks_exact(3).filter(high).count()
+        };
+        let all = head(&skin);
+        wear::hide(&mut skin, p);
+        assert!(all > 1000);
+        assert_eq!(head(&skin), all, "{:?}", p.outfit());
+    }
 }

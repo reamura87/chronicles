@@ -151,3 +151,69 @@ fn hands_that_are_with_somebody_do_nothing_else() {
     });
     assert!(begun.iter().all(|b| b.0 <= 1. || b.0 > 15.), "{begun:?}");
 }
+
+#[test]
+fn two_who_talk_from_too_near_make_room() {
+    let at = |x: f32, z: f32| Vec3::new(x, 0., z);
+    let flat = |a: Vec3, b: Vec3| (a - b).with_y(0.).length();
+    let near = 1.25;
+    // In one and the same place, a step apart and a good way apart.
+    for k in 0..240 {
+        let way = Quat::from_rotation_y(k as f32 * 0.4) * Vec3::Z;
+        let far = (k % 12) as f32 * 0.1;
+        let homes = [at(3., -2.), at(3., -2.) + way * far];
+        let shown = [homes[0], homes[1] + way * 0.3];
+        // Free, a wall behind the other one, one behind the player, and both.
+        let open = |to: Vec3| {
+            let along = (to - homes[0]).dot(way);
+            (k & 1 == 0 || along < far + 0.2) && (k & 2 == 0 || along > -0.1)
+        };
+        let room = Room::between(homes, shown, near, &open).unwrap();
+        let (me, other) = (homes[0] + room.back, room.other(near));
+        assert!((flat(me, other) - near).abs() < 1e-3, "{k}: {me} {other}");
+        assert!(open(other) && (room.back == Vec3::ZERO || open(me)), "{k}");
+        assert!(room.holds(homes) && !room.holds([homes[0] + Vec3::X, homes[1]]));
+        // Where nothing is in the way nobody walks through the other one.
+        if k % 4 == 0 {
+            assert!((other - me).dot(shown[1] - shown[0]) > 0., "{k}");
+        }
+    }
+    // Shut in from all sides they still do not stand in each other.
+    let shut = Room::between([Vec3::ZERO; 2], [Vec3::ZERO; 2], near, &|_| false).unwrap();
+    assert!((flat(shut.back, shut.other(near)) - near).abs() < 1e-3);
+    // Who stands far enough away stays there.
+    assert!(Room::between([Vec3::ZERO, at(1.3, 0.)], [Vec3::ZERO; 2], near, &|_| true).is_none());
+}
+
+#[test]
+fn speaking_character_chains_finished_gesture_directly_into_tell_without_idle_gap() {
+    let who = person(12);
+    let mut gestures = Gestures::default();
+    let dt = 1. / 30.;
+    let mut idle_after_first = 0usize;
+    let mut saw_gesture = false;
+    let mut saw_chained_tell = false;
+    let mut t = 0.;
+    while t < 8. {
+        let show = Showing {
+            apart: Some(1.4),
+            talking: true,
+            ..Showing::plain(Cue::Pleading, 0.9, 1)
+        };
+        let done_turn = gestures.doing().filter(|d| d.act != Gesture::Tell && d.age > 1.8).map(|d| d.turn);
+        let mv = gestures.step(who, k_broad(who), &show, dt, |turn| done_turn == Some(turn));
+        if let Some(d) = mv.act {
+            if d.act != Gesture::Tell {
+                saw_gesture = true;
+            } else if saw_gesture {
+                saw_chained_tell = true;
+            }
+        } else if saw_gesture && !saw_chained_tell {
+            idle_after_first += 1;
+        }
+        t += dt;
+    }
+    assert!(saw_gesture, "expected an initial expressive gesture");
+    assert!(saw_chained_tell, "expected gesture to chain directly into Tell while talking");
+    assert_eq!(idle_after_first, 0, "speaker froze into idle gap between gesture and Tell");
+}

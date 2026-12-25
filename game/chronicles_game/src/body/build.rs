@@ -114,19 +114,6 @@ impl Build {
         self.round(v, self.grown(v.y))
     }
 
-    /// The same for wool that hangs from the belt: from where the body is
-    /// widest it goes straight down.
-    pub fn cloth(&self, v: Vec3) -> Vec3 {
-        let mut most = self.grown(v.y);
-        for k in 1..6 {
-            let above = self.grown((v.y + 0.03 * k as f32).min(1.05));
-            for (m, a) in most.iter_mut().zip(above) {
-                *m = m.max(a);
-            }
-        }
-        self.round(v, most)
-    }
-
     fn round(&self, v: Vec3, [ahead, wide, back]: [f32; 3]) -> Vec3 {
         if self.plain() {
             return v;

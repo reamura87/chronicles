@@ -347,14 +347,21 @@ impl Server {
     }
 }
 
-/// Server options tried first: flash attention and an 8-bit context cache.
-pub const LEAN: [&str; 6] = [
+/// Server options tried first: flash attention, 8-bit KV cache, leaner batch
+/// buffer, and KV prefix shifting across NPCs.
+pub const LEAN: [&str; 12] = [
     "--flash-attn",
     "on",
     "--cache-type-k",
     "q8_0",
     "--cache-type-v",
     "q8_0",
+    "--batch-size",
+    "1024",
+    "--ubatch-size",
+    "512",
+    "--cache-reuse",
+    "256",
 ];
 
 /// Reserve a port for a server about to start.

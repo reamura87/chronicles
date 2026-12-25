@@ -1,7 +1,7 @@
 //! Fixed-tick fronts drive both watershed and local weather. F11 only
 //! overrides the presentation and never writes into a save.
 use super::*;
-use terrain::{LAND, smooth};
+use terrain::{land, smooth};
 mod particles;
 mod front;
 pub use front::{Front, Pattern, vortex};
@@ -73,8 +73,17 @@ pub struct Weather {
     pub thunder: f32,
     storm_age: f32,
     serial: i32,
+    /// Keeps the sky clear during initial morning launch until this tick (0 = off).
+    clear_grace_until: u64,
 }
 impl Weather {
+    pub(super) fn start_clear(&mut self, until_tick: u64) {
+        self.kind = Kind::Clear;
+        self.levels = Vec4::ZERO;
+        self.wet = 0.;
+        self.cover = 0.;
+        self.clear_grace_until = until_tick;
+    }
     pub fn surface_conditions(&self)->Vec4 {
         (Vec4::new(self.wet,self.cover,self.cloud(),self.latitude.unwrap_or(100.))*64.).round()/64.
     }
@@ -140,7 +149,7 @@ impl Weather {
             let start = if self.serial == 0 {
                 1.45
             } else {
-                4.8 + 4.3 * LAND.hash(self.serial, 0, 765)
+                4.8 + 4.3 * land().hash(self.serial, 0, 765)
             };
             let age = self.storm_age - start;
             if age >= 0. {
@@ -215,11 +224,15 @@ pub(super) fn update(
     }
     let changed = keys.just_pressed(KeyCode::F11);
     if changed {
+        w.clear_grace_until = 0;
         w.next(keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]));
     }
     let p = view.landmark().unwrap_or(rig.target).xz();
     let g=control.global(p.x.floor() as i32,p.y.floor() as i32);
-    if keys.just_pressed(KeyCode::F12) || keys.just_pressed(KeyCode::F9) { w.preview=None; }
+    if keys.just_pressed(KeyCode::F12) || keys.just_pressed(KeyCode::F9) {
+        w.preview = None;
+        w.clear_grace_until = 0;
+    }
     let front=Front::new(&control.water);
     let local=planet::home(g.x,g.y);
     w.latitude=(!local).then(||planet::latitude(g.y));
@@ -227,6 +240,9 @@ pub(super) fn update(
     w.pattern=front.pattern;
     w.forced=control.water.mode!=Pattern::Auto;
     let kind=w.preview.unwrap_or_else(|| {
+        if control.water.mode == Pattern::Auto && session.0.tick() < w.clear_grace_until {
+            return Kind::Clear;
+        }
         if local {
             let climate=biome::climate(p.x,p.y);
             return front.kind(p,climate,control.zone().unwrap_or_else(||climate.zone()));
@@ -321,5 +337,20 @@ mod tests {
         assert!(w.wet > 0. && w.wet < 1.);
         w.advance(Kind::Clear, 10., 1., true);
         assert_eq!(w.wet, 0.);
+    }
+    #[test]
+    fn start_clear_holds_clear_sky_during_morning_grace() {
+        let mut w = Weather {
+            wet: 0.8,
+            levels: Kind::Rain.levels(),
+            ..Weather::default()
+        };
+        w.start_clear(360);
+        assert_eq!(w.kind, Kind::Clear);
+        assert_eq!(w.levels, Vec4::ZERO);
+        assert_eq!(w.wet, 0.);
+        assert_eq!(w.clear_grace_until, 360);
+        w.next(false);
+        assert_eq!(w.preview, Some(Kind::Rain));
     }
 }

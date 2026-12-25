@@ -10,3 +10,8 @@
 /tools/llm/logs/
 /tools/llm/cache/
 /tools/llm/setup.log
+
+# Local voices (Supertonic 3, OpenRAIL-M, fetched separately)
+/tools/voice/supertonic-3/
+/tools/voice/bin/
+/tools/voice/downloads/

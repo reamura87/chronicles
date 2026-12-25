@@ -16,6 +16,9 @@ pub struct Reflection {
     pub plane: f32,
     #[uniform(103)]
     pub weather: Vec4,
+    /// Clouds of blood: where, how wide and how much of each.
+    #[uniform(104)]
+    pub murk: [Vec4; crate::figure::blood::PUFFS],
 }
 impl MaterialExtension for Reflection {
     fn fragment_shader() -> ShaderRef {
@@ -42,6 +45,7 @@ const SOURCE: &str = r#"
 @group(2) @binding(101) var scene_sampler:sampler;
 @group(2) @binding(102) var<uniform> plane:f32;
 @group(2) @binding(103) var<uniform> weather:vec4<f32>;
+@group(2) @binding(104) var<uniform> murk:array<vec4<f32>,24>;
 
 // Each cell contains an independently timed drop. Its ring dissipates
 // before reaching the cell boundary. Offset the second grid to hide seams.
@@ -76,6 +80,21 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
     }
     let n=normalize(pbr.N+ripple+vec3<f32>(drops.x,0.,drops.y)*0.53);
     pbr.N=n;
+    // Blood drifts in wisps that the current draws out and tears.
+    var red=0.;
+    for(var i=0u;i<24u;i=i+1u) {
+        let m=murk[i];
+        if m.w<=0. {continue;}
+        let off=(p.xz-m.xy)/m.z;
+        if dot(off,off)>7. {continue;}
+        let curl=0.36*vec2<f32>(sin(5.1*p.z+0.6*t+2.*sin(3.3*p.x)),sin(4.7*p.x-0.5*t+2.*sin(2.9*p.z)))
+            +0.15*vec2<f32>(sin(13.*p.z-0.9*t),cos(12.1*p.x+0.8*t));
+        let r=off+curl;
+        red+=m.w*exp(-1.5*dot(r,r));
+    }
+    red=1.-exp(-1.7*red);
+    pbr.material.base_color=vec4<f32>(mix(pbr.material.base_color.rgb,vec3<f32>(0.200,0.0075,0.0085),0.92*red),
+        mix(pbr.material.base_color.a,1.,0.55*red));
     let ray=reflect(-pbr.V,n);
     let fresnel=0.032+0.45*pow(1.-clamp(dot(n,pbr.V),0.,1.),4.);
     let haze=1.-smoothstep(0.,0.79,ray.y);
@@ -104,12 +123,12 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
     let foam=smoothstep(0.27,0.64,in.color.r);
     let mask=image.a*face*edge*(1.-foam)*step(0.,clip.w);
     let reflected=image.rgb/max(0.15,image.a)*vec3<f32>(0.83,0.91,0.96);
-    let scene_weight=mask*clamp(0.43+1.22*fresnel,0.,0.83);
+    let scene_weight=mask*clamp(0.43+1.22*fresnel,0.,0.83)*(1.-0.62*red);
     let light=0.22+0.78*exposure;
     // The offscreen pass supplies albedo. Tint it and the reflected sky
     // with the same sun, moon and rim intensities as the visible banks.
     let tint=clamp(irradiance/vec3<f32>(8650.,6980.,5450.),vec3<f32>(0.054,0.081,0.16),vec3<f32>(1.12));
-    let sky_light=sky*(0.041+fresnel+0.23*sheen)*light*tint;
+    let sky_light=sky*(0.041+fresnel+0.23*sheen)*light*tint*(1.-0.6*red);
     let base=lit.rgb*(1.-fresnel)+sky_light*(1.-mask);
     let rings=vec3<f32>(0.33,0.55,0.64)*drops.z*(0.14+0.86*tint);
     lit=vec4<f32>(mix(base,reflected*tint,scene_weight)+sun*light*(1.-0.67*mask)+rings,lit.a);

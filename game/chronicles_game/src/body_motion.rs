@@ -390,15 +390,21 @@ fn measure(skeleton: &Skeleton, p: Profile, m: &Paint) -> Marks {
                     .any(|part| b == bone::of(side, part))
             })
     };
-    let mut strap = Paint::default();
-    belt(&mut strap, p);
+    let worn = &m.sewn.get_or_init(|| Box::new((p, wear::dress(p, m)))).1;
+    let mut girdle = Paint::default();
+    wear::girdle(&mut girdle, p);
     let faces = |m: &Paint, t: &[u32]| [0, 1, 2].map(|k| Vec3::from(m.xyz[t[k] as usize]));
     let skin = m
         .indices
         .chunks_exact(3)
         .filter(|t| trunk(m.blend[t[0] as usize].main()))
         .map(|t| faces(m, t));
-    let worn = strap.indices.chunks_exact(3).map(|t| faces(&strap, t));
+    let worn = [worn, &girdle].into_iter().flat_map(|worn| {
+        worn.indices
+            .chunks_exact(3)
+            .filter(|t| trunk(worn.blend[t[0] as usize].main()))
+            .map(|t| faces(worn, t))
+    });
     Marks::measure(skeleton, &Sheet::new(skin.chain(worn)))
 }
 
@@ -415,16 +421,13 @@ pub(in super::super) struct Wool {
 
 impl Wool {
     pub(super) fn sew(p: Profile, m: &Paint) -> Self {
-        let trunk = body::trunk(p);
+        let (trunk, lies) = (wear::middle(p), wear::skirt(p));
+        let y = wear::tie(p) + 0.021;
         let net = Skirt::new(
-            |round, down| {
-                let mut at = [skirt(round, 1. - down, 0.).to_array()];
-                fit(&mut at, p);
-                Vec3::from(at[0])
-            },
-            |v| body::worn(&trunk, v),
+            |round, down| lies(round, 1. - down),
+            |v| body::worn(&trunk, v, y),
         );
-        let [round, down] = PLEATS;
+        let [round, down] = wear::PLEATS;
         let cloth = Cloth::new(
             &net,
             (0..(round + 1) * (down + 1)).map(|i| {
@@ -505,6 +508,9 @@ pub(in super::super) fn drape(
         let Ok(pose) = roots.get(parent.parent()) else {
             return;
         };
+        if pose.lod >= 1 && !portrait && !pose.direction.awake {
+            return;
+        }
         let b = &pose.body;
         wool.net.carry(b.carried);
         if b.passed <= 0. && !wool.shown.is_empty() {

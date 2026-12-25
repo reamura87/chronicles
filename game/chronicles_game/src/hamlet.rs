@@ -1,5 +1,5 @@
 //! A small timber clock house inside the original market obstacle.
-use super::{landscape::Batch, terrain::LAND};
+use super::{landscape::Batch, terrain::land};
 use bevy::prelude::*;
 
 fn beam(out: &mut Batch, center: Vec3, size: Vec3, angle: f32, color: Vec3) {
@@ -37,7 +37,7 @@ pub fn landmark() -> Mesh {
         for i in 0..4 {
             let d = i as f32 * 0.4 - 0.6;
             let y = 0.09 + row as f32 * 0.18;
-            let tint = stone * (0.72 + LAND.hash(i, row, 142) * 0.39);
+            let tint = stone * (0.72 + land().hash(i, row, 142) * 0.39);
             for s in [-1., 1.] {
                 block([d, y, s * 0.74], [0.39, 0.173, 0.13], 0., tint);
                 block([s * 0.74, y, d], [0.13, 0.173, 0.39], 0., tint);
@@ -81,11 +81,11 @@ pub fn landmark() -> Mesh {
         for j in 0..9 {
             for k in 0..11 {
                 let d = 0.967 - j as f32 * 0.112;
-                let c = LAND.hash(j, k, if s > 0. { 301 } else { 302 });
+                let c = land().hash(j, k, if s > 0. { 301 } else { 302 });
                 let clay = Vec3::new(0.61, 0.135, 0.058) * (0.69 + 0.53 * c);
                 let moss = Vec3::new(0.32, 0.36, 0.052);
                 let mix = super::terrain::smooth(
-                    (LAND.noise(j as f32, k as f32, 2.5, 323) + 0.17 * c - 0.72) * 5.,
+                    (land().noise(j as f32, k as f32, 2.5, 323) + 0.17 * c - 0.72) * 5.,
                 );
                 block(
                     [s * d, 3.46 - d + 0.015 * c, k as f32 * 0.19 - 0.95],

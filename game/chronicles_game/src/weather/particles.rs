@@ -108,7 +108,7 @@ impl Field<'_> {
         let brightness = 0.50 + 0.5 * self.day;
         for j in origin.y - radius..=origin.y + radius {
             for i in origin.x - radius..=origin.x + radius {
-                let rand = |key| LAND.hash(i, j, key);
+                let rand = |key| land().hash(i, j, key);
                 let fade = smooth((amount - rand(6051)) * 6.);
                 if fade == 0. {
                     continue;
@@ -180,7 +180,7 @@ impl Field<'_> {
         let front = self.eye.forward().xz().normalize_or_zero();
         let q = self.center
             + front * self.height * 0.10
-            + right.xz() * self.height * (0.40 - LAND.hash(w.serial, 5, 600) * 0.8);
+            + right.xz() * self.height * (0.40 - land().hash(w.serial, 5, 600) * 0.8);
         let root = Vec3::new(
             q.x,
             self.control.floor(q.x,q.y,true),
@@ -194,7 +194,7 @@ impl Field<'_> {
             let mut stride = 32;
             while stride > 0 {
                 for j in (stride..64).step_by(2 * stride) {
-                    let random = LAND.hash(j as i32, seed, 602) - 0.5;
+                    let random = land().hash(j as i32, seed, 602) - 0.5;
                     offsets[j] = (offsets[j - stride] + offsets[j + stride]) * 0.5
                         + random * span.length() * 0.014 * stride as f32;
                 }
@@ -231,8 +231,8 @@ impl Field<'_> {
             let at = root + span * (j as f32 / 64.) + right * offsets[j];
             let seed = w.serial.wrapping_add(1 + k as i32);
             let dir = if k % 2 == 0 { 1. } else { -1. };
-            let spread = 0.103 + LAND.hash(seed, 2, 720) * 0.19;
-            let length = 0.14 + LAND.hash(seed, 5, 718) * 0.14;
+            let spread = 0.103 + land().hash(seed, 2, 720) * 0.19;
+            let length = 0.14 + land().hash(seed, 5, 718) * 0.14;
             arc(
                 m,
                 at,

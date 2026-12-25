@@ -16,7 +16,7 @@ pub(super) enum Trip {
 }
 
 fn actor(index: usize) -> CharacterId {
-    CharacterId::from(RESIDENTS[index].id)
+    roster::id(index)
 }
 
 fn inside(p: GroundPoint) -> bool {
@@ -44,10 +44,16 @@ impl Trip {
         }
     }
 
-    pub(super) fn valid(self, engine: &SimulationEngine, index: usize) -> bool {
+    pub(super) fn valid_in(
+        self,
+        engine: &SimulationEngine,
+        index: usize,
+        market_enabled: bool,
+        id: &CharacterId,
+    ) -> bool {
         if self == Self::Auto { return true; }
-        if !market::enabled(engine) { return false; }
-        let Some(state) = engine.world().spatial_state(&actor(index)) else { return false };
+        if !market_enabled { return false; }
+        let Some(state) = engine.world().spatial_state(id) else { return false };
         match self {
             Self::Market { price } if price == 0 || index == 2 => return false,
             Self::Facility { site, serving } => {
@@ -104,7 +110,11 @@ fn start(engine: &mut SimulationEngine, player: &mut market::Player, trip: Trip)
 pub(super) fn release(engine: &mut SimulationEngine, player: &mut market::Player) -> Result<(), String> {
     if player.trip == Trip::Auto { return Ok(()); }
     let from = position(engine, player.index)?;
-    let mut points = RESIDENTS[player.index].waypoints.to_vec();
+    let mut points = roster::entry(player.index).waypoints;
+    if points.is_empty() {
+        player.trip = Trip::Auto;
+        return Ok(());
+    }
     let join = GroundPoint { x: from.x, z: points[0].z };
     if from != join {
         if let Some(i) = points.iter().position(|p| *p == join) {

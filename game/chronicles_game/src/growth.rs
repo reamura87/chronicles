@@ -16,7 +16,7 @@ pub(super) struct Piece {
 impl Piece {
     pub fn new(part: Part, p: Profile, mut paint: Paint) -> Self {
         let hair = matches!(part, Part::Locks).then(|| hair_motion::Hair::bind(&mut paint, p));
-        let wool = (!p.broad && matches!(part, Part::Waist)).then(|| Wool::sew(p, &paint));
+        let wool = (wear::skirted(p) && matches!(part, Part::Waist)).then(|| Wool::sew(p, &paint));
         Self {
             mesh: Some(paint.finish()),
             hair,
@@ -35,10 +35,13 @@ impl Piece {
             Part::Eyes => entity.insert((Lids(0), Built::default())),
             Part::Mouth | Part::Face => entity.insert(Built::default()),
             Part::Hair => entity.insert(hair_motion::Fastened(hair_motion::usual(p))),
-            Part::Locks | Part::Waist => entity,
+            Part::Locks | Part::Wear | Part::Waist => entity,
         };
         if let Some(wool) = self.wool {
             entity.insert(wool);
+        } else {
+            // Trousers have taken the place of a skirt.
+            entity.remove::<Wool>();
         }
         if let Some(hair) = self.hair {
             entity.insert(hair);
@@ -78,11 +81,23 @@ fn grown(from: Profile, to: Profile) -> Grown {
         .affected(from, to)
         .then(|| Part::Face.geometry(to));
     let fit = skin.as_ref().map(|skin| body_motion::fitted(to, skin));
+    let mut worn = None;
+    if let Some(skin) = skin.as_mut() {
+        if Part::Wear.affected(from, to) {
+            worn = Some(clothe(skin, to));
+        } else {
+            wear::hide(skin, to);
+        }
+    }
     let pieces = PARTS
         .into_iter()
         .filter(|part| part.affected(from, to))
         .map(|part| {
-            let own = matches!(part, Part::Face).then(|| skin.take()).flatten();
+            let own = match part {
+                Part::Face => skin.take(),
+                Part::Wear => worn.take(),
+                _ => None,
+            };
             let paint = own.unwrap_or_else(|| part.geometry(to));
             (part, Piece::new(part, to, paint))
         })
@@ -97,7 +112,7 @@ fn grown(from: Profile, to: Profile) -> Grown {
 
 /// The bodies that are being made, for each resident.
 #[derive(Default)]
-pub(crate) struct Making([Option<Task<Grown>>; RESIDENTS.len()]);
+pub(crate) struct Making(Vec<Option<Task<Grown>>>);
 
 /// Lets everybody look the way they live.
 pub(crate) fn grow(
@@ -110,10 +125,18 @@ pub(crate) fn grow(
     pieces: Query<(Entity, &ChildOf, &Part, &Mesh3d)>,
 ) {
     let Some(folk) = folk.as_deref() else { return };
+    let count = roster::len();
+    if making.0.len() < count {
+        making.0.resize_with(count, || None);
+    }
+    let mut active_tasks = making.0.iter().filter(|t| t.is_some()).count();
     for (root, resident, mut pose) in &mut roots {
-        let Some(i) = (0..RESIDENTS.len()).find(|&i| direct::actor(i) == resident.0) else {
+        let Some(i) = roster::index_of(&resident.0) else {
             continue;
         };
+        if i >= making.0.len() {
+            continue;
+        }
         let from = pose.profile;
         let made = match &mut making.0[i] {
             Some(task) => {
@@ -121,6 +144,7 @@ pub(crate) fn grow(
                     continue;
                 };
                 making.0[i] = None;
+                active_tasks = active_tasks.saturating_sub(1);
                 made
             }
             None if pose.study => continue,
@@ -131,7 +155,11 @@ pub(crate) fn grow(
                 }
                 match AsyncComputeTaskPool::try_get().filter(|_| !cfg!(test)) {
                     Some(pool) => {
+                        if active_tasks >= 2 {
+                            continue;
+                        }
                         making.0[i] = Some(pool.spawn(async move { grown(from, to) }));
+                        active_tasks += 1;
                         continue;
                     }
                     None => grown(from, to),

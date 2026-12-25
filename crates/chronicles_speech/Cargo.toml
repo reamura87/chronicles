@@ -1,0 +1,10 @@
+[package]
+name = "chronicles_speech"
+description = "Runs the Supertonic 3 text-to-speech networks in plain Rust: no ONNX Runtime, no server, no network."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true

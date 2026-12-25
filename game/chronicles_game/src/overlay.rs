@@ -19,6 +19,12 @@ struct Toggle;
 #[derive(Component)]
 struct ToggleLabel;
 
+#[derive(Component)]
+struct SettingsToggle;
+
+#[derive(Component)]
+struct CreationToggle;
+
 pub struct Overlay;
 
 impl Plugin for Overlay {
@@ -44,6 +50,9 @@ fn label(shown: bool) -> &'static str {
 }
 
 fn spawn(mut commands: Commands) {
+    if talk::films() {
+        return;
+    }
     commands
         .spawn((
             Node {
@@ -67,6 +76,44 @@ fn spawn(mut commands: Commands) {
                 TextColor(QUIET),
             ));
             row.spawn((
+                CreationToggle,
+                Button,
+                Node {
+                    padding: UiRect::axes(Val::Px(7.), Val::Px(3.)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.18, 0.12, 0.06, 0.72)),
+            ))
+            .with_children(|button| {
+                button.spawn((
+                    Text::new("Dunia Baru  F4"),
+                    TextFont {
+                        font_size: 12.,
+                        ..default()
+                    },
+                    TextColor(QUIET),
+                ));
+            });
+            row.spawn((
+                SettingsToggle,
+                Button,
+                Node {
+                    padding: UiRect::axes(Val::Px(7.), Val::Px(3.)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.035, 0.045, 0.04, 0.55)),
+            ))
+            .with_children(|button| {
+                button.spawn((
+                    Text::new("Pengaturan  F1"),
+                    TextFont {
+                        font_size: 12.,
+                        ..default()
+                    },
+                    TextColor(QUIET),
+                ));
+            });
+            row.spawn((
                 Toggle,
                 Button,
                 Node {
@@ -89,14 +136,32 @@ fn spawn(mut commands: Commands) {
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toggle(
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Query<&Interaction, (Changed<Interaction>, With<Toggle>)>,
+    settings_btns: Query<&Interaction, (Changed<Interaction>, With<SettingsToggle>)>,
+    creation_btns: Query<&Interaction, (Changed<Interaction>, With<CreationToggle>)>,
+    mut settings: Option<ResMut<settings::Settings>>,
+    mut creation: Option<ResMut<creation::Creation>>,
     mut panel: ResMut<Panel>,
     mut labels: Query<&mut Text, With<ToggleLabel>>,
 ) {
+    if creation_btns.iter().any(|i| *i == Interaction::Pressed)
+        && let Some(c) = creation.as_deref_mut()
+        && (!c.open || c.has_started)
+    {
+        c.open = !c.open;
+    }
+    let creating = creation.as_deref().is_some_and(|c| c.open);
+    if !creating
+        && settings_btns.iter().any(|i| *i == Interaction::Pressed)
+        && let Some(s) = settings.as_deref_mut()
+    {
+        s.open = !s.open;
+    }
     let clicked = buttons.iter().any(|i| *i == Interaction::Pressed);
-    if keys.just_pressed(KeyCode::F6) || clicked {
+    if (!creating && keys.just_pressed(KeyCode::F6)) || clicked {
         panel.shown = !panel.shown;
     }
     if panel.is_changed() {

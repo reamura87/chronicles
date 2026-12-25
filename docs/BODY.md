@@ -19,6 +19,8 @@ Model space is in metres with the feet at zero, the front toward `+Z` and the fi
 
 The skin is one welded mesh with four weights per point. The weights in `body/weights.rs` are baked by `tools/bind_body.py` from the CC0 MakeHuman base: ramps along the limbs, and heat from the bones for hands and hips. Every joint has limits as people have them (wrist, forearm roll, elbow, knee, neck and each finger), and the solver looks for another way round instead of going past them.
 
+Arms hang from the shoulder joint at about 0.80 of the height, and the collarbone takes roughly a third of the way when an arm goes up. In the armpit the weights are spread wider than elsewhere, because the skin there is drawn out most.
+
 ### Regenerating the weights
 
 ```
@@ -50,11 +52,27 @@ Hair can be tied up, let down, tucked behind an ear and wound round a finger, wi
 
 ## Two people
 
-Handshake, *salim*, hug, three kisses, walking hand in hand and carrying. Both bodies move by themselves and see each other as they were a frame ago. The posture is worked out from both builds, so hands lie on this back and faces meet without going into each other. The bellies of two very heavy people press a few centimetres into each other when they kiss. The mind decides who may touch whom. Under eighteen only a handshake and a *salim* exist, and there are no kisses on the lips between kin.
+Handshake, *salim*, hug, three kisses, walking hand in hand and carrying. Both bodies move by themselves and see each other as they were a frame ago. The posture is worked out from both builds, so hands lie on this back and faces meet without going into each other. Whoever opens a talk while standing in the other's arms makes room first, both of them at once. The bellies of two very heavy people press a few centimetres into each other when they kiss. The mind decides who may touch whom. Under eighteen only a handshake and a *salim* exist, and there are no kisses on the lips between kin.
 
 In a conversation **Tab** opens the row of touches and **1–6** choose one. Walking hand in hand and carrying last until **X** ends them. Residents let go by themselves at the edge of the valley, or when hunger, thirst or sleep calls after a while.
 
 Two residents who love each other sometimes take hands after a talk. They walk to the lake or the river, whichever they feel like of those within 24 metres, stand side by side and look at the water for a while, and go back to their day.
+
+## The knife
+
+**Y** beside somebody opens the choice of a place: chest, belly, back, an arm or a leg. **1-7** or the arrows and **Enter** choose, **Escape** puts the knife away. `talk/blade.rs` directs it, `together/stab.rs` moves both bodies, `blood.rs` lets it bleed.
+
+- A wound in the trunk kills. They stand for a moment with both hands on it, go down, and die with their eyes open. An arm or a leg does not kill at once, the second wound does. Whoever can still run, runs, and so does whoever saw it.
+- How they take it comes from who they are and what the other one was to them: anger, tears, fear, a plea, clenched teeth.
+- Blood soaks the clothes from the wound down, covers the hands that hold it, comes from the mouth, drips from chin and fingers, gathers in a pool, runs downhill in threads, and colours the river it reaches. Only blood is shown, nothing of what lies under the skin.
+- On skin it is a liquid like the tears (`blood/rill.rs`, `blood` in the skin shader): a drop gathers, runs in fits and starts, leaves a wet track, and the next one follows the track and goes on beyond it. How thick it lies decides its colour: clear red where it is thin, dark where it stands. Its surface has highlights of its own. What lies on the ground mirrors the sky (`blood/liquid.rs`).
+- It is thrown (`blood/spray.rs`): a little when the blade goes in, most of it when the blade is torn out, and then with the heartbeat for some seconds. It flies as threads and drops, leaves specks with tails on the ground, and dots clothes, arms and faces of both. The specks on people are placed by a seed; they are not the very drops that flew.
+- The eyes of the dead go dull and do not follow anybody.
+- Nobody under eighteen exists in this version of the game.
+
+## Standing about and curves
+
+Whoever has rested for a moment does one small thing every nine to thirteen seconds: a sigh, a shoulder rolled loose, a stiff neck, rocking on the soles, a look about. Low spirits sigh more, a tense body shrugs more. Whoever walks round a corner leans into it with the whole body, and the eyes are there first.
 
 ## Tears
 
@@ -71,6 +89,24 @@ The mind keeps the account (`Society::{hurt, sicken, heal, tend}`): wounds with 
 - The player faints too, but is never killed by a wound or an illness. Residents can die. They lie where they fell until the day is over.
 
 One day of the world lasts an hour of play, so all of this is slow unless it is set in the studio or with a debug word.
+
+## Clothes
+
+Nobody's clothes are painted on. `wear.rs` cuts each garment out of the finished skin along its own hems, lets it out, draws it taut over what is hollow and turns its edge in. It keeps the bones of the skin below, so it moves with it. The skin that cloth hides is not drawn. Narrow things (collars, the band of a halter, belts, the sash, buttons) are sheets of their own.
+
+There are three outfits for each build that residents are born to wear, chosen with one of five sets of colours by the resident's draw: a dress with a sash and a lace hem, a blouse with braces and a pleated skirt, a halter with a tiered skirt; an open shirt, a knitted vest, a patterned tunic. The studio's Outfit slider picks any of them and one more for each, which nobody is born to wear: a short top or an open waistcoat, with jeans and a belt on the hips. These two bare the belly. "Own choice" in the middle is what the resident was born to, and saved faces keep it.
+
+## Muscles and collar bones
+
+The Muscle tone slider goes from nothing to clear cut. `body::definition` turns it, with sex, fat and age, into one measure. The wide forms (the straight muscle of the belly, the obliques, the chest, the back, the shoulder and the upper arm) are moved in the mesh. The furrows between them, which are narrower than its triangles, are drawn by `muscles` in the skin shader at the same places: the white line, the outer edge, three cords that nobody has quite level, the arch of the ribs, the saw muscle, the groin and the navel. Fat covers them. The collar bones are made the same way (`relief` and `bones`): clear beside the throat, and fading towards the shoulder.
+
+## Movement in the studio
+
+The Body page begins with Movement. "Own choice" lets the resident breathe, look about and do one of nine habits now and then. The others stand still, walk or run on the spot, or do one gesture over and over. It is a view only and is not saved.
+
+`cloth.rs` weaves the fabrics at the start: cotton, satin, knit, leather, lace, wool, brocade and metal, with their height, tone and holes, as one texture array. Its shader lays them on in metres by the place at rest, so threads have the same size on everybody and slide nowhere when somebody moves. Fine relief fades before it is smaller than a pixel.
+
+Sewing takes 17 to 23 ms for one person on the development machine. It is done once when a body is made or changed. `--profile-portrait` prints the present figure.
 
 ## Weight and years
 

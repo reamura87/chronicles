@@ -53,6 +53,25 @@ impl Shake {
             breath: self.breath + k * o.breath,
         }
     }
+
+    /// Smoothly morphs from `self` toward `to` by `t` in `[0, 1]`.
+    pub fn morph(&self, to: &Self, t: f32) -> Self {
+        let t = t.clamp(0., 1.);
+        let lf = |a: f32, b: f32| a + (b - a) * t;
+        let pairs = |a: [[f32; 2]; 2], b: [[f32; 2]; 2]| {
+            std::array::from_fn(|i| std::array::from_fn(|j| lf(a[i][j], b[i][j])))
+        };
+        Self {
+            shift: self.shift.lerp(to.shift, t),
+            pelvis: self.pelvis.lerp(to.pelvis, t),
+            waist: self.waist.lerp(to.waist, t),
+            chest: self.chest.lerp(to.chest, t),
+            head: self.head.lerp(to.head, t),
+            girdle: pairs(self.girdle, to.girdle),
+            arms: pairs(self.arms, to.arms),
+            breath: lf(self.breath, to.breath),
+        }
+    }
 }
 
 /// Shares of the body's weight, and where along a part its middle is.
@@ -290,6 +309,10 @@ pub struct Actor {
     hips: Spring<f32>,
     /// Which way they are in the end, in the world.
     swung: f32,
+    /// Which way the figure faced last, how far it leans into a curve and
+    /// how far its eyes are round it already.
+    faced: f32,
+    curve: Spring<Vec2>,
     swing: [Spring<Vec3>; 2],
     /// How far the body has come down for a foot it could not reach.
     sink: Spring<f32>,
@@ -441,6 +464,8 @@ impl Actor {
             drop: Spring::default(),
             hips: Spring::at(way.facing),
             swung: way.facing,
+            faced: way.facing,
+            curve: Spring::default(),
             swing: [Spring::default(); 2],
             sink: Spring::default(),
             bound: [None; 2],
@@ -467,6 +492,7 @@ impl Actor {
         self.walker.spin(at, by);
         self.hips.x += by;
         self.swung += by;
+        self.faced += by;
     }
 
     /// The figure's root moves `by`, `there` in the world, and the body stays
@@ -770,6 +796,15 @@ impl Actor {
         self.swung += turn(self.swung, facing + hips).clamp(-most, most);
         let hips = turn(facing, self.swung);
 
+        // Nobody goes round a corner bolt upright: the whole body leans into
+        // it, and the eyes are where it leads before anything else is.
+        let round = (turn(self.faced, facing) / dt).clamp(-3.2, 3.2) * walk;
+        self.faced = facing;
+        let leans = (0.8 * round * self.walker.speed / 9.81).clamp(-0.16, 0.16);
+        let ahead_of = (0.30 * round).clamp(-0.45, 0.45);
+        let curve = self.curve.follow(Vec2::new(leans, ahead_of), 1.1, 1., dt);
+        root.x += 0.62 * curve.x;
+
         // Trunk.
         let stands = 1. - held;
         let gain = (self.walker.gain * 0.022).clamp(-0.07, 0.10) * walk;
@@ -781,7 +816,7 @@ impl Actor {
         let pelvis = Vec3::new(
             a.pelvis.x + 0.35 * lean + ride.tilt * walk,
             a.pelvis.y + hips + ride.yaw * walk,
-            a.pelvis.z + ride.list * walk,
+            a.pelvis.z + ride.list * walk - 0.55 * curve.x,
         ) + shake.pelvis;
         // Shoulders turn against the hips, and the back gives sideways so
         // that the head does not have to.
@@ -800,7 +835,7 @@ impl Actor {
             + Vec3::new(
                 0.40 * lean + 0.6 * lurch.z,
                 0.42 * (counter + rest),
-                0.55 * sway + 0.6 * lurch.x,
+                0.55 * sway + 0.6 * lurch.x - 0.30 * curve.x * stands,
             );
         let chest = a.chest
             + shake.chest
@@ -828,7 +863,7 @@ impl Actor {
                 let d = inward(p) - eyes;
                 (d.x.atan2(d.z), -(d.y).atan2(Vec2::new(d.x, d.z).length()))
             }
-            None => (0., 0.05),
+            None => (curve.y, 0.05),
         };
         let at = spin(Vec3::new(at_pitch, at_yaw, 0.)) * spin(nod);
         let aimed = own.slerp(at, a.look.clamp(0., 1.));
@@ -1826,7 +1861,7 @@ fn asks(s: &Skeleton, k: usize, far: f32) -> f32 {
 fn girdle_of(s: &Skeleton, k: usize, upper: Quat, base: [f32; 2], pull: f32) -> [f32; 2] {
     let u = upper * s.arm[k].upper;
     let up = (u.y + 1.) * 0.5;
-    let high = 0.40 * smooth((up - 0.05) / 0.95);
+    let high = 0.48 * smooth((up - 0.05) / 0.95);
     let fore = 0.24 * (u.z * 0.8 - u.x * bone::sign(k) * 0.45).clamp(-0.6, 1.) * smooth(up * 5.);
     let fore = if pull < 0. {
         fore * (1. + pull / 0.2).max(0.)

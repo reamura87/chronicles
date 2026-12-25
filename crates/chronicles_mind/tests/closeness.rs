@@ -437,6 +437,7 @@ fn a_hand_may_be_held_out_without_a_word() {
             reading: Some(Reading::from_voice(&[], 0.0, 0.9, 0.0, 0.0, false, false)),
             reply: "[smile] Sini.".into(),
             gesture: String::new(),
+            body: Vec::new(),
         };
         let out = conv.commit(&mut s, ready, Some(voice));
         assert_eq!(out.touch, shown);

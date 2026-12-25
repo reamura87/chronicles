@@ -247,7 +247,7 @@ fn resident_voices_survive_save_load_and_speaker_order() {
     let read = || {
         serde_json::from_slice::<Folk>(&saved)
             .unwrap()
-            .restored()
+            .restored(RESIDENT_COUNT)
             .unwrap()
     };
     let open = |mut world: Folk, i| {
@@ -458,12 +458,14 @@ fn closures_pauses_and_streamed_extensions_hold_their_places() {
 fn extending_a_vowel_in_flight_does_not_retime_it_or_skip_a_letter() {
     let (mut voice, bus, mut reader) = (Playback::default(), Channel::default(), Reader::default());
     let mut e = line("ba");
-    // Six blocks of B plus twelve of the thirteen blocks of final A.
+    // B, and all but one block of the final A as it was planned.
+    let mut plan = Score::new(&e, &neutral(), 34.);
+    let blocks = std::iter::from_fn(|| plan.render(&e, 0)).count();
     voice.drive(&bus, 1, &mut e, &neutral(), 34., 0.);
     play(&mut reader, &bus, 4 * BLOCK, 1.);
     e.text.push_str("ru");
     voice.drive(&bus, 1, &mut e, &neutral(), 34., 0.04);
-    play(&mut reader, &bus, 15 * BLOCK, 1.);
+    play(&mut reader, &bus, (blocks - 4) * BLOCK, 1.);
     voice.drive(&bus, 1, &mut e, &neutral(), 34., 0.1);
     assert_eq!(e.shown, 2.);
     play(&mut reader, &bus, BLOCK, 1.);
@@ -490,6 +492,36 @@ fn skip_clears_in_flight_audio_and_a_stalled_device_releases_the_clock() {
     assert!(bus.pending.is_empty());
     assert!(!voice.drive(&bus, 2, &mut next, &neutral(), 34., 0.01));
     assert!(voice.drive(&bus, 3, &mut next, &neutral(), 34., 0.01));
+}
+
+#[test]
+fn one_voice_at_a_time_and_far_ones_are_fainter() {
+    let loud = |far| {
+        let (mut voice, bus, mut reader) = <(Playback, Channel, Reader)>::default();
+        voice.aside = far;
+        let mut e = line("Selamat pagi.");
+        assert!(bus.free());
+        assert!(voice.drive(&bus, 1, &mut e, &neutral(), 34., 0.));
+        play(&mut reader, &bus, 12 * BLOCK, 1.)
+    };
+    let [near, by, off] = [None, Some(3.), Some(12.)].map(loud);
+    assert!(near > 1.5 * by && by > 4. * off && off > 0., "{near} {by} {off}");
+
+    let (bus, mut reader) = (Channel::default(), Reader::default());
+    let (mut one, mut two) = (Playback::default(), Playback::default());
+    let (mut a, mut b) = (line("Selamat pagi semua."), line("Hai."));
+    one.aside = Some(3.);
+    assert!(one.drive(&bus, 1, &mut a, &neutral(), 34., 0.));
+    play(&mut reader, &bus, 4 * BLOCK, 1.);
+    assert!(!bus.free());
+    // The other one takes the word, and the first goes on without a sound.
+    assert!(two.drive(&bus, 1, &mut b, &neutral(), 34., 0.));
+    assert!(!one.drive(&bus, 1, &mut a, &neutral(), 34., 0.01) && one.current().is_none());
+    let ready = bus.pending.len();
+    one.stop(&bus);
+    assert!(ready > 0 && bus.pending.len() == ready, "it broke off the other");
+    two.stop(&bus);
+    assert!(bus.free() && bus.pending.is_empty());
 }
 
 #[test]
@@ -531,4 +563,173 @@ fn intonation_and_emotion_shape_the_same_sound_and_face() {
     assert!(expression(Cue::Angry).brow < 0.);
     assert!(expression(Cue::Smile).smile > 0.);
     assert!(expression(Cue::Worried).inner > 0.);
+}
+
+#[test]
+fn words_in_a_sentence_differ_in_weight_length_and_melody() {
+    let text = "kemarin aku duduk lama di tepi sungai dan menunggu kakakmu pulang.";
+    let chars: Vec<char> = text.chars().collect();
+    // The stressed vowel of each word that carries meaning.
+    let at = |word: &str, vowel: usize| text.find(word).unwrap() + vowel;
+    let of = |i: usize| prosody::contour(&chars, i, chars[i]);
+    let words = [
+        of(at("kemarin", 3)),
+        of(at("duduk", 1)),
+        of(at("lama", 1)),
+        of(at("menunggu", 3)),
+        of(at("kakakmu", 3)),
+    ];
+    let spread = |v: &dyn Fn(&prosody::Contour) -> f32| {
+        let all = words.iter().map(v);
+        all.clone().fold(f32::MIN, f32::max) - all.fold(f32::MAX, f32::min)
+    };
+    assert!(spread(&|c| c.accent) > 0.08);
+    assert!(spread(&|c| c.stretch) > 0.03);
+    // The point of the sentence comes at its end, and small words hurry by.
+    let point = of(at("pulang", 1));
+    assert!(words.iter().all(|w| w.accent < point.accent));
+    let small = of(at(" di ", 2));
+    assert!(small.accent < 0.1 && small.stretch < 0.9);
+    // The voice stays up before the sentence goes on, then starts afresh.
+    let (held, falls) = (of(at("sungai", 5)), of(at("pulang", 3)));
+    assert!(held.end > held.base && falls.end < falls.base);
+    assert!(of(at("menunggu", 1)).base > of(at("tepi", 1)).base);
+    // A word alone is said as it is.
+    let alone: Vec<char> = "pagi.".chars().collect();
+    assert_eq!(prosody::contour(&alone, 1, 'a').stretch, 1.);
+}
+
+#[test]
+fn everyone_has_a_voice_of_their_own_and_women_sound_unlike_men() {
+    let people = |low| -> Vec<Speaker> {
+        (0..200)
+            .map(|i| Speaker::new(42, &format!("npc-{i}"), low))
+            .collect()
+    };
+    let (men, women) = (people(true), people(false));
+    let size = |s: &Speaker| s.tract.iter().sum::<f32>() / 3.;
+    let most = |v: &[Speaker], f: &dyn Fn(&Speaker) -> f32| v.iter().map(f).fold(0., f32::max);
+    let least = |v: &[Speaker], f: &dyn Fn(&Speaker) -> f32| v.iter().map(f).fold(9e9, f32::min);
+    // No man reaches the pitch or the bright, small mouth of any woman.
+    assert!(most(&men, &|s| s.base) * 1.12 < least(&women, &|s| s.base));
+    assert!(most(&men, &size) < least(&women, &size));
+    for group in [&men, &women] {
+        for (i, a) in group.iter().enumerate() {
+            for b in &group[..i] {
+                let apart = [
+                    (a.base / b.base).ln() / 0.1,
+                    (a.tract[0] - b.tract[0]) / 0.05,
+                    (a.tract[1] - b.tract[1]) / 0.05,
+                    (a.tract[2] - b.tract[2]) / 0.05,
+                    (a.closure - b.closure) / 0.1,
+                    (a.brightness - b.brightness) / 0.1,
+                    (a.air - b.air) / 0.2,
+                    (a.nasal - b.nasal) / 0.1,
+                    (a.duration - b.duration) / 0.06,
+                ];
+                assert!(apart.iter().map(|x| x * x).sum::<f32>().sqrt() > 0.4);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_small_mouth_raises_the_resonances_by_any_amount() {
+    // The strongest resonance of a held vowel, for mouths between the sizes.
+    let peak = |size: f32| {
+        let mut tract = tract::Tract::new([size; 3], 0.);
+        tract.move_to(articulation::Gesture::new('a', ' ', 9, false), 0., 0.);
+        let sound: Vec<f32> = (0..2048)
+            .map(|n| tract.tick(if n == 0 { 1. } else { 0. }, 1.))
+            .collect();
+        let power = |hz: i32| {
+            let w = std::f32::consts::TAU * hz as f32 / RATE as f32;
+            let (re, im) = sound.iter().enumerate().fold((0., 0.), |(re, im), (n, x)| {
+                let (sin, cos) = (w * n as f32).sin_cos();
+                (re + x * cos, im + x * sin)
+            });
+            re * re + im * im
+        };
+        (550..1050)
+            .step_by(5)
+            .max_by(|&a, &b| power(a).total_cmp(&power(b)))
+            .unwrap() as f32
+    };
+    let plain = peak(1.);
+    for size in [0.9, 0.95, 1.05, 1.13, 1.2] {
+        assert!((peak(size) / plain - size).abs() < 0.03, "{size}");
+    }
+}
+
+/// Something to listen to: `cargo test -p chronicles_game -- --ignored
+/// voices_to_listen_to` writes them under `target/voice-preview`.
+#[test]
+#[ignore = "writes sound files"]
+fn voices_to_listen_to() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/voice-preview");
+    std::fs::create_dir_all(dir).unwrap();
+    let said = [
+        (
+            "tenang",
+            Cue::Calm,
+            "Kemarin aku duduk lama di tepi sungai, dan menunggu kakakmu pulang.",
+        ),
+        (
+            "senang",
+            Cue::Smile,
+            "Wah, kamu datang juga! Aku sudah masak banyak untuk kita.",
+        ),
+        (
+            "sedih",
+            Cue::Sad,
+            "Aku tidak tahu harus bilang apa. Rumah ini terasa sepi sekali.",
+        ),
+        (
+            "marah",
+            Cue::Angry,
+            "Kenapa kamu berbohong kepadaku? Aku percaya sama kamu!",
+        ),
+    ];
+    for i in 0..6 {
+        let low = i % 2 == 1;
+        let who = if low { "laki" } else { "perempuan" };
+        let voice = Speaker::new(42, &format!("npc-{i}"), low);
+        for (name, cue, text) in said {
+            let mut e = line(text);
+            e.marks.push((
+                0,
+                Mark {
+                    cue,
+                    strength: 0.8,
+                    pause: 0.,
+                    voiced: true,
+                },
+            ));
+            let (_, dry) = preview(&e, &voice);
+            // As it is heard in the game, with the air around the speaker.
+            let mut room = Room::default();
+            let tail = std::iter::repeat_n([0; 2], RATE / 5);
+            let pcm: Vec<u8> = dry
+                .chunks_exact(2)
+                .map(|s| [s[0], s[1]])
+                .chain(tail)
+                .flat_map(|s| room.hear(f32::from(i16::from_le_bytes(s)) / 32_768.))
+                .flat_map(|x| ((x * 32767.) as i16).to_le_bytes())
+                .collect();
+            let (size, rate) = (pcm.len() as u32, RATE as u32);
+            let mut wav = Vec::new();
+            wav.extend(b"RIFF");
+            wav.extend((36 + size).to_le_bytes());
+            wav.extend(b"WAVEfmt ");
+            wav.extend(16_u32.to_le_bytes());
+            wav.extend([1, 0, 2, 0]);
+            wav.extend(rate.to_le_bytes());
+            wav.extend((4 * rate).to_le_bytes());
+            wav.extend([4, 0, 16, 0]);
+            wav.extend(b"data");
+            wav.extend(size.to_le_bytes());
+            wav.extend(pcm);
+            std::fs::write(format!("{dir}/{who}-{}-{name}.wav", i / 2 + 1), wav).unwrap();
+        }
+    }
 }

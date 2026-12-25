@@ -173,8 +173,13 @@ pub(in super::super) fn locks(p: Profile, way: Way) -> Paint {
     m
 }
 
-fn middle(v: &[[f32; 3]], s: &Strip, row: usize) -> Vec3 {
+pub(super) fn middle(v: &[[f32; 3]], s: &Strip, row: usize) -> Vec3 {
     let first = s.start + row * s.columns;
+    if !s.lock() {
+        // Of all that is plaited there.
+        let all = &v[first..first + s.columns];
+        return all.iter().map(|p| Vec3::from(*p)).sum::<Vec3>() / s.columns as f32;
+    }
     (Vec3::from(v[first]) + Vec3::from(v[first + s.columns - 1])) * 0.5
 }
 
@@ -234,6 +239,9 @@ impl Ways {
             .iter()
             .map(|g| {
                 let s = &g.strip;
+                if !s.lock() {
+                    return [Row::default(); STEPS + 1];
+                }
                 let mut last = Quat::IDENTITY;
                 std::array::from_fn(|j| {
                     // The turn goes on from row to row the same way round.
@@ -274,6 +282,9 @@ impl Ways {
 
 /// How far the push of a finger behind the ear carries a lock of this side.
 fn tucks(s: &Strip) -> f32 {
+    if !s.lock() {
+        return 0.;
+    }
     let a = s.angle.abs();
     face::ramp((a - 0.72) / 0.20) * face::ramp((1.62 - a) / 0.30)
 }
@@ -369,7 +380,7 @@ impl Hair {
         for (i, g) in self.guides.iter().enumerate() {
             let s = &g.strip;
             let a = s.angle * x;
-            if s.fine || !(0.70..1.45).contains(&a) || s.free == 0. {
+            if s.fine || !s.lock() || !(0.70..1.45).contains(&a) || s.free == 0. {
                 continue;
             }
             let tip = middle(&self.vertices, s, STEPS);
@@ -428,6 +439,7 @@ impl Hair {
                 };
                 let tip = |i: usize| middle(&self.vertices, &self.guides[i].strip, STEPS).y;
                 let mut others: Vec<_> = (0..self.guides.len())
+                    .filter(|i| self.guides[*i].strip.lock())
                     .filter(|i| self.guides[*i].strip.free > 0.)
                     .filter(|i| *i != first && tip(*i) < at.y - 0.02)
                     .map(|i| (near(i), i))
@@ -464,17 +476,38 @@ impl Hair {
                 along[j] = along[j - 1] + natural[j].distance(natural[j - 1]);
             }
             let long = along[STEPS];
-            let sample = |l: f32| {
+            let place = |l: f32| {
                 let j = (1..STEPS).find(|j| along[*j] > l).unwrap_or(STEPS);
                 let t = (l - along[j - 1]) / (along[j] - along[j - 1]).max(1e-6);
-                natural[j - 1].lerp(natural[j], t.clamp(0., 1.))
+                (j, t.clamp(0., 1.))
+            };
+            let sample = |l: f32| {
+                let (j, t) = place(l);
+                natural[j - 1].lerp(natural[j], t)
+            };
+            // How a lock lies, not how it shines: its normals lean towards
+            // those of the head, so that locks take the light as one.
+            let broad = |j: usize| {
+                let first = s.start + j * s.columns;
+                let [a, b] = [first, first + s.columns - 1].map(|v| Vec3::from(self.vertices[v]));
+                (rows[j].0 * (b - a)).normalize_or(Vec3::X)
+            };
+            let outer = |j: usize| {
+                let n =
+                    rows[j].0 * Vec3::from(self.normals[s.start + j * s.columns + s.columns / 2]);
+                let across = broad(j);
+                (n - across * n.dot(across)).normalize_or(n)
             };
             // It leaves the head at the height of the ear.
             let ear = EAR + lift - 0.015;
-            let leave = (2..STEPS - 6)
+            let row = (2..STEPS - 6)
                 .find(|j| natural[*j].y < ear)
                 .unwrap_or(STEPS - 6);
-            let start = natural[leave];
+            let start = natural[row];
+            // Over the head lie more rows than elsewhere. While the strand is
+            // held some of them are needed further down.
+            let gone = along[row];
+            let leave = row.min(7);
             // Every lock lies a little further out and along the finger.
             let r = 0.0092 + 0.0011 * order as f32;
             let up = (start - on - axis * (start - on).dot(axis)).normalize_or(Vec3::Y);
@@ -485,7 +518,7 @@ impl Hair {
             let point = |a: f32, r: f32| on + (aside * way * a.cos() - up * a.sin()) * r;
             let first = point(0., r);
             let straight = start.distance(first) * 1.012;
-            let touch = along[leave] + straight;
+            let touch = gone + straight;
             let spare = (long - touch - 0.018).max(0.);
             let round = (f.turns * TAU).min(spare / r);
             let wound = round * r;
@@ -496,14 +529,25 @@ impl Hair {
             let mut path = [(Vec3::ZERO, Vec3::Y, Vec3::Y); STEPS + 1];
             let mut last = (first, -up);
             for (j, p) in path.iter_mut().enumerate() {
-                let outer = Vec3::from(self.normals[s.start + j * s.columns + s.columns / 2]);
-                let outer = rows[j].0 * outer;
+                let over = |j: usize| {
+                    // At the root nothing moves.
+                    if j <= 2 {
+                        return (natural[j], outer(j));
+                    }
+                    let part = (j - 2) as f32 / (leave - 2) as f32;
+                    let (k, t) = place(along[2] + (gone - along[2]) * part);
+                    (
+                        natural[k - 1].lerp(natural[k], t),
+                        outer(k - 1).lerp(outer(k), t),
+                    )
+                };
+                let outer = if j <= leave { over(j).1 } else { outer(j) };
                 *p = if j <= leave {
-                    (natural[j], outer, Vec3::ZERO)
+                    (over(j).0, outer, Vec3::ZERO)
                 } else if j <= leave + down {
                     // Taut, and only just not straight.
                     let t = (j - leave) as f32 / down as f32;
-                    let free = sample(along[leave] + t * straight);
+                    let free = sample(gone + t * straight);
                     let line = start.lerp(first, t);
                     let slack = (PI * t).sin() * 0.10;
                     (
@@ -541,10 +585,7 @@ impl Hair {
             for j in 0..=STEPS {
                 let (rotation, shift) = rows[j];
                 let first = s.start + j * s.columns;
-                let across = Vec3::from(self.vertices[first + s.columns - 1])
-                    - Vec3::from(self.vertices[first]);
-                let across = (rotation * across).normalize_or(Vec3::X);
-                let outer = rotation * Vec3::from(self.normals[first + s.columns / 2]);
+                let (across, outer) = (broad(j), outer(j));
                 let (center, out, flat) = path[j];
                 let ahead = path[(j + 1).min(STEPS)].0 - path[j.saturating_sub(1)].0;
                 let side = if flat == Vec3::ZERO {

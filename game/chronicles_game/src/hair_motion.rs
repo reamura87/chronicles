@@ -170,11 +170,28 @@ struct Forces {
 
 impl Guide {
     fn bind(strip: Strip, vertices: &[[f32; 3]], skull: Vec3, height: f32) -> Self {
-        let rest = std::array::from_fn(|i| {
-            let start = strip.start + i * STRIDE * strip.columns;
-            (Vec3::from(vertices[start]) + Vec3::from(vertices[start + strip.columns - 1])) * 0.5
-        });
-        let length = std::array::from_fn(|i| rest[i].distance(rest[i.saturating_sub(1)]));
+        Self::along(strip, Self::path(&strip, vertices), skull, height)
+    }
+
+    /// The points a strip hangs about. Those of a plait go on past its
+    /// ribbon, to the tips.
+    fn path(strip: &Strip, vertices: &[[f32; 3]]) -> [Vec3; N] {
+        std::array::from_fn(|i| {
+            if strip.lock() {
+                return shape::middle(vertices, strip, i * STRIDE);
+            }
+            let x = i as f32 / SEGMENTS as f32 / strip.span[1] * strip.rows as f32;
+            let j = (x as usize).min(strip.rows - 1);
+            let (a, b) = (
+                shape::middle(vertices, strip, j),
+                shape::middle(vertices, strip, j + 1),
+            );
+            a + (b - a) * (x - j as f32)
+        })
+    }
+
+    fn along(strip: Strip, rest: [Vec3; N], skull: Vec3, height: f32) -> Self {
+        let length: [f32; N] = std::array::from_fn(|i| rest[i].distance(rest[i.saturating_sub(1)]));
         let reach = ((length.iter().sum::<f32>() - 0.13) * 0.32).clamp(0.012, 0.11) * strip.free;
         // Stiffness at each attachment is fixed for the life of the cut.
         // The solver uses it in three loops for each 120 Hz substep.
@@ -342,19 +359,34 @@ impl Guide {
             return [(Quat::IDENTITY, Vec3::ZERO); STEPS + 1];
         }
         let frames = self.frames();
-        std::array::from_fn(|j| {
-            let i = (j / STRIDE).min(SEGMENTS - 1);
-            let t = (j - i * STRIDE) as f32 / STRIDE as f32;
-            let rotation = frames[i].lerp(frames[i + 1], t);
-            let shift = self.at[i].lerp(self.at[i + 1], t)
-                - rotation * self.rest[i].lerp(self.rest[i + 1], t);
-            (rotation, shift)
-        })
+        std::array::from_fn(|j| self.row(&frames, j as f32 / STEPS as f32))
+    }
+
+    /// The same for what lies `t` of the way along it.
+    fn row(&self, frames: &[Quat; N], t: f32) -> (Quat, Vec3) {
+        let x = t * SEGMENTS as f32;
+        let i = (x as usize).min(SEGMENTS - 1);
+        let t = x - i as f32;
+        let rotation = frames[i].lerp(frames[i + 1], t);
+        let shift =
+            self.at[i].lerp(self.at[i + 1], t) - rotation * self.rest[i].lerp(self.rest[i + 1], t);
+        (rotation, shift)
     }
 
     fn deform(&self, hair: &Hair, xyz: &mut [[f32; 3]], normals: &mut [[f32; 3]]) {
-        let columns = self.strip.columns;
-        for (j, (rotation, shift)) in self.rows().into_iter().enumerate() {
+        let Strip {
+            columns,
+            rows,
+            span: [from, to],
+            ..
+        } = self.strip;
+        let frames = self.frames();
+        for j in 0..=rows {
+            let (rotation, shift) = if self.strip.free == 0. {
+                (Quat::IDENTITY, Vec3::ZERO)
+            } else {
+                self.row(&frames, from + (to - from) * j as f32 / rows as f32)
+            };
             let first = self.strip.start + j * columns;
             for k in first..first + columns {
                 xyz[k] = (rotation * Vec3::from(hair.vertices[k]) + shift).to_array();
@@ -382,10 +414,25 @@ impl Hair {
     pub(super) fn bind(m: &mut Paint, p: Profile) -> Self {
         let height = 1. + p.value(5) * 0.075;
         let skull = Vec3::new(0., 1.505 + p.neck() + 0.135 * height, -0.005);
-        let guides = std::mem::take(&mut m.guides)
-            .into_iter()
-            .map(|strip| Guide::bind(strip, &m.xyz, skull, height))
-            .collect();
+        let mut guides: Vec<Guide> = Vec::with_capacity(m.guides.len());
+        for strip in std::mem::take(&mut m.guides) {
+            // What is tied to a plait swings exactly as that does.
+            guides.push(
+                match strip.like.map(|k| (guides[k].rest, guides[k].strip)) {
+                    Some((rest, Strip { free, phase, .. })) => Guide::along(
+                        Strip {
+                            free,
+                            phase,
+                            ..strip
+                        },
+                        rest,
+                        skull,
+                        height,
+                    ),
+                    None => Guide::bind(strip, &m.xyz, skull, height),
+                },
+            );
+        }
         let mut hair = Self {
             guides,
             vertices: m.xyz.clone(),
@@ -531,13 +578,12 @@ impl Hair {
             });
             // A lock that only swings is lit well enough by the tangents it
             // had. One that lies otherwise gets its own.
-            let mut light = |v: usize| tangents[v] = Paint::indexed_tangent(normals[v]);
+            let mut light = |s: &Strip| s.across(xyz, normals, |v, t| tangents[v] = t);
             if recut {
-                (0..self.vertices.len()).for_each(light);
+                self.guides.iter().for_each(|g| light(&g.strip));
             } else {
                 for &i in self.strand.locks.iter().chain(&self.strand.loose) {
-                    let s = &self.guides[i].strip;
-                    (s.start..s.start + (STEPS + 1) * s.columns).for_each(&mut light);
+                    light(&self.guides[i].strip);
                 }
             }
             self.strand.loose.clear();
@@ -639,6 +685,9 @@ pub(in super::super) fn simulate(
             // Whoever talks while the world stands still moves on their own time.
             let awake = pose.direction.awake;
             if paused && !editor.open && !awake {
+                return;
+            }
+            if pose.lod >= 1 && !portrait && !awake {
                 return;
             }
             // Limit vertex uploads in the world while retaining the same

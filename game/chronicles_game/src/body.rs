@@ -69,23 +69,23 @@ pub(super) fn attach(mesh: &mut Mesh, blend: Vec<Blend>) {
     mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights);
 }
 
-/// The skin round the waist, for what is worn there.
-pub(super) fn trunk(p: Profile) -> Vec<(Vec3, Blend)> {
+/// The skin of the trunk between two heights, for what is worn there.
+pub(super) fn trunk(p: Profile, high: std::ops::Range<f32>) -> Vec<(Vec3, Blend)> {
     let own = carriers().skip(carriers().len() - POINTS.len());
     POINTS
         .iter()
         .zip(own)
         .filter_map(|(row, w)| {
             let (at, arm) = rest(row, p, false);
-            (arm < 0.1 && (0.99..1.13).contains(&at.y)).then_some((at, w))
+            (arm < 0.1 && high.contains(&at.y)).then_some((at, w))
         })
         .collect()
 }
 
 /// Leather stays leather: all of a belt's height goes with the skin under
-/// its middle.
-pub(super) fn worn(trunk: &[(Vec3, Blend)], v: Vec3) -> Blend {
-    skin::under(trunk.iter().copied(), Vec3::new(v.x, 1.056, v.z), 0.022)
+/// its middle, at `y`.
+pub(super) fn worn(trunk: &[(Vec3, Blend)], v: Vec3, y: f32) -> Blend {
+    skin::under(trunk.iter().copied(), Vec3::new(v.x, y, v.z), 0.022)
 }
 
 /// What is written in the space of the figure, frame by frame.
@@ -129,11 +129,13 @@ fn proportions(mut v: Vec3, arm: f32, p: Profile) -> Vec3 {
             + arm
                 * (widen * ramp((h - 0.925) / 0.417)
                     + p.value(profile::HIPS) * 0.014 * bell((h - 0.830) / 0.169)));
-    let bicep = bell((h - 1.206) / 0.106);
+    let bicep = bell((h - 1.206) / 0.090);
     let forearm = bell((h - 1.007) / 0.070);
     let size = arm
         * (p.value(profile::ARMS) * 0.17 * (bicep + 0.82 * forearm)
-            + muscle * (0.21 * bicep + 0.13 * forearm + 0.13 * bell((h - 1.367) / 0.065)));
+            + muscle
+                * (0.24 * bicep + 0.14 * forearm + 0.17 * bell((h - 1.345) / 0.055))
+                * if p.broad { 1. } else { 0.55 });
     let size = if arm > 0. {
         size + arm * build(p).arm(h, -z - 0.014)
     } else {
@@ -158,14 +160,7 @@ fn proportions(mut v: Vec3, arm: f32, p: Profile) -> Vec3 {
         v.x += side * local * 0.009 * ramp(x / 0.096);
         v.y -= local * 0.006;
     }
-    v.z += trunk
-        * muscle
-        * (0.009 * upper * z.signum() * ramp(z.abs() / 0.074)
-            + 0.005
-                * front
-                * bell((x - 0.037) / 0.031)
-                * bell((h - 1.132) / 0.096)
-                * (h * 119.).cos());
+    v.z += trunk * muscle * (0.009 * upper * z.signum() * ramp(z.abs() / 0.074));
     v
 }
 
@@ -185,8 +180,9 @@ fn variation(p: Profile, shift: u32) -> f32 {
     ((p.seed >> shift) & 255) as f32 / 127.5 - 1.
 }
 
-/// Fit a rest pose to this resident. Shapes and pigment are evaluated
-/// before animation so that texture landmarks stay attached to the skin.
+/// Fit a rest pose to this resident: the bare skin, on which clothes lie as
+/// cloth of their own. Shapes and pigment are evaluated before animation so
+/// that texture landmarks stay attached to the skin.
 pub(super) fn rest(row: &[i16; 7], p: Profile, study: bool) -> (Vec3, f32) {
     let k = if p.broad { 3 } else { 0 };
     let mut v = Vec3::new(row[k] as f32, row[k + 1] as f32, row[k + 2] as f32) * 0.0001;
@@ -205,16 +201,11 @@ pub(super) fn rest(row: &[i16; 7], p: Profile, study: bool) -> (Vec3, f32) {
     let chest = front * bell((h - 1.271) / 0.062);
     // Narrow the lower rib cage and keep a gradual waist to hip curve.
     v.x *= 1. - trunk * bell((h - 1.087) / 0.088) * if p.broad { 0.010 } else { 0.084 };
-    if !p.broad {
+    if !p.broad && study {
         let support = front * bell((h - 1.265) / 0.095);
         let curve = 0.097 + 0.046 * bell((h - 1.27) / 0.073) - 0.062 * (x / 0.152).powi(3);
-        v.z += (curve - v.z) * support * if study { 0.52 } else { 0.99 };
-        v.z += chest
-            * if study {
-                0.016 * bell((x - 0.078) / 0.047) - 0.012 * bell(x / 0.043)
-            } else {
-                0.005 * bell((x - 0.073) / 0.052)
-            };
+        v.z += (curve - v.z) * support * 0.52;
+        v.z += chest * (0.016 * bell((x - 0.078) / 0.047) - 0.012 * bell(x / 0.043));
     }
     if study {
         let (cx, cy) = areola(p);
@@ -228,43 +219,8 @@ pub(super) fn rest(row: &[i16; 7], p: Profile, study: bool) -> (Vec3, f32) {
             } else {
                 0.004 * relief(0.011, 0.854, 0.008, 0.034) - 0.003 * relief(0., 0.85, 0.005, 0.031)
             };
-    } else {
-        let sleeve = arm * ramp((h - 0.849) / 0.042);
-        let garment = (1. - arm) * ramp((1.469 - h) / 0.05);
-        let drape = 0.005 + 0.003 * bell((h - 1.075) / 0.03);
-        v.x += v.x.signum() * garment * drape * ramp(x / 0.088) * ramp((h - 0.85) / 0.2);
-        v.z += garment
-            * (0.008 * v.z.signum() * ramp(v.z.abs() / 0.055)
-                + front * 0.003 * bell(x / 0.047) * bell((h - 1.256) / 0.07));
-        let elbow = bell((h - 1.07) / 0.064);
-        let folds =
-            0.12 + 0.10 * elbow * (h * 173. + v.z * 21.).cos() + 0.09 * bell((h - 0.935) / 0.085);
-        v.z += sleeve * folds * (v.z + 0.013 - 0.047 * ramp((1.024 - h) / 0.18));
-        // Leave room for the sole and the rounded toe box.
-        let fit = ramp((0.192 - h) / 0.129);
-        v.x -= (v.x - v.x.signum() * 0.092) * fit * 0.30;
-        v.y += (0.029 - h * 0.42) * fit;
-        v.z *= 1. - fit * 0.20;
     }
     v = proportions(v, arm, p);
-    if !study && arm < 1. {
-        // Ease the fabric over the rib cage. Broaden the support towards
-        // the collarbone, and let tension span the centre at larger sizes.
-        let cloth = 1. - arm;
-        let tension = ramp((v.z - 0.018) / 0.067) * cloth;
-        let size = p.value(profile::CHEST);
-        let support = bell((h - 1.268) / 0.081) * bell(x / 0.070);
-        v.z += tension * support * (0.004 + 0.005 * size + 0.014 * p.value(profile::BREAST));
-        let side = bell((x - 0.096) / 0.074);
-        let slope = bell((h - 1.325) / 0.070) - 0.58 * bell((h - 1.191) / 0.043);
-        v.z += tension * side * slope * (0.005 + 0.004 * size);
-        // Relax the waistband into the hips and the top of the thighs,
-        // with no offset at the belt or the leg pivots.
-        let hip = cloth * bell((h - 0.933) / 0.088) * ramp((1.036 - h) / 0.045);
-        let ease = 0.0055 + 0.0025 * p.value(profile::HIPS);
-        v.x += v.x.signum() * ease * hip * ramp(x / 0.139);
-        v.z += ease * hip * ramp(-v.z / 0.085) * -1.25;
-    }
     (build(p).figure(v, arm), arm)
 }
 
@@ -276,227 +232,203 @@ fn areola(p: Profile) -> (f32, f32) {
     }
 }
 
-/// Body and head share a single atlas. Every triangle samples just one
-/// strip, including at cuffs, collar, boot tops and the neck.
+/// Body and head share a single atlas. Every triangle samples just one strip.
 pub(super) fn surface(v: Vec3, arm: f32, p: Profile, study: bool) -> Surface {
     let h = v.y;
-    if study {
-        if arm < 0.05 && v.z > 0.047 {
-            if (1.19..1.34).contains(&h) && v.x.abs() > 0.029 {
-                return Surface::Chest;
-            }
-            if (0.790..0.959).contains(&h) && v.x.abs() < 0.092 {
-                return if p.broad {
-                    Surface::PelvisM
-                } else {
-                    Surface::PelvisF
-                };
-            }
+    if study && arm < 0.05 && v.z > 0.047 {
+        if (1.19..1.34).contains(&h) && v.x.abs() > 0.029 {
+            return Surface::Chest;
         }
-        return Surface::Skin;
+        if (0.790..0.959).contains(&h) && v.x.abs() < 0.092 {
+            return if p.broad {
+                Surface::PelvisM
+            } else {
+                Surface::PelvisF
+            };
+        }
     }
-    if arm > 0.5 && h < 0.904 || h > 1.425 && (p.broad || v.x.abs() < 0.082) {
-        return Surface::Skin;
-    }
-    if arm < 0.5 && h < 0.175 {
-        return Surface::Leather;
-    }
-    if arm < 0.5 && h < 1.053 {
-        return Surface::Wool;
-    }
-    if arm < 0.54 && !p.broad && h > 1.04 {
-        return Surface::Pinafore;
-    }
-    if p.broad {
-        Surface::Brocade
-    } else {
-        Surface::Linen
-    }
+    Surface::Skin
 }
 
-pub(super) fn pigment(
-    v: Vec3,
-    arm: f32,
-    p: Profile,
-    c: &Palette,
-    s: Surface,
-    study: bool,
-) -> (Vec3, [f32; 2]) {
-    let (x, h, z) = (v.x.abs(), v.y, v.z);
-    let mut u = 0.5 + v.x * 1.52;
-    let mut t = 0.5 - 0.5 * (h * 10. + z * 3.).cos();
-    let tint = match s {
-        Surface::Skin | Surface::Chest | Surface::PelvisM | Surface::PelvisF => {
-            match s {
-                Surface::Chest => {
-                    let (cx, cy) = areola(p);
-                    u = 0.5 + (x - cx) / if p.broad { 0.092 } else { 0.128 };
-                    t = 0.5 + (h - cy) / if p.broad { 0.092 } else { 0.128 };
-                }
-                Surface::PelvisM | Surface::PelvisF => {
-                    u = 0.5 + v.x / 0.163;
-                    t = 0.5 + (h - 0.878) / 0.173;
-                }
-                _ => {}
-            }
-            let flush = (bell((h - 1.079) / 0.043) + bell((h - 0.739) / 0.038)) * arm
-                + (bell((h - 0.480) / 0.041) + bell((h - 0.108) / 0.035)) * (1. - arm);
-            let front = ramp((z - 0.025) / 0.042) * (1. - arm);
-            let navel = bell(x / 0.009) * bell((h - 1.055) / 0.012);
-            let collar = bell((h - 1.38 - x * 0.24) / 0.009) * bell((x - 0.079) / 0.063);
-            let crease = bell((h - 1.207) / 0.021) * bell((x - 0.086) / 0.045);
-            let occlusion = front * (0.33 * navel + 0.081 * collar + 0.106 * crease)
-                + 0.084 * bell(x / 0.019) * ramp(-z / 0.072) * bell((h - 1.1) / 0.317);
-            let skin =
-                c.skin * (Vec3::ONE - Vec3::new(0.017, 0.112, 0.089) * flush) * (1. - occlusion);
-            if !study && h > 1.4 {
-                let rise = h - 0.023 * ramp((x - 0.04) / 0.08);
-                let binding = if p.broad {
-                    c.coat.lerp(c.trim, 0.42 * bell((rise - 1.444) / 0.005))
-                } else {
-                    c.shirt * (0.855 + 0.11 * bell((rise - 1.441) / 0.004))
-                };
-                binding.lerp(skin, ramp((rise - 1.445) / 0.012))
-            } else if !study && h < 0.94 && arm > 0.5 {
-                let cloth = if p.broad { c.coat } else { c.shirt };
-                let trim = if p.broad { c.trim } else { c.leather };
-                let cuff = cloth.lerp(trim, 0.60 * bell((h - 0.888) / 0.010));
-                skin.lerp(cuff, ramp((h - 0.860) / 0.013))
-            } else {
-                skin
-            }
-        }
-        Surface::Pinafore => {
-            u = 0.5 + v.x / 0.41;
-            t = (h - 1.032) / 0.434;
-            Vec3::ONE
-        }
-        Surface::Leather => {
-            if h < 0.023 {
-                tone(0x201c22)
-            } else {
-                c.leather * (0.87 + 0.26 * bell((h - 0.157) / 0.01))
-            }
-        }
-        Surface::Wool => {
-            if p.broad {
-                tone(0x33313e)
-            } else {
-                tone(0x312b33)
-            }
-        }
-        _ => {
-            let sleeve = ramp((arm - 0.35) / 0.28);
-            let cuffs = bell((h - 0.891) / 0.014) * sleeve;
-            if p.broad {
-                let placket = bell(x / 0.012) * ramp(z / 0.066);
-                c.coat.lerp(c.trim, (0.6 * cuffs + 0.65 * placket).min(1.))
-            } else {
-                c.shirt.lerp(c.leather, cuffs * 0.65)
-            }
-        }
+/// Bones and cords under the skin, on the finished surface: how far out it
+/// goes at `v`, which faces `n`, and how much light its hollows lose.
+///
+/// The collar bones run from beside the notch of the throat out to the
+/// shoulder. They are thick and clear where they begin and sink into the
+/// shoulder on their way out, with a hollow over them. Fat covers them, hunger
+/// and age bring them out. Below them lie the muscles, see [`muscles`].
+///
+/// The mesh is too coarse for all of it. What is narrower than its cells the
+/// shader adds, as far as [`bony`] lets it.
+pub(super) fn relief(v: Vec3, n: Vec3, arm: f32, p: Profile, b: &Build) -> (f32, f32) {
+    let (x, h) = (v.x.abs(), v.y);
+    let lean = (1. + 0.55 * b.thin + 0.30 * b.old - 0.85 * b.fat).max(0.);
+    if arm > 0.98 {
+        // The point of the elbow and the bones of the wrist.
+        let elbow = bell((h - 1.076) / 0.016) * ramp((-n.z - 0.2) / 0.5);
+        return (0.0035 * elbow * lean, 0.);
+    }
+    let bare = 1. - ramp((arm - 0.55) / 0.35);
+    let (mut out, mut dark) = (0., 0.);
+    if h > 1.16 {
+        // Skin still lies over the bones of the thinnest.
+        let lean = lean.min(1.15);
+        let front = ramp((n.z + 0.30) / 0.55) * bare * ramp((1.468 - h) / 0.03);
+        let wide = if p.broad { 1.17 } else { 1. };
+        let t = ((x / wide - 0.016) / 0.128).clamp(0., 1.2);
+        let line = 1.378 + 0.019 * t + 0.0030 * (TAU * t).sin();
+        let on = ramp((x / wide - 0.006) / 0.020) * ramp((0.150 - x / wide) / 0.070);
+        let up = h - line;
+        // Round below, where the muscle of the chest begins, and steeper above.
+        let ridge = bell(up / if up > 0. { 0.0085 } else { 0.0150 }) * on * (1. - 0.40 * t);
+        let head = bell((x - 0.020) / 0.013) * bell((h - 1.379) / 0.011);
+        let above = bell((up - 0.024) / 0.014) * bell((x / wide - 0.064) / 0.040);
+        let notch = bell(x / 0.013) * bell((h - 1.389) / 0.014);
+        out += front * lean * (0.0044 * ridge + 0.0018 * head - 0.0058 * above - 0.0048 * notch);
+        dark += front * lean * (0.13 * above + 0.12 * notch);
+        // The cords that turn the head, from the notch to behind the ears.
+        let cord = x - 0.013 - (h - 1.385) * 0.40;
+        out += front
+            * lean
+            * 0.0016
+            * bell(cord / 0.010)
+            * ramp((h - 1.385) / 0.02)
+            * ramp((1.462 - h) / 0.02);
+        // Breast bone and the edges of the ribs of a lean chest.
+        out -= front * 0.0018 * bell(x / 0.013) * bell((h - 1.31) / 0.05);
+        out += muscles(v, n, bare, p);
+        let back = ramp((-n.z - 0.10) / 0.5) * bare;
+        let blade = bell((x - 0.066 - (1.36 - h) * 0.10) / 0.011) * bell((h - 1.290) / 0.050);
+        let spine = bell(x / 0.011) * bell((h - 1.24) / 0.16);
+        out += back * (0.0045 * blade * lean - 0.0040 * spine);
+        dark += back * 0.08 * spine;
+    } else if h < 0.62 {
+        // Knee cap, the groove beside it and the shin.
+        let side = x - 0.092;
+        let front = ramp((n.z - 0.05) / 0.5);
+        let cap = bell(side / 0.026) * bell((h - 0.492) / 0.026);
+        let under = bell(side / 0.020) * bell((h - 0.447) / 0.012);
+        out += front * lean * (0.0040 * cap - 0.0022 * under);
+        dark += front * 0.06 * bell(side.abs() / 0.034 - 1.) * bell((h - 0.487) / 0.028);
+        let ankle = bell((h - 0.092) / 0.012) * bell((v.z + 0.004) / 0.013);
+        out += 0.0042 * ankle * ramp((n.x.abs() - 0.5) / 0.4) * lean;
+    } else {
+        // Along the spine down to the small of the back.
+        let spine = bell(x / 0.012) * bell((h - 1.10) / 0.10) * ramp((-n.z - 0.2) / 0.5);
+        out -= 0.0035 * spine;
+        dark += 0.06 * spine;
+        out += muscles(v, n, bare, p);
+    }
+    (out, dark)
+}
+
+/// How clearly somebody's muscles are seen, 0 to 1. Everybody has them; what
+/// the slider adds is muscle, and what weight adds covers it.
+pub(super) fn definition(p: Profile) -> f32 {
+    let b = build(p);
+    let muscle = p.value(profile::MUSCLE);
+    let plain = if p.broad { 0.36 } else { 0.27 };
+    let own = if muscle > 0. {
+        plain + (1. - plain) * muscle
+    } else {
+        plain * (1. + muscle)
     };
+    // Under her skin lies more that hides them.
+    let own = own * if p.broad { 1. } else { 0.82 };
+    (own * (1. - 1.5 * b.fat).max(0.) * (1. - 0.45 * b.old) + 0.12 * b.thin).clamp(0., 1.)
+}
+
+/// The wide forms of the muscles of the trunk: how far they stand out at `v`.
+/// The furrows between them, narrower than the mesh, are drawn by the shader
+/// at the same places.
+fn muscles(v: Vec3, n: Vec3, bare: f32, p: Profile) -> f32 {
+    let much = definition(p);
+    if much == 0. || !(0.88..1.36).contains(&v.y) {
+        return 0.;
+    }
+    let (wide, h) = (if p.broad { 1.13 } else { 1. }, v.y);
+    let x = v.x.abs() / wide;
+    let front = ramp((n.z + 0.10) / 0.55) * bare;
+    let back = ramp((-n.z - 0.10) / 0.5) * bare;
+    // The straight muscle of the belly, from the ribs to the pelvis.
+    let edge = 0.036 + 0.022 * ramp((h - 0.91) / 0.22) - 0.006 * ramp((h - 1.16) / 0.05);
+    let tall = ramp((h - 0.90) / 0.08) * ramp((1.222 - h) / 0.035);
+    let rows = [1.064, 1.111, 1.158]
+        .map(|at| bell((h - at) / 0.011))
+        .iter()
+        .sum::<f32>();
+    let plate = ramp((edge - x) / 0.020) * tall * (1. - 0.55 * rows);
+    let middle = bell(x / 0.010) * tall * ramp((h - 0.985) / 0.05);
+    let beside = bell((x - edge - 0.010) / 0.013) * tall;
+    // The one that wraps round the side, over the crest of the hip.
+    let side = bell((h - 1.075) / 0.055) * ramp((x - edge - 0.016) / 0.03);
+    let mut out = front * (0.0036 * plate - 0.0034 * middle - 0.0042 * beside)
+        + 0.0030 * side * bare * ramp((n.z + 0.7) / 0.5);
+    if p.broad {
+        // The chest ends in a fold below and at the breast bone.
+        let fold = 1.206 + 4.2 * (x - 0.056).powi(2);
+        let chest = ramp((h - fold) / 0.030) * ramp((1.350 - h) / 0.07) * ramp((0.140 - x) / 0.03);
+        let under =
+            bell((h - fold + 0.010) / 0.012) * ramp((x - 0.008) / 0.02) * ramp((0.128 - x) / 0.03);
+        let bone = bell(x / 0.013) * bell((h - 1.285) / 0.055);
+        out += front * (0.0060 * chest - 0.0040 * under - 0.0036 * bone);
+    }
+    // Beside the spine two cords, and the wide muscle that makes the back a V.
+    let cords = bell((x - 0.032) / 0.020) * bell((h - 1.07) / 0.09);
+    let wing = bell((x - 0.100) / 0.030) * bell((h - 1.215) / 0.065);
+    out += back * (0.0040 * cords + 0.0045 * wing);
+    much * out
+}
+
+/// How much the shader may draw at a point of the front of the trunk: nothing
+/// behind and on the arms, 1 ahead. At the shoulders it is how far the bones
+/// stand out there, and 1 on somebody who is neither fat nor thin.
+pub(super) fn bony(v: Vec3, n: Vec3, arm: f32, b: &Build) -> f32 {
+    if v.y < 0.88 {
+        return 0.;
+    }
+    let lean = (1. + 0.55 * b.thin + 0.30 * b.old - 0.85 * b.fat).clamp(0., 1.2);
+    let lean = 1. + (lean - 1.) * ramp((v.y - 1.30) / 0.05);
+    ramp((n.z + 0.30) / 0.55) * (1. - ramp((arm - 0.55) / 0.35)) * lean
+}
+
+pub(super) fn pigment(v: Vec3, arm: f32, p: Profile, c: &Palette, s: Surface) -> (Vec3, [f32; 2]) {
+    let (x, h, z) = (v.x.abs(), v.y, v.z);
+    let (mut u, mut t) = (0.5 + v.x * 1.52, 0.5 - 0.5 * (h * 10. + z * 3.).cos());
+    match s {
+        Surface::Chest => {
+            let (cx, cy) = areola(p);
+            u = 0.5 + (x - cx) / if p.broad { 0.092 } else { 0.128 };
+            t = 0.5 + (h - cy) / if p.broad { 0.092 } else { 0.128 };
+        }
+        Surface::PelvisM | Surface::PelvisF => {
+            u = 0.5 + v.x / 0.163;
+            t = 0.5 + (h - 0.878) / 0.173;
+        }
+        _ => {}
+    }
+    // Blood shows at elbows, knuckles, fingertips, knees and ankles, and a
+    // little on the shoulders and over the breast bone.
+    let hand = ramp((0.825 - h) / 0.03);
+    let flush = (0.8 * bell((h - 1.068) / 0.036)
+        + hand * (0.55 + 0.55 * bell((h - 0.768) / 0.013) + 0.4 * ramp((0.735 - h) / 0.03)))
+        * arm
+        + (bell((h - 0.480) / 0.041) + bell((h - 0.108) / 0.035)) * (1. - arm)
+        + 0.45 * bell((h - 1.375) / 0.035) * bell((arm - 0.5) / 0.35)
+        + 0.25 * bell(x / 0.06) * bell((h - 1.36) / 0.06) * ramp(z / 0.05);
+    let front = ramp((z - 0.025) / 0.042) * (1. - arm);
+    let navel = bell(x / 0.009) * bell((h - 1.055) / 0.012);
+    let crease = bell((h - 1.207) / 0.021) * bell((x - 0.086) / 0.045);
+    let occlusion = front * (0.33 * navel + 0.106 * crease)
+        + 0.084 * bell(x / 0.019) * ramp(-z / 0.072) * bell((h - 1.1) / 0.317)
+        // Where the arm lies on the flank.
+        + 0.16 * bell((arm - 0.5) / 0.42) * ramp((1.315 - h) / 0.05);
+    let skin = c.skin * (Vec3::ONE - Vec3::new(0.017, 0.112, 0.089) * flush) * (1. - occlusion);
     (
-        tint,
+        skin,
         s.variant(p.skin_type())
             .uv(u.clamp(0., 1.), t.clamp(0., 1.)),
     )
-}
-
-/// Cross sections run from the welt through the instep to the ankle.
-/// The last is broader over the ball of the foot than at the heel.
-pub(super) fn boots(m: &mut Paint, p: Profile, c: &Palette) {
-    let start = m.xyz.len();
-    for side in [-1., 1.] {
-        let width = if p.broad { 1.07 } else { 0.99 };
-        let length = if p.broad { 1.07 } else { 0.968 };
-        let last = |u: f32, h: f32, w: f32, back: f32, tip: f32| {
-            let a = TAU * u;
-            let z = a.cos();
-            let x = a.sin();
-            let rise = 0.009 * ramp((z - 0.66) / 0.34) * ramp((0.066 - h) / 0.052);
-            let taper = 1. + 0.10 * z;
-            Vec3::new(
-                0.092 * side + width * w * taper * x.signum() * x.abs().powf(0.82),
-                h + rise,
-                (0.5 * (tip + back) + 0.5 * (tip - back) * z.signum() * z.abs().powf(0.83))
-                    * length,
-            )
-        };
-        face::patch(m, Surface::Leather, 36, 6, |u, v| {
-            let t = ramp(v * 4.);
-            let r = t * (1. + 0.023 * (v * PI).sin());
-            (
-                last(
-                    u,
-                    0.023 * ramp((v - 0.25) / 0.75),
-                    0.055 * r,
-                    -0.073 * r,
-                    0.202 * r,
-                ),
-                tone(0x211c20) * (0.68 + 0.45 * v),
-            )
-        });
-        let sections = [
-            (0.021, 0.054, -0.071, 0.200),
-            (0.032, 0.054, -0.071, 0.200),
-            (0.050, 0.053, -0.070, 0.194),
-            (0.062, 0.051, -0.069, 0.177),
-            (0.071, 0.050, -0.069, 0.130),
-            (0.084, 0.049, -0.067, 0.092),
-            (0.108, 0.046, -0.063, 0.062),
-            (0.134, 0.044, -0.058, 0.046),
-            (0.165, 0.045, -0.061, 0.046),
-            (0.196, 0.047, -0.062, 0.047),
-            (0.205, 0.049, -0.064, 0.048),
-            (0.211, 0.048, -0.063, 0.047),
-            (0.209, 0.038, -0.049, 0.036),
-            (0.196, 0.028, -0.036, 0.026),
-        ];
-        face::patch(m, Surface::Leather, 36, 39, |u, v| {
-            let s = v * (sections.len() - 1) as f32;
-            let i = (s as usize).min(sections.len() - 2);
-            let (h, w, b, f) = sections[i];
-            let (hh, ww, bb, ff) = sections[i + 1];
-            let pt = last(u, h, w, b, f).lerp(last(u, hh, ww, bb, ff), s - i as f32);
-            let edge = bell((s - 0.94) / 0.28) + bell((s - 10.2) / 0.48);
-            (
-                pt,
-                c.leather * (0.85 + 0.17 * (u * TAU).cos() + 0.45 * edge),
-            )
-        });
-        for (y, r) in [(0.131, 0.046), (0.181, 0.048)] {
-            face::patch(m, Surface::Leather, 32, 4, |u, v| {
-                (
-                    last(
-                        u,
-                        y + (v - 0.5) * 0.018,
-                        r + 0.002 * (PI * v).sin(),
-                        -0.065,
-                        0.051,
-                    ),
-                    c.leather * (1.18 + 0.19 * (v * PI).sin()),
-                )
-            });
-            face::patch(m, Surface::Brass, 16, 4, |u, v| {
-                let a = TAU * u;
-                (
-                    Vec3::new(
-                        side * (0.092 + 0.021 + v * 0.006 * a.sin()),
-                        y + v * 0.006 * a.cos(),
-                        0.049 * length + 0.002 * (1. - v),
-                    ),
-                    c.trim * 0.88,
-                )
-            });
-        }
-    }
-    let ball = if p.broad { 0.132 } else { 0.119 };
-    m.blend.extend(
-        m.xyz[start..]
-            .iter()
-            .map(|&p| skin::boot(Vec3::from(p), ball)),
-    );
 }
 
 #[test]

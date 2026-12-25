@@ -10,8 +10,6 @@ use chronicles_motion::math::turn;
 use chronicles_motion::pass::{self, LIES, ROOM, dodge, press, rejoin, stroll};
 use talk::{Pair, Role};
 
-pub(super) const COUNT: usize = RESIDENTS.len();
-
 /// The longest step two who hold each other take at once.
 const STEP: f32 = 1. / 60.;
 
@@ -48,9 +46,9 @@ fn sidle(aside: &mut Vec3, pace: &mut Vec3, past: Option<Vec3>, dt: f32) {
 /// Where everybody is drawn as the frame begins, for those who have to get
 /// past them.
 pub(super) struct Crowd<'a> {
-    pub at: [Option<Vec3>; COUNT],
+    pub at: Vec<Option<Vec3>>,
     /// Who lies on the ground, from the feet to the head.
-    pub lies: [Option<[Vec3; 2]>; COUNT],
+    pub lies: Vec<Option<[Vec3; 2]>>,
     /// Where there is room to stand.
     pub open: &'a dyn Fn(Vec3) -> bool,
 }
@@ -60,7 +58,8 @@ impl Crowd<'_> {
     /// `speed`, so as not to walk through anybody but those of their own.
     /// Nothing if nobody is in their way.
     fn past(&self, at: Vec3, home: Vec3, speed: Vec3, own: &[usize], room: f32) -> Option<Vec3> {
-        let all = || (0..COUNT).filter(|i| !own.contains(i));
+        let count = self.at.len();
+        let all = || (0..count).filter(|i| !own.contains(i));
         let wide = LIES + room - ROOM;
         // As far to that side as there is room where they are now.
         let fits = |by: Vec3| {
@@ -116,19 +115,61 @@ impl Pose {
             direction.aside
         };
         // Whoever goes somewhere walks round those who are in the way. Who
-        // stands at their own place is walked round.
+        // stands at their own place is walked round. Skip O(N) checks for far LOD.
         let own = direction.aside == Vec3::ZERO && !direction.awake;
         let moves = self.trail.speed.length() > 0.15 || self.aside != Vec3::ZERO;
-        let who = who.filter(|_| own && moves);
-        let past = who.map(|i| {
-            let own = [i, direction.aids.unwrap_or(i)];
-            crowd.past(self.at(), self.home(), self.trail.speed, &own, ROOM)
-        });
+        let near = self.lod <= 1;
+        let dodge_move = if near && own && moves {
+            who.map(|i| {
+                let own_ids = [i, direction.aids.unwrap_or(i)];
+                crowd.past(self.at(), self.home(), self.trail.speed, &own_ids, ROOM)
+            })
+        } else {
+            None
+        };
+        let separate_idle = if near
+            && own
+            && !moves
+            && direction.toward.is_none()
+            && direction.aids.is_none()
+            && !direction.yields
+        {
+            // Stationary personal-space separation so idle NPCs never visually clip together.
+            who.and_then(|i| {
+                let my_pos = self.at();
+                let mut push = Vec3::ZERO;
+                let mut closest = 0.65_f32 * 0.65_f32;
+                for (j, other) in crowd.at.iter().enumerate() {
+                    if j == i || crowd.lies.get(j).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    let Some(op) = *other else { continue };
+                    let delta = (my_pos - op).with_y(0.);
+                    let d2 = delta.length_squared();
+                    if d2 < closest {
+                        closest = d2;
+                        let dir = if d2 > 0.0001 {
+                            delta / d2.sqrt()
+                        } else {
+                            let angle = (i as f32) * 2.399_963_2;
+                            Vec3::new(angle.cos(), 0., angle.sin())
+                        };
+                        push = dir * (0.65 - d2.sqrt()).min(0.40);
+                    }
+                }
+                (push.length_squared() > 0.0004 && (crowd.open)(self.stride.position + push))
+                    .then_some(push)
+            })
+        } else {
+            None
+        };
         if jumped {
             (self.aside, self.pace) = default();
-        } else if let Some(past) = past {
+        } else if let Some(past) = dodge_move {
             sidle(&mut self.aside, &mut self.pace, past, passed.min(0.1));
-        } else if aids {
+        } else if let Some(push) = separate_idle {
+            sidle(&mut self.aside, &mut self.pace, Some(push), passed.min(0.1));
+        } else if aids || direction.yields {
             press(&mut self.aside, &mut self.pace, goal, passed.min(0.1));
         } else {
             stroll(&mut self.aside, &mut self.pace, goal, passed.min(0.1));

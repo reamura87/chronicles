@@ -1,6 +1,6 @@
 //! One square metre per sample. A litre is a millimetre of depth.
 //! Fixed world ticks, four simultaneous outflows per donor, open sea.
-use super::terrain::{Earth, LAND, WATER};
+use super::terrain::{Earth, land, WATER};
 use super::{gathering, vegetation, weather};
 use serde::{Deserialize, Serialize};
 mod watershed;
@@ -24,9 +24,9 @@ fn basin(i: usize) -> u32 {
         return 0;
     }
     if x.abs().max(z.abs()) > R {
-        return (LAND.outer_depth(x, z, LAND.vertex(x, z)) * 1000.).round() as u32;
+        return (land().outer_depth(x, z, land().vertex(x, z)) * 1000.).round() as u32;
     }
-    ((WATER - LAND.vertex(x, z)) * 1000.).round().max(0.) as u32
+    ((WATER - land().vertex(x, z)) * 1000.).round().max(0.) as u32
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +63,7 @@ pub struct Water {
 impl Default for Water {
     fn default() -> Self {
         Self {
-            seed: Some(LAND.0),
+            seed: Some(land().0),
             fields: vec![None; COUNT],
             litres: (0..COUNT).map(basin).collect(),
             vapor: 0,
@@ -97,8 +97,8 @@ pub struct Motion {
 
 impl Water {
     pub fn upgrade(&mut self) {
-        if self.seed.is_none() && LAND.0 == crate::profile::SEED {
-            self.seed = Some(LAND.0);
+        if self.seed.is_none() && land().0 == crate::profile::SEED {
+            self.seed = Some(land().0);
             if self.litres.len() == COUNT {
                 // Replace the original border and coastal volume, retaining
                 // the old save's balance error if any, so valid() can reject it.
@@ -107,10 +107,10 @@ impl Water {
                     if x.abs() < 85 {
                         continue;
                     }
-                    let old = (LAND.outer_depth(x, z, crate::terrain::historic_base(x, z)) * 1000.)
+                    let old = (land().outer_depth(x, z, crate::terrain::historic_base(x, z)) * 1000.)
                         .round() as u32;
                     self.exchange += i64::from(old) - i64::from(basin(i));
-                    if x == EXTENT || LAND.gulf(x as f32, z as f32) <= 0. {
+                    if x == EXTENT || land().gulf(x as f32, z as f32) <= 0. {
                         self.exchange += i64::from(basin(i)) - i64::from(self.litres[i]);
                         self.litres[i] = basin(i);
                     }
@@ -133,7 +133,7 @@ impl Water {
         self.soil = full.soil;
     }
     pub fn valid(&self) -> bool {
-        self.seed == Some(LAND.0)
+        self.seed == Some(land().0)
             && self.litres.len() == COUNT
             && self.fields.len() == COUNT
             && self.soil.len() == COUNT
@@ -176,7 +176,7 @@ impl Water {
     pub fn toggle(&mut self, x: i32, z: i32) -> &'static str {
         if x.unsigned_abs().max(z.unsigned_abs()) >= 40
             || x * x + z * z < 49
-            || LAND.vertex(x, z) <= WATER
+            || land().vertex(x, z) <= WATER
         {
             return "Choose inland ground";
         }
@@ -197,7 +197,7 @@ impl Water {
     pub fn depth(&self, x: i32, z: i32) -> f32 {
         let x = crate::terrain::wrap(x);
         if x.abs().max(z.abs()) > EXTENT {
-            if LAND.coast(x as f32, z as f32) <= 0. {
+            if land().coast(x as f32, z as f32) <= 0. {
                 (WATER - super::terrain::base(x, z)).max(0.)
             } else {
                 0.
@@ -323,7 +323,7 @@ impl Water {
                 // A rock sill retains the upper pool. The six-metre drop
                 // itself must not suck the entire reach dry in a few ticks.
                 if z == crate::relief::FALL as i32 - 1 && v == z + 1 && diff > 2000 {
-                    let sill = (LAND.stage(z as f32) * 1000.).round() as i32 - 140;
+                    let sill = (land().stage(z as f32) * 1000.).round() as i32 - 140;
                     q = q.min(((head - sill).max(0) as u32).div_ceil(16));
                 }
                 next[i] -= q;

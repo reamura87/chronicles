@@ -276,6 +276,73 @@ impl Aim {
         self.hands[side] = Hold::Hang(h);
         self
     }
+
+    /// Zero-allocation procedural morphism between two full-body `Aim` states
+    /// with independent staggered weights for body, head, and each hand.
+    pub fn morph(from: &Self, to: &Self, w_body: f32, w_head: f32, w_hands: [f32; 2]) -> Self {
+        let wb = w_body.clamp(0., 1.);
+        let wh = w_head.clamp(0., 1.);
+        let wl = w_hands.map(|w| w.clamp(0., 1.));
+        let lf = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let laid = match (from.laid, to.laid) {
+            (Some(a), Some(b)) => {
+                let va = a.values();
+                let vb = b.values();
+                let blended: [f32; LAID] = std::array::from_fn(|i| lf(va[i], vb[i], wb));
+                Some(Laid::from_values(&blended))
+            }
+            (Some(mut a), None) => {
+                let scale = 1. - wb;
+                if scale <= 1e-3 {
+                    None
+                } else {
+                    a.much = a.much.map(|m| m * scale);
+                    Some(a)
+                }
+            }
+            (None, Some(mut b)) => {
+                if wb <= 1e-3 {
+                    None
+                } else {
+                    b.much = b.much.map(|m| m * wb);
+                    Some(b)
+                }
+            }
+            (None, None) => None,
+        };
+        Self {
+            shift: from.shift.lerp(to.shift, wb),
+            pelvis: from.pelvis.lerp(to.pelvis, wb),
+            waist: from.waist.lerp(to.waist, wb),
+            chest: from.chest.lerp(to.chest, wb),
+            neck: from.neck.lerp(to.neck, wh),
+            head: from.head.lerp(to.head, wh),
+            girdle: [0, 1].map(|k| {
+                [
+                    lf(from.girdle[k][0], to.girdle[k][0], wl[k]),
+                    lf(from.girdle[k][1], to.girdle[k][1], wl[k]),
+                ]
+            }),
+            look: lf(from.look, to.look, wh),
+            weight: lf(from.weight, to.weight, wb),
+            knees: lf(from.knees, to.knees, wb),
+            toward: lf(from.toward, to.toward, wb),
+            hands: [0, 1].map(|k| from.hands[k].morph(&to.hands[k], wl[k])),
+            digits: [0, 1].map(|k| from.digits[k].lerp(&to.digits[k], wl[k])),
+            first: to.first,
+            feet: [0, 1].map(|k| from.feet[k].lerp(to.feet[k], wb)),
+            turns: [0, 1].map(|k| lf(from.turns[k], to.turns[k], wb)),
+            travel: from.travel.lerp(to.travel, wb),
+            tap: [0, 1].map(|k| lf(from.tap[k], to.tap[k], wb)),
+            tiptoe: lf(from.tiptoe, to.tiptoe, wb),
+            laid,
+            hair: if wl[0].max(wl[1]) < 0.45 {
+                from.hair
+            } else {
+                to.hair
+            },
+        }
+    }
 }
 
 /// When each part of the body sets off, and how long it takes, in seconds.
@@ -333,6 +400,25 @@ impl Pace {
             *p = p.map(|v| v * k);
         }
         self.hands = self.hands.map(|h| h.map(|v| v * k));
+        self
+    }
+
+    /// Ensures a smooth, organically staggered A -> B morphism floor without
+    /// ever speeding up an already slower transition or disturbing a kept hand.
+    pub fn morphism(mut self, lead: usize, min_span: f32) -> Self {
+        self.head[1] = self.head[1].max(0.85 * min_span);
+        self.trunk[1] = self.trunk[1].max(min_span);
+        self.hips[1] = self.hips[1].max(1.05 * min_span);
+        let lead = lead.min(1);
+        let off = 1 - lead;
+        if self.hands[lead] != [0., 0.] {
+            self.hands[lead][0] = self.hands[lead][0].max(0.05 * min_span);
+            self.hands[lead][1] = self.hands[lead][1].max(0.95 * min_span);
+        }
+        if self.hands[off] != [0., 0.] {
+            self.hands[off][0] = self.hands[off][0].max(0.13 * min_span);
+            self.hands[off][1] = self.hands[off][1].max(min_span);
+        }
         self
     }
 

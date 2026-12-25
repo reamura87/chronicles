@@ -4,7 +4,7 @@ use super::*;
 use biome::Zone;
 use chronicles_core::harvest::{NodeId, Source};
 use serde::{Deserialize, Serialize};
-use terrain::LAND;
+use terrain::land;
 mod dispersal;
 pub(super) mod wild;
 
@@ -134,7 +134,7 @@ pub fn advance(c: &mut direct::Control, engine: &mut SimulationEngine) -> bool {
         let x = (k as i32 % WIDTH) * 8 - 124;
         let z = (k as i32 / WIDTH) * 8 - 124;
         let p = Vec2::new(x as f32, z as f32);
-        if LAND.ocean(p.x, p.y) <= 0. {
+        if land().ocean(p.x, p.y) <= 0. {
             continue;
         }
         let base = biome::climate(p.x, p.y);

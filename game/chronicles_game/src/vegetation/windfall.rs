@@ -2,7 +2,7 @@
 use super::*;
 use chronicles_core::harvest::NodeId;
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,32 +15,48 @@ struct Stress {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Windfall(Vec<Stress>);
 
-static TREES: LazyLock<Vec<(NodeId, f32)>> = LazyLock::new(|| {
-    let mut trees = vec![];
+fn trees() -> Arc<(u64, Vec<(NodeId, f32)>)> {
+    type TreeCache = OnceLock<RwLock<Option<Arc<(u64, Vec<(NodeId, f32)>)>>>>;
+    let region = terrain::land();
+    static CACHE: TreeCache = OnceLock::new();
+    let lock = CACHE.get_or_init(|| RwLock::new(None));
+    if let Some(hit) = lock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .filter(|c| c.0 == region.0)
+        .cloned()
+    {
+        return hit;
+    }
+    let mut list = vec![];
     let earth = terrain::Earth::default();
     for i in -terrain::CHUNKS..terrain::CHUNKS {
         for j in -terrain::CHUNKS..terrain::CHUNKS {
-            for p in LAND.props(i, j).into_iter().filter(|p| !p.rock) {
+            for p in region.props(i, j).into_iter().filter(|p| !p.rock) {
                 let t = Tree::new(p, &earth, None);
                 // Wind torque grows with crown area and lever arm. Trunk
                 // resistance grows with section modulus (radius cubed).
                 let leverage = (t.height * t.spread.powi(2) / 13.) * (0.17 / t.radius).powi(3);
-                trees.push((p.id(), leverage.clamp(0.32, 2.3)));
+                list.push((p.id(), leverage.clamp(0.32, 2.3)));
             }
         }
     }
-    trees.sort_unstable_by_key(|v| v.0);
-    trees
-});
+    list.sort_unstable_by_key(|v| v.0);
+    let built = Arc::new((region.0, list));
+    *lock.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(built.clone());
+    built
+}
 
 impl Windfall {
     pub fn decay(&mut self,id:NodeId) {
         self.0.retain(|s|s.id!=id);
     }
     pub fn valid(&self, clock: u64) -> bool {
+        let tree_list = trees();
         self.0.windows(2).all(|w| w[0].id < w[1].id)
             && self.0.iter().all(|s| {
-                TREES.binary_search_by_key(&s.id, |v| v.0).is_ok()
+                tree_list.1.binary_search_by_key(&s.id, |v| v.0).is_ok()
                     && match s.down {
                         None => (1..1000).contains(&s.health),
                         Some((t, d)) => s.health == 0 && t <= clock && d != [0, 0],
@@ -79,7 +95,7 @@ impl Windfall {
             }
             return;
         }
-        for &(id, lever) in TREES.iter() {
+        for &(id, lever) in trees().1.iter() {
             let p = Vec2::new(scene_units(id.x), scene_units(id.z));
             let air = weather::vortex(front.storm, p);
             let pressure = air.length_squared() - 22. * 22.;
@@ -157,7 +173,7 @@ pub(super) fn spawn(
     wood: &Handle<breeze::Foliage>,
     leaf: &Handle<breeze::Foliage>,
 ) {
-    for prop in LAND.props(key.0, key.1) {
+    for prop in land().props(key.0, key.1) {
         let Some((start, [x, z])) = c.water.forest.fall(prop.id()) else {
             continue;
         };

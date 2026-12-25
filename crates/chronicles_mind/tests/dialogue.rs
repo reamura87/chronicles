@@ -344,6 +344,7 @@ fn a_voice_reading_is_validated_and_merged() {
                 reading: Some(reading.clone()),
                 reply: "Mock me again and see what happens.".into(),
                 gesture: "narrows her eyes".into(),
+                body: Vec::new(),
             })
         },
     );
@@ -374,6 +375,7 @@ fn the_voice_paints_faces_into_its_reply_and_the_mind_keeps_only_the_words() {
                 reply: "[smile] Pagi, Kisanak. [think] Kabarku... [worried] ladangku tergenang. *menatap sawah*"
                     .into(),
                 gesture: String::new(),
+                body: Vec::new(),
             })
         },
     );

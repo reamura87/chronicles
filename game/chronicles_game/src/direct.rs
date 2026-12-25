@@ -29,12 +29,20 @@ pub(super) struct Control {
     pub paving:terrain::Paving,
     pub direction: GroundPoint,
     pub fraction: f64,
+    /// Where the keys lead as the camera looks, if that is what they go by,
+    /// and how far off the last step the player really is, in tenths.
+    pub heading: Option<Vec2>,
+    pub off: Vec2,
     pub trail: Option<GroundPoint>,
     /// The share of the usual pace at which the player walks: less with
     /// somebody by the hand or in the arms.
     pub pace: f64,
     /// The player lies on the ground: nothing they press does anything.
     pub lies: bool,
+    /// Cached wall colliders for placed village buildings (empty when none exist).
+    pub building_obstacles: Vec<WalkRect>,
+    /// Cached interior floor elevations `([min_x, min_z, max_x, max_z], floor_y)` in world metres.
+    pub building_floors: Vec<([f32; 4], f32)>,
 }
 
 pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
@@ -45,25 +53,51 @@ pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
 }
 
 pub(super) fn area(removed:&gathering::Sites,earth:&terrain::Earth,water:&hydro::Water)->WalkArea {
-    navigation(removed,earth,Some(water))
+    navigation_with_buildings(removed,earth,Some(water),&[])
+}
+
+pub(super) fn area_with_buildings(
+    removed:&gathering::Sites,
+    earth:&terrain::Earth,
+    water:&hydro::Water,
+    buildings:&[WalkRect],
+)->WalkArea {
+    navigation_with_buildings(removed,earth,Some(water),buildings)
 }
 
 // A resident already overtaken by water can wade back to dry ground.
 // Solid obstacles, the coast and cliffs remain impassable during retreat.
-pub(super) fn navigation(removed:&gathering::Sites,earth:&terrain::Earth,water:Option<&hydro::Water>)->WalkArea {
+pub(super) fn navigation_with_buildings(
+    removed:&gathering::Sites,
+    earth:&terrain::Earth,
+    water:Option<&hydro::Water>,
+    buildings:&[WalkRect],
+)->WalkArea {
         // In tenths of a scene unit. Include capsule clearance. Props sit
         // 0.85 scene units behind each interaction point in spawn_sites.
-        let mut obstacles = vec![rect(0, -30, 9, 9)];
-        for site in needs::WEST.into_iter().chain(needs::EAST) {
-            let (width, depth) = match site.kind {
-                BiologicalNeedKind::Food => (9, 7),
-                BiologicalNeedKind::Water => (8, 8),
-                BiologicalNeedKind::Sleep => (12, 7),
-            };
-            let p = site.position;
-            obstacles.push(rect(p.x, p.z - 9, width, depth));
-        }
-        terrain::LAND.area(obstacles,removed,earth,water)
+        let mut obstacles = if roster::is_procedural() {
+            // Only the small communal campfire and active food/water points block walking.
+            vec![
+                rect(0, -26, 6, 6),
+                rect(needs::WEST[0].position.x, needs::WEST[0].position.z - 9, 8, 6),
+                rect(needs::WEST[1].position.x, needs::WEST[1].position.z - 9, 7, 7),
+                rect(needs::EAST[1].position.x, needs::EAST[1].position.z - 9, 7, 7),
+            ]
+        } else {
+            let mut obs = vec![rect(0, -30, 9, 9)];
+            for site in needs::WEST.into_iter().chain(needs::EAST) {
+                let (width, depth) = match site.kind {
+                    BiologicalNeedKind::Food => (9, 7),
+                    BiologicalNeedKind::Water => (8, 8),
+                    BiologicalNeedKind::Sleep => (12, 7),
+                };
+                let p = site.position;
+                obs.push(rect(p.x, p.z - 9, width, depth));
+            }
+            obs
+        };
+        obstacles.extend_from_slice(buildings);
+        terrain::land().area(obstacles,removed,earth,water)
 }
 
 impl Default for Control {
@@ -83,15 +117,19 @@ impl Default for Control {
             action:default(),
             direction: GroundPoint { x: 0, z: 0 },
             fraction: 0.0,
+            heading: None,
+            off: Vec2::ZERO,
             trail: None,
             pace: 1.,
             lies: false,
+            building_obstacles: Vec::new(),
+            building_floors: Vec::new(),
         }
     }
 }
 
 pub(super) fn actor(index: usize) -> CharacterId {
-    CharacterId::from(RESIDENTS[index].id)
+    roster::id(index)
 }
 
 pub(super) fn initialize(engine: &mut SimulationEngine) -> market::Player {
@@ -122,7 +160,7 @@ fn act(index: usize, engine: &mut SimulationEngine, eat: bool) -> Result<&'stati
     let site = nearby(index, engine).ok_or("Move closer to interact")?;
     match site.kind {
         BiologicalNeedKind::Food => {
-            let seller = CharacterId::from(RESIDENTS[2].id);
+            let seller = market::vendor_id().ok_or("No seller")?;
             let stall = engine.world().resources.stall(&seller).ok_or("No seller")?;
             let offer = KnownOffer { seller: &seller, price: stall.price };
             engine.submit_meal(&id, MealAction::Buy(offer)).map_err(|e| e.to_string())?;
@@ -138,8 +176,20 @@ fn act(index: usize, engine: &mut SimulationEngine, eat: bool) -> Result<&'stati
     }
 }
 
+/// What the keys mean to somebody who looks the way `yaw` is turned, and the
+/// nearest of the eight ways there are on the ground.
+fn bearing(keys: GroundPoint, yaw: f32) -> Option<(Vec2, GroundPoint)> {
+    let (sin, cos) = yaw.sin_cos();
+    let way = Vec2::new(cos, -sin) * keys.x as f32 + Vec2::new(sin, cos) * keys.z as f32;
+    let way = way.try_normalize()?;
+    let step = |v: f32| if v.abs() > 0.3827 { v.signum() as i32 } else { 0 };
+    Some((way, GroundPoint { x: step(way.x), z: step(way.y) }))
+}
+
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub(super) fn input(
     keys: Res<ButtonInput<KeyCode>>,
+    cinema: Option<Res<cinema::Cinema>>,
     mut control: ResMut<Control>,
     mut player: ResMut<market::Player>,
     mut session: ResMut<SimulationSession>,
@@ -158,6 +208,15 @@ pub(super) fn input(
         x: held(KeyCode::KeyD) - held(KeyCode::KeyA),
         z: held(KeyCode::KeyS) - held(KeyCode::KeyW),
     };
+    // In the film the keys go by the picture, any way it is turned.
+    let seen = cinema.and_then(|c| c.way()).and_then(|yaw| bearing(direction, yaw));
+    let direction = seen.map_or(direction, |(_, step)| step);
+    if seen.is_some() || control.heading.is_some() {
+        control.trail = None;
+        control.fraction = 0.;
+        control.direction = direction;
+    }
+    control.heading = seen.map(|(way, _)| way);
     if direction != control.direction {
         control.fraction = 0.0;
         control.direction = direction;
@@ -178,7 +237,7 @@ pub(super) fn input(
         control.fraction=0.;
         control.trail=None;
         control.direction=GroundPoint{x:0,z:0};
-        let _=session.0.relocate_debug(&actor(player.index),RESIDENTS[0].position,&control.area);
+        let _=session.0.relocate_debug(&actor(player.index),roster::entry(0).spawn,&control.area);
         return;
     }
     let away=session.0.world().spatial_state(&actor(player.index)).is_some_and(|s|{
@@ -226,7 +285,11 @@ pub(super) fn input(
         use chronicles_core::{ResourceError, harvest::Source};
         let wood = keys.just_pressed(KeyCode::Digit8);
         let source = if wood { Source::Tree } else { Source::Boulder };
-        player.feedback = match session.0.buy_material(&actor(player.index), &actor(2), source) {
+        let Some(seller) = market::vendor_id() else {
+            player.feedback = "No seller".into();
+            return;
+        };
+        player.feedback = match session.0.buy_material(&actor(player.index), &seller, source) {
             Ok(()) if wood => "Bought wood",
             Ok(()) => "Bought stone",
             Err(ResourceError::SoldOut) => "Out of stock",
@@ -273,9 +336,9 @@ impl Control {
         let Some(tile)=self.target(at.position()) else {return "Choose a target"};
         let mut next=self.earth.clone();
         if let Err(reason)=next.change(tile,fill) {return reason;}
-        let area=area(&self.removed,&next,&self.water);
-        for resident in RESIDENTS {
-            if let Some(state)=engine.world().spatial_state(&CharacterId::from(resident.id))
+        let area=area_with_buildings(&self.removed,&next,&self.water,&self.building_obstacles);
+        for i in 0..roster::len() {
+            if let Some(state)=engine.world().spatial_state(&actor(i))
                 && !area.open(state.position()) && self.area.open(state.position()) {
                 return "Would block a resident";
             }
@@ -288,6 +351,10 @@ impl Control {
     pub fn walk(&mut self, index: usize, engine: &mut SimulationEngine, seconds: f32) {
         let d = self.direction;
         if d.x == 0 && d.z == 0 { return; }
+        if let Some(way) = self.heading.filter(|_| self.fast == 0) {
+            self.roam(index, engine, way * (f64::from(seconds) * STEPS_PER_SECOND * self.pace) as f32);
+            return;
+        }
         let diagonal = d.x != 0 && d.z != 0;
         let factor = if diagonal { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
         let boost=planet::SPEED[self.fast];
@@ -309,36 +376,74 @@ impl Control {
         }
         let mut escape=None;
         for _ in 0..count {
-            let Some(state)=engine.world().spatial_state(&id) else {break;};
-            let p=state.position();
-            let next=planet::destination(p,d,1);
-            let outside=next.x.abs().max(next.z.abs())>terrain::LIMIT;
-            if outside {
-                self.refresh_trees(p);
-                let near=|id:&chronicles_core::harvest::NodeId,q:GroundPoint|
-                    (id.x-q.x).abs().max((id.z-q.z).abs())<=5;
-                if self.sites.iter().any(|id|near(id,next) && !near(id,p) && !self.removed.contains(id)) {
-                    self.trail=None;
-                    break;
-                }
-            }
-            let route=if outside || self.on_sea(next) {
-                &bounds
-            } else if self.area.open(p) || p.x.abs().max(p.z.abs())>terrain::LIMIT {&self.area} else {
-                &*escape.get_or_insert_with(||navigation(&self.removed,&self.earth,None))
-            };
-            if !matches!(engine.step_on_map(&id, d, route, outside), Ok(true)) {
+            if !self.step(engine,&id,d,&bounds,&mut escape) {
                 self.trail=None;
                 break;
             }
             self.trail=Some(d);
         }
     }
+
+    /// One step on the ground, if nothing is in the way.
+    fn step(&mut self,engine:&mut SimulationEngine,id:&CharacterId,d:GroundPoint,bounds:&WalkArea,escape:&mut Option<WalkArea>)->bool {
+        let Some(state)=engine.world().spatial_state(id) else {return false;};
+        let p=state.position();
+        let next=planet::destination(p,d,1);
+        let outside=next.x.abs().max(next.z.abs())>terrain::LIMIT;
+        if outside {
+            self.refresh_trees(p);
+            let near=|id:&chronicles_core::harvest::NodeId,q:GroundPoint|
+                (id.x-q.x).abs().max((id.z-q.z).abs())<=5;
+            if self.sites.iter().any(|id|near(id,next) && !near(id,p) && !self.removed.contains(id)) {return false;}
+        }
+        let route=if outside || self.on_sea(next) {
+            bounds
+        } else if self.area.open(p) || p.x.abs().max(p.z.abs())>terrain::LIMIT {&self.area} else {
+            &*escape.get_or_insert_with(||navigation_with_buildings(&self.removed,&self.earth,None,&self.building_obstacles))
+        };
+        matches!(engine.step_on_map(id, d, route, outside), Ok(true))
+    }
+
+    /// Walk any way at all: along the straight line, with the steps on the
+    /// ground that stay nearest to it. Along a wall it slides.
+    fn roam(&mut self, index: usize, engine: &mut SimulationEngine, by: Vec2) {
+        let id = actor(index);
+        if !identity::alive(engine, &id) { return; }
+        let bounds = planet::bounds();
+        let mut escape = None;
+        self.off += by;
+        for _ in 0..=(by.length().ceil() as usize) {
+            let step = |v: f32| if v.abs() > 0.5 { v.signum() as i32 } else { 0 };
+            let d = GroundPoint { x: step(self.off.x), z: step(self.off.y) };
+            if d.x == 0 && d.z == 0 { return; }
+            let ways = [d, GroundPoint { x: d.x, z: 0 }, GroundPoint { x: 0, z: d.z }];
+            let went = ways.into_iter().filter(|w| w.x != 0 || w.z != 0)
+                .find(|w| self.step(engine, &id, *w, &bounds, &mut escape));
+            let went = went.unwrap_or(GroundPoint { x: 0, z: 0 });
+            self.off -= Vec2::new(went.x as f32, went.z as f32);
+            // What was in the way stays there.
+            if went.x != d.x { self.off.x = self.off.x.clamp(-0.5, 0.5); }
+            if went.z != d.z { self.off.y = self.off.y.clamp(-0.5, 0.5); }
+        }
+    }
 }
 
 // Draw only the last accepted segment. Never predict through a collider.
-pub fn interpolate(control:Res<Control>,player:Res<market::Player>,
+pub fn interpolate(mut control:ResMut<Control>,player:Res<market::Player>,time:Res<Time>,
     mut roots:Query<(&ResidentVisual,&mut Transform),With<figure::Pose>>) {
+    if control.heading.is_some() || control.off.length_squared()>1e-6 {
+        // Between the steps, on the line that is really walked.
+        if control.heading.is_none() || control.fast>0 {
+            let ebbs=(-7.*time.delta_secs()).exp();
+            control.off*=ebbs;
+        }
+        let off=control.off*0.1;
+        let id=actor(player.index);
+        for (r,mut root) in &mut roots {
+            if r.0==id {root.translation+=Vec3::new(off.x,0.,off.y);}
+        }
+        return;
+    }
     let Some(step)=control.trail.filter(|d|*d==control.direction) else {return};
     let id=actor(player.index);
     for (r,mut root) in &mut roots {
@@ -378,6 +483,7 @@ pub(super) fn refresh(
     speed: Res<SimulationSpeed>,
     selection: Res<ResidentSelection>,
     folk: Option<Res<folk::Folk>>,
+    village: Option<Res<build::Village>>,
     mut hud: Query<&mut Text, With<SimulationHud>>,
 ) {
     if let Ok(mut text) = hud.single_mut() {
@@ -415,7 +521,7 @@ pub(super) fn refresh(
             let zone=control.water.ecology.zone(control.zone(),x,z);
             let front=weather::Front::new(&control.water);
             let climate=front.ocean.local(Vec2::new(x,z),biome::climate(x,z));
-            let name=format!("{} / {}   {:.1} C   Moisture {:.0}%",zone.name(),terrain::LAND.biome(x,z,y).name(),climate.temp,climate.moisture*100.);
+            let name=format!("{} / {}   {:.1} C   Moisture {:.0}%",zone.name(),terrain::land().biome(x,z,y).name(),climate.temp,climate.moisture*100.);
             if let Some((i,j))=control.target(p) {
                 text.0.push_str(&format!("\nEarthworks   Soil {}   Target {i}/{j}\nLevel {:+.2} m   Change {:+.2} m\nArrows aim   E Dig   R Fill   F4 Exit",
                     control.earth.soil(),control.earth.vertex(i,j),f32::from(control.earth.steps(i,j))*0.25));
@@ -437,6 +543,9 @@ pub(super) fn refresh(
                 front.pattern.name(),control.motion.discharge,control.water.forest.toppled().count()));
             if wind>1. {text.0.push_str(&format!("   Wind {wind:.0} m/s"));}
             text.0.push_str(&format!("\n{inventory}\nF7/F8 Biome {}\n{name}   {y:.1} m   Chunk {i}/{j}  R Pave   F4 Dig",if control.preview_zone.is_some() {"preview"} else {"auto"}));
+            if let Some(v) = village.as_deref() {
+                text.0.push_str(&build::hud_line(v));
+            }
         }
     }
 }
@@ -445,8 +554,9 @@ fn panel(
     engine: &SimulationEngine, selected: usize, speed: u8, player: &market::Player, notice: &str, disabled: bool,
     folk: Option<&folk::Folk>,
 ) -> String {
+    let selected = selected.min(roster::len().saturating_sub(1));
     let id = actor(player.index);
-    let name = RESIDENTS[player.index].name;
+    let name = roster::name(player.index);
     let feedback = &player.feedback;
     let achievements = if disabled { "OFF" } else { "ON" };
     let world = engine.world();
@@ -455,7 +565,9 @@ fn panel(
     let Ok(levels) = world.biological_needs(&id) else { return "Player unavailable".into() };
     let bag = world.resources.carried(&id);
     let money = world.resources.balance(&id).unwrap_or_default();
-    let stock = world.harvest.carried(&actor(2));
+    let stock = market::vendor_id()
+        .map(|s| world.harvest.carried(&s))
+        .unwrap_or_default();
     let offers = format!("E  Buy food at stall\n8 Wood {}  9 Stone {}  (1 coin)", stock.wood, stock.stone);
     let prompt = match nearby(player.index, engine).map(|site| site.kind) {
         Some(BiologicalNeedKind::Food) => offers.as_str(),
@@ -467,12 +579,72 @@ fn panel(
     let prompt = if identity::alive(engine, &id) { prompt } else { "Deceased. Tab / P to continue" };
     let status = if engine.is_paused() { "PAUSED" } else { "RUNNING" };
     let date = engine.date();
-    let inspected = &RESIDENTS[selected];
-    let activity = world.spatial_state(&CharacterId::from(inspected.id)).map_or("Unknown", needs::activity);
+    let inspected = roster::entry(selected);
+    let activity = world.spatial_state(&inspected.id).map_or("Unknown", needs::activity);
     let (mind, village) = folk.map_or_else(Default::default, |f| (f.doing(selected), f.village()));
+    let extra = if roster::is_procedural() {
+        format!(
+            "\nWorld  {} warga  |  {}  |  \\  +NPC\nRole  {} ({})",
+            roster::len(),
+            roster::world_seed(),
+            inspected.role.label_id(),
+            life::activity_label_id(engine, &inspected, selected),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying {name}   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\nAchievements {achievements}    P Switch\n{prompt}\n{feedback}\n\nTab  Inspect {}  |  {activity}{mind}{village}\nWASD  Move    C  Eat    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
+        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying {name}   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\nAchievements {achievements}    P Switch\n{prompt}\n{feedback}{extra}\n\nTab  Inspect {}  |  {activity}{mind}{village}\nWASD  Move    C  Eat    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
         date.year, date.month, date.day, engine.tick(), needs::status(engine, player.index),
         at.x, at.z, levels.food, levels.water, levels.sleep, bag.food, inspected.name,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keys_go_by_the_picture() {
+        let (w, d) = (GroundPoint { x: 0, z: -1 }, GroundPoint { x: 1, z: 0 });
+        // Looking north, as the world lies; and from the south-east.
+        assert_eq!(bearing(w, 0.).unwrap().1, w);
+        assert_eq!(bearing(d, 0.).unwrap().1, d);
+        assert_eq!(bearing(w, std::f32::consts::FRAC_PI_4).unwrap().1, GroundPoint { x: -1, z: -1 });
+        for k in 0..60 {
+            let yaw = k as f32 * 0.1;
+            // Away from the camera, which is on that side.
+            let (way, _) = bearing(w, yaw).unwrap();
+            assert!((way + Vec2::new(yaw.sin(), yaw.cos())).length() < 1e-5);
+        }
+        assert!(bearing(GroundPoint { x: 0, z: 0 }, 1.).is_none());
+    }
+
+    #[test]
+    fn any_way_is_a_straight_one_and_a_wall_lets_them_slide() {
+        let mut engine = preview_engine(false);
+        let player = initialize(&mut engine);
+        let id = actor(player.index);
+        let at = |e: &SimulationEngine| e.world().spatial_state(&id).unwrap().position();
+        let from = at(&engine);
+        let mut c = Control::default();
+        let way = Vec2::from_angle(1.9);
+        (c.heading, c.direction) = (Some(way), GroundPoint { x: 0, z: 1 });
+        for _ in 0..60 {
+            c.walk(player.index, &mut engine, 1. / 60.);
+            let p = at(&engine);
+            let p = Vec2::new((p.x - from.x) as f32, (p.z - from.z) as f32) + c.off;
+            assert!(p.perp_dot(way).abs() < 0.01 && c.off.abs().max_element() <= 0.51);
+        }
+        let p = at(&engine);
+        let gone = Vec2::new((p.x - from.x) as f32, (p.z - from.z) as f32) + c.off;
+        assert!((gone.length() - STEPS_PER_SECOND as f32).abs() < 0.05, "{gone}");
+        // Against the stone in the middle from the south, aslant.
+        assert!(engine.relocate_debug(&id, GroundPoint { x: -4, z: -15 }, &c.area).unwrap());
+        c.off = Vec2::ZERO;
+        c.heading = Some(Vec2::new(0.6, -0.8));
+        for _ in 0..40 {c.walk(player.index, &mut engine, 1. / 60.);}
+        let p = at(&engine);
+        assert!(p.x > 0 && p.z > -22 && c.area.open(p), "{p:?}");
+    }
 }

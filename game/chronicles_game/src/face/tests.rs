@@ -11,6 +11,7 @@ fn profile() -> Profile {
             lineage: 1,
             region: 0,
         },
+        era: chronicles_mind::era::Era::Medieval,
         sliders: std::array::from_fn(|i| if i == 15 { 0 } else { 50 }),
         weight: profile::PLAIN.0,
         years: profile::PLAIN.1,
@@ -115,7 +116,8 @@ fn tear_film_follows_the_lower_lids_without_changing_the_eye_mesh() {
         }
         let closed = draw(1., 1.);
         assert_eq!(wet.xyz.len() - closed.xyz.len(), 2 * 57 * 9);
-        assert!(closed.colors.iter().all(|v| v[3] == 1.));
+        // Only the foot of the film has none at all; lashes carry their own.
+        assert!(closed.colors.iter().all(|v| v[3] > 0.));
     }
 }
 

@@ -4,7 +4,7 @@
 //! formants of the neutral voice. These are acoustic approximations.
 use super::{
     Tongue,
-    articulation::{Gesture, Posture},
+    articulation::{Gesture, Posture, ease},
 };
 
 const N: usize = 12;
@@ -128,23 +128,41 @@ pub(super) struct Tract {
     area: Areas,
     velum: f32,
     tongue: Tongue,
+    /// The first of the two stages through which the tongue is moved.
+    heave: [f32; 2],
+    /// How far lips, tip and back of the tongue are closed, and where.
+    shut: [f32; 3],
+    place: [(usize, f32); 3],
     from: Junctions,
     to: Junctions,
     active: bool,
-    short: bool,
+    /// Steps of the wave in one sample. A small throat and mouth are
+    /// crossed sooner, which raises every resonance together.
+    step: f32,
+    phase: f32,
+    source: f32,
+    lips: f32,
+    past: [f32; 4],
     shape: [f32; 3],
+    /// Opening of the soft palate during vowels.
+    nasal: f32,
+    /// Share by which a smile shortens the mouth.
+    pub(super) smile: f32,
+    /// How much of the returning wave the folds send back.
+    pub(super) glottis: f32,
 }
 
 impl Tract {
-    pub(super) fn new(scale: [f32; 3]) -> Self {
-        // Nearest whole number of delays for the speaker's tract length.
-        let short = scale.iter().sum::<f32>() / 3. > N as f32 / (N as f32 - 0.5);
-        let nominal = if short { N as f32 / (N - 1) as f32 } else { 1. };
-        let shape = scale.map(|s| 1. + 1.8 * (s - nominal));
+    pub(super) fn new(scale: [f32; 3], nasal: f32) -> Self {
+        // The mean sets the length. What is left is the speaker's own
+        // proportion of throat, palate and lips.
+        let step = scale.iter().sum::<f32>() / 3.;
         Self {
-            short,
-            shape,
-            wall: Wall::new(scale[1]),
+            step,
+            nasal,
+            shape: scale.map(|s| 1. + 2.6 * (s - step)),
+            wall: Wall::new(1.),
+            glottis: CLOSED,
             ..Self::default()
         }
     }
@@ -152,7 +170,10 @@ impl Tract {
     pub(super) fn reset(&mut self) {
         if self.active {
             *self = Self {
-                short: self.short,
+                step: self.step,
+                nasal: self.nasal,
+                smile: self.smile,
+                glottis: CLOSED,
                 shape: self.shape,
                 wall: Wall {
                     z1: 0.,
@@ -164,28 +185,35 @@ impl Tract {
         }
     }
 
+    /// Moves the mouth on by one block. Lips, tip and back of the tongue each
+    /// follow their own aim and overlap from sound to sound. The approach to
+    /// an aim through several slow stages is that of `VocalTractLab` (Birkholz,
+    /// TU Dresden, GPL-3.0), written anew here for a far simpler mouth.
     pub(super) fn move_to(&mut self, g: Gesture, lead: f32, stress: f32) {
         let mut p = g.phone.tongue;
-
         let next = g.next.tongue;
-        // Labial closure leaves the tongue free to anticipate a vowel.
+        let left = g.duration - g.at - 1.;
+        let close = |c: char| matches!(c, 'p' | 'b' | 'm' | 'f' | 'v' | 'h');
+        if matches!(g.c, 'k' | 'g' | 'ŋ' | 'x') {
+            // The back of the tongue meets the palate further forward
+            // beside a front vowel, and leaves it high.
+            p.front = -0.28 + 0.63 * next.front;
+        }
+        // Muscles lag, so the body of the tongue sets out for the next sound
+        // well before this one has ended. Where the lips do the work it is
+        // free to go at once.
         let blend = if g.c == ' ' {
             0.42
         } else if g.release_to_silence() {
             0.
-        } else if matches!(g.c, 'p' | 'b' | 'm' | 'f' | 'v' | 'h') {
-            0.62 + lead * 0.24
-        } else if matches!(g.c, 'k' | 'g') {
-            // A velar release leaves a high dorsum even before /a/.
-            // Keep the constriction forward for front vowels.
-            p.front = -0.28 + 0.63 * next.front;
-            0.12 + lead * 0.24
-        } else if g.c == 'ŋ' {
-            0.26 + lead * 0.42
-        } else if g.link {
-            0.16
+        } else if close(g.c) {
+            0.92
+        } else if super::prosody::vowel(g.c) {
+            // Into a consonant made elsewhere the vowel hardly bends.
+            let reach = if close(g.after) { 0.15 } else { 0.85 };
+            reach * ease((REACH + 1. - left) / (REACH + 1.))
         } else {
-            0.44 * lead
+            0.35 + 0.60 * ease((REACH + 1. - left) / (REACH + 1.))
         };
         p.front += (next.front - p.front) * blend;
         p.height += (next.height - p.height) * blend;
@@ -194,65 +222,94 @@ impl Tract {
         let speed = if !self.active {
             1.
         } else if g.c == ' ' {
-            0.16
+            0.24
         } else {
-            0.57
+            // In a word that matters the tongue is moved with more care.
+            0.52 + 0.10 * stress.min(1.4)
         };
-        self.tongue.front += (p.front - self.tongue.front) * speed;
-        self.tongue.height += (p.height - self.tongue.height) * speed;
-        let target = p.areas();
-        let seal = match g.c {
-            'p' | 'b' | 'm' => Some(11),
-            'f' | 'v' => Some(10),
-            'n' | 't' | 'd' | 's' | 'z' | 'l' | 'r' => Some(9),
-            'ɲ' | 'j' | 'c' | 'ʃ' => Some(8),
-            'k' | 'g' | 'ŋ' | 'x' => Some(6),
-            _ => None,
-        };
-        let gap = match g.c {
-            'l' | 'r' => 0.52,
-            's' | 'z' | 'ʃ' | 'x' | 'f' | 'v' => 0.12,
-            _ => 0.025,
-        };
+        for (k, aim) in [p.front, p.height].into_iter().enumerate() {
+            self.heave[k] += (aim - self.heave[k]) * speed;
+        }
+        self.tongue.front += (self.heave[0] - self.tongue.front) * speed;
+        self.tongue.height += (self.heave[1] - self.tongue.height) * speed;
+        let body = Posture {
+            front: self.tongue.front,
+            height: self.tongue.height,
+            velum: 0.,
+        }
+        .areas();
+
+        let (now, soon) = (seal(g.c), seal(g.after));
+        for (k, shut) in self.shut.iter_mut().enumerate() {
+            let mut aim = 0.;
+            if let Some((organ, place, gap)) = now
+                && organ == k
+            {
+                self.place[k] = (place, gap);
+                let released = g.release < g.duration - 0.6 && g.at + 1. > g.release;
+                aim = if released && !g.release_to_silence() {
+                    0.55
+                } else {
+                    1.
+                };
+            } else if let Some((organ, place, gap)) = soon
+                && organ == k
+                && left < 2.5
+                && g.c != ' '
+            {
+                if *shut < 0.15 {
+                    self.place[k] = (place, gap);
+                }
+                aim = 0.62 * ease((3. - left) / 3.);
+            }
+            let quick = if !self.active {
+                1.
+            } else if aim == 1. {
+                0.93
+            } else if aim > *shut {
+                0.55
+            } else {
+                // Letting go: the lips part fast, the back of the tongue slowly.
+                [0.55, 0.50, 0.36][k]
+            };
+            *shut += (aim - *shut) * quick;
+        }
 
         for (i, area) in self.area.iter_mut().enumerate() {
-            // Keep the lip and glottis positions fixed when resampling a shorter tract.
-            let x = if self.short {
-                i.saturating_sub(1) as f32 * (N - 1) as f32 / (N - 2) as f32
-            } else {
-                i as f32
-            };
-            let k = x as usize;
-            let mut value = target[k] + (target[(k + 1).min(N - 1)] - target[k]) * (x - k as f32);
-            if seal == Some(i) {
-                let opening = match g.c {
-                    _ if g.release_to_silence() => 0.,
-                    'k' | 'g' => 0.38,
-                    'd' | 't' => 0.24,
-                    _ => 0.09,
+            let mut value = body[i] * self.shape[i / 4];
+            if i >= 8 {
+                value *= 1. + 0.16 * stress;
+            }
+            // A closure narrows what lies beside it too. Between open and
+            // shut the area falls by equal ratios, as the ear judges it.
+            for (shut, (place, gap)) in self.shut.iter().zip(self.place) {
+                let near = match i.abs_diff(place) {
+                    0 => 1.,
+                    1 => 0.42,
+                    2 => 0.12,
+                    _ => continue,
                 };
-                value = gap + (value - gap) * lead * opening;
+                let s = near * shut;
+                let floor = if near < 1. { gap.max(0.35) } else { gap };
+                if floor < value {
+                    value *= (floor / value).powf(s);
+                }
             }
-            let mut aim = value * self.shape[i / 4];
-            if g.c == ' ' {
-                aim += (*area - aim) * 0.72;
-            }
-            if i >= 8 && seal.is_none() {
-                aim *= 1. + 0.13 * stress;
-            }
-            // Tongue tip and lips move faster than the pharynx.
             let speed = if !self.active {
                 1.
-            } else if seal == Some(i) {
-                0.92
-            } else if i < FORK {
-                0.36
+            } else if g.c == ' ' {
+                0.4
             } else {
-                0.57
+                0.94
             };
-            *area += (aim - *area) * speed;
+            *area += (value - *area) * speed;
         }
-        let opening = p.velum
+        let own = if super::prosody::vowel(g.c) {
+            self.nasal
+        } else {
+            0.
+        };
+        let opening = p.velum.max(own)
             + (next.velum - p.velum)
                 * if g.release_to_silence() {
                     0.
@@ -273,6 +330,87 @@ impl Tract {
             self.outward = [0.; NOSE];
             self.inward = [0.; NOSE];
         }
+    }
+
+    /// Sets the shape from the shared posture of the mouth instead of from a
+    /// letter. The next step of the wave runs towards it.
+    pub(super) fn shape_to(&mut self, p: &super::mouth::Posture) {
+        let body = Posture {
+            front: p.front.clamp(-1., 1.),
+            height: p.height.clamp(-1., 1.),
+            velum: 0.,
+        }
+        .areas();
+        const PLACES: [usize; 4] = [11, 9, 8, 6];
+        for (i, area) in self.area.iter_mut().enumerate() {
+            let mut value = body[i] * self.shape[i / 4];
+            for (shut, place) in p.narrow.iter().zip(PLACES) {
+                let near = match i.abs_diff(place) {
+                    0 => 1.,
+                    1 => 0.35,
+                    _ => continue,
+                };
+                let floor = if near < 1. { 0.35 } else { 0.03 };
+                if floor < value {
+                    value *= (floor / value).powf(near * shut);
+                }
+            }
+            *area = value;
+        }
+        let port = if p.nose < 0.03 { 0. } else { 1.3 * p.nose };
+        self.from = if self.active {
+            self.to
+        } else {
+            Junctions::new(self.area, port)
+        };
+        self.to = Junctions::new(self.area, port);
+        self.active = true;
+        if self.from.nose == 0. && self.to.nose == 0. {
+            self.outward = [0.; NOSE];
+            self.inward = [0.; NOSE];
+        }
+    }
+
+    /// Where the tube itself resonates, lowest first, at `rate`: the peaks of
+    /// its answer, worked out from the reflections without sending a wave.
+    pub(super) fn resonances(&self, rate: f32) -> [f32; 4] {
+        let r = &self.to.reflection;
+        let mut found = [0.; 4];
+        let mut n = 0;
+        let mut last = [0_f32; 2];
+        let mut hz = 150.;
+        const PACE: f32 = 40.;
+        while n < 4 && hz < 5200. {
+            // Phase over one section, there and back.
+            let w = 2. * std::f32::consts::TAU * hz / (rate * self.step * (1. + self.smile));
+            let (sin, cos) = (-w).sin_cos();
+            // Ratio of the returning wave to the going one, from the lips in.
+            let (mut re, mut im) = (-0.84_f32, 0_f32);
+            for i in (0..N).rev() {
+                let (a, b) = (re * cos - im * sin, re * sin + im * cos);
+                (re, im) = (a, b);
+                if i > 0 {
+                    // (r + g) / (1 + r g)
+                    let k = r[i];
+                    let (pr, pi) = (k + re, im);
+                    let (qr, qi) = (1. + k * re, k * im);
+                    let d = qr * qr + qi * qi;
+                    (re, im) = ((pr * qr + pi * qi) / d, (pi * qr - pr * qi) / d);
+                }
+            }
+            let (ar, ai) = (1. - self.glottis * re, self.glottis * im);
+            let near = ar * ar + ai * ai;
+            if last[1] > 0. && last[0] > last[1] && near > last[1] {
+                // The dip lies between the three points.
+                let (a, b, c) = (last[0], last[1], near);
+                let shift = 0.5 * (a - c) / (a - 2. * b + c);
+                found[n] = hz - PACE + shift * PACE;
+                n += 1;
+            }
+            last = [last[1], near];
+            hz += PACE;
+        }
+        found
     }
 
     // Narrowest oral section and nasal port act as parallel outlets.
@@ -337,17 +475,33 @@ impl Tract {
         through * mix(self.from.nose, self.to.nose, f)
     }
 
+    // Advance the wave at the speaker's own rate and read it back at the
+    // rate of the sound, two steps late, on a smooth curve through four.
+    #[inline]
+    pub(super) fn tick(&mut self, source: f32, f: f32) -> f32 {
+        let step = self.step * (1. + self.smile);
+        self.phase += step;
+        while self.phase >= 1. {
+            self.phase -= 1.;
+            let now = mix(source, self.source, self.phase / step);
+            let sound = self.advance(now, f);
+            self.past.rotate_left(1);
+            self.past[3] = sound;
+        }
+        self.source = source;
+        let [a, b, c, d] = self.past;
+        let x = self.phase;
+        let bend = 0.5 * (3. * (b - c) + d - a);
+        b + x * (0.5 * (c - a) + x * (a - 2.5 * b + 2. * c - 0.5 * d + x * bend))
+    }
+
     // Keep the fixed runs on either side of the velum branch-free.
     // All reflection changes interpolate over the current 10 ms block.
     #[inline]
-    pub(super) fn tick(&mut self, source: f32, f: f32) -> f32 {
-        let start = usize::from(self.short);
-        let mut incoming = self.right[start];
-        self.right[start] = source + 0.715 * self.left[start];
-        if !self.short {
-            incoming = self.scatter(1, incoming, f);
-        }
-        for i in 2..FORK {
+    fn advance(&mut self, source: f32, f: f32) -> f32 {
+        let mut incoming = self.right[0];
+        self.right[0] = source + self.glottis * self.left[0];
+        for i in 1..FORK {
             incoming = self.scatter(i, incoming, f);
         }
 
@@ -366,7 +520,10 @@ impl Tract {
         for i in FORK + 1..N {
             incoming = self.scatter(i, incoming, f);
         }
-        self.left[N - 1] = -0.81 * incoming;
+        // The higher a sound, the more of it leaves through the lips and
+        // the less comes back, so the tube never rings like metal.
+        let last = std::mem::replace(&mut self.lips, incoming);
+        self.left[N - 1] = -0.84 * (0.80 * incoming + 0.20 * last);
         // Couple the two newly scattered waves behind the tongue before
         // they propagate on the next sample. A little sound radiates
         // through the wall even during complete lip closure.
@@ -374,6 +531,30 @@ impl Tract {
         incoming * mix(self.from.lips, self.to.lips, f) + 1.22 * nasal + 0.52 * tissue
     }
 }
+
+/// Blocks by which the tongue sets out early.
+const REACH: f32 = 3.5;
+
+/// The organ that narrows the mouth for a sound, where, and the area it leaves.
+fn seal(c: char) -> Option<(usize, usize, f32)> {
+    let (organ, place) = match c {
+        'p' | 'b' | 'm' => (0, 11),
+        'f' | 'v' => (0, 10),
+        'n' | 't' | 'd' | 's' | 'z' | 'l' | 'r' => (1, 9),
+        'ɲ' | 'j' | 'c' | 'ʃ' => (1, 8),
+        'k' | 'g' | 'ŋ' | 'x' => (2, 6),
+        _ => return None,
+    };
+    let gap = match c {
+        'l' | 'r' => 0.52,
+        's' | 'z' | 'ʃ' | 'x' | 'f' | 'v' => 0.12,
+        _ => 0.025,
+    };
+    Some((organ, place, gap))
+}
+
+/// Reflection at the folds, averaged over a beat of the voice.
+const CLOSED: f32 = 0.715;
 
 fn mix(a: f32, b: f32, amount: f32) -> f32 {
     a + (b - a) * amount
@@ -387,7 +568,7 @@ mod tests {
     // Probe the acoustic response directly, independent of the pitch of
     // the glottis or the distribution of harmonics in a particular seed.
     fn impulse(c: char) -> [f32; 1024] {
-        let mut tract = Tract::new([1.; 3]);
+        let mut tract = Tract::new([1.; 3], 0.);
         tract.move_to(Gesture::new(c, ' ', 9, false), 0., 0.);
         std::array::from_fn(|n| tract.tick(if n == 0 { 1. } else { 0. }, 1.))
     }
@@ -406,7 +587,7 @@ mod tests {
         };
         let peak = response(230.);
         assert!(peak > 4. * response(70.) && peak > 4. * response(900.));
-        let mut tract = Tract::new([1.1; 3]);
+        let mut tract = Tract::new([1.1; 3], 0.);
         let g = Gesture::new('a', ' ', 9, false);
         tract.move_to(g, 0., 0.);
         for _ in 0..40 {
@@ -419,6 +600,41 @@ mod tests {
         tract.move_to(g, 0., 0.);
         for _ in 0..BLOCK {
             assert_eq!(tract.tick(0., 1.), 0.);
+        }
+    }
+
+    #[test]
+    fn the_resonances_worked_out_are_those_a_wave_finds() {
+        for (front, height) in [(0., -1.), (1., 1.), (-1., 1.), (1., 0.)] {
+            let mut tract = Tract::new([1.05; 3], 0.);
+            tract.shape_to(&super::super::mouth::Posture {
+                front,
+                height,
+                ..Default::default()
+            });
+            let out: Vec<f32> = (0..2048)
+                .map(|n| tract.tick(if n == 0 { 1. } else { 0. }, 1.))
+                .collect();
+            let power = |hz: f32| {
+                let w = std::f32::consts::TAU * hz / RATE as f32;
+                let (mut re, mut im) = (0., 0.);
+                for (n, x) in out.iter().enumerate() {
+                    let (s, c) = (w * n as f32).sin_cos();
+                    re += x * c;
+                    im += x * s;
+                }
+                re * re + im * im
+            };
+            for hz in &tract.resonances(RATE as f32)[..3] {
+                let peak = (-20..=20)
+                    .map(|i| hz + 10. * i as f32)
+                    .max_by(|a, b| power(*a).total_cmp(&power(*b)))
+                    .unwrap();
+                assert!(
+                    (peak - hz).abs() < 0.05 * hz + 30.,
+                    "{front} {height}: {hz} {peak}"
+                );
+            }
         }
     }
 
@@ -460,7 +676,7 @@ mod tests {
     fn nasal_phones_share_a_port_but_close_at_different_places() {
         for scale in [0.96, 1.09] {
             for (c, constriction) in [('m', 11), ('n', 9), ('ɲ', 8), ('ŋ', 6)] {
-                let mut tract = Tract::new([scale; 3]);
+                let mut tract = Tract::new([scale; 3], 0.);
                 tract.move_to(Gesture::new(c, ' ', 8, false), 0., 0.);
                 assert!(tract.to.nose > 0.);
                 assert!(tract.area[constriction] < 0.04);
@@ -476,7 +692,7 @@ mod tests {
 
     #[test]
     fn velum_anticipates_nasals_then_closes_and_clears_its_history() {
-        let mut tract = Tract::new([1.; 3]);
+        let mut tract = Tract::new([1.; 3], 0.);
         let vowel = Gesture::new('a', 'n', 9, false);
         tract.move_to(vowel, 0., 0.);
         assert_eq!(tract.to.nose, 0.);

@@ -8,7 +8,7 @@ pub type Sites=BTreeSet<NodeId>;
 
 impl terrain::Prop {
     pub fn id(self)->NodeId {
-        NodeId{seed:terrain::LAND.0,x:self.x,z:self.z,
+        NodeId{seed:terrain::land().0,x:self.x,z:self.z,
             source:if self.rock {Source::Boulder} else {Source::Tree}}
     }
 }
@@ -17,7 +17,7 @@ pub fn catalog()->Sites {
     let mut sites=Sites::new();
     for i in -terrain::CHUNKS..terrain::CHUNKS {
         for j in -terrain::CHUNKS..terrain::CHUNKS {
-            for prop in terrain::LAND.props(i,j) {
+            for prop in terrain::land().props(i,j) {
                 if prop.x.abs().max(prop.z.abs())<=terrain::LIMIT {sites.insert(prop.id());}
             }
         }
@@ -127,7 +127,7 @@ pub fn interact(control:&mut direct::Control,player:&mut market::Player,
     match engine.gather(&id,node,&control.sites) {
         Ok(receipt)=>{
             control.removed=engine.world().harvest.removed().clone();
-            control.area=direct::area(&control.removed,&control.earth,&control.water);
+            control.area=direct::area_with_buildings(&control.removed,&control.earth,&control.water,&control.building_obstacles);
             player.feedback=match node.source {
                 Source::Tree=>format!("Tree felled   +{} wood",receipt.gained.wood),
                 Source::Boulder=>format!("Rock broken   +{} stone",receipt.gained.stone),

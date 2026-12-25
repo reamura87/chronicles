@@ -1,0 +1,9 @@
+# Along the river.
+0.0  keys F11 6
+0.7  key Insert
+0.8  river 13 -3
+1.0  cam 0.9 0.14 14 -0.6 0.25 24 9
+2.0  rec river
+3.0  hold KeyS 6
+9.0  cut
+9.2  end

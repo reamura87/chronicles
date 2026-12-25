@@ -1,0 +1,10 @@
+# An embrace and a kiss.
+0.0  keys F11 6
+0.7  key Insert
+0.8  at 0 60
+0.8  bring 2 9 5
+1.4  rec love
+1.5  meet 2 Hug
+11.0 meet 2 KissCheek
+19.0 cut
+19.2 end

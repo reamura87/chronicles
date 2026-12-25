@@ -48,16 +48,30 @@ pub(super) fn portrait_cost() {
         black_box(hair_motion::Hair::bind(&mut m,p));
         black_box(m.finish()).count_vertices()
     },"hair setup");
+    // Once for each person, and again when their build changes.
+    let skin=Part::Face.geometry(p);
+    measure(&mut |_|black_box(wear::dress(p,&skin)).xyz.len(),"clothes");
+    measure(&mut |_|black_box(Part::Face.geometry(p)).xyz.len(),"whole skin");
+    measure(&mut |_|{black_box(body_motion::fitted(p,&skin)); skin.xyz.len()},"joints and marks");
 }
 
 #[derive(Default)]
 struct Paint {
+    /// How much each point of the skin belongs to an arm, for what is worn.
+    arm: Vec<f32>,
+    /// The clothes cut to this skin, from the first time they were needed.
+    sewn: std::sync::OnceLock<Box<(Profile,Paint)>>,
     blend: Vec<body::Blend>,
     indices: Vec<u32>,
     guides: Vec<face::hair::Strip>,
+    /// Tangents across the locks for hair; for eyes the way their right is,
+    /// and how far the normal leans up (see `portrait`).
+    across: Vec<[f32;4]>,
     uv: Vec<[f32;2]>,
     /// Where each point lies on the face at rest, for the skin alone.
     plain: Vec<[f32;2]>,
+    /// How much light comes through the flesh there, for the skin alone.
+    thin: Vec<f32>,
     xyz: Vec<[f32;3]>,
     normals: Vec<[f32;3]>,
     colors: Vec<[f32;4]>,
@@ -77,8 +91,12 @@ impl Paint {
     }
 
     fn tangents(&self)->Vec<[f32;4]> {
+        if !self.across.is_empty() {return self.across.clone();}
         if !self.indices.is_empty() {
-            return self.normals.iter().copied().map(Self::indexed_tangent).collect();
+            let mut all:Vec<_>=self.normals.iter().copied().map(Self::indexed_tangent).collect();
+            // The shader reads it from the fourth number.
+            for (t,thin) in all.iter_mut().zip(&self.thin) {t[3]+=thin;}
+            return all;
         }
         let mut result=Vec::with_capacity(self.xyz.len());
         for i in (0..self.xyz.len()).step_by(3) {
@@ -117,7 +135,7 @@ impl Paint {
 }
 
 struct Palette {
-    skin: Vec3, hair: Vec3, coat: Vec3, leather: Vec3, trim: Vec3, shirt: Vec3,
+    skin: Vec3, hair: Vec3, coat: Vec3, leather: Vec3,
 }
 fn swatch(t:u8, palette:[u32;6])->Vec3 {
     let value=f32::from(t)*0.05;
@@ -157,7 +175,7 @@ impl Palette {
             skin: complexion(p),
             hair: hair_colour(p),
             coat: tone([0x406454,0x913e3a,0x68405a,0x385e83,0x8d6131][p.cloth as usize]),
-            leather: if p.broad {tone(0x573e39)} else {tone(0x30272a)}, trim: tone(0xffcf77), shirt: tone(0xe1d7c4),
+            leather: if p.broad {tone(0x573e39)} else {tone(0x30272a)},
         }
     }
 }
@@ -182,6 +200,11 @@ use growth::Piece;
 #[path="tears.rs"]
 mod tears;
 pub(super) use tears::weep;
+#[path="pupil.rs"]
+mod pupil;
+pub(super) use pupil::pupils;
+#[path="blood.rs"]
+pub(super) mod blood;
 pub(super) use body_motion::drape;
 use body_motion::{Body,Place,Travel,Wool};
 
@@ -198,105 +221,48 @@ pub(super) fn announce(mut events:EventReader<AssetEvent<Mesh>>,mut drawn:Query<
     }
 }
 
-/// How finely the skirt is sewn: round the body, and from hem to belt.
-const PLEATS:[usize;2]=[112,28];
+#[path="wear.rs"]
+mod wear;
 
-/// The cone of the skirt, `u` round and `v` up. `fold` 1 gives the pleats
-/// their depth and 0 the cloth they are laid on.
-fn skirt(u:f32,v:f32,fold:f32)->Vec3 {
-    let a=TAU*u;
-    let flare=(1.-v)*(1.+0.060*fold*pleat(u,v));
-    let w=0.142+0.097*flare+0.009*(PI*v).sin();
-    let d=0.113+0.079*flare+0.008*(PI*v).sin();
-    Vec3::new(w*a.sin(),0.735+0.334*v,d*a.cos())
-}
-fn pleat(u:f32,v:f32)->f32 {(TAU*u*16.+0.21*v).cos()}
-
-/// Lets wool that hangs round the hips grow with them.
-fn fit(m:&mut [[f32;3]],p:Profile) {
-    let build=body::build(p);
-    for v in m {
-        let girth=body::girth(p,v[1]);
-        *v=build.cloth(Vec3::from(*v)*Vec3::new(girth.x,1.,girth.y)).to_array();
-    }
-}
-
-/// Where the strap of the belt lies, `u` round and `v` up. Over the wool of a
-/// skirt it keeps its own round. Round trousers it is taut, from one bulge of
-/// the body to the next, and as wide above as below as they are there.
-fn strap(p:Profile)->impl Fn(f32,f32)->Vec3 {
-    const PULLS:usize=72;
-    let build=body::build(p);
-    let taut=p.broad.then(|| {
-        let trunk=body::trunk(p);
-        [[1.010,1.060],[1.052,1.102]].map(|[low,high]| {
-            let ring=||trunk.iter().map(|(v,_)|*v).filter(move |v|(low..high).contains(&v.y));
-            std::array::from_fn::<_,PULLS,_>(|i| {
-                let (x,z)=(TAU*i as f32/PULLS as f32).sin_cos();
-                ring().map(|v|v.x*x+v.z*z).fold(0.,f32::max)
-            })
-        })
-    });
-    let round=move |far:&[f32;PULLS],a:f32| {
-        far.iter().enumerate().filter_map(|(i,far)| {
-            let c=(a-TAU*i as f32/PULLS as f32).cos();
-            (c>0.3).then_some(far/c)
-        }).fold(f32::MAX,f32::min)
+/// Dresses somebody: cuts the clothes out of all of the skin, and leaves out
+/// of it what they hide.
+fn clothe(skin:&mut Paint,p:Profile)->Paint {
+    let worn=match skin.sewn.take() {
+        Some(sewn) if sewn.0==p=>sewn.1,
+        _=>wear::dress(p,skin),
     };
-    move |u,v| {
-        let (a,y)=(TAU*u,1.035+0.046*v);
-        let girth=body::girth(p,y);
-        if let Some([low,high])=&taut {
-            let r=round(low,a)+(round(high,a)-round(low,a))*v+0.003+0.002*(v*PI).sin();
-            let at=Vec3::new(r*a.sin(),y,r*a.cos());
-            // Under a belly it goes down in front.
-            return at.with_y(build.trunk(at).y);
-        }
-        let r=1.+0.012*(v*PI).sin();
-        let at=Vec3::new(r*0.149*a.sin(),y,r*0.119*a.cos()+0.003);
-        build.trunk(at*Vec3::new(girth.x,1.,girth.y))
-    }
+    wear::hide(skin,p);
+    worn
 }
 
-/// The strap of the belt, without its buckle.
-fn belt(m:&mut Paint,p:Profile) {
-    let (leather,lies)=(Palette::new(p).leather,strap(p));
-    face::patch(m,Surface::Leather,72,10,|u,v|(lies(u,v),leather));
-}
-
+/// The skirt and what is round the waist. The skirt comes first.
 fn waist(m:&mut Paint,p:Profile) {
-    let wool=tone(0x39343a);
-    if !p.broad {
-        face::patch(m,Surface::Wool,PLEATS[0],PLEATS[1],|u,v|{
-            let shade=0.91+0.09*pleat(u,v)+0.09*v-if v<0.06 {0.16} else {0.};
-            (skirt(u,v,1.),wool*shade)
-        });
-    }
-    let sewn=m.xyz.len();
-    fit(&mut m.xyz,p);
-    let c=Palette::new(p);
-    belt(m,p);
-    let [low,mid,high]=[0.,0.5,1.].map(|v|strap(p)(0.,v));
-    face::patch(m,Surface::Brass,36,8,|u,v|{
-        let a=TAU*u;
-        let r=0.73+0.27*v;
-        let y=0.021*r*a.cos();
-        let z=mid.z+(high.z-low.z)*y/0.046+0.0015+0.003*(v*PI).sin();
-        (Vec3::new(0.033*r*a.sin(),mid.y+y,z),c.trim)
-    });
-    let trunk=body::trunk(p);
-    m.blend=vec![body::LOOSE;sewn];
-    m.blend.extend(m.xyz[sewn..].iter().map(|&v|body::worn(&trunk,v.into())));
+    if wear::skirted(p) {wear::hang(m,p);}
+    wear::girdle(m,p);
 }
 
 #[derive(Clone,Copy,Component)]
-pub enum Part { Face, Mouth, Eyes, Hair, Locks, Waist }
+pub enum Part { Face, Wear, Mouth, Eyes, Hair, Locks, Waist }
 /// The skin comes first: what is worn is bound to its joints.
-const PARTS:[Part;6]=[Part::Face,Part::Mouth,Part::Eyes,Part::Hair,Part::Locks,Part::Waist];
+const PARTS:[Part;7]=[Part::Face,Part::Wear,Part::Mouth,Part::Eyes,Part::Hair,Part::Locks,Part::Waist];
+
+#[cfg(test)]
+pub(super) fn outfit_mesh_stats(p: Profile) -> (usize, usize, bool, usize, bool) {
+    let wear = Part::Wear.geometry(p);
+    let waist = Part::Waist.geometry(p);
+    (
+        wear.xyz.len(),
+        wear.indices.len(),
+        wear.xyz.iter().flatten().all(|v| v.is_finite()),
+        waist.xyz.len(),
+        waist.xyz.iter().flatten().all(|v| v.is_finite()),
+    )
+}
 
 impl Part {
     fn affected(self,old:Profile,new:Profile)->bool {
-        if old.seed!=new.seed || old.broad!=new.broad || old.cloth!=new.cloth {return true;}
+        if old.seed!=new.seed || old.broad!=new.broad || old.cloth!=new.cloth || old.era!=new.era
+            || old.sliders[profile::OUTFIT]!=new.sliders[profile::OUTFIT] {return true;}
         let changed=|i:usize|old.sliders[i]!=new.sliders[i];
         // What life changes: the shape of nearly everything, and with the
         // years the colour of the hair.
@@ -304,11 +270,14 @@ impl Part {
         if match self {
             Self::Hair|Self::Locks=>grey,
             Self::Mouth=>false,
-            Self::Waist|Self::Face|Self::Eyes=>grey || body::build(old)!=body::build(new),
+            Self::Waist|Self::Wear|Self::Face|Self::Eyes=>grey || body::build(old)!=body::build(new),
         } {return true;}
         match self {
             Self::Hair|Self::Locks=>[4,5,6,7,profile::NECK,profile::VOLUME,profile::LENGTH].into_iter().any(changed),
             Self::Waist=>changed(profile::WAIST)||changed(profile::HIPS),
+            // Whatever changes the shape of the body under them.
+            Self::Wear=>[profile::HIPS,profile::CHEST,profile::BREAST,profile::MUSCLE,profile::NECK,profile::SHOULDERS,
+                profile::WAIST,profile::LEGS,profile::ARMS,profile::NECK_WIDTH].into_iter().any(changed),
             Self::Face=>[5,8,profile::HIPS,profile::CHEST,profile::BREAST,profile::MUSCLE,profile::NECK,
                 profile::TEXTURE,profile::SHOULDERS,profile::WAIST,profile::LEGS,profile::ARMS,
                 profile::NECK_WIDTH].into_iter().any(changed),
@@ -325,6 +294,7 @@ impl Part {
         let mut m=Paint::default();
         match self {
             Self::Face => {face::Face::new(p).character(&mut m,&c,study);face::shape(&mut m,p);}
+            Self::Wear => m=wear::dress(p,&Self::Face.geometry(p)),
             Self::Mouth => {face::Face::new(p).lips(&mut m,&c);face::shape(&mut m,p);}
             Self::Eyes => {face::Face::new(p).eyes(&mut m,&c,0.);face::shape(&mut m,p);}
             Self::Hair => m=hair_motion::scalp(p,hair_motion::usual(p)),
@@ -399,6 +369,7 @@ pub(super) fn blink(roots:Query<(&Pose,&ResidentVisual)>,view:Res<viewpoint::Vie
     mut meshes:ResMut<Assets<Mesh>>) {
     for (parent,part,mesh,lids,mut built) in &mut pieces {
         let Ok((pose,resident))=roots.get(parent.parent()) else {continue};
+        if pose.lod>=1 && !view.portrait() && !pose.direction.awake {continue;}
         if view.portrait() && resident.0!=direct::actor(selection.0) {
             if let Some(mut lids)=lids {lids.0=pose.idle.closed;}
             continue;
@@ -478,6 +449,8 @@ pub(super) struct Direction {
     pub aside:Vec3,
     /// Somebody who has fallen, and to whom they lose no time to come.
     pub aids:Option<usize>,
+    /// They stand too near somebody, and make room without delay.
+    pub yields:bool,
     /// What hurts, and how little strength there is.
     pub ail:chronicles_motion::ail::Ail,
     /// A fit of coughing, and how long ago it began.
@@ -491,6 +464,11 @@ pub(super) struct Direction {
     pub worn:f32,
     /// They have been carried away for good.
     pub buried:bool,
+    /// Eyes that see nothing any more: where they have come to rest. They do
+    /// not blink either.
+    pub fixed:Option<Vec2>,
+    /// Optional neural/LLM animation drive synced with speech & context.
+    pub neural:Option<chronicles_motion::neural::NeuralDrive>,
 }
 
 #[derive(Component)]
@@ -518,11 +496,16 @@ pub struct Pose {
     /// How the hair is worn.
     dress:hair_motion::Dress,
     tears:tears::Tears,
+    sight:pupil::Sight,
     profile:Profile,
     study:bool,
     /// How far the body lies from the place it belongs to, for a camera that
     /// goes after it.
     slip:Vec3,
+    /// Crowd performance LOD: 0 = full detail, 1 = mid (staggered), 2 = far, 3 = culled.
+    pub(super) lod: u8,
+    /// Accumulated elapsed seconds skipped on staggered distant IK frames.
+    lod_dt: f32,
 }
 
 // Analytic critically damped response. Preserve velocity across expression
@@ -545,6 +528,39 @@ impl Pose{
     /// Where joint `b` is in the world.
     pub(super) fn joint(&self,b:usize)->Vec3 {self.body.at(b)}
     pub(super) fn slip(&self)->Vec3 {self.slip}
+    /// Where a wound at `place` is and which way it faces, in the world, and
+    /// where that is on the body at rest.
+    pub(super) fn wound(&self,place:chronicles_motion::ail::Place)->(Vec3,Vec3,Vec3) {
+        let (body,joints)=(&self.body.person.body,self.body.person.joints());
+        let spot=chronicles_motion::together::wound(&body.skeleton,&body.marks,place);
+        let (at,out)=spot.now(&body.skeleton,joints);
+        let here=self.body.place();
+        (here.point(at),(here.point(at+out)-here.point(at)).normalize_or(Vec3::Y),spot.at)
+    }
+    /// The middle of the palm of a hand, in the world.
+    pub(super) fn palm(&self,side:usize)->Vec3 {
+        use chronicles_motion::bone::{self,HAND};
+        self.joint(bone::of(side,HAND)).lerp(self.joint(bone::finger(side,1,0)),0.7)
+    }
+    /// Under the chin, a little to one side, in the world.
+    /// Mouth, brow and both cheeks, in the world.
+    pub(super) fn places(&self)->[Vec3;4] {
+        let (body,joints)=(&self.body.person.body,self.body.person.joints());
+        let m=&body.marks;
+        [m.mouth,m.brow,m.cheek[0],m.cheek[1]].map(|s|self.body.place().point(s.now(&body.skeleton,joints).0))
+    }
+    pub(super) fn chin(&self,side:f32)->Vec3 {
+        let down=self.body.head().rotation*Vec3::new(0.007*side,-0.111,0.004);
+        self.body.place().point(self.eye_center()+down)
+    }
+    /// The knife in the armed hand: where it is and how it is turned, with
+    /// the blade along y and its edge along x.
+    pub(super) fn knife(&self)->Transform {
+        let (at,way,face)=chronicles_motion::together::knife(&self.body.person.body.skeleton,self.body.person.joints());
+        let turn=Quat::from_mat3(&Mat3::from_cols(way.cross(face).normalize(),way,face.reject_from(way).normalize()));
+        let here=self.body.place();
+        Transform::from_translation(here.point(at)).with_rotation(Quat::from_rotation_y(here.facing)*turn).with_scale(Vec3::splat(here.scale))
+    }
     /// Where the feet are, and the head.
     pub(super) fn length(&self)->[Vec3;2] {
         use chronicles_motion::bone::{self,FOOT,HEAD};
@@ -603,7 +619,7 @@ pub(super) fn stiffness(p:Profile)->f32 {
 
 /// What can be done with hair of this cut, when it is worn as it was cut.
 pub(super) fn hairdo(p:Profile)->talk::Hairdo {
-    let long=!matches!(p.style,0|7);
+    let long=!profile::cropped(p.style);
     talk::Hairdo {side:long,strand:long,tied:hair_motion::Dress::default().tied(p)}
 }
 
@@ -619,11 +635,21 @@ pub struct Cast {
     edits: studio::Edits,
     study:Option<CharacterId>,
     material: Handle<StandardMaterial>,
+    cloth: Handle<cloth::Cloth>,
     eyes: Handle<portrait::Portrait>,
     strands: Handle<portrait::Portrait>,
     /// What everybody's skin begins as. Each has their own, for the tears
     /// and the colour that only they have.
     skin: Option<portrait::Portrait>,
+    roster_key: Option<(u64, usize, chronicles_mind::era::Era)>,
+    has_folk: bool,
+}
+
+impl Cast {
+    pub(super) fn invalidate(&mut self) {
+        self.roster_key = None;
+        self.has_folk = false;
+    }
 }
 
 type BindPoses=bevy::render::mesh::skinning::SkinnedMeshInverseBindposes;
@@ -632,25 +658,46 @@ type BindPoses=bevy::render::mesh::skinning::SkinnedMeshInverseBindposes;
 pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mut cast:ResMut<Cast>,
     mut meshes:ResMut<Assets<Mesh>>, mut materials:ResMut<Assets<StandardMaterial>>, mut portraits:ResMut<Assets<portrait::Portrait>>,
     art:(ResMut<Assets<Image>>,Res<studio::Edits>,Res<studio::Editor>,Res<ResidentSelection>,Option<Res<folk::Folk>>),
-    mut binds:ResMut<Assets<BindPoses>>, mut roots:Query<(Entity,&ResidentVisual,&mut Pose,&mut Transform)>,
+    mut binds:ResMut<Assets<BindPoses>>, mut cloths:ResMut<Assets<cloth::Cloth>>, mut roots:Query<(Entity,&ResidentVisual,&mut Pose,&mut Transform)>,
     pieces:Query<(Entity,&ChildOf,&Part,&Mesh3d)>) {
     let (mut images,edits,editor,selection,folk)=art;
     let selected=editor.study(selection.0);
     let world=session.0.world();
-    if cast.cached.as_ref()==Some(&world.parentage) && cast.edits==*edits && cast.study==selected { return; }
+    let active_era=if roster::is_procedural() {roster::era()} else {chronicles_mind::era::Era::Medieval};
+    let roster_key=Some((roster::world_seed(),world.characters.len(),active_era));
+    let has_folk=folk.is_some();
+    if cast.cached.as_ref()==Some(&world.parentage) && cast.edits==*edits && cast.study==selected && cast.roster_key==roster_key && cast.has_folk==has_folk { return; }
     cast.study=selected;
     cast.edits=(*edits).clone();
+    cast.roster_key=roster_key;
+    cast.has_folk=has_folk;
     if cast.cached.is_none() {
         let material=surface::material(&mut images);
         cast.eyes=portraits.add(portrait::eyes(&material));
         cast.strands=portraits.add(portrait::material(&material,true));
         cast.skin=Some(portrait::material(&material,false));
         cast.material=materials.add(material);
+        cast.cloth=cloths.add(cloth::material(&mut images));
     }
     cast.cached=Some(world.parentage.clone());
-    cast.profiles=profile::build(world,profile::SEED,&edits);
-    for (i,resident) in RESIDENTS.iter().enumerate() {
-        let id=CharacterId::from(resident.id);
+    let mut sexes=std::collections::BTreeMap::new();
+    if roster::is_procedural() && let Some(folk)=folk.as_deref() {
+        let count=roster::len().min(folk.minds_slice().len());
+        for i in 0..count {
+            if let Some(person)=folk.society.get(folk.mind(i)) {
+                sexes.insert(roster::id(i),person.sex==chronicles_mind::soul::Sex::Male);
+            }
+        }
+    }
+    cast.profiles=profile::build_with_sex_era(world,roster::world_seed(),&edits,&sexes,active_era);
+    // Despawn stale resident visuals after a save load or roster switch.
+    for (entity,r,_,_) in &roots {
+        if !world.characters.contains_key(&r.0) {
+            commands.entity(entity).despawn();
+        }
+    }
+    for i in 0..roster::len() {
+        let id=roster::id(i);
         let Some(&p)=cast.profiles.get(&id) else {continue};
         let study=cast.study.as_ref()==Some(&id);
         let mut reuse=None;
@@ -684,12 +731,18 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
                 Transform::from_translation(previous).with_scale(Vec3::splat(p.scale())),
                 Pose {study,idle:Idle::default(),facing:0.,landing:None,direction:Direction::default(),face:face::Expression::default(),
                     smile_velocity:0.,shown:None,previous,trail:chronicles_motion::gait::Trail::new(previous),aside:Vec3::ZERO,pace:Vec3::ZERO,slip:Vec3::ZERO,stride:Stride::default(),body,dress:hair_motion::Dress::default(),
-                    tears:tears::Tears::new(p.seed),profile:p})).id()
+                    tears:tears::Tears::new(p.seed),sight:default(),profile:p,lod:0,lod_dt:0.})).id()
         };
-        // The belt goes with the skin: both hang on one set of joints.
+        // The clothes are cut to all of the skin before any of it is hidden.
+        let mut worn=None;
+        if let Some(skin)=skin.as_mut().filter(|_|!study) {
+            if reuse.as_ref().is_none_or(|(_,before)|Part::Wear.affected(*before,p)) {worn=Some(clothe(skin,p));}
+            else {wear::hide(skin,p);}
+        }
+        // They go with the skin: all hang on one set of joints.
         let mut rig=None;
         for part in PARTS {
-            if study && matches!(part,Part::Waist) {continue;}
+            if study && matches!(part,Part::Waist|Part::Wear) {continue;}
             let existing=if let Some((_,before))=reuse {
                 let Some((piece,_,_,mesh))=pieces.iter().find(|(_,parent,kind,_)|
                     parent.parent()==root && std::mem::discriminant(*kind)==std::mem::discriminant(&part)) else {continue;};
@@ -710,6 +763,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
             if existing.is_none() && matches!(part,Part::Face) {rig=Some(body::bind(&mut commands,root,&mut binds));}
             let mut made=Piece::new(part,p,match part {
                 Part::Face=>skin.take().unwrap_or_else(||part.geometry_mode(p,study)),
+                Part::Wear=>worn.take().unwrap_or_else(||part.geometry(p)),
                 _=>part.geometry(p),
             });
             let mesh=made.mesh();
@@ -720,7 +774,8 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
                 let mut entity=commands.spawn((ChildOf(root),part,RenderLayers::layer(0).with(1),Mesh3d(meshes.add(mesh))));
                 match part {
                     Part::Eyes=>entity.insert(MeshMaterial3d(cast.eyes.clone())),
-                    Part::Locks=>entity.insert(MeshMaterial3d(cast.strands.clone())),
+                    Part::Wear|Part::Waist=>entity.insert(MeshMaterial3d(cast.cloth.clone())),
+                    Part::Hair|Part::Locks=>entity.insert(MeshMaterial3d(cast.strands.clone())),
                     Part::Face=>entity.insert(MeshMaterial3d(portraits.add(cast.skin.clone().expect("made with the other materials")))),
                     _=>entity.insert(MeshMaterial3d(cast.material.clone())),
                 };
@@ -731,36 +786,81 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
                 // Limbs reach far outside the box the skin has at rest.
                 entity.insert(bevy::render::primitives::Aabb::from_min_max(Vec3::new(-1.1,-0.2,-1.1),Vec3::new(1.1,2.2,1.1)));
             }
-            if matches!(part,Part::Face|Part::Waist) && let Some(rig)=&rig {entity.insert(rig.clone());}
+            if matches!(part,Part::Face|Part::Wear|Part::Waist) && let Some(rig)=&rig {entity.insert(rig.clone());}
         }
     }
 }
 
 #[allow(clippy::too_many_arguments,clippy::type_complexity)] // Bevy system parameters
 pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Editor>,view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
-    real:Option<Res<Time<Real>>>,speed:Option<Res<SimulationSpeed>>,player:Option<Res<market::Player>>,
+    real:Option<Res<Time<Real>>>,player:Option<Res<market::Player>>,selection:Res<ResidentSelection>,
+    (speed, settings, talk): (Option<Res<SimulationSpeed>>, Option<Res<settings::Settings>>, Option<Res<talk::Talk>>),
+    camera: Query<(&Transform, &Projection), water_view::mirror::MainCamera>,
+    mut frame: Local<u32>,
     mut hairdos:ResMut<Hairdos>,mut together:ResMut<talk::Together>,
-    mut roots:Query<(Entity,&mut Transform,&mut Pose,&ResidentVisual),Without<Part>>,
-    mut pieces:Query<(&ChildOf,&Part,&mut Transform,&mut Visibility),Without<Pose>>) {
+    mut roots:Query<(Entity,&mut Transform,&mut Pose,&ResidentVisual),(Without<Part>,Without<Camera3d>)>,
+    mut pieces:Query<(&ChildOf,&Part,&mut Transform,&mut Visibility),(Without<Pose>,Without<Camera3d>)>) {
+    *frame = frame.wrapping_add(1);
+    let cam_cull = camera
+        .single()
+        .ok()
+        .and_then(|c| viewpoint::CameraCull::from_camera(c, &view, Some(&editor)));
     // Faces answer on real time, so they still move while the world stands still.
     let wall=real.as_ref().map_or(time.delta_secs(),|r|r.delta_secs()).min(0.1);
     let dt=time.delta_secs();
     let running=!session.0.is_paused() && !editor.open && dt>0.;
     let me=player.map(|p|direct::actor(p.index));
+    // What the studio has the one in it do: they may walk or run on the spot.
+    let moves=editor.moves().filter(|_|view.full_length() && view.study().is_none());
+    let goes=moves.and_then(studio::Move::pace);
     let afloat=|p:Vec3| motor.as_ref().is_some_and(|c|c.afloat(p.x,p.z));
     let height=|x:f32,z:f32| motor.as_ref().map(|c|c.ground_y(x,z));
-    let mut crowd=[None;stride::COUNT];
-    let known=|id:&CharacterId| (0..stride::COUNT).find(|&i|direct::actor(i)==*id);
+    let count=roster::len();
+    let mut crowd=vec![None;count];
+    let known=|id:&CharacterId| roster::index_of(id);
     let open=|p:Vec3| talk::footing(motor.as_deref(),p);
-    let mut others=stride::Crowd {at:[None;stride::COUNT],lies:[None;stride::COUNT],open:&open};
-    for (_,_,pose,resident) in &roots {
+    let mut others=stride::Crowd {at:vec![None;count],lies:vec![None;count],open:&open};
+    let mut focus_pos=Vec3::ZERO;
+    for (_,t,pose,resident) in &roots {
+        if me.as_ref()==Some(&resident.0) {focus_pos=t.translation;}
         let Some(i)=known(&resident.0).filter(|_|!pose.direction.buried) else {continue};
-        others.at[i]=Some(pose.at());
-        others.lies[i]=pose.direction.down.map(|_|pose.length());
+        if i<others.at.len() {
+            others.at[i]=Some(pose.at());
+            others.lies[i]=pose.direction.down.map(|_|pose.length());
+        }
     }
+    let lod_tiers=settings.as_deref().map_or([14.0,32.0,65.0],|s|{
+        let t=s.lod_quality.npc_tiers();
+        [t[0],t[1],s.npc_cull_distance()]
+    });
+    let talking_partner=talk.as_deref().and_then(|t|t.session.as_ref()).map(|s|s.partner);
     for (entity,t,mut pose,resident) in &mut roots {
         let who=known(&resident.0);
-        if let Some(i)=who {crowd[i]=Some(entity);}
+        if let Some(i)=who && i<crowd.len() {crowd[i]=Some(entity);}
+        // Compute distance-based crowd LOD so distant NPCs skip expensive hair/cloth/IK.
+        // During an active player conversation, cull bystanders so the GPU/CPU serves the LLM.
+        let dist=t.translation.distance(focus_pos);
+        let in_talk=talking_partner.is_some_and(|partner|
+            me.as_ref()==Some(&resident.0) || who==Some(partner) || pose.direction.awake
+                || who.is_some_and(|i|together.busy(i)));
+        let important=editor.open || view.portrait() || pose.direction.awake
+            || me.as_ref()==Some(&resident.0) || who==Some(selection.0);
+        pose.lod=if talking_partner.is_some() && !editor.open {
+            if in_talk {0} else {3}
+        } else if important {
+            0
+        } else if cam_cull.is_some_and(|c| c.behind(t.translation.xz(), 5.0)) {
+            3
+        } else {
+            let mut lod = if dist<=lod_tiers[0] {0}
+                else if dist<=lod_tiers[1] {1}
+                else if dist<=lod_tiers[2] {2}
+                else {3};
+            if lod < 2 && cam_cull.is_some_and(|c| c.outside_cone(t.translation.xz(), 1.25, 10.0)) {
+                lod = 2;
+            }
+            lod
+        };
         let role=who.and_then(|i|together.role(i));
         // Hours that pass faster pass faster for everybody but the player,
         // whose steps stay under the player's fingers, and whoever is with
@@ -806,6 +906,9 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
                 let next=pose.shown!=Some(phase);
                 if next {chronicles_motion::gait::cycle(pose.profile.broad,pace)/24.} else {0.}
             } else {wall};
+        } else if let Some(pace)=goes.filter(|_|!pose.study && who==Some(selection.0)) {
+            s.travel=Travel::OnTheSpot(pace);
+            pose.body.runs(pace>2.5);
         }
         pose.shown=stride;
 
@@ -847,12 +950,30 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             ail:if bare {default()} else {direction.ail},
             cough:direction.cough.filter(|_|!bare),
             down:direction.down.filter(|_|!bare && !s.afloat),
+            neural:direction.neural.filter(|_|!bare && !s.afloat && pose.lod<=1),
         };
         (s.eased,s.gaze)=(eased,gaze);
         pose.stride=s;
         if who.is_some_and(|i|together.joined(i)) {continue;}
+        // Culled far / behind-camera NPCs skip articulated IK/body simulation on CPU;
+        // mid and far NPCs stagger IK updates across frames while keeping smooth elapsed time.
+        if pose.lod>=3 {
+            pose.lod_dt=0.;
+            continue;
+        }
+        let slot = who.unwrap_or(0) as u32;
+        let run_ik = editor.open || pose.direction.awake || match pose.lod {
+            0 => true,
+            1 => (*frame + slot) % 2 == 0,
+            _ => (*frame + slot) % 3 == 0,
+        };
+        if !run_ik {
+            pose.lod_dt += s.passed;
+            continue;
+        }
+        let step_dt = s.passed + std::mem::take(&mut pose.lod_dt);
         let ground=|x:f32,z:f32| height(x,z).filter(|_|!s.flat).unwrap_or(s.level);
-        pose.landing=pose.body.step(s.place,s.travel,s.passed,&s.ask,&ground).filter(|_|!editor.open && !s.afloat);
+        pose.landing=pose.body.step(s.place,s.travel,step_dt,&s.ask,&ground).filter(|_|!editor.open && !s.afloat);
         let lies=s.ask.down.is_some();
         if let Some(by)=pose.body.rose.take() {
             // They got up a step away. From now on that is where they stand.
@@ -878,6 +999,7 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             [&s.ask,&o.ask],(&pair.common,&pair.plan),&ground);
     }
     for (_,t,mut pose,resident) in &mut roots {
+        if pose.lod>=3 {continue;}
         let direction=pose.direction;
         let Stride {passed,mut eased,gaze,..}=pose.stride;
         // What hands do to the hair in the studio is not kept.
@@ -891,11 +1013,15 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         }
 
         let mut clock=pose.idle.time;
-        if direction.awake && !editor.open {clock+=f64::from(wall);}
+        // Whoever moves in the studio blinks as well.
+        let lives=direction.awake && moves.is_some();
+        if direction.awake && !editor.open || lives {clock+=f64::from(wall);}
         else if running {clock+=f64::from(dt);}
-        pose.idle=if editor.open {Idle {time:clock,..default()}} else {Idle::sample(clock,pose.profile.seed)};
-        pose.idle.closed=pose.idle.closed.max((direction.blink*12.).round() as u8);
-        if view.blink_preview {pose.idle.closed=12;}
+        pose.idle=if editor.open && !lives {Idle {time:clock,..default()}} else {Idle::sample(clock,pose.profile.seed)};
+        let blinks=if direction.fixed.is_some() {0} else {pose.idle.closed};
+        pose.idle.closed=blinks.max((direction.blink*12.).round() as u8);
+        let preview=(view.blink_closure()*12.).round() as u8;
+        if preview>0 {pose.idle.closed=pose.idle.closed.max(preview);}
 
         // Brief fixations. The eyes are at their goal before the head is, and
         // hold on to it whatever the head does.
@@ -911,19 +1037,19 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
                 aim+=hold*Vec2::new(to.x.atan2(to.z)/0.43,to.y.atan2(to.xz().length())/0.27);
             }
         }
+        if let Some(rests)=direction.fixed {aim=rests;}
         let aim=aim.clamp(Vec2::NEG_ONE,Vec2::ONE);
         // An eye is thrown from one place to the next.
         eased.gaze=pose.face.gaze+(aim-pose.face.gaze).clamp_length_max(18.*wall);
         pose.face=eased;
     }
     for (parent,part,mut t,mut visibility) in &mut pieces {
-        if matches!(part,Part::Hair|Part::Locks) {
-            let show=if editor.open && editor.hide_hair {Visibility::Hidden} else {Visibility::Inherited};
-            if *visibility!=show {*visibility=show;}
-        }
-        // Skin and cloth hang on the joints.
-        if matches!(part,Part::Face|Part::Waist) {continue;}
         if let Ok((_,_,pose,_))=roots.get(parent.parent()) {
+            let hide_lod=pose.lod>=3 || (pose.lod>=2 && matches!(part,Part::Eyes|Part::Locks));
+            let hide_hair=editor.open && editor.hide_hair && matches!(part,Part::Hair|Part::Locks);
+            let show=if hide_lod || hide_hair {Visibility::Hidden} else {Visibility::Inherited};
+            if *visibility!=show {*visibility=show;}
+            if hide_lod || matches!(part,Part::Face|Part::Wear|Part::Waist) {continue;}
             t.set_if_neq(pose.body.head());
         }
     }
@@ -943,9 +1069,22 @@ fn still()->chronicles_motion::person::Mood {
     m
 }
 
-pub(super) fn joints(roots:Query<&Pose>,mut joints:Query<(&ChildOf,&body::Joint,&mut Transform)>) {
+pub(super) fn joints(
+    mut frame: Local<u32>,
+    roots:Query<(&Pose,&ResidentVisual)>,
+    mut joints:Query<(&ChildOf,&body::Joint,&mut Transform)>,
+) {
+    *frame=frame.wrapping_add(1);
     for (parent,joint,mut t) in &mut joints {
-        if let Ok(pose)=roots.get(parent.parent()) {
+        if let Ok((pose,r))=roots.get(parent.parent()) {
+            let slot=roster::index_of(&r.0).unwrap_or(0) as u32;
+            let skip=match pose.lod {
+                0=>false,
+                1=>(*frame+slot)%2!=0,
+                2=>(*frame+slot)%4!=0,
+                _=>true,
+            };
+            if skip {continue;}
             *t=pose.body.joint(joint.0);
         }
     }
@@ -957,23 +1096,27 @@ mod tests {
     #[test]
     fn faces_and_clothes_have_finite_geometry_and_grounded_feet() {
         for p in profile::generate(preview_engine(true).world(),profile::SEED).into_values() {
+            // The crown of the head, however high the hair stands.
             let mut max_y=0.0_f32;
             let mut min_y=f32::MAX;
-            for part in [Part::Face,Part::Eyes,Part::Hair,Part::Locks,Part::Waist] {
+            for part in [Part::Face,Part::Eyes,Part::Hair,Part::Locks,Part::Wear,Part::Waist] {
                 let mesh=part.geometry(p);
                 assert_eq!(mesh.xyz.len(),mesh.colors.len());
                 assert_eq!(mesh.xyz.len(),mesh.uv.len());
+                if matches!(part,Part::Wear|Part::Waist) {assert_eq!([mesh.plain.len(),mesh.blend.len()],[mesh.xyz.len();2]);}
                 assert!(mesh.tangents().iter().flatten().all(|v|v.is_finite()));
-                assert!(mesh.uv.iter().flatten().all(|x|(0.0..=1.0).contains(x)));
+                // Cloth is laid out in metres and not on the atlas.
+                assert!(matches!(part,Part::Wear|Part::Waist) || mesh.uv.iter().flatten().all(|x|(0.0..=1.0).contains(x)));
                 assert_eq!(mesh.xyz.len(),mesh.normals.len());
                 for point in mesh.xyz {
                     assert!(Vec3::from(point).is_finite());
-                    max_y=max_y.max(point[1]);
+                    if matches!(part,Part::Face) {max_y=max_y.max(point[1]);}
                     min_y=min_y.min(point[1]);
                 }
             }
             assert_eq!(min_y,0.);
-            assert!((6.4..8.3).contains(&(max_y/(max_y-1.52))));
+            let heads=max_y/(max_y-1.52);
+            assert!((7.2..8.7).contains(&heads),"{heads} heads tall");
         }
     }
 

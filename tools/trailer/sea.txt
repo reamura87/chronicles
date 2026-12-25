@@ -1,0 +1,8 @@
+# Out on the ocean. Needs --ocean-preview.
+0.0  keys F11 6
+0.7  key Insert
+1.0  cam 0.2 0.07 13 1.5 0.16 24 8
+2.0  hold KeyW 8
+2.5  rec sea
+9.0  cut
+9.2  end

@@ -1,0 +1,11 @@
+# Two residents talk with each other.
+0.0  keys F11 6
+0.7  key Insert
+0.8  at 6 36
+0.9  cam -0.22 0.09 13.5 -0.28 0.09 12.5 20
+0.9  hold KeyW 0.2
+1.0  chat 2 1
+1.5  wait chat 1
+1.8  rec chat
+16.0 cut
+16.2 end

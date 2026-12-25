@@ -1,15 +1,21 @@
 //! Market-day fixture. Prices, starting money, occupations and the local
 //! trading area are scenario inputs, not global tuning or historical rates.
-use super::{RESIDENTS, ResidentSelection, SimulationSession, needs};
+use super::{ResidentSelection, SimulationSession, needs, roster};
 use bevy::prelude::*;
 use chronicles_core::{ResourceAction, ResourceKind, NeedSite};
 use chronicles_ids::CharacterId;
 use chronicles_sim::{SimulationEngine, food::{MealAction, FoodRole, KnownOffer, MealChoice}};
 
-const ROLES: [FoodRole; 3] = [FoodRole::Student, FoodRole::Farmer, FoodRole::Vendor];
-
 fn id(index: usize) -> CharacterId {
-    CharacterId::from(RESIDENTS[index].id)
+    roster::id(index)
+}
+
+fn role_of(index: usize) -> FoodRole {
+    roster::entry(index).role.food_role()
+}
+
+pub(super) fn vendor_id() -> Option<CharacterId> {
+    roster::vendor_index().map(id)
 }
 
 #[derive(Resource, Default)]
@@ -20,25 +26,41 @@ pub(super) struct Player {
 }
 
 pub(super) fn start(engine: &mut SimulationEngine) {
-    for (index, balance) in [8, 3, 0].into_iter().enumerate() {
+    let seller = roster::vendor_index();
+    for index in 0..roster::len() {
+        let balance = if Some(index) == seller {
+            0
+        } else if index == 0 {
+            8
+        } else if role_of(index) == FoodRole::Farmer {
+            3
+        } else {
+            5
+        };
         needs::order(engine, ResourceAction::OpenWallet { character: id(index), balance });
     }
-    // Luma sets three servings aside for sale and keeps one for herself.
-    let position = RESIDENTS[2].position;
-    let kind = ResourceKind::Food;
-    needs::order(engine, ResourceAction::Restock { position, kind, quantity: 4 });
-    needs::order(engine, ResourceAction::Collect { character: id(2), position, kind, quantity: 4 });
-    needs::order(engine, ResourceAction::ListFood { seller: id(2), quantity: 3, price: 3, radius: 100 });
+    if let Some(vi) = seller {
+        let vendor = id(vi);
+        let position = engine
+            .world()
+            .spatial_state(&vendor)
+            .map_or_else(|| roster::entry(vi).spawn, |s| s.position());
+        let kind = ResourceKind::Food;
+        needs::order(engine, ResourceAction::Restock { position, kind, quantity: 4 });
+        needs::order(engine, ResourceAction::Collect { character: vendor.clone(), position, kind, quantity: 4 });
+        needs::order(engine, ResourceAction::ListFood { seller: vendor, quantity: 3, price: 3, radius: 100 });
+    }
 }
 
 pub(super) fn enabled(engine: &SimulationEngine) -> bool {
-    engine.world().resources.stall(&id(2)).is_some()
+    vendor_id().is_some_and(|s| engine.world().resources.stall(&s).is_some())
 }
 
 /// The resident who keeps the food stall, while it has food to sell.
 pub(super) fn vendor(engine: &SimulationEngine) -> Option<usize> {
-    const SELLER: usize = 2;
-    quote(engine, &id(SELLER)).map(|_| SELLER)
+    let vi = roster::vendor_index()?;
+    let seller = id(vi);
+    quote(engine, &seller).map(|_| vi)
 }
 
 fn quote<'a>(engine: &SimulationEngine, seller: &'a CharacterId) -> Option<KnownOffer<'a>> {
@@ -58,10 +80,11 @@ pub(super) fn include_food(
     if engine.world().spatial_state(&actor).is_some_and(|state| state.need_visit().is_some()) {
         return false;
     }
-    let seller = id(2);
+    let Some(seller) = vendor_id() else { return false };
     let offer = quote(engine, &seller);
-    let harvest = ROLES[index] == FoodRole::Farmer && engine.world().resources.available(&garden);
-    match engine.meal_choice(&actor, ROLES[index], harvest, offer) {
+    let role = role_of(index);
+    let harvest = role == FoodRole::Farmer && engine.world().resources.available(&garden);
+    match engine.meal_choice(&actor, role, harvest, offer) {
         Ok(MealChoice::VisitGarden) => return true,
         Ok(MealChoice::Buy) => {
             if let Some(offer) = offer {
@@ -112,7 +135,10 @@ pub(super) fn input(
         player.feedback = "Resume before acting".into();
         return;
     }
-    let seller = id(2);
+    let Some(seller) = vendor_id() else {
+        player.feedback = "No seller".into();
+        return;
+    };
     let actor = id(player.index);
     if buy && matches!(player.trip, super::travel::Trip::Market { .. }) {
         player.feedback = "Purchase pending at market".into();
@@ -136,12 +162,14 @@ pub(super) fn input(
 
 pub(super) fn details(engine: &SimulationEngine, selected: usize, player: &Player) -> String {
     let ledger = &engine.world().resources;
-    let Some(stall) = ledger.stall(&id(2)) else { return String::new() };
+    let Some(seller) = vendor_id() else { return String::new() };
+    let Some(stall) = ledger.stall(&seller) else { return String::new() };
     let balance = ledger.balance(&id(selected)).unwrap_or_default();
-    let proceeds = ledger.balance(&id(2)).unwrap_or_default();
+    let proceeds = ledger.balance(&seller).unwrap_or_default();
+    let seller_name = roster::vendor_index().map_or_else(|| "Vendor".to_owned(), roster::name);
     format!(
-        "\nMARKET | {:?} | Coins {} | Playing {}\nLuma: {} left at {} coins | Earned {}\nP: control   M: order   C: eat   {}\n{}",
-        ROLES[selected], balance, RESIDENTS[player.index].name,
+        "\nMARKET | {:?} | Coins {} | Playing {}\n{seller_name}: {} left at {} coins | Earned {}\nP: control   M: order   C: eat   {}\n{}",
+        role_of(selected), balance, roster::name(player.index),
         stall.remaining, stall.price, proceeds, player.trip.label(), player.feedback
     )
 }

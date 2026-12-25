@@ -266,6 +266,13 @@ def settle(w):
     near = sp.diags(1 / np.maximum(np.asarray(near.sum(1)).ravel(), 1)) @ near
     for _ in range(2):
         w = .5 * w + .5 * (near @ w)
+    # The armpit is drawn out most when an arm goes up or round the knees.
+    # Let more of the skin about it share that.
+    (a, arm), (b, _) = rest(False), rest(True)
+    h = (a[:, 1] + b[:, 1]) / 2
+    soft = (smooth(arm / .08) * smooth((1 - arm) / .08) * smooth((1.41 - h) / .09) * .6)[:, None]
+    for _ in range(24):
+        w = w + soft * (near @ w - w)
     return w / w.sum(1)[:, None]
 
 

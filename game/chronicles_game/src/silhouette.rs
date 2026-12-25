@@ -112,7 +112,7 @@ fn sync(
         |parent: &ChildOf| !views.portrait() && roots.get(parent.parent()).is_ok_and(|r| r.0 == id);
     // Only the skin, hair cap and outer garment contribute to the outline.
     // Avoid drawing the eyes, mouth and thousands of fine hair triangles twice.
-    let mut seen = Vec::with_capacity(3);
+    let mut seen = Vec::with_capacity(4);
     for (e, copy) in &copies {
         if parts.get(copy.0).is_ok_and(|(_, p, ..)| visible(p)) {
             seen.push(copy.0);
@@ -125,7 +125,7 @@ fn sync(
             || seen.contains(&part)
             || !matches!(
                 kind,
-                figure::Part::Face | figure::Part::Hair | figure::Part::Waist
+                figure::Part::Face | figure::Part::Hair | figure::Part::Wear | figure::Part::Waist
             )
         {
             continue;
@@ -172,7 +172,8 @@ fn player_overlay_shares_the_rig_and_disappears_in_studio() {
         let expected = if world.resource::<studio::Editor>().open {
             0
         } else {
-            3
+            // The skin, the cap of the hair, the clothes and the waist.
+            4
         };
         assert_eq!(copies.iter(world).count(), expected);
         for (source, copy) in copies.iter(world) {

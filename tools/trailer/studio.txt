@@ -1,0 +1,22 @@
+# The character studio: a face and its expressions, the hair, the voice.
+0.0  scale 1
+0.0  keys F11 6
+0.7  key Insert
+0.8  select 1
+1.0  key F2
+2.0  rec studio
+2.4  wear 2
+3.4  key KeyR
+4.4  wear 4
+5.4  wear 8
+6.4  wear 12
+7.4  key PageDown
+7.5  key PageDown
+8.2  key ArrowRight
+9.0  key ArrowRight
+9.8  key ArrowRight
+10.6 key PageDown
+10.7 key PageDown
+11.4 key Enter
+16.0 cut
+16.2 end

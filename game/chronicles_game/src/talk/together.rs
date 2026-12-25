@@ -25,11 +25,11 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use chronicles_core::BiologicalNeedKind;
 use chronicles_mind::dialogue::Speaker;
 use chronicles_mind::dialogue::touch::{Answer, Touch};
+use chronicles_motion::ail::Place;
 use chronicles_motion::math::turn;
 use chronicles_motion::together::{Common, Deed, Escort, Face, Partner, Plan, face};
 use std::f32::consts::PI;
 
-const COUNT: usize = RESIDENTS.len();
 /// Their numbers begin here, so that nobody takes them for those of gestures.
 const TURNS: u32 = 1 << 30;
 /// Seconds after which two who do not come together let it be.
@@ -127,6 +127,8 @@ struct Wanted {
     of: Option<usize>,
     /// Seconds after which two residents let go of each other.
     lasting: f32,
+    /// Where a blade goes.
+    place: Option<Place>,
 }
 
 /// Two people in the middle of it.
@@ -173,6 +175,7 @@ impl Pair {
                 hand: 0,
                 changed: f32::INFINITY,
                 limp: false,
+                place: w.place,
             },
             plan: Plan::default(),
             task: None,
@@ -204,6 +207,7 @@ impl Pair {
             by: self.by,
             of: self.of,
             lasting: self.lasting,
+            place: self.common.place,
         }
     }
 
@@ -331,6 +335,37 @@ impl Together {
             by: usize::from(!first),
             of: player.then_some(me),
             lasting: if player { f32::INFINITY } else { STROLLS },
+            place: None,
+        });
+    }
+
+    /// `me` goes at `other` with a knife, for the place `at`.
+    pub(super) fn stab(&mut self, me: usize, other: usize, at: Place, player: bool) {
+        self.want(Wanted {
+            who: [me, other],
+            deed: Deed::Stab,
+            warmth: 0.,
+            comfort: 0.,
+            wait: [0.; 2],
+            by: 0,
+            of: player.then_some(me),
+            lasting: f32::INFINITY,
+            place: Some(at),
+        });
+    }
+
+    /// The two do it at once, for a photograph.
+    pub(super) fn meet(&mut self, me: usize, other: usize, deed: Deed) {
+        self.want(Wanted {
+            who: [me, other],
+            deed,
+            warmth: 0.9,
+            comfort: 0.2,
+            wait: [0.; 2],
+            by: 0,
+            of: Some(me),
+            lasting: f32::INFINITY,
+            place: None,
         });
     }
 
@@ -345,6 +380,7 @@ impl Together {
             by: 0,
             of: None,
             lasting: seconds,
+            place: None,
         });
     }
 
@@ -373,6 +409,15 @@ impl Together {
     pub(super) fn carries(&self, i: usize) -> bool {
         self.pair(i)
             .is_some_and(|(p, _)| p.common.deed == Deed::Carry)
+    }
+
+    /// Whether `i` is in the middle of it with a knife, or about to be.
+    pub(super) fn stabs(&self, i: usize) -> bool {
+        let stab = |w: &Wanted| w.deed == Deed::Stab && w.who.contains(&i);
+        self.wanted.iter().any(stab)
+            || self
+                .pair(i)
+                .is_some_and(|(p, _)| p.common.deed == Deed::Stab)
     }
 
     /// Whether `i` takes another resident along to somewhere.
@@ -474,8 +519,8 @@ impl Together {
                 format!(
                     "together: {:?} {} + {}  begun {}  {:.1} s  leave {:?}  warmth {:.2}  comfort {:.2}  apart {:.2} aside {:+.2}",
                     c.deed,
-                    RESIDENTS[p.who[0]].name,
-                    RESIDENTS[p.who[1]].name,
+                    roster::name(p.who[0]),
+                    roster::name(p.who[1]),
                     p.begun,
                     c.age,
                     c.leave,
@@ -601,9 +646,10 @@ pub(super) fn tend(
     let own = real
         .filter(|_| talking)
         .map_or(world, |r| r.delta_secs().min(0.1));
-    let mut bodies = [None; COUNT];
+    let count = roster::len();
+    let mut bodies = vec![None; count];
     for (resident, pose) in &poses {
-        if let Some(i) = (0..COUNT).find(|&i| resident.0 == direct::actor(i)) {
+        if let Some(i) = roster::index_of(&resident.0) && i < count {
             bodies[i] = Some(pose);
         }
     }
@@ -669,7 +715,7 @@ pub(super) fn tend(
             spoken_to || own_way
         };
         if let Some(need) = calls.filter(|_| mine) {
-            let name = RESIDENTS[companion].name;
+            let name = roster::name(companion);
             let why = match need {
                 BiologicalNeedKind::Food => "sudah lapar sekali",
                 BiologicalNeedKind::Water => "haus sekali",
@@ -679,11 +725,13 @@ pub(super) fn tend(
         }
         let off = lasts && (edge || wet || control.fast > 0 || calls.is_some()) || far;
         if off && lasts && edge && p.common.leave.is_none() && mine {
-            let name = RESIDENTS[companion].name;
+            let name = roster::name(companion);
             talk.notice = Some((format!("{name} tidak mau pergi lebih jauh dari lembah"), 0.));
         }
         // Whoever walks away from an embrace has had enough of it.
-        let gone = !lasts && mine && !talking && walks;
+        // Nobody takes back what is done with a knife.
+        let stab = deed == Deed::Stab;
+        let gone = !lasts && mine && !talking && walks && !(stab && p.begun);
         let over = mine && talk.session.as_ref().is_some_and(|s| s.leaving && !s.ended);
         if lasts && mine && talking && p.common.leave.is_none() {
             // They face each other to talk.
@@ -756,6 +804,7 @@ pub(super) fn tend(
         } else if sets_out && p.ground.is_none() {
             let open = |to: Vec3| footing(Some(&control), to);
             let rests = (lasts && !(mine && talking)).then_some(p.by);
+            let rests = if stab { Some(1) } else { rests };
             p.ground = meets(p, at, facing, rests, &open);
             if p.ground.is_none() {
                 return false;
@@ -783,7 +832,7 @@ pub(super) fn tend(
                     at = *to;
                 }
                 p.lasting = p.lasting.max(p.common.age + far / GOES + STAYS);
-                let [a, b] = [leader, companion].map(|i| RESIDENTS[i].name);
+                let [a, b] = [leader, companion].map(roster::name);
                 info!("talk: {a} and {b} go to the water hand in hand");
             } else {
                 // The one who leads goes the way they always go.
@@ -791,6 +840,9 @@ pub(super) fn tend(
             }
         }
         p.view = p.goal.filter(|g| place(engine) == Some(g.0)).map(|g| g.1);
+        if stab && mine && (p.begun || p.ground.is_some()) {
+            control.pace = 0.;
+        }
         if lasts && mine {
             let c = &p.common;
             control.pace = match deed {
@@ -814,7 +866,7 @@ pub(super) fn tend(
     wanted.extend(again);
     // Whoever is alone again, or was saved like that, goes back to what they
     // were doing.
-    for i in 0..COUNT {
+    for i in 0..count {
         let alone = !chats.holds(i) && !ailing.busy(i) && !pairs.iter().any(|p| p.who.contains(&i));
         if folk.along(i) && alone {
             folk.release(engine, &control.area, i);

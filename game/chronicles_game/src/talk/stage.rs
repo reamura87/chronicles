@@ -24,16 +24,16 @@
 //!
 //! Nothing here reaches the simulation. A step toward the player is only
 //! drawn, and it is taken back when the talk is over.
-use super::bearing::{self, Gesture, Gestures, Showing};
+use super::bearing::{self, Gesture, Gestures, Room, Showing};
 use super::style::unit;
 use super::*;
 use chronicles_mind::body::{frailty, shows};
 use chronicles_motion::ail::{Ail, Place};
 use chronicles_motion::bone;
+use chronicles_motion::down::Down;
 use chronicles_motion::person::Mood;
 use chronicles_motion::together::Deed;
 
-const COUNT: usize = RESIDENTS.len();
 /// How far off, in metres, somebody takes notice of the player.
 const NOTICE: f32 = 5.5;
 /// Seconds before somebody with an idle moment decides anew whom to look at.
@@ -58,10 +58,14 @@ const TURNS_TO: f32 = 2.2;
 #[derive(Default)]
 pub(super) struct Part {
     gestures: Gestures,
+    /// Which showing of a movement in the studio this is.
+    begun: u32,
     /// Seconds they have lived on this stage.
     clock: f32,
     /// How near they have settled to the person they talk with.
     apart: Option<f32>,
+    /// The room the player and the one they speak to have made for it.
+    room: Option<Room>,
     /// Seconds until they think of their hair again.
     fuss: f32,
     /// When in the talk they last shrank from a touch.
@@ -76,6 +80,9 @@ pub(super) struct Part {
     cares: Option<usize>,
     /// The player has come near, and they have shrunk from it.
     scared: bool,
+    /// What they do in the studio, how often they have, and the seconds
+    /// until they do it again.
+    moved: Option<(studio::Move, u32, f32)>,
 }
 
 /// Where somebody is, as they were drawn last.
@@ -170,32 +177,64 @@ pub(super) fn play(
     player: Res<market::Player>,
     cast: Res<figure::Cast>,
     seeds: Res<Seeds>,
-    (editor, generator): (Res<studio::Editor>, Res<studio::Generator>),
+    (editor, generator, booth): (Res<studio::Editor>, Res<studio::Generator>, Res<Booth>),
     shot: Option<Res<TonguePreview>>,
     (view, selection): (Option<Res<viewpoint::View>>, Option<Res<ResidentSelection>>),
     control: Option<Res<direct::Control>>,
-    (sky, day): (Option<Res<weather::Weather>>, Option<Res<daylight::Day>>),
-    session: Option<Res<SimulationSession>>,
-    (together, chats, ailing, alarm): (
+    (sky, day, game_settings): (
+        Option<Res<weather::Weather>>,
+        Option<Res<daylight::Day>>,
+        Option<Res<settings::Settings>>,
+    ),
+    (session, fauna_pet): (Option<Res<SimulationSession>>, Option<Res<fauna::Petting>>),
+    (together, chats, ailing, alarm, blade, cries): (
         Res<Together>,
         Res<chat::Chats>,
         Res<ailing::Ailing>,
         Res<alarm::Alarm>,
+        Res<blade::Blade>,
+        Res<cries::Cries>,
     ),
-    mut parts: Local<[Part; COUNT]>,
+    mut parts: Local<Vec<Part>>,
     mut roots: Query<(&ResidentVisual, &mut figure::Pose)>,
 ) {
+    let count = roster::len();
+    if parts.len() < count {
+        parts.resize_with(count, Part::default);
+    }
     let folk = folk.as_deref();
-    let mut stands = [None; COUNT];
+    let mut stands = vec![None; count];
     for (resident, pose) in &roots {
-        if let Some(i) = (0..COUNT).find(|&i| resident.0 == direct::actor(i)) {
+        if let Some(i) = roster::index_of(&resident.0) && i < count {
             stands[i] = Some(Stand::of(pose));
         }
     }
+    let neural_on = game_settings.as_deref().is_none_or(|s| s.neural_animation);
     let me = player.index;
     let s = talk.session.as_ref();
+    // Two who open a talk in each other's arms make room first, and keep it
+    // for as long as they talk.
+    let room = s.and_then(|s| {
+        let (a, b) = (stands[me]?, stands[s.partner]?);
+        let homes = [a.home, b.home];
+        let act = s.worn();
+        let who = persona(s.partner, &cast, folk, &seeds);
+        let like = bearing::distance(who, act.cue, act.strength);
+        let near = parts[s.partner].apart.unwrap_or(like);
+        let others: Vec<Vec3> = (0..count)
+            .filter(|&k| k != me && k != s.partner)
+            .filter_map(|k| Some(stands[k]?.at))
+            .collect();
+        let open = |to: Vec3| {
+            footing(control.as_deref(), to)
+                && others.iter().all(|o| (*o - to).with_y(0.).length() > 0.55)
+        };
+        let kept = parts[me].room.filter(|r| r.holds(homes));
+        kept.or_else(|| Room::between(homes, [a.at, b.at], near, &open))
+    });
+    parts[me].room = room;
     // The listener first: the player's figure answers what they do.
-    let mut order: [usize; COUNT] = std::array::from_fn(|i| i);
+    let mut order: Vec<usize> = (0..count).collect();
     order.sort_by_key(|&i| s.is_none_or(|s| s.partner != i));
     for i in order {
         let id = direct::actor(i);
@@ -245,7 +284,7 @@ pub(super) fn play(
             _ => {}
         }
         // Somebody who lies there is in everybody's eyes.
-        let sight = (0..COUNT)
+        let sight = (0..count)
             .filter(|&k| k != i && ailing.lies(k))
             .find_map(|k| {
                 let (o, me) = (stands[k]?, stands[i]?);
@@ -265,6 +304,11 @@ pub(super) fn play(
                 let mut t = generator.age();
                 let mut breath = None;
                 if whole {
+                    // Another seed is another movement, and it shows at once.
+                    if part.begun != generator.begun() {
+                        part.begun = generator.begun();
+                        part.gestures.anew();
+                    }
                     // The body is seen: the seed shows all it does.
                     let m = part.gestures.step(
                         who,
@@ -294,8 +338,50 @@ pub(super) fn play(
                 d.mood = style::face(who, cue, 1., 0, (Some(t), breath), true);
                 d.tears = bearing::water(who, cue, 1.);
             }
-            if !whole || editor.cue().is_none() {
+            // With the plain face the body goes its own ways.
+            let moves = editor
+                .moves()
+                .filter(|m| whole && *m != studio::Move::Still);
+            if let Some(m) = moves {
+                d.awake = true;
+                let (_, turn, rest) = match &mut part.moved {
+                    Some(now) if now.0 == m => now,
+                    new => {
+                        part.gestures = Gestures::default();
+                        new.insert((m, 0, m.rest(who.seed, 0)))
+                    }
+                };
+                let act = m.act(who.seed, *turn);
+                if part.gestures.idle() {
+                    *rest -= dt;
+                    if *rest <= 0. {
+                        *turn += 1;
+                        *rest = m.rest(who.seed, *turn);
+                        // Short hair has nothing to tuck back.
+                        if let Some(act) = act.filter(|a| bearing::can(*a, hair)) {
+                            part.gestures.answer(who, act, 0.9);
+                        }
+                    }
+                }
+                let show = Showing {
+                    stiff,
+                    hair,
+                    // What they do is chosen here and not by a feeling.
+                    leisure: 1e6,
+                    ..Showing::plain(Cue::Calm, 0., 0)
+                };
+                d.act = part.gestures.step(who, broad, &show, dt, done).act;
+            } else {
+                part.moved = None;
+            }
+            if editor.cue().is_none() && moves.is_none() || !whole {
                 part.gestures = Gestures::default();
+            }
+            let chosen = selection.as_ref().is_some_and(|s| s.0 == i);
+            if let Some((frame, cue)) = booth.frame().filter(|_| chosen) {
+                (d.voiced, d.tongue) = (true, frame.tongue);
+                (d.speech, d.mood.round) = (frame.open, frame.round);
+                frame.accent(&mut d.mood, cue, 1.);
             }
             if let Some(frame) = shot.as_ref().filter(|_| i == 1).and_then(|p| p.pose) {
                 (d.voiced, d.tongue) = (true, frame.tongue);
@@ -364,6 +450,15 @@ pub(super) fn play(
                 d.mood.round = round;
                 d.stress = s.stress();
             }
+            if neural_on && !skin_contact_act(d.act.map(|a| a.act)) {
+                d.neural = Some(s.speech_sync(
+                    &d.bearing,
+                    act.cue,
+                    act.strength,
+                    d.act.map(|a| a.act),
+                    who.seed,
+                ));
+            }
             if let Some(o) = other {
                 // They settle where they like to stand, and shift only when
                 // it is worth a step.
@@ -379,7 +474,18 @@ pub(super) fn play(
                     home + bearing::place(home, o.home, Some(0.5 * (gap + near)))
                 };
                 let most = if real { f32::INFINITY } else { LEANS };
-                if footing(control.as_deref(), there) {
+                if let Some(room) = room.filter(|_| real) {
+                    let there = room.other(near);
+                    // Shut in, they still do not stand in each other.
+                    let blocked = !footing(control.as_deref(), there);
+                    let there = if blocked {
+                        room.other(room.near)
+                    } else {
+                        there
+                    };
+                    d.aside = (there - home).with_y(0.);
+                    d.yields = true;
+                } else if footing(control.as_deref(), there) {
                     d.aside = (there - home).clamp_length_max(most);
                 }
             }
@@ -405,6 +511,12 @@ pub(super) fn play(
             let ails = ails.filter(|a| felt.is_none_or(|f| 0.75 * f.1 < a.1));
             let frets = (sight.is_some() || ailing.helps(i)).then_some((Cue::Worried, 0.85));
             let frets = alarm.runs(i).then_some((Cue::Afraid, 0.9)).or(frets);
+            let flees = blade.flees(i).map(|t| match t {
+                t if t < 0. => (Cue::Surprised, 1.3),
+                _ => (Cue::Afraid, 1.4),
+            });
+            let own = blade::killer(person, blade.armed(i), blade.haunted.filter(|_| i == me));
+            let frets = own.map(|(cue, k)| (cue, k / 0.7)).or(flees).or(frets);
             let felt = frets.or(ails.map(|(cue, k)| (cue, 1.2 * k))).or(felt);
             let (cue, amount) = felt.unwrap_or((Cue::Calm, 0.));
             if felt.is_some() {
@@ -419,6 +531,9 @@ pub(super) fn play(
                 let other = stands[s.partner];
                 d.toward = other.map(|o| o.at);
                 d.look = other.map(|o| o.eyes);
+                if let Some(room) = room {
+                    (d.aside, d.yields) = (room.back, true);
+                }
                 let speaks = s.speaking > 0.;
                 if speaks {
                     (d.speech, d.mood.round) = s.typed_lips();
@@ -441,6 +556,26 @@ pub(super) fn play(
                 };
                 d.act = part.gestures.step(who, broad, &show, dt, done).act;
                 d.bearing = attend(&bearing::mood(who, cue, amount * 0.5), s);
+                if neural_on && !skin_contact_act(d.act.map(|a| a.act)) {
+                    let intent = d.act.map_or_else(
+                        chronicles_motion::neural::BodyIntent::neutral,
+                        |a| {
+                            chronicles_motion::neural::BodyIntent::from_act(
+                                a.act,
+                                &d.bearing,
+                                a.strength,
+                            )
+                        },
+                    );
+                    d.neural = Some(chronicles_motion::neural::NeuralDrive {
+                        intent,
+                        lookahead: if speaks { d.stress * 0.7 } else { 0.0 },
+                        expressiveness: s.show.clamp(0.4, 1.0),
+                        blend: 1.0,
+                        talking: speaks,
+                        seed: who.seed ^ u64::from(s.log.len() as u32),
+                    });
+                }
             } else {
                 let suffers = pains(&ailing, i);
                 let worst = suffers.into_iter().fold(0., f32::max);
@@ -494,6 +629,32 @@ pub(super) fn play(
                     d.act = part.gestures.step(who, broad, &show, dt, done).act;
                 }
                 d.bearing = bearing::mood(who, cue, amount * 0.9);
+                if neural_on && !lives && !taken && !skin_contact_act(d.act.map(|a| a.act)) {
+                    let intent = d.act.map_or_else(
+                        || {
+                            chronicles_motion::neural::BodyIntent::from_act(
+                                Gesture::LeanIn,
+                                &d.bearing,
+                                (amount * 0.65).max(0.2),
+                            )
+                        },
+                        |a| {
+                            chronicles_motion::neural::BodyIntent::from_act(
+                                a.act,
+                                &d.bearing,
+                                a.strength,
+                            )
+                        },
+                    );
+                    d.neural = Some(chronicles_motion::neural::NeuralDrive {
+                        intent,
+                        lookahead: 0.0,
+                        expressiveness: 0.65,
+                        blend: if pose.walking() { 0.0 } else { 0.85 },
+                        talking: false,
+                        seed: who.seed,
+                    });
+                }
                 // Nobody weeps all day long. It comes over them.
                 d.weeping = d
                     .act
@@ -583,6 +744,9 @@ pub(super) fn play(
             };
             suffer(&mut d, who, &pose, &ailing, i, near);
         }
+        if let Some(a) = blade.agony(i).filter(|_| !editor.open) {
+            agony(&mut d, who, &pose, &a);
+        }
         if ailing.lies(i) && !editor.open {
             let helper = ailing.beside(i).and_then(|k| stands[k]);
             lie(&mut d, who, &pose, &ailing, i, helper);
@@ -594,13 +758,74 @@ pub(super) fn play(
                         .is_some_and(|day| day < f.society.date)
                 });
         }
+        if let Some((frame, cue)) = cries.frame(i).filter(|_| !editor.open) {
+            // What pain does to the mouth stays, under what it cries.
+            (d.voiced, d.tongue) = (true, frame.tongue);
+            if !frame.silent() {
+                d.mood.open *= 0.25;
+                d.mood.press *= 0.2;
+                d.speech = frame.open;
+                d.mood.round = frame.round;
+                frame.accent(&mut d.mood, cue, 1.);
+            }
+        }
         if let Some(other) = blow {
             parts[other].struck = true;
+        }
+        if i == me
+            && !editor.open
+            && s.is_none()
+            && !ailing.lies(i)
+            && share.is_none()
+            && let Some(pet) = fauna_pet.as_deref().filter(|p| p.active)
+        {
+            d.toward = Some(pet.target_pos);
+            d.look = Some(pet.target_pos);
+            d.lies = Some(pet.target_pos);
+            d.awake = true;
+            d.act = Some(chronicles_motion::person::Doing {
+                act: Gesture::Pet,
+                own: who.seed,
+                seed: u64::from(pet.turn),
+                strength: 1.0,
+                age: pet.age,
+                turn: pet.turn,
+            });
+            d.mood.smile = d.mood.smile.max(0.75);
+            d.mood.squint = d.mood.squint.max(0.22);
+            d.bearing.toward = d.bearing.toward.max(0.5);
+            d.bearing.droop = d.bearing.droop.max(0.18);
         }
         if pose.direction != d {
             pose.direction = d;
         }
     }
+}
+
+/// Acts requiring exact procedural skin-to-skin or prop contact keep pure
+/// procedural authority so hands never miss cheeks, wounds, hair, or pets.
+fn skin_contact_act(act: Option<Gesture>) -> bool {
+    matches!(
+        act,
+        Some(
+            Gesture::Tend
+                | Gesture::Pet
+                | Gesture::TieHair
+                | Gesture::LetDownHair
+                | Gesture::TuckHair
+                | Gesture::TwirlHair
+                | Gesture::AlmostSlap
+                | Gesture::HoldWound
+                | Gesture::CoverMouth
+                | Gesture::HideFace
+                | Gesture::HideEyes
+                | Gesture::WipeTears
+                | Gesture::CrouchCrying
+                | Gesture::CrouchShy
+                | Gesture::HoldCheeks
+                | Gesture::PeekThroughHands
+        )
+    )
 }
 
 /// Where somebody looks, from their eyes, who has come to find somebody `way`
@@ -668,6 +893,10 @@ fn lie(
     helper: Option<Stand>,
 ) {
     let Some(down) = ailing.down(i) else { return };
+    if down.wound.is_some() {
+        ebbs(d, who, pose, down);
+        return;
+    }
     let awake = if down.gone { 0. } else { down.awake() };
     // The face goes slack, and does not know where it is afterwards.
     let slack = Expression {
@@ -694,6 +923,64 @@ fn lie(
         look: helper
             .filter(|_| down.up.is_some_and(|t| t > 3.2))
             .map(|o| o.eyes),
+        ..default()
+    };
+}
+
+/// The face and the tears of somebody with a blade in them, or just out.
+fn agony(d: &mut figure::Direction, who: Persona, pose: &figure::Pose, a: &blade::Agony) {
+    let air = (Some(a.age), None);
+    let own = style::face(who, a.cue, 1.05, 0, air, true);
+    let pain = style::face(who, Cue::Pain, 1.1, 0, air, true);
+    d.mood = own.lerp(pain, a.pain);
+    // They gasp for air.
+    let gasps = (0.5 + 0.5 * (std::f32::consts::TAU * 0.62 * a.age).sin()).powi(2);
+    d.mood.open = d.mood.open.max(0.10 + 0.26 * gasps);
+    style::stab(who, &mut d.mood, pose.pang());
+    let wet = match a.cue {
+        Cue::Cry => 1.,
+        Cue::Sad | Cue::Pleading => 0.7,
+        Cue::Afraid => 0.45,
+        _ => 0.16,
+    };
+    d.tears = d.tears.max(wet * (a.age / 1.5).min(1.));
+    d.bearing = d.bearing.lerp(&bearing::mood(who, a.cue, 1.), 0.6);
+    d.ail = Ail {
+        place: Some(a.place),
+        pain: 1.,
+        weak: d.ail.weak.max(0.35 * (a.age / 4.).min(1.)),
+    };
+    d.pale = d.pale.max((a.age / 14.).min(0.8));
+    (d.act, d.weeping) = (None, None);
+}
+
+/// Somebody who bleeds to death. What they feel is still in their face when
+/// they lie there, and leaves it with them. The eyes stay open, and rest
+/// where they happened to look.
+fn ebbs(d: &mut figure::Direction, who: Persona, pose: &figure::Pose, down: Down) {
+    let awake = down.awake();
+    let own = |k: u64| unit(who.seed, 0xdead, k);
+    // The jaw drops and nothing holds the brows any more.
+    let slack = Expression {
+        open: 0.13 + 0.12 * own(0),
+        brow: 0.03,
+        inner: 0.04,
+        ..default()
+    };
+    let dead = down.gone && down.dead.is_none_or(|t| t > 0.25);
+    let rests = Vec2::new(0.55 * own(1) - 0.28, 0.12 + 0.34 * own(2));
+    *d = figure::Direction {
+        mood: slack.lerp(d.mood, awake),
+        blink: down.lids(),
+        awake: d.awake,
+        aside: pose.aside(),
+        ail: d.ail,
+        tears: if down.gone { 0. } else { d.tears },
+        pale: if down.gone { 1. } else { d.pale.max(0.75) },
+        worn: d.worn.max(0.75),
+        down: Some(down),
+        look: d.look.filter(|_| !dead && awake > 0.6),
+        fixed: dead.then_some(rests),
         ..default()
     };
 }

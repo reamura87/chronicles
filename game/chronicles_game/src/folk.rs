@@ -94,11 +94,11 @@ impl Fare {
 #[serde(deny_unknown_fields)]
 pub(super) struct Folk {
     pub society: Society,
-    /// The mind behind each preview resident, by resident index.
-    minds: [CharacterId; RESIDENT_COUNT],
-    errands: [Errand; RESIDENT_COUNT],
+    /// The mind behind each active resident, by resident index.
+    minds: Vec<CharacterId>,
+    errands: Vec<Errand>,
     #[serde(default)]
-    fare: [Fare; RESIDENT_COUNT],
+    fare: Vec<Fare>,
     /// The weather last reported to the minds. A load reports it afresh.
     #[serde(skip)]
     heard: Option<Conditions>,
@@ -108,7 +108,7 @@ impl Folk {
     pub fn new(engine: &SimulationEngine) -> Self {
         let mut society = Society::generate(profile::SEED, ERA, CULTURE, PEOPLE, Lang::Id);
         let looks = profile::build(engine.world(), profile::SEED, &studio::Edits::default());
-        let minds = cast(&mut society, &looks, engine.date().year);
+        let minds = cast(&mut society, &looks, engine.date().year).to_vec();
         for _ in 0..SETTLE_DAYS {
             society.tick_day();
         }
@@ -119,38 +119,76 @@ impl Folk {
                 p.body = Body::of(0.);
             }
         }
+        let n = minds.len();
         Self {
             society,
             minds,
-            errands: Default::default(),
-            fare: Default::default(),
+            errands: vec![Errand::default(); n],
+            fare: vec![Fare::default(); n],
             heard: None,
         }
     }
 
+    /// Build a `Folk` resource from a procedurally generated society & mind list.
+    pub fn from_procedural(society: Society, minds: Vec<CharacterId>) -> Self {
+        let n = minds.len();
+        Self {
+            society,
+            minds,
+            errands: vec![Errand::default(); n],
+            fare: vec![Fare::default(); n],
+            heard: None,
+        }
+    }
+
+    pub fn minds_slice(&self) -> &[CharacterId] {
+        &self.minds
+    }
+
+    pub fn add_mind(&mut self, id: CharacterId) {
+        self.minds.push(id);
+        self.errands.push(Errand::default());
+        self.fare.push(Fare::default());
+    }
+
     /// Rebuild lookups after a load and check that each resident has a mind.
-    pub fn restored(mut self) -> Result<Self, &'static str> {
+    pub fn restored(mut self, expected: usize) -> Result<Self, &'static str> {
         self.society.after_load();
         let distinct = self
             .minds
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
             .len();
-        if distinct != RESIDENT_COUNT || self.minds.iter().any(|id| self.society.get(id).is_none())
+        if self.minds.len() != expected
+            || distinct != expected
+            || self.minds.iter().any(|id| self.society.get(id).is_none())
         {
             return Err("Invalid village");
         }
+        self.errands.resize(expected, Errand::default());
+        self.fare.resize(expected, Fare::default());
         Ok(self)
     }
 
     /// One fixed tick, after the watershed: hear the weather, live a day at
     /// each weather dawn, and walk the residents the minds sent for cover
-    /// or to bed.
+    /// or to bed (entering completed village buildings when available).
+    #[allow(dead_code)]
     pub fn tick(
         &mut self,
         engine: &mut SimulationEngine,
         control: &direct::Control,
         player: usize,
+    ) {
+        self.tick_with_village(engine, control, player, None);
+    }
+
+    pub fn tick_with_village(
+        &mut self,
+        engine: &mut SimulationEngine,
+        control: &direct::Control,
+        player: usize,
+        village: Option<&build::Village>,
     ) {
         let now = measure(control);
         if self.heard != Some(now) {
@@ -180,9 +218,19 @@ impl Folk {
         }
         let rules = &self.society.rules.nature;
         let danger = self.society.nature.severity(rules).acute() >= rules.shelter_danger;
-        for i in 0..RESIDENT_COUNT {
+        let shelters: Vec<GroundPoint> = village
+            .map(|v| {
+                v.ledger
+                    .completed_interior_spots()
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = self.minds.len();
+        for i in 0..count {
             self.mirror(engine, i);
-            self.steer(engine, control, i, player, danger);
+            self.steer(engine, control, i, player, danger, &shelters);
             if i != player {
                 self.keep_pace(engine, &control.area, i);
             }
@@ -323,7 +371,7 @@ impl Folk {
         needs::Kept {
             held: self.held(),
             along: self.company(),
-            pace: (0..RESIDENT_COUNT).map(|i| self.pace(i)).collect(),
+            pace: (0..self.minds.len()).map(|i| self.pace(i)).collect(),
         }
     }
 
@@ -344,7 +392,7 @@ impl Folk {
     /// still drags themselves to the well.
     pub fn held(&self) -> Vec<usize> {
         let held = |&i: &usize| matches!(self.errands[i], Errand::Cover { .. }) && !self.abed(i);
-        (0..RESIDENT_COUNT).filter(held).collect()
+        (0..self.minds.len()).filter(held).collect()
     }
 
     /// Residents who are with somebody, or on their way to them. Not even
@@ -352,7 +400,7 @@ impl Folk {
     /// lead them back to where they broke off.
     pub fn company(&self) -> Vec<usize> {
         let with = |&i: &usize| self.along(i) || self.seeking(i);
-        (0..RESIDENT_COUNT).filter(with).collect()
+        (0..self.minds.len()).filter(with).collect()
     }
 
     /// Whoever is on the way to somebody goes as fast as they can.
@@ -419,6 +467,9 @@ impl Folk {
         to: GroundPoint,
         over: Option<[GroundPoint; 2]>,
     ) -> bool {
+        if index >= self.errands.len() {
+            return false;
+        }
         let Some(state) = engine.world().spatial_state(&direct::actor(index)) else {
             return false;
         };
@@ -455,11 +506,16 @@ impl Folk {
 
     /// Whether a resident goes along with somebody.
     pub fn along(&self, index: usize) -> bool {
-        matches!(self.errands[index], Errand::Along { .. })
+        self.errands
+            .get(index)
+            .is_some_and(|e| matches!(e, Errand::Along { .. }))
     }
 
     /// Somebody takes a resident along, whatever it was about to do.
     pub fn take(&mut self, engine: &mut SimulationEngine, index: usize) {
+        if index >= self.errands.len() {
+            return;
+        }
         let id = direct::actor(index);
         let route = engine
             .world()
@@ -481,6 +537,9 @@ impl Folk {
 
     /// Somebody who was with another one goes this way, and takes them along.
     pub fn lead(&mut self, engine: &mut SimulationEngine, index: usize, way: &[GroundPoint]) {
+        if index >= self.errands.len() {
+            return;
+        }
         let Some(to) = way.last().copied() else {
             return;
         };
@@ -508,6 +567,9 @@ impl Folk {
     /// Stop walking up to the player or along with somebody: go back to the
     /// patrol, or stay put.
     pub fn release(&mut self, engine: &mut SimulationEngine, area: &WalkArea, index: usize) {
+        if index >= self.errands.len() {
+            return;
+        }
         let patrol = match std::mem::take(&mut self.errands[index]) {
             Errand::Seek { patrol, .. } | Errand::Along { patrol } => patrol,
             other => {
@@ -585,7 +647,7 @@ impl Folk {
     /// home and is dearest to them.
     fn patient(&self, i: usize) -> Option<usize> {
         let me = self.society.get(&self.minds[i])?;
-        (0..RESIDENT_COUNT)
+        (0..self.minds.len())
             .filter(|&k| k != i)
             .filter_map(|k| {
                 let p = self.society.get(&self.minds[k])?;
@@ -603,9 +665,9 @@ impl Folk {
             .map(|(k, _)| k)
     }
 
-    /// The hamlet has no hall, shrine or workshop, so in dangerous weather
-    /// a mind that chose any roof sends its resident home. Those who chose
-    /// to watch or to help stay out.
+    /// When a completed village building stands nearby, residents seeking cover
+    /// walk through its doorway into the real interior; otherwise they return to
+    /// their home bed.
     fn steer(
         &mut self,
         engine: &mut SimulationEngine,
@@ -613,6 +675,7 @@ impl Folk {
         i: usize,
         player: usize,
         danger: bool,
+        shelters: &[GroundPoint],
     ) {
         let area = &control.area;
         let id = direct::actor(i);
@@ -628,6 +691,20 @@ impl Folk {
             self.errands[i] = Errand::Free;
             return;
         }
+        let indoor_shelter = || {
+            if roster::is_procedural() {
+                let own = home(i);
+                if area.open(own) {
+                    return own;
+                }
+            }
+            shelters
+                .iter()
+                .copied()
+                .filter(|&p| area.open(p))
+                .min_by_key(|&p| p.distance_squared(at))
+                .unwrap_or_else(|| home(i))
+        };
         let goal = self
             .society
             .get(&self.minds[i])
@@ -635,11 +712,11 @@ impl Folk {
             .and_then(|p| match p.doing {
                 // Not from the well, or on the way there.
                 Activity::Ail | Activity::Nurse if state.need_visit().is_some() => None,
-                Activity::Ail => Some(home(i)),
+                Activity::Ail => Some(indoor_shelter()),
                 Activity::Nurse => self.patient(i).map(|k| beside(k, i)),
                 Activity::Flee => Some(refuge(control, i)),
-                Activity::Shelter | Activity::Prepare => Some(home(i)),
-                _ if danger && !outdoors(p.place) => Some(home(i)),
+                Activity::Shelter | Activity::Prepare => Some(indoor_shelter()),
+                _ if danger && !outdoors(p.place) => Some(indoor_shelter()),
                 _ => None,
             });
         self.errands[i] = match (std::mem::take(&mut self.errands[i]), goal) {
@@ -848,15 +925,18 @@ fn measure(control: &direct::Control) -> Conditions {
 /// The sites on the resident's side of the hamlet, the same ones
 /// needs::plan sends it to.
 pub(super) fn sites(i: usize) -> [chronicles_core::NeedSite; 3] {
-    if RESIDENTS[i].position.x < 10 {
+    if roster::entry(i).spawn.x < 10 {
         needs::WEST
     } else {
         needs::EAST
     }
 }
 
-/// Beside the resident's own bed, apart from a housemate.
+/// Beside the resident's own bed (classic) or inside their procedural home.
 fn home(i: usize) -> GroundPoint {
+    if roster::is_procedural() {
+        return roster::home(i);
+    }
     let bed = sites(i)[2].position;
     GroundPoint {
         x: bed.x + [-4, 0, 4][i % 3],
@@ -1138,10 +1218,11 @@ mod tests {
             serde_json::to_string(&again).unwrap()
         );
         let looks = profile::build(engine.world(), profile::SEED, &studio::Edits::default());
-        let minds = folk
+        let minds: Vec<_> = folk
             .minds
-            .each_ref()
-            .map(|id| folk.society.get(id).unwrap());
+            .iter()
+            .map(|id| folk.society.get(id).unwrap())
+            .collect();
         for (i, mind) in minds.iter().enumerate() {
             assert_eq!(mind.name, RESIDENTS[i].name);
             let broad = looks[&direct::actor(i)].broad;

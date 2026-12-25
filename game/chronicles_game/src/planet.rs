@@ -2,7 +2,7 @@
 //! few kilometres of the origin. No planet-sized arrays or f32 longitudes.
 use super::*;
 use chronicles_core::harvest::NodeId;
-use terrain::{HALF, LAND, WATER, smooth};
+use terrain::{HALF, land, WATER, smooth};
 
 pub const WIDTH: i32 = 40_075_264;
 pub fn rebase(
@@ -74,8 +74,8 @@ pub fn field(x: i32, z: i32, cycles: i32, key: u64) -> f32 {
         smooth((v - v.floor()) as f32),
     );
     let row = |j| {
-        LAND.hash(i.rem_euclid(cycles), j, key)
-            .lerp(LAND.hash((i + 1).rem_euclid(cycles), j, key), a)
+        land().hash(i.rem_euclid(cycles), j, key)
+            .lerp(land().hash((i + 1).rem_euclid(cycles), j, key), a)
     };
     row(j).lerp(row(j + 1), b)
 }
@@ -207,17 +207,17 @@ fn anchors(corner: IVec2) -> Vec<terrain::Prop> {
                 | biome::Zone::Badlands => 0.,
                 _ => 0.13,
             };
-            if p.ocean || p.bed < WATER + 0.7 || LAND.hash(x, z, 9070) > density {
+            if p.ocean || p.bed < WATER + 0.7 || land().hash(x, z, 9070) > density {
                 continue;
             }
-            let dx = 6 + (LAND.hash(x, z, 9071) * 28.) as i32;
-            let dz = 6 + (LAND.hash(x, z, 9072) * 28.) as i32;
+            let dx = 6 + (land().hash(x, z, 9071) * 28.) as i32;
+            let dz = 6 + (land().hash(x, z, 9072) * 28.) as i32;
             out.push(terrain::Prop {
                 x: x * 10 + dx,
                 z: z * 10 + dz,
                 rock: false,
-                size: 0.68 + 0.64 * LAND.hash(x, z, 9073),
-                tint: LAND.hash(x, z, 9074),
+                size: 0.68 + 0.64 * land().hash(x, z, 9073),
+                tint: land().hash(x, z, 9074),
             });
         }
     }
@@ -326,7 +326,7 @@ impl direct::Control {
     pub fn on_sea(&self, p: GroundPoint) -> bool {
         let (x, z) = (p.x.div_euclid(10), p.z.div_euclid(10));
         if home(x, z) {
-            LAND.ocean(scene_units(p.x), scene_units(p.z)) < 0.
+            land().ocean(scene_units(p.x), scene_units(p.z)) < 0.
         } else {
             site(x, z).ocean
         }
@@ -334,15 +334,26 @@ impl direct::Control {
     pub fn afloat(&self, x: f32, z: f32) -> bool {
         let g = self.global(x.floor() as i32, z.floor() as i32);
         if home(g.x, g.y) {
-            LAND.ocean(x, z) < 0. && self.water.depth(g.x, g.y) > 0.16
+            land().ocean(x, z) < 0. && self.water.depth(g.x, g.y) > 0.16
         } else {
             self.surface(g).site.water > 0.16
         }
     }
     pub fn ground_y(&self, x: f32, z: f32) -> f32 {
         let g = self.global(x.floor() as i32, z.floor() as i32);
-        let sea = !home(g.x, g.y) || LAND.ocean(g.x as f32, g.y as f32) < 0.;
-        self.floor(x, z, sea)
+        let sea = !home(g.x, g.y) || land().ocean(g.x as f32, g.y as f32) < 0.;
+        let base = self.floor(x, z, sea);
+        if self.building_floors.is_empty() {
+            return base;
+        }
+        let wx = x + self.origin.x as f32;
+        let wz = z + self.origin.y as f32;
+        for &([min_x, min_z, max_x, max_z], fy) in &self.building_floors {
+            if wx >= min_x && wx <= max_x && wz >= min_z && wz <= max_z {
+                return fy;
+            }
+        }
+        base
     }
 }
 

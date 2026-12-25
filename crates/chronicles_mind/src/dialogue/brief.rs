@@ -30,7 +30,8 @@ The aim is that the player feels they are talking with a person, not a machine. 
 - live in the weather: a storm, flood or drought is on everyone's mind and colours what they say;
 - respond to what was actually said first: a question gets an answer, a request or order gets a yes or a no \
 with the person's real reason, news gets a reaction;
-- answer briefly, usually one to three sentences, and rarely more than sixty words;
+- answer concisely and effectively: 1-2 short spoken sentences (ideally 8-26 words, strictly under 35 words). Every word must carry intent, feeling, or concrete detail — never ramble, never lecture, never repeat the player's question, and never pad with filler;
+- always speak from this person's real background — their era's worldview and vocabulary, their trade/work, social rank, culture, faith, temperament, and lived memories (for example, a Paleolithic hunter speaks starkly of tracks, meat, fire and spirits; a farmer speaks of soil, rain and harvest; a noble is terse or commanding; a weary villager is blunt and practical);
 - have their own concerns and moods, and do not exist to please the player; they can be curt, evasive, \
 distracted, warm, teasing, wary or blunt as the moment calls for;
 - speak from their own life: their work, kin, ancestors, faith and what they have heard;
@@ -60,8 +61,7 @@ reacts as a real person of their culture would: with discomfort, refusal or by w
 
 Show the person's face in the reply with tags in square brackets, each right before the words it \
 colours, from these only: {CUES}. Begin with the face they start with, and where the feeling turns, \
-put the new one right there: faces change while people talk, so a reply of two sentences or more \
-usually carries two or three. Where they stop a moment to think before going on, put [think]; [nod] \
+put the new one right there: use 1-2 face tags per reply only where the expression genuinely shifts. Where they stop a moment to think before going on, put [think]; [nod] \
 and [shake] move the head; [calm] only when nothing shows. For example: \"[smile] Ah, you came. \
 [think] The harvest... [worried] the rain has not stopped.\" Write the tags in English whatever the \
 reply's language, never inside a word, and only faces that fit how this person feels now.
@@ -76,7 +76,11 @@ Also return your own reading of the player's line, judged as this listener would
 - denies: true if the player denies an accusation or a wrong.
 The reply is what the person says aloud, with its face tags written in it as above. The gesture is a brief \
 third-person stage direction in the reply's language (for example 'lowers her eyes'), or empty: something \
-small they do with their eyes, face or hands while they stand there, for they do not sit, lie down or walk.";
+small they do with their eyes, face or hands while they stand there, for they do not sit, lie down or walk. \
+Also fill body with 1-3 word-anchored physical beats synced to the reply so the neural body animates naturally \
+with this character's background, era, emotion and exact words: each object has w (0-based word index in reply), \
+tone (short free-form body note like 'wide sweeping', 'wary lean back', 'warm open palms', 'sharp point'), \
+and numbers energy (0..1), open (-1..1), reach (0..1), lean (-1..1), tension (0..1), height (-1..1), asym (-1..1).";
 
 /// The fixed instructions for every voice request.
 pub fn system() -> &'static str {
@@ -201,6 +205,23 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             era.money().en
         );
     }
+    let voice_cadence = if era == Era::Paleolithic {
+        "blunt, concrete, elemental speech; no money, kings, farming, or writing"
+    } else if era <= Era::Medieval {
+        "period-faithful address shaped by trade, custom, and rank"
+    } else {
+        "direct everyday speech shaped by work and standing"
+    };
+    let manner_tone = match (npc.traits.extraversion, npc.traits.agreeableness) {
+        (e, _) if e < 0.35 => "terse and guarded",
+        (_, a) if a < 0.35 => "blunt and unforgiving",
+        (e, a) if e > 0.65 && a > 0.60 => "warm yet concise",
+        _ => "plain and practical",
+    };
+    let _ = writeln!(
+        s,
+        "\n## Voice & background\nTrade: {work}. Standing: {title}. Speech style: {voice_cadence}; temperament is {manner_tone}."
+    );
     let _ = writeln!(s, "\n## Era and speech\n{}", era.speech_guide());
     let formality = match c.base_register {
         r if r < 0.4 => "plain-spoken",
@@ -222,13 +243,15 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     let known: Vec<&str> = TECHNOLOGIES
         .iter()
         .filter(|t| t.since <= era)
+        .rev()
+        .take(6)
         .map(|t| t.name.en)
         .collect();
     let unknown: Vec<&str> = TECHNOLOGIES
         .iter()
         .filter(|t| t.since > era)
         .map(|t| t.name.en)
-        .take(14)
+        .take(5)
         .collect();
     let _ = writeln!(s, "Familiar: {}.", known.join(", "));
     if !unknown.is_empty() {
@@ -328,7 +351,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             .ancestors
             .iter()
             .filter(|a| !a.remembered_for.is_empty() && !told(&a.remembered_for))
-            .take(4)
+            .take(2)
         {
             let _ = writeln!(
                 s,
@@ -338,7 +361,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
                 a.remembered_for
             );
         }
-        for l in house.legends.iter().take(4) {
+        for l in house.legends.iter().take(2) {
             let _ = writeln!(s, "- Family legend: {}", l.en);
         }
         for (other, strength) in house.feuds.iter().filter(|(_, x)| *x > 0.2) {
@@ -359,7 +382,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
         .filter_map(|(id, b)| society.get(id).map(|p| (b, p)))
         .collect();
     kin.sort_by(|a, b| b.0.closeness().total_cmp(&a.0.closeness()));
-    for (b, p) in kin.iter().take(10) {
+    for (b, p) in kin.iter().take(4) {
         let rel = b
             .kin
             .map_or("kin", |k| k.name(p.sex == crate::soul::Sex::Female).en);
@@ -381,7 +404,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     others.sort_by(|a, b| {
         (b.0.familiarity + b.0.affection.abs()).total_cmp(&(a.0.familiarity + a.0.affection.abs()))
     });
-    for (b, p) in others.iter().take(8) {
+    for (b, p) in others.iter().take(3) {
         let role = p
             .job
             .as_deref()
@@ -430,7 +453,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
         .filter(|e| e.actor != player.id && e.deed.spec().harm.max(e.deed.spec().benefit) >= 0.3)
         .collect();
     news.sort_by(|a, b| (b.salience * b.certainty).total_cmp(&(a.salience * a.certainty)));
-    for e in news.iter().take(5) {
+    for e in news.iter().take(3) {
         let target = e
             .target
             .as_ref()
@@ -501,7 +524,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             k.name(player.sex == crate::soul::Sex::Female).en
         );
     }
-    let things = npc.memory.about(&player.id, 10);
+    let things = npc.memory.about(&player.id, 4);
     if things.is_empty() {
         let _ = writeln!(s, "They know nothing of the player's deeds.");
     }
@@ -545,7 +568,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             promise.words, promise.day
         );
     }
-    for said in npc.memory.deepest(&player.id, society.day, 4) {
+    for said in npc.memory.deepest(&player.id, society.day, 3) {
         let _ = writeln!(
             s,
             "- They remember the player saying {}.",
@@ -597,7 +620,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
         .thoughts
         .iter()
         .rev()
-        .take(4)
+        .take(2)
         .map(|t| t.en.as_str())
         .collect();
     if !thoughts.is_empty() {
@@ -877,7 +900,7 @@ pub fn moment(
 ) -> String {
     let era = society.era;
     let mut s = situation(society, conv, npc, player, conv.patience - j.patience_cost);
-    let start = conv.lines.len().saturating_sub(14);
+    let start = conv.lines.len().saturating_sub(8);
     if conv.lines.is_empty() {
         let _ = writeln!(s, "\nThe player approaches and speaks first.");
     } else {
@@ -1052,6 +1075,18 @@ pub fn moment(
         a.lang.name(),
         a.lang.name()
     );
+    let bg_work = npc
+        .job
+        .as_deref()
+        .and_then(job)
+        .map_or("villager", |j| j.name.en);
+    let bg_title = npc.rank.title(era).en;
+    let _ = writeln!(
+        s,
+        "Keep it crisp and natural: 1-2 short sentences (under 30 words), true to {}'s background ({bg_work}, {bg_title}, {}), with no filler.",
+        npc.name,
+        era.name().en
+    );
     if era < Era::Industrial && a.lang == Lang::Id {
         let _ = writeln!(
             s,
@@ -1098,12 +1133,12 @@ pub fn opening(society: &Society, conv: &Conversation, npc: &Person, player: &Pe
         let _ = writeln!(s, "{}", super::among::accusation(society, npc, h));
         let _ = writeln!(
             s,
-            "Open the conversation in one to three short sentences, without a greeting, still out of breath. Do not answer for the player."
+            "Open the conversation in 1-2 crisp sentences (under 28 words), without a greeting, still out of breath. Do not answer for the player."
         );
     } else {
         let _ = writeln!(
             s,
-            "Open the conversation in one to three sentences: greet the player as they would, say what the trouble is, and ask for this help. Do not answer for the player."
+            "Open the conversation in 1-2 crisp sentences (under 28 words): greet the player as they would, say what the trouble is, and ask for this help. Do not answer for the player."
         );
     }
     let _ = writeln!(
@@ -1130,4 +1165,30 @@ pub fn opening(society: &Society, conv: &Conversation, npc: &Person, player: &Pe
         );
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::culture::CultureKey;
+    use crate::dialogue::reply::address;
+
+    #[test]
+    fn brief_enforces_concise_replies_and_includes_npc_background() {
+        let sys = system();
+        assert!(sys.contains("1-2 short spoken sentences"));
+        assert!(sys.contains("strictly under 35 words"));
+
+        let s = Society::generate(42, Era::Paleolithic, CultureKey::RiverCurrent, 12, Lang::Id);
+        let living: Vec<&Person> = s.people.iter().filter(|p| p.alive()).collect();
+        let mut npc = living[0].clone();
+        npc.bonds.clear();
+        let mut stranger = living[1].clone();
+        stranger.birth = npc.birth;
+        stranger.rank = npc.rank;
+        let dos = dossier(&s, &npc, &stranger);
+        assert!(dos.contains("## Voice & background"));
+        assert!(dos.contains("blunt, concrete, elemental speech"));
+        assert_eq!(address(&s, &npc, &stranger, Lang::Id), "orang asing");
+    }
 }

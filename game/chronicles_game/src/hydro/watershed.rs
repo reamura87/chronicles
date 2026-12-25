@@ -1,9 +1,9 @@
 //! Rain and melt-free surface runoff, with an open coastal boundary.
 //! Rates are accelerated to suit the game's two ticks per second.
 use super::*;
-use crate::{biome, relief};
+use crate::{biome, relief, terrain};
 use bevy::prelude::*;
-use std::sync::LazyLock;
+use std::sync::{Arc, OnceLock, RwLock};
 use weather::{Front, Kind, Pattern};
 
 struct Site {
@@ -15,8 +15,22 @@ struct Site {
     foehn: u64,
     phase: u64,
 }
-static SITES: LazyLock<Vec<Site>> = LazyLock::new(|| {
-    (0..COUNT)
+
+fn sites() -> Arc<(u64, Vec<Site>)> {
+    type SiteCache = OnceLock<RwLock<Option<Arc<(u64, Vec<Site>)>>>>;
+    let region = terrain::land();
+    static CACHE: SiteCache = OnceLock::new();
+    let lock = CACHE.get_or_init(|| RwLock::new(None));
+    if let Some(hit) = lock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .filter(|c| c.0 == region.0)
+        .cloned()
+    {
+        return hit;
+    }
+    let list: Vec<Site> = (0..COUNT)
         .map(|i| {
             let (x, z) = point(i);
             let (u, v) = (x as f32, z as f32);
@@ -24,21 +38,25 @@ static SITES: LazyLock<Vec<Site>> = LazyLock::new(|| {
             Site {
                 climate,
                 foehn: (biome::exposure(u, v, climate.elevation).1 * 5.).round() as u64,
-                sea: LAND.ocean(u, v) <= 0.,
-                channel: (u - LAND.river(v)).abs() < LAND.width(v) + 0.6,
-                retention: (9. + 18. * climate.moisture + 10. * LAND.hash(x, z, 6302)) as u8,
-                phase: (LAND.hash(x, z, 6303) * 256.) as u64,
+                sea: region.ocean(u, v) <= 0.,
+                channel: (u - region.river(v)).abs() < region.width(v) + 0.6,
+                retention: (9. + 18. * climate.moisture + 10. * region.hash(x, z, 6302)) as u8,
+                phase: (region.hash(x, z, 6303) * 256.) as u64,
             }
         })
-        .collect()
-});
+        .collect();
+    let built = Arc::new((region.0, list));
+    *lock.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(built.clone());
+    built
+}
 
 impl Water {
     pub(super) fn rainfall(&mut self, front: Front, m: &mut Motion) {
+        let sites_arc = sites();
         let drought = front.pattern == Pattern::Drought;
         let mut loss = 0u32;
         let mut catchment = 0;
-        for (i, site) in SITES.iter().enumerate() {
+        for (i, site) in sites_arc.1.iter().enumerate() {
             if site.sea || i % N == N - 1 {
                 continue;
             }
@@ -118,7 +136,8 @@ impl Water {
     }
 
     pub(super) fn boundaries(&mut self, front: Front, m: &mut Motion) {
-        for (i, site) in SITES.iter().enumerate() {
+        let sites_arc = sites();
+        for (i, site) in sites_arc.1.iter().enumerate() {
             if site.sea && i % N != N - 1 {
                 let level = ((WATER * 1000.).round() as i32 - m.heads[i]).max(0) as u32;
                 self.exchange += i64::from(level) - i64::from(self.litres[i]);
@@ -129,11 +148,11 @@ impl Water {
         self.upstream -= out;
         let mut left = out;
         for z in [-126, -86, -41, -19, -8, -4] {
-            let x = LAND.river(z as f32).round() as i32;
+            let x = land().river(z as f32).round() as i32;
             let i = index(x, z);
             // Perennial springs diminish as the river approaches bankfull.
             if front.pattern != Pattern::Drought {
-                let target = (LAND.stage(z as f32) * 1000.).round() as i32 - m.heads[i];
+                let target = (land().stage(z as f32) * 1000.).round() as i32 - m.heads[i];
                 let spring = (target - self.litres[i] as i32).clamp(0, 24) as u32;
                 self.exchange += i64::from(spring);
                 self.litres[i] += spring;
@@ -143,7 +162,7 @@ impl Water {
             left -= q;
         }
         // Subsurface passage beneath the original dry crossing.
-        let mouth = |z: i32| index(LAND.river(z as f32).round() as i32, z);
+        let mouth = |z: i32| index(land().river(z as f32).round() as i32, z);
         let (a, b) = (mouth(-2), mouth(2));
         let slope = m.heads[a] + self.litres[a] as i32 - m.heads[b] - self.litres[b] as i32;
         // Hydraulic head at the crossing includes the velocity head of
@@ -165,8 +184,9 @@ impl Water {
         // mesh churn and the amount of rock transported per simulation day.
         let mut best = 0;
         let mut source = None;
+        let sites_arc = sites();
         for i in ((front.pulse() / 12 % 7) as usize..COUNT).step_by(7) {
-            if SITES[i].sea || self.litres[i] < 12 {
+            if sites_arc.1[i].sea || self.litres[i] < 12 {
                 continue;
             }
             let [a, b] = m.flux[i];
@@ -212,14 +232,14 @@ impl Water {
         }
         // Wave attack is concentrated around the waterline. Onshore winds
         // cut deeper into the exposed face than sheltered offshore winds.
-        let x = (LAND.hash((front.pulse() / 12) as i32, 0, 9101) * 248.) as i32 - 124;
+        let x = (land().hash((front.pulse() / 12) as i32, 0, 9101) * 248.) as i32 - 124;
         for u in x..=x + 3 {
-            let Some(z) = (83..126).find(|&z| LAND.coast(u as f32, z as f32) <= 0.) else {
+            let Some(z) = (83..126).find(|&z| land().coast(u as f32, z as f32) <= 0.) else {
                 continue;
             };
             let wind = weather::vortex(front.storm, Vec2::new(u as f32, z as f32));
             let wave = 1.
-                + LAND.noise(u as f32, self.clock as f32, 12., 790) * 3.
+                + land().noise(u as f32, self.clock as f32, 12., 790) * 3.
                 + (-wind.y).max(0.) * 0.52;
             if self.litres[index(u, z + 1)] > 0 {
                 changed |= earth.weather(u, z - 1, -(wave as i16));
@@ -239,7 +259,8 @@ mod tests {
         let mut w = Water::default();
         let mut m = Motion::default();
         let sample = |strength| {
-            SITES
+            sites()
+                .1
                 .iter()
                 .enumerate()
                 .find_map(|(i, site)| {
@@ -260,6 +281,7 @@ mod tests {
         // Hold precipitation and initial stores equal across the two sites.
         w.soil[sheltered] = 9;
         w.soil[lee] = 9;
+        let sites_arc = sites();
         let mut dry = (0..12)
             .map(|slot| {
                 w.clock = slot * 180;
@@ -268,7 +290,7 @@ mod tests {
             .find(|f| {
                 [lee, sheltered].into_iter().all(|i| {
                     let (x, z) = point(i);
-                    let c = SITES[i].climate;
+                    let c = sites_arc.1[i].climate;
                     !matches!(
                         f.kind(Vec2::new(x as f32, z as f32), c, c.zone()),
                         Kind::Rain | Kind::Storm
@@ -286,6 +308,7 @@ mod tests {
 
     #[test]
     fn storm_runoff_overflows_and_drought_exposes_bed() {
+        let sites_arc = sites();
         let mut w = Water {
             mode: Pattern::Cyclone,
             ..Default::default()
@@ -306,10 +329,10 @@ mod tests {
             let mut hollows = 0;
             let mut stream = 0;
             for i in 0..COUNT {
-                if SITES[i].sea {
+                if sites_arc.1[i].sea {
                     continue;
                 }
-                if SITES[i].channel {
+                if sites_arc.1[i].channel {
                     stream += w.litres[i];
                     if m.heads[i] > -180 && w.litres[i] >= 180 {
                         overflow += 1;
@@ -361,7 +384,7 @@ mod tests {
             w.simulate(&mut earth, &mut m, &Default::default());
         }
         let dry: u32 = (-100..70)
-            .map(|z| w.at(LAND.river(z as f32).round() as i32, z))
+            .map(|z| w.at(land().river(z as f32).round() as i32, z))
             .sum();
         println!("dry channel {dry} sea {}", w.at(0, 124));
         assert!(w.valid() && earth.valid());

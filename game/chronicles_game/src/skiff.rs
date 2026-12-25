@@ -126,8 +126,11 @@ pub fn follow(
     }
     hull.translation = p;
     if control.direction.x != 0 || control.direction.z != 0 {
-        hull.rotation =
-            Quat::from_rotation_y((control.direction.x as f32).atan2(control.direction.z as f32));
+        let way = control.heading.unwrap_or(Vec2::new(
+            control.direction.x as f32,
+            control.direction.z as f32,
+        ));
+        hull.rotation = Quat::from_rotation_y(way.x.atan2(way.y));
     }
     **visible = Visibility::Visible;
 }

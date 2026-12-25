@@ -27,7 +27,7 @@ struct Path {
 impl Fall {
     pub(super) fn new(key: (i32, i32), c: &direct::Control) -> Option<Self> {
         let mut sources = Vec::new();
-        for prop in LAND.props(key.0, key.1) {
+        for prop in land().props(key.0, key.1) {
             let Some(tree)=Tree::living(prop,c) else {continue;};
             if !tree.open_crown() {
                 continue;
@@ -158,10 +158,26 @@ impl Source {
 pub(crate) fn animate(
     time: Res<Time>,
     control: Res<direct::Control>,
+    talk: Option<Res<talk::Talk>>,
+    mut accum: Local<f32>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut query: Query<(&mut Fall, &Mesh3d)>,
+    mut query: Query<(&mut Fall, &Mesh3d, &InheritedVisibility)>,
 ) {
-    for (mut fall, handle) in &mut query {
+    if talk.is_some_and(|t| t.still()) {
+        return;
+    }
+    let dt = time.delta_secs();
+    if dt > 0.0 {
+        *accum += dt;
+        if *accum < 1.0 / 24.0 {
+            return;
+        }
+        *accum = 0.0;
+    }
+    for (mut fall, handle, inherited) in &mut query {
+        if !inherited.get() {
+            continue;
+        }
         if let Some(mesh) = meshes.get_mut(&handle.0) {
             *mesh = fall.mesh(&control, time.elapsed_secs_wrapped());
         }
@@ -204,7 +220,7 @@ mod tests {
         let key = (-2, 0);
         c.preview_zone = Some(biome::Zone::Cherry);
         assert!(Fall::new(key, &c).is_some());
-        for prop in LAND.props(key.0, key.1) {
+        for prop in land().props(key.0, key.1) {
             c.removed.insert(prop.id());
         }
         assert!(Fall::new(key, &c).is_none());

@@ -33,16 +33,16 @@ fn recruits(corner: IVec2, age: u64, adults_only: bool) -> Vec<Prop> {
         for k in 0..3 {
             let key = salt + k * 8;
             // Cohorts share the weather at the time of the seed drop.
-            let born = 1 + (LAND.hash(source.x, source.y, key) * 8.) as u64 * 12;
+            let born = 1 + (land().hash(source.x, source.y, key) * 8.) as u64 * 12;
             if born > age {
                 continue;
             }
             let seeds = Epoch::growing_season(born);
-            let pick = (LAND.hash(source.x, source.y, key + 1) * parents.len() as f32) as usize;
+            let pick = (land().hash(source.x, source.y, key + 1) * parents.len() as f32) as usize;
             let parent = parents[pick];
             let mut p = IVec2::new(parent.x.div_euclid(10), parent.z.div_euclid(10));
-            let along = 4. + 11. * air.length() * LAND.hash(p.x, p.y, key + 2);
-            let across = 4. * (LAND.hash(p.x, p.y, key + 3) - 0.5);
+            let along = 4. + 11. * air.length() * land().hash(p.x, p.y, key + 2);
+            let across = 4. * (land().hash(p.x, p.y, key + 3) - 0.5);
             p += (dir * along + dir.perp() * across).round().as_ivec2();
             p.x = planet::wrap(p.x);
             let Some(bank) = dispersal::drift_world(seeds, p, key + 4) else {
@@ -72,8 +72,8 @@ fn recruits(corner: IVec2, age: u64, adults_only: bool) -> Vec<Prop> {
                 z: bank.y * 10 + 4,
                 rock: false,
                 size: (0.20 + 0.82 * growth as f32 / f32::from(MATURE))
-                    * (0.83 + 0.32 * LAND.hash(bank.x, bank.y, key + 5)),
-                tint: LAND.hash(bank.x, bank.y, key + 6),
+                    * (0.83 + 0.32 * land().hash(bank.x, bank.y, key + 5)),
+                tint: land().hash(bank.x, bank.y, key + 6),
             };
             candidates.push((born + 120_u64.div_ceil(u64::from(quality)), child, growth));
         }

@@ -3,17 +3,57 @@
 use super::{Cue, Entry, Expression, Tongue};
 use chronicles_time::DeterministicRng;
 use crossbeam_queue::ArrayQueue;
-use std::sync::atomic::{AtomicU32, Ordering::*};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering::*},
+};
 
 mod articulation;
+mod formant;
+mod human;
+pub(crate) mod lab;
+mod mouth;
 mod prosody;
+mod room;
+mod speech;
+mod strain;
+mod spell;
+mod cry;
+mod stream;
+pub(crate) use cry::Cry;
 mod synth;
 #[cfg(test)]
 mod tests;
 mod tract;
+pub(crate) use room::Room;
+pub(crate) use stream::Engine;
+
+/// Makes the voices ready before anybody speaks, without holding anything up.
+pub(crate) fn warm() {
+    if Engine::chosen() == Engine::Human {
+        human::warm();
+    }
+}
+
 const RATE: usize = 24_000;
 const BLOCK: usize = RATE / 100;
+/// What the device is given. Only the voices learned from people fill it;
+/// the rest is smoothed from `RATE`.
+pub(crate) const OUT: usize = 2 * RATE;
 const AHEAD: usize = 18;
+/// The most blocks that ever lie ready.
+const ROOM: usize = 32;
+
+/// Whether conversations are spoken by a model rather than by rule.
+pub(crate) fn learned() -> bool {
+    Engine::chosen() == Engine::Human && human::ready() == Some(true)
+}
+
+/// Waits until the voices are ready.
+#[cfg(test)]
+pub(crate) fn prepare() {
+    human::wait();
+}
 
 // Generated once per conversation from saved identity. Appearance edits,
 // turn order, dialogue text and the running noise generator cannot reroll it.
@@ -29,14 +69,62 @@ pub(super) struct Speaker {
     duration: f32,
     pause: f32,
     vibrato: f32,
+    /// How far the soft palate hangs open while they speak.
+    nasal: f32,
+    /// How readily the voice breaks up at the low end of a sentence.
+    creak: f32,
+    /// How uneven one beat of the voice is from the next.
+    rough: f32,
+    /// The clear, carrying edge that trained speakers have.
+    ring: f32,
 }
 
 impl Speaker {
     pub fn new(world: u64, id: &str, low: bool) -> Self {
-        let domain = DeterministicRng::from_key(world, b"npc.voice.v1").next_u64();
+        let domain = DeterministicRng::from_key(world, b"npc.voice.v2").next_u64();
         let key = DeterministicRng::from_key(domain, id.as_bytes()).next_u64();
         // Encode the register too, so a debug seed reproduces the entire voice.
         Self::from_seed((key >> 1) | ((low as u64) << 63))
+    }
+
+    /// The voice of a seed typed in the studio.
+    pub fn numbered(n: u32, low: bool) -> Self {
+        let key = DeterministicRng::from_key(u64::from(n), b"npc.voice.given").next_u64();
+        Self::from_seed((key >> 1) | ((low as u64) << 63))
+    }
+
+    /// The short number that stands for a voice somebody was born with.
+    pub fn number(&self) -> u32 {
+        ((self.seed << 1 >> 1) % u64::from(super::SEEDS)) as u32
+    }
+
+    /// The pitch they rest on.
+    pub fn hertz(&self, engine: Engine) -> f32 {
+        match engine {
+            Engine::Human => human::Blend::of(self).hertz(),
+            _ => self.base,
+        }
+    }
+
+    /// What tells it from others, each from 0 to 1.
+    pub fn traits(&self, engine: Engine) -> [(&'static str, f32); 5] {
+        if engine == Engine::Human {
+            return human::Blend::of(self).traits(self);
+        }
+        let low = self.seed >> 63 != 0;
+        let share = |x: f32, a: f32, b: f32| ((x - a) / (b - a)).clamp(0.04, 1.);
+        let size = self.tract.iter().sum::<f32>() / 3.;
+        [
+            ("Pitch", share(self.base.ln(), 80_f32.ln(), 300_f32.ln())),
+            // A short throat rings high, so the other way round.
+            ("Throat length", share(size, 1.28, 0.85)),
+            ("Breath", share(self.air, 0.5, 1.5)),
+            ("Roughness", share(self.rough, 0.3, 1.7)),
+            (
+                "Pace",
+                share(self.duration, 1.11, if low { 0.89 } else { 0.9 }),
+            ),
+        ]
     }
 
     fn from_seed(seed: u64) -> Self {
@@ -44,27 +132,33 @@ impl Speaker {
         let mut rng = DeterministicRng::new(seed);
         // Append new draws at the end to keep existing voices stable.
         let mut draw = || rng.next_f64() as f32 * 2. - 1.;
-        let base = if low {
-            119. + 24. * draw()
-        } else {
-            182. + 29. * draw()
-        };
-        let length = if low { 0.96 } else { 1.09 } + 0.066 * draw();
+        // Most people are near the middle of their register. The highest
+        // man stays well under the lowest woman, in pitch and in the size
+        // of the throat and mouth, so that one hears who is speaking.
+        let pitch = 0.5 * (draw() + draw());
+        let base = if low { 116. } else { 234. } * (pitch * if low { 0.29 } else { 0.20 }).exp();
+        // Small people tend to have high voices, but not always.
+        let size = 0.4 * pitch + 0.6 * draw();
+        let length = if low { 0.955 } else { 1.155 } + 0.065 * size;
         Self {
             seed,
             base,
             tract: [
-                length + 0.042 * draw(),
-                length + 0.029 * draw(),
-                length + 0.047 * draw(),
+                length + 0.060 * draw(),
+                length + 0.045 * draw(),
+                length + 0.060 * draw(),
             ],
-            closure: 1. + 0.18 * draw(),
-            brightness: 0.62 + 0.15 * draw(),
-            air: 1. + 0.37 * draw(),
-            range: 1. + 0.25 * draw(),
+            closure: if low { 0.95 } else { 1.07 } + 0.15 * draw(),
+            brightness: 0.76 + 0.13 * draw(),
+            air: if low { 0.9 } else { 1.1 } + 0.34 * draw(),
+            range: 1. + 0.22 * draw(),
             duration: 1. + 0.095 * draw(),
             pause: 1. + 0.19 * draw(),
             vibrato: 1. + 0.27 * draw(),
+            nasal: 0.17 * (1. + draw()),
+            creak: if low { 0.5 } else { 0.25 } * (1. + draw()),
+            rough: 1. + 0.6 * draw(),
+            ring: 1. + 0.4 * draw(),
         }
     }
 }
@@ -88,7 +182,7 @@ impl Frame {
 
     pub(super) fn debug(self) -> String {
         format!(
-            "audio    24 kHz   energy {:.2}   pitch {:+.2}   accent {:.2}",
+            "audio    48 kHz   energy {:.2}   pitch {:+.2}   accent {:.2}",
             self.energy, self.pitch, self.attack
         )
     }
@@ -129,26 +223,81 @@ impl Frame {
 struct Packet {
     epoch: u32,
     pcm: [f32; BLOCK],
+    /// Halfway before each of those samples, where the engine knows better
+    /// than a straight line.
+    between: Option<[f32; BLOCK]>,
     frame: Frame,
 }
 
-pub(crate) struct Channel {
+impl Packet {
+    fn fine(epoch: u32, pairs: &[[f32; 2]; BLOCK], frame: Frame) -> Self {
+        Self {
+            epoch,
+            pcm: pairs.map(|p| p[1]),
+            between: Some(pairs.map(|p| p[0])),
+            frame,
+        }
+    }
+}
+
+/// Between whoever makes the sound and whoever plays it. Clones share it.
+#[derive(Clone, Default)]
+pub(crate) struct Channel(Arc<Queue>);
+
+impl std::ops::Deref for Channel {
+    type Target = Queue;
+    fn deref(&self) -> &Queue {
+        &self.0
+    }
+}
+
+pub(crate) struct Queue {
     pending: ArrayQueue<Packet>,
     played: ArrayQueue<(u32, Frame)>,
     epoch: AtomicU32,
+    /// A thread has more to say, and how often the ear had to wait for it.
+    busy: AtomicBool,
+    dry: AtomicU32,
+    /// What is ready waits for its moment.
+    held: AtomicBool,
+    /// Whose voice it is now, 0 for nobody's, and how many metres off.
+    owner: AtomicU32,
+    far: AtomicU32,
 }
 
-impl Default for Channel {
+impl Default for Queue {
     fn default() -> Self {
         Self {
-            pending: ArrayQueue::new(AHEAD),
-            played: ArrayQueue::new(AHEAD),
+            pending: ArrayQueue::new(ROOM),
+            played: ArrayQueue::new(ROOM),
             epoch: AtomicU32::new(0),
+            busy: AtomicBool::new(false),
+            dry: AtomicU32::new(0),
+            held: AtomicBool::new(false),
+            owner: AtomicU32::new(0),
+            far: AtomicU32::new(0),
         }
     }
 }
 
 impl Channel {
+    /// Seconds of sound that lie ready.
+    pub(super) fn ready(&self) -> f32 {
+        self.pending.len() as f32 * 0.01
+    }
+
+    /// Keeps back what has been made, or lets it be heard.
+    pub(super) fn hold(&self, held: bool) {
+        self.held.store(held, Release);
+    }
+
+    /// Nobody speaks, or is about to.
+    pub(super) fn free(&self) -> bool {
+        !self.held.load(Acquire)
+            && (self.owner.load(Acquire) == 0
+                || self.pending.is_empty() && !self.busy.load(Acquire))
+    }
+
     fn clear(&self) {
         self.epoch.fetch_add(1, AcqRel);
         while self.pending.pop().is_some() {}
@@ -163,26 +312,65 @@ pub(crate) struct Reader {
     offset: usize,
     gain: f32,
     last: f32,
+    /// How dull a voice is that comes from far off.
+    clear: f32,
+    dull: f32,
 }
 
 impl Reader {
+    #[cfg(test)]
     pub(crate) fn sample(&mut self, channel: &Channel, volume: &AtomicU32) -> f32 {
+        self.pair(channel, volume)[1]
+    }
+
+    /// The next two samples at the rate of `OUT`.
+    pub(crate) fn pair(&mut self, channel: &Channel, volume: &AtomicU32) -> [f32; 2] {
         if self.offset == 0 {
-            self.current = channel.pending.pop();
-            self.gain = f32::from_bits(volume.load(Relaxed));
+            let epoch = channel.epoch.load(Acquire);
+            self.current = None;
+            if !channel.held.load(Acquire) {
+                self.current = channel.pending.pop();
+            }
+            while self.current.as_ref().is_some_and(|p| p.epoch != epoch) {
+                self.current = channel.pending.pop();
+            }
+            // Nobody hears a silence last a moment longer.
+            let heard = self.last.abs() > 1e-4;
+            if self.current.is_none() && heard && channel.busy.load(Relaxed) {
+                channel.dry.fetch_add(1, Relaxed);
+            }
+            let far = f32::from_bits(channel.far.load(Relaxed)).max(0.);
+            let near = 1. / (1. + (far / 4.).powf(1.5));
+            self.gain = f32::from_bits(volume.load(Relaxed)) * near;
+            // The air and the open swallow what is high.
+            self.clear = if far > 0. { 0.25 + 0.75 / (1. + far / 5.) } else { 1. };
         }
         let mut sample = self.last * 0.94;
+        let mut between = None;
         if let Some(packet) = &self.current
             && packet.epoch == channel.epoch.load(Acquire)
         {
             sample = packet.pcm[self.offset] * self.gain;
+            between = packet.between.as_ref().map(|b| b[self.offset] * self.gain);
             if self.offset + 1 == BLOCK {
                 channel.played.force_push((packet.epoch, packet.frame));
             }
         }
         self.offset = (self.offset + 1) % BLOCK;
-        self.last = if sample.abs() < 1e-7 { 0. } else { sample };
-        self.last
+        // One number that is none would stay in every echo after it, and
+        // nothing would be heard any more.
+        let sound = |x: f32| if x.is_finite() && x.abs() >= 1e-7 { x } else { 0. };
+        let sample = sound(sample);
+        let between = sound(between.unwrap_or(0.5 * (self.last + sample)));
+        self.last = sample;
+        if self.clear >= 1. {
+            self.dull = sample;
+            return [between, sample];
+        }
+        [between, sample].map(|x| {
+            self.dull = sound(self.dull + self.clear * (x - self.dull));
+            self.dull
+        })
     }
 }
 
@@ -193,11 +381,37 @@ pub(super) struct Playback {
     disabled: bool,
     front: Option<Frame>,
     score: Option<Score>,
+    pub(super) engine: Engine,
+    /// More of the line is still being written.
+    pub(super) live: bool,
+    /// It is no speech at all, but this, drawn from a seed.
+    pub(super) cry: Option<(Cry, u64)>,
+    worker: Option<stream::Worker>,
+    /// What the thread was last told: letters, and whether more would come.
+    told: Option<(usize, bool)>,
+    said: String,
+    /// Which of all the playbacks this is, once it has spoken.
+    own: u32,
+    /// Metres from whoever listens, for a talk that is not theirs.
+    pub(super) aside: Option<f32>,
 }
 
 impl Playback {
+    /// Speaks with the engine the player has asked for.
+    pub(super) fn chosen() -> Self {
+        Self {
+            engine: Engine::chosen(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn current(&self) -> Option<Frame> {
         self.front
+    }
+
+    /// All that was made has been heard.
+    pub(super) fn quiet(&self) -> bool {
+        self.disabled || self.stalled > 0.06
     }
 
     pub(super) fn fallback(&self) -> bool {
@@ -206,8 +420,20 @@ impl Playback {
 
     pub(super) fn stop(&mut self, bus: &Channel) {
         if self.line.is_some() {
-            bus.clear();
-            *self = Self::default();
+            // Unless somebody else has taken the word.
+            if bus.owner.load(Acquire) == self.own {
+                bus.clear();
+                bus.owner.store(0, Release);
+            }
+            *self = Self {
+                own: self.own,
+                aside: self.aside,
+                engine: self.engine,
+                live: self.live,
+                cry: self.cry,
+                worker: self.worker.take(),
+                ..Self::default()
+            };
         }
     }
 
@@ -223,9 +449,22 @@ impl Playback {
         if self.line != Some(line) {
             self.stop(bus);
             self.line = Some(line);
+            self.take(bus);
+        }
+        if bus.owner.load(Acquire) != self.own {
+            // One voice at a time. This one falls silent, and its words go on
+            // by the clock.
+            self.disabled = true;
+            self.front = None;
+            self.score = None;
         }
         if self.disabled {
             return false;
+        }
+        bus.far
+            .store(self.aside.unwrap_or(0.).to_bits(), Relaxed);
+        if self.engine != Engine::Tube || self.cry.is_some() {
+            return self.dictate(bus, entry, speaker, pace, dt);
         }
         // A streaming answer normally appends letters. Preserve everything
         // already queued unless the model corrected the prefix in flight.
@@ -283,6 +522,88 @@ impl Playback {
     }
 }
 
+impl Playback {
+    /// Whoever begins to speak has the word from then on.
+    fn take(&mut self, bus: &Channel) {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        if self.own == 0 {
+            self.own = NEXT.fetch_add(1, Relaxed);
+        }
+        if bus.owner.swap(self.own, AcqRel) != 0 {
+            bus.clear();
+        }
+    }
+
+    /// Hands the words to the thread that speaks and follows what is heard.
+    fn dictate(
+        &mut self,
+        bus: &Channel,
+        entry: &mut Entry,
+        speaker: &Speaker,
+        pace: f32,
+        dt: f32,
+    ) -> bool {
+        // The words so far were corrected, so the line starts again from
+        // the letter it has reached.
+        if !entry.text.starts_with(&self.said) {
+            bus.clear();
+            self.said.clear();
+            self.told = None;
+        }
+        let epoch = bus.epoch.load(Acquire);
+        self.stalled += dt;
+        while let Some((id, frame)) = bus.played.pop() {
+            if id == epoch {
+                self.stalled = 0.;
+                entry.shown = frame.shown.min(entry.letters());
+                entry.held = frame.held;
+                self.front = Some(frame);
+            }
+        }
+        if bus.held.load(Acquire) {
+            self.stalled = 0.;
+        }
+        if self.stalled > 0.40 && self.told.is_some() && !entry.done() {
+            bus.clear();
+            self.disabled = true;
+            self.front = None;
+            return false;
+        }
+        let news = (entry.text.len(), self.live);
+        if self.told != Some(news) {
+            let line = self.told.is_none().then(|| {
+                let at = entry.shown as usize;
+                let held = entry.held.filter(|h| h.0 == at).map_or(0., |h| h.1);
+                stream::Start {
+                    speaker: *speaker,
+                    engine: self.engine,
+                    cry: self.cry,
+                    at: (at, held),
+                    pace,
+                }
+            });
+            self.worker
+                .get_or_insert_with(|| stream::Worker::new(bus.clone()))
+                .say(
+                    epoch,
+                    line,
+                    stream::Script {
+                        aside: self.aside.is_some(),
+                        ..stream::Script::of(entry, self.live)
+                    },
+                );
+            self.told = Some(news);
+            self.stalled = 0.;
+            // Only the words are kept, to notice a correction.
+            self.said.clone_from(&entry.text);
+        }
+        if self.front.is_none() || self.stalled > 0.12 {
+            self.front = Some(Frame::default());
+        }
+        true
+    }
+}
+
 // Plan once per phone. A streaming extension can change the following
 // letter or turn a word-final vowel into a shorter medial vowel. Never
 // shorten a sound already in flight or rewind its caption position.
@@ -297,6 +618,8 @@ struct Segment {
     contour: prosody::Contour,
     inhale: f32,
     held_inhale: f32,
+    /// What rounding to whole blocks took from the sound or gave it.
+    owed: f32,
 }
 
 struct Score {
@@ -311,19 +634,48 @@ struct Score {
     elapsed: usize,
     held: f32,
     speed: f32,
+    owed: f32,
 }
 
 // Offline portrait capture runs on a fixed clock. Render the same blocks
 // as the live queue, including the final release, even without a device.
 pub(super) fn preview(entry: &Entry, speaker: &Speaker) -> (Vec<Frame>, Vec<u8>) {
+    let (frames, sound) = match Engine::chosen() {
+        Engine::Tube => spoken(entry, speaker),
+        Engine::Human if human::wait() => {
+            let (frames, sound) = human(entry, speaker);
+            let mean = |[a, b]: [f32; 2]| 0.5 * (a + b);
+            (frames, sound.into_iter().map(mean).collect())
+        }
+        engine => {
+            let mut line = stream::Line::new(speaker, engine, RATE as f32, (0, 0.), 34.);
+            line.feed(&stream::Script::of(entry, false));
+            stream::whole(&mut line)
+        }
+    };
+    let bytes = |x: &f32| ((x * 32767.) as i16).to_le_bytes();
+    (frames, sound.iter().flat_map(bytes).collect())
+}
+
+/// The whole of a line by the voices learned from people.
+fn human(entry: &Entry, speaker: &Speaker) -> (Vec<Frame>, Vec<[f32; 2]>) {
+    let mut line = human::Human::new(speaker, (0, 0.), 34.);
+    line.feed(&stream::Script::of(entry, false));
+    let (mut frames, mut sound) = (Vec::new(), Vec::new());
+    let mut block = [[0.; 2]; BLOCK];
+    while let Some(frame) = line.insist(&mut block) {
+        frames.push(frame);
+        sound.extend(block);
+    }
+    (frames, sound)
+}
+
+fn spoken(entry: &Entry, speaker: &Speaker) -> (Vec<Frame>, Vec<f32>) {
     let mut score = Score::new(entry, speaker, 34.);
-    let mut poses = Vec::new();
-    let mut audio = Vec::new();
+    let (mut poses, mut audio) = (Vec::new(), Vec::new());
     while let Some(packet) = score.render(entry, 0) {
         poses.push(packet.frame);
-        for x in packet.pcm {
-            audio.extend_from_slice(&((x * 32767.) as i16).to_le_bytes());
-        }
+        audio.extend_from_slice(&packet.pcm);
     }
     (poses, audio)
 }
@@ -341,6 +693,7 @@ impl Score {
             at,
             elapsed: 0,
             held: entry.held.filter(|v| v.0 == at).map_or(0., |v| v.1),
+            owed: 0.,
             speed: (34. / pace.max(1.)).clamp(0.80, 1.28) * speaker.duration,
         }
     }
@@ -458,7 +811,8 @@ impl Score {
                 || (matches!(after, 'n' | 'm' | 'ŋ' | 'r' | 't' | 'ʔ')
                     && punct(next(span + if after == 'ŋ' { 2 } else { 1 }))))
         {
-            steps += 1.6 * delivery.tempo;
+            // Feeling lingers on the last vowel.
+            steps += (1.8 + delivery.linger) * delivery.tempo;
         }
         let held_inhale = if pause >= 0.22
             && self.chars[..at]
@@ -483,7 +837,24 @@ impl Score {
         if link && prosody::vowel(c) {
             steps *= 0.79;
         }
-        let steps = steps.round().max(1.) as usize;
+        if c.is_alphabetic() {
+            steps *= contour.stretch;
+            // Two consonants together share their time.
+            let before = at.checked_sub(1).map_or(' ', |i| self.chars[i]);
+            let lone = |ch: char| !ch.is_alphabetic() || prosody::vowel(ch);
+            if !prosody::vowel(c) && c != 'ʔ' && !(lone(before) && lone(after)) {
+                steps *= 0.88;
+            }
+            // Nobody is as even as a clock. The unevenness is the speaker's own.
+            if prosody::vowel(c) {
+                let key = (self.synth.speaker.seed as u32 ^ at as u32).wrapping_mul(0x9e37_79b1);
+                steps *= 1. + 0.07 * ((key >> 16) as f32 / 32_767.5 - 1.);
+            }
+        }
+        // Hand on what rounding cut off, so that the rhythm keeps its finer steps.
+        let exact = steps + self.owed;
+        let steps = exact.round().max(1.) as usize;
+        let owed = (exact - steps as f32).clamp(-0.5, 0.5);
         let bridge =
             c == ' ' && self.linked && pause == 0. && inhale == 0. && after.is_alphabetic();
         let gesture = (c.is_alphabetic() || bridge).then(|| {
@@ -504,6 +875,7 @@ impl Score {
             contour,
             inhale,
             held_inhale,
+            owed,
         })
     }
 
@@ -521,6 +893,7 @@ impl Score {
             contour,
             inhale,
             held_inhale,
+            owed,
             c,
         } = self.current?;
         if self.held + 1e-4 < pause {
@@ -529,7 +902,7 @@ impl Score {
             let (pcm, mut frame) = self.synth.pause(self.held / pause, held_inhale, true);
             frame.shown = at as f32;
             frame.held = Some((at, self.held));
-            return Some(Packet { epoch, pcm, frame });
+            return Some(Packet { epoch, pcm, between: None, frame });
         }
         let phase = (self.elapsed as f32 + 0.5) / steps as f32;
         let (mut pcm, mut frame) = if let Some(g) = gesture {
@@ -552,11 +925,12 @@ impl Score {
                     *x *= n as f32 / RAMP as f32;
                 }
             }
+            self.owed = owed;
             self.at += span;
             self.current = None;
             self.held = 0.;
             self.elapsed = 0;
         }
-        Some(Packet { epoch, pcm, frame })
+        Some(Packet { epoch, pcm, between: None, frame })
     }
 }

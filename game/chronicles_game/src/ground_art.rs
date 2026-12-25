@@ -1,6 +1,6 @@
 //! Terrain and bark swatches. Gutters repeat the opposite edge so
 //! bilinear filtering and the first four mip levels stay inside a swatch.
-use super::terrain::{LAND, smooth};
+use super::terrain::{land, smooth};
 use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
@@ -43,7 +43,7 @@ fn field(x: f32, y: f32, n: i32, m: i32, s: u64) -> f32 {
     let (x, y) = (x * n as f32, y * m as f32);
     let (i, j) = (x.floor() as i32, y.floor() as i32);
     let (a, b) = (smooth(x - i as f32), smooth(y - j as f32));
-    let h = |u: i32, v: i32| LAND.hash(u.rem_euclid(n), v.rem_euclid(m), s);
+    let h = |u: i32, v: i32| land().hash(u.rem_euclid(n), v.rem_euclid(m), s);
     let row = |k| h(i, k) * (1. - a) + h(i + 1, k) * a;
     row(j) * (1. - b) + row(j + 1) * b
 }
@@ -55,7 +55,7 @@ fn sample(kind: Finish, i: usize, j: usize) -> (Vec3, f32, f32) {
     let a = field(x, y, 7, 7, 101);
     let b = field(x, y, 27, 27, 102);
     let c = field(x, y, 104, 104, 103);
-    let grain = LAND.hash(i as i32, j as i32, 104);
+    let grain = land().hash(i as i32, j as i32, 104);
     let base = 0.65 + 0.19 * a + 0.14 * b + 0.10 * c + 0.06 * grain;
     let h = 0.42 * b + 0.19 * c + 0.054 * grain;
     match kind {
@@ -113,7 +113,7 @@ fn sample(kind: Finish, i: usize, j: usize) -> (Vec3, f32, f32) {
             let v = y * 16. + 0.13 * (b - 0.5) + 0.044 * c;
             let row = v.floor() as i32;
             let u = x * 10. + 0.5 * (row % 2) as f32 + 0.18 * (a - 0.5) + 0.052 * c;
-            let block = LAND.hash((u.floor() as i32).rem_euclid(10), row.rem_euclid(16), 108);
+            let block = land().hash((u.floor() as i32).rem_euclid(10), row.rem_euclid(16), 108);
             let d =
                 ((0.5 - (u - u.floor() - 0.5).abs()) * 1.6).min(0.5 - (v - v.floor() - 0.5).abs());
             let bevel = smooth((d - 0.015) * 9.);
@@ -173,7 +173,7 @@ pub(super) fn texture(
 fn meadow_fibres(data: &mut [(Vec3, f32, f32)]) {
     let period = PERIOD as i32;
     for patch in 0..2700 {
-        let rand = |i| LAND.hash(patch, i, 570);
+        let rand = |i| land().hash(patch, i, 570);
         let center = Vec2::new(rand(0), rand(1)) * PERIOD as f32;
         let bearing = rand(2) * std::f32::consts::TAU;
         for j in 0..5 {

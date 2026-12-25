@@ -9,6 +9,7 @@ mod terrain;
 mod relief;
 mod breeze;
 mod portrait;
+mod cloth;
 mod daylight;
 mod weather;
 mod climate;
@@ -16,11 +17,17 @@ mod planet;
 mod silhouette;
 mod skiff;
 mod ecology;
+mod fauna;
 mod soundscape;
 mod biome;
 mod landscape;
 mod ground_art;
 mod hamlet;
+mod build;
+mod creation;
+mod roster;
+mod life;
+mod settings;
 mod vegetation;
 mod foliage;
 mod overlay;
@@ -29,6 +36,7 @@ mod surface;
 mod profile;
 mod figure;
 mod viewpoint;
+mod cinema;
 mod travel;
 mod direct;
 mod identity;
@@ -112,7 +120,7 @@ struct ResidentVisual(CharacterId);
 
 fn preview_engine(market_day: bool) -> SimulationEngine {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
-    let mut simulation = SimulationEngine::new(start_date, terrain::LAND.0, if market_day { needs::MARKET_DAY_TICKS } else { 4 });
+    let mut simulation = SimulationEngine::new(start_date, terrain::land().0, if market_day { needs::MARKET_DAY_TICKS } else { 4 });
 
     for resident in RESIDENTS {
         simulation
@@ -151,6 +159,58 @@ fn main() {
         hydro::world::profile();
         return;
     }
+    if std::env::args().any(|a|a=="--profile-build") {
+        build::profile();
+        return;
+    }
+    if std::env::args().any(|a|a=="--profile-crowd") {
+        let t0 = std::time::Instant::now();
+        let (r, mut eng, ctrl, v, mut f) =
+            roster::build_procedural_world(0x1234_5678, roster::DEFAULT_PROCEDURAL_NPCS);
+        let gen_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (mut adv_ns, mut folk_ns, mut life_ns, mut needs_ns) = (0_u128, 0_u128, 0_u128, 0_u128);
+        let t1 = std::time::Instant::now();
+        for _ in 0..100 {
+            let ta = std::time::Instant::now();
+            let _ = needs::advance(&mut eng, Some(&ctrl.area));
+            adv_ns += ta.elapsed().as_nanos();
+            let tf = std::time::Instant::now();
+            f.tick_with_village(&mut eng, &ctrl, 0, Some(&v));
+            folk_ns += tf.elapsed().as_nanos();
+            let tl = std::time::Instant::now();
+            life::tick_lives(&mut eng, &r, &f, &ctrl, Some(&v), 0);
+            life_ns += tl.elapsed().as_nanos();
+            let tn = std::time::Instant::now();
+            let kept = f.kept();
+            needs::plan(&mut eng, 0, true, &kept);
+            eng.drain_events();
+            needs_ns += tn.elapsed().as_nanos();
+        }
+        let tick_us = t1.elapsed().as_micros() as f64 / 100.0;
+        println!(
+            "=== Chronicles Crowd Profile ===\n{} NPCs | {} houses | gen {:.2} ms | avg tick {:.1} us (adv {:.1}, folk {:.1}, life {:.1}, needs {:.1})",
+            r.entries.len(),
+            v.ledger.len(),
+            gen_ms,
+            tick_us,
+            adv_ns as f64 / 100_000.0,
+            folk_ns as f64 / 100_000.0,
+            life_ns as f64 / 100_000.0,
+            needs_ns as f64 / 100_000.0,
+        );
+        return;
+    }
+    if std::env::args().any(|a|a=="--voice-lab") {
+        // A page to compare the voices on, in the folder named after the flag.
+        let dir=std::env::args().skip_while(|a|a!="--voice-lab").nth(1).unwrap_or_else(||"target/voice-page".into());
+        if let Err(e)=talk::voice::lab::write(std::path::Path::new(&dir)) {eprintln!("Laboratorium suara gagal: {e}");}
+        return;
+    }
+    if let Some(list)=std::env::args().skip_while(|a|a!="--voice-say").nth(1) {
+        // Lines spoken into sound files by the voices in tools/voice.
+        if let Err(e)=talk::voice::lab::say(std::path::Path::new(&list)) {eprintln!("Suara gagal: {e}");}
+        return;
+    }
     if std::env::args().any(|a|a=="--climate-report") {
         climate::report();
         return;
@@ -168,11 +228,81 @@ fn main() {
     }
     let patrol = std::env::args().any(|arg| arg == "--patrol");
     let legacy = std::env::args().any(|arg| arg == "--market-preview");
+    let debug_001 = terrain::is_debug_001();
+    let (resident_count, start_era) = {
+        let mut args = std::env::args().skip(1);
+        let mut count = roster::DEFAULT_PROCEDURAL_NPCS;
+        let mut era = chronicles_mind::era::Era::Paleolithic;
+        while let Some(arg) = args.next() {
+            if arg == "--residents"
+                && let Some(raw) = args.next()
+                && let Ok(n) = raw.parse::<usize>()
+            {
+                count = n.clamp(4, 24);
+            } else if arg == "--era"
+                && let Some(raw) = args.next()
+                && let Some(parsed) = creation::parse_era_arg(&raw)
+            {
+                era = parsed;
+            }
+        }
+        (count, era)
+    };
+    let open_creation = !patrol
+        && !legacy
+        && !debug_001
+        && !talk::films()
+        && !std::env::args().any(|a| {
+            a == "--skip-creation" || a.starts_with("--capture") || a.starts_with("--profile")
+        });
     let mut simulation = preview_engine(!patrol);
     let mut app = App::new();
-    if !patrol && !legacy {
+    if !patrol && !legacy && !debug_001 {
+        let (active_roster, proc_sim, mut proc_ctrl, mut proc_village, proc_folk) =
+            roster::build_procedural_world_with_options(roster::WorldOptions {
+                seed: terrain::land().0,
+                era: start_era,
+                culture: None,
+                resident_count,
+                player_name: None,
+                player_male: None,
+            });
+        println!(
+            "Procedural World | Seed {} | {:?} | {:?} | {} warga | {} rumah | F4: Dunia Baru | Gunakan --debug-001 untuk Aru/Sena/Luma",
+            active_roster.world_seed,
+            active_roster.era,
+            active_roster.culture,
+            active_roster.entries.len(),
+            proc_village.ledger.len(),
+        );
+        if std::env::args().any(|arg| arg == "--build-preview") {
+            build::seed_preview(&mut proc_village);
+            build::rebuild_walk_area(&mut proc_ctrl, &proc_village);
+        }
+        simulation = proc_sim;
+        let mut initial_weather = weather::Weather::default();
+        initial_weather.start_clear(simulation.tick() + 360);
+        app.insert_resource(active_roster)
+            .insert_resource(initial_weather)
+            .insert_resource(proc_village)
+            .insert_resource(proc_folk)
+            .insert_resource(creation::Creation::startup(
+                open_creation,
+                terrain::land().0,
+                start_era,
+                resident_count,
+            ))
+            .insert_resource(market::Player {
+                index: 0,
+                trip: travel::Trip::Hold,
+                feedback: String::new(),
+            })
+            .insert_resource(proc_ctrl);
+    } else if !patrol && !legacy {
+        roster::Roster::classic().activate();
+        app.init_resource::<roster::Roster>();
         simulation.rescale_day(DAY).expect("valid world clock");
-        println!("World seed {} | one hour per day at 1x",terrain::LAND.0);
+        println!("Debug 001 (Aru/Sena/Luma) | World seed {} | one hour per day at 1x",terrain::land().0);
         let player=direct::initialize(&mut simulation);
         let mut control=direct::Control::default();
         if std::env::args().any(|arg|arg=="--harvest-preview") {
@@ -216,11 +346,35 @@ fn main() {
                 app.add_systems(PreUpdate,studio::capture_hair.after(bevy::input::InputSystem));
             }
         }
-        if std::env::args().any(|arg|arg=="--capture-generator") {
+        if let Some(what)=std::env::args().find(|arg|matches!(arg.as_str(),"--capture-generator"|"--capture-eyes"|"--capture-skin")) {
             app.insert_resource(save::Slot{directory:"saves/hair-preview".into(),..default()});
             app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                 std::time::Duration::from_secs_f64(1./30.)));
-            app.add_systems(PreUpdate,studio::capture_generator.after(bevy::input::InputSystem));
+            if what!="--capture-generator" {
+                app.add_systems(PreUpdate,studio::capture_eyes.after(bevy::input::InputSystem));
+            } else {
+                app.add_systems(PreUpdate,studio::capture_generator.after(bevy::input::InputSystem));
+            }
+        }
+        if std::env::args().any(|arg|arg=="--capture-knife") {
+            app.insert_resource(save::Slot{directory:"saves/hair-preview".into(),..default()});
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f64(1./talk::REEL)));
+            app.add_plugins(talk::Scenes);
+        }
+        if talk::films() {
+            app.insert_resource(save::Slot{directory:"saves/trailer".into(),..default()});
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f64(1./talk::REEL)));
+            app.add_plugins(talk::Trailer);
+            if let Some(p)=talk::film_place() {
+                simulation.relocate_debug(&direct::actor(player.index),p,&planet::bounds()).expect("a place to film");
+                control.origin=planet::origin(p);
+            }
+        }
+        if std::env::args().any(|arg|arg=="--capture-voice") {
+            app.insert_resource(save::Slot{directory:"saves/hair-preview".into(),..default()});
+            app.add_systems(PreUpdate,studio::capture_voice.after(bevy::input::InputSystem).before(studio::listen));
         }
         if std::env::args().any(|arg|arg=="--desert") {
             control.water.desert=true;
@@ -246,13 +400,24 @@ fn main() {
             app.insert_resource(save::Slot{directory:path.into(),..default()});
         }
         app.insert_resource(folk::Folk::new(&simulation));
+        if std::env::args().any(|arg| arg == "--build-preview") {
+            let mut v = build::Village::default();
+            build::seed_preview(&mut v);
+            build::rebuild_walk_area(&mut control, &v);
+            app.insert_resource(v);
+            app.insert_resource(save::Slot {
+                directory: "saves/build-preview".into(),
+                ..default()
+            });
+        }
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
         app.add_systems(Startup,skiff::setup).add_systems(Update,skiff::follow.after(direct::follow));
         app.add_systems(PreUpdate,biome::cycle.after(bevy::input::InputSystem))
             .init_resource::<landscape::Chunks>()
-            .add_systems(Update,(landscape::stream,vegetation::stream.after(landscape::stream),
+            .add_systems(Update,(landscape::stream,landscape::cull_chunks.after(landscape::stream).after(viewpoint::sync),
+                vegetation::stream.after(landscape::stream),
                 vegetation::fall::animate.after(vegetation::stream),
                 vegetation::windfall::animate.after(vegetation::stream),
                 landscape::cursor,water_view::draw.after(landscape::stream).after(weather::update)).after(direct::follow));
@@ -263,9 +428,13 @@ fn main() {
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f64(1./24.)));
     }
-    app.add_plugins(DefaultPlugins);
+    if talk::films() {
+        app.add_plugins(DefaultPlugins.set(talk::film_window()));
+    } else {
+        app.add_plugins(DefaultPlugins);
+    }
     if !legacy && !patrol {
-        app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature,silhouette::PlayerOutline,talk::Scene));
+        app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature,fauna::FaunaPlugin,silhouette::PlayerOutline,talk::Scene,cinema::Theatre));
     }
     app.add_systems(PostUpdate,figure::announce.after(bevy::asset::AssetEvents));
     app.add_plugins(MaterialPlugin::<breeze::Foliage>::default())
@@ -273,10 +442,14 @@ fn main() {
         // depth with the procedural strand edges in the colour pass instead.
         .add_plugins(MaterialPlugin::<portrait::Portrait>{prepass_enabled:false,..default()})
         .add_systems(Startup,portrait::setup)
+        .add_plugins(MaterialPlugin::<cloth::Cloth>{prepass_enabled:false,..default()})
+        .add_systems(Startup,cloth::setup)
+        .add_plugins(figure::blood::liquid::Runny)
         .add_plugins(MaterialPlugin::<water_view::light::Water>::default())
         .add_systems(Startup,water_view::light::setup)
         .add_systems(Startup,breeze::setup)
         .insert_resource(ClearColor(Color::srgb(0.54, 0.61, 0.64)))
+        .insert_resource(bevy::pbr::DirectionalLightShadowMap { size: 1536 })
         .insert_resource(AmbientLight { color: Color::srgb(0.76,0.865,1.0), brightness: 245.0, ..default() })
         .insert_resource(SimulationSession(simulation))
         .init_resource::<TickAccumulator>()
@@ -287,8 +460,10 @@ fn main() {
             distance: if legacy || patrol || std::env::args().any(|arg|arg=="--water-preview") {13.} else {19.},
         })
         .init_resource::<PreviewVision>()
-        .add_systems(Startup, (setup_scene, studio::spawn, studio::spawn_generator, vision::spawn_screen, needs::spawn_sites))
+        .add_systems(Startup, (setup_scene, studio::spawn, studio::spawn_generator, studio::spawn_sound, vision::spawn_screen, needs::sync_site_props))
         .add_plugins(PreviewControls)
+        .add_plugins(settings::SettingsPlugin)
+        .add_plugins(creation::CreationPlugin)
         .add_plugins(overlay::Overlay)
         .run();
 }
@@ -300,25 +475,31 @@ fn legacy_controls(mode: Option<Res<direct::Control>>) -> bool { mode.is_none() 
 
 impl Plugin for PreviewControls {
     fn build(&self, app: &mut App) {
-        app.add_plugins(talk::Conversations);
-        app.init_resource::<Assets<bevy::render::mesh::skinning::SkinnedMeshInverseBindposes>>()
-            .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Generator>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<Assets<portrait::Portrait>>()
+        app.add_plugins((talk::Conversations, build::VillageBuild));
+        app.add_systems(PreUpdate,studio::listen.after(bevy::input::InputSystem).before(bevy::ui::UiSystem::Focus));
+        app.init_resource::<roster::Roster>()
+            .init_resource::<Assets<bevy::render::mesh::skinning::SkinnedMeshInverseBindposes>>()
+            .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Generator>().init_resource::<studio::Desk>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<figure::blood::Spilt>().init_resource::<Assets<portrait::Portrait>>().init_resource::<Assets<cloth::Cloth>>().init_resource::<Assets<figure::blood::liquid::Blood>>()
             .init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
             Update,
             (
+                roster::sync_active,
+                needs::sync_site_props
+                    .run_if(resource_exists::<Assets<Mesh>>)
+                    .run_if(resource_exists::<Assets<StandardMaterial>>),
                 save::handle,
-                (studio::input,studio::generate,gathering::cancel_on_overlay).chain().run_if(resource_exists::<direct::Control>),
+                (studio::input,studio::generate,studio::sound,gathering::cancel_on_overlay).chain().run_if(resource_exists::<direct::Control>),
                 (
                     toggle_pause,
                     change_speed,
                     select_resident,
                     (needs::trigger, travel::point, market::input, control_camera)
                         .chain().run_if(legacy_controls),
-                    (identity::request, direct::input).chain().run_if(resource_exists::<direct::Control>),
+                    (identity::request, direct::input, roster::handle_add_npc).chain().run_if(resource_exists::<direct::Control>),
                     vision::update_vision,
                     advance_simulation,
                     planet::rebase.run_if(resource_exists::<direct::Control>),
-                ).chain().run_if(save::ordinary_frame).run_if(studio::closed),
+                ).chain().run_if(save::ordinary_frame).run_if(studio::closed).run_if(build::closed).run_if(settings::closed).run_if(creation::closed),
                 sync_camera.run_if(legacy_controls),
                 vision::sync_screen,
                 travel::marker.run_if(legacy_controls),
@@ -326,13 +507,13 @@ impl Plugin for PreviewControls {
                 (render_residents,direct::interpolate.run_if(resource_exists::<direct::Control>)).chain(),
                 viewpoint::look.run_if(resource_exists::<direct::Control>),
                 (figure::animate,direct::follow.run_if(resource_exists::<direct::Control>)).chain(),
-                (figure::joints,figure::drape,figure::weep,figure::blink,figure::fasten).chain().run_if(resource_exists::<Assets<Mesh>>),
-                (viewpoint::isolate,viewpoint::sync,viewpoint::lighting).chain().run_if(resource_exists::<direct::Control>),
+                (figure::joints,figure::drape,figure::blood::bleed,figure::pupils,figure::weep,figure::blink,figure::fasten).chain().run_if(resource_exists::<Assets<Mesh>>),
+                (viewpoint::isolate,viewpoint::sync,viewpoint::lighting,viewpoint::shade).chain().run_if(resource_exists::<direct::Control>),
                 figure::move_hair.after(weather::update).run_if(resource_exists::<Assets<Mesh>>),
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
-                (viewpoint::hint,studio::draw,studio::draw_generator).chain().run_if(resource_exists::<direct::Control>),
+                (viewpoint::hint,studio::draw,studio::draw_generator,studio::draw_sound).chain().run_if(resource_exists::<direct::Control>),
             )
                 .chain(),
         );
@@ -378,6 +559,11 @@ fn setup_scene(
             shadows_enabled: true,
             ..default()
         },
+        bevy::pbr::CascadeShadowConfigBuilder {
+            num_cascades: 3,
+            maximum_distance: 72.0,
+            ..default()
+        }.build(),
         Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.8, -0.5, 0.0)),
     ));
 
@@ -387,6 +573,15 @@ fn setup_scene(
         RenderLayers::layer(1),
         DirectionalLight { color: Color::srgb(1.,0.90,0.85),illuminance:0.,shadows_enabled:false,..default() },
         Transform::default(),
+    ));
+
+    commands.spawn((
+        viewpoint::Backdrop,
+        RenderLayers::layer(1),
+        Mesh3d(meshes.add(viewpoint::Backdrop::mesh())),
+        MeshMaterial3d(materials.add(StandardMaterial {unlit:true,fog_enabled:false,..default()})),
+        bevy::pbr::NotShadowCaster,
+        Visibility::Hidden,
     ));
 
     // Soft cool edge light separates the hair and shoulders from the sky.
@@ -410,12 +605,6 @@ fn setup_scene(
     ));
 
     }
-    // A simple settlement landmark gives the preview a readable spatial anchor.
-    commands.spawn((
-        Mesh3d(meshes.add(hamlet::landmark())),
-        MeshMaterial3d(materials.add(StandardMaterial{perceptual_roughness:0.84,..default()})),
-        Transform::from_xyz(0.0, 0.0, -3.0),
-    ));
 
     commands
         .spawn((
@@ -464,8 +653,12 @@ fn change_speed(keyboard: Res<ButtonInput<KeyCode>>, mut speed: ResMut<Simulatio
 }
 
 fn select_resident(keyboard: Res<ButtonInput<KeyCode>>, mut selection: ResMut<ResidentSelection>) {
+    let count = roster::len().max(1);
+    if selection.0 >= count {
+        selection.0 = 0;
+    }
     if keyboard.just_pressed(KeyCode::Tab) {
-        selection.0 = (selection.0 + 1) % RESIDENTS.len();
+        selection.0 = (selection.0 + 1) % count;
     }
 }
 
@@ -510,6 +703,8 @@ fn sync_camera(rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camer
 fn advance_simulation(
     mut motor: Option<ResMut<direct::Control>>,
     mut folk: Option<ResMut<folk::Folk>>,
+    village: Option<Res<build::Village>>,
+    roster: Option<Res<roster::Roster>>,
     mut player: ResMut<market::Player>,
     mut vision: ResMut<PreviewVision>,
     time: Res<Time>,
@@ -543,11 +738,14 @@ fn advance_simulation(
                     c.advance_water_lod(s.position());
                 }
                 if ecology::advance(c,&mut session.0) || changed {
-                    c.area=direct::area(&c.removed,&c.earth,&c.water);
+                    c.area=direct::area_with_buildings(&c.removed,&c.earth,&c.water,&c.building_obstacles);
                 }
             }
             if let (Some(f), Some(c)) = (folk.as_deref_mut(), motor.as_deref()) {
-                f.tick(&mut session.0, c, player.index);
+                f.tick_with_village(&mut session.0, c, player.index, village.as_deref());
+                if let Some(r) = roster.as_deref() {
+                    life::tick_lives(&mut session.0, r, f, c, village.as_deref(), player.index);
+                }
             }
             needs::pack_spares(&mut session.0);
             travel::arrive(&mut session.0, &mut player);
@@ -1531,15 +1729,16 @@ mod tests {
         app.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
         keys(&mut app,&[],0);
         let world=app.world_mut();
-        assert_eq!(world.resource::<Assets<Image>>().len(),3);
+        assert_eq!(world.resource::<Assets<Image>>().len(),4);
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),18); // six meshes per resident, including the welded skin
+        // Seven meshes per resident (including the welded skin), excluding hidden blueprint ghosts and village site props.
+        assert_eq!(world.query_filtered::<&Mesh3d,(Without<build::GhostVisual>, Without<needs::VillageSiteProp>)>().iter(world).count(),21);
         keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
         let world=app.world_mut();
         let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
-        assert_eq!(world.query::<&Mesh3d>().iter(world).count(),18); // six meshes per resident, including the welded skin
+        assert_eq!(world.query_filtered::<&Mesh3d,(Without<build::GhostVisual>, Without<needs::VillageSiteProp>)>().iter(world).count(),21);
         let visible=|app:&mut App| {
             let world=app.world_mut();
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
@@ -1667,8 +1866,10 @@ mod tests {
         keys(&mut app,&[KeyCode::Space],0);
         keys(&mut app,&[KeyCode::F2],0);
         let before=save::encode(app.world()).unwrap();
-        for (input,expected) in [(vec![KeyCode::KeyB],12),(vec![],0)] {
-            keys(&mut app,&input,100);
+        for (input,steps,expected) in [(vec![KeyCode::KeyB],1,12),(vec![],3,0)] {
+            for _ in 0..steps {
+                keys(&mut app,&input,100);
+            }
             let world=app.world_mut();
             let levels=world.query::<&figure::Lids>().iter(world).map(|l|l.0).collect::<Vec<_>>();
             assert_eq!(levels,vec![expected;3]);
@@ -1685,7 +1886,7 @@ mod tests {
         assert_eq!(at,GroundPoint{x:190,z:0});
         let sample=|p:GroundPoint|{
             let (x,z)=(scene_units(p.x),scene_units(p.z));
-            (terrain::chunk(x,z),terrain::LAND.height(x,z))
+            (terrain::chunk(x,z),terrain::land().height(x,z))
         };
         let before=sample(at);
         assert_eq!(before.0,(1,0));
@@ -1763,7 +1964,7 @@ mod tests {
         direct::initialize(&mut sim);
         let mut c=direct::Control::default();
         // Isolate the world from the two service stalls at the origin.
-        c.area=terrain::LAND.area(vec![],&c.removed,&c.earth,Some(&c.water));
+        c.area=terrain::land().area(vec![],&c.removed,&c.earth,Some(&c.water));
         for x in [-1,1] {
             c.direction=GroundPoint{x,z:0};
             let start=GroundPoint{x:x*(planet::EAST-10),z:0};

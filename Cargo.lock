@@ -1526,6 +1526,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "chronicles_build"
+version = "0.1.0"
+dependencies = [
+ "chronicles_core",
+ "chronicles_mind",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "chronicles_contracts"
 version = "0.1.0"
 dependencies = [
@@ -1550,11 +1560,13 @@ name = "chronicles_game"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "chronicles_build",
  "chronicles_core",
  "chronicles_ids",
  "chronicles_mind",
  "chronicles_motion",
  "chronicles_sim",
+ "chronicles_speech",
  "chronicles_time",
  "chronicles_voice",
  "crossbeam-queue",
@@ -1598,6 +1610,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "chronicles_speech"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

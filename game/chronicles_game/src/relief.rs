@@ -17,16 +17,45 @@ impl Region {
         self.coast(x,z).min(self.gulf(x,z))
     }
     pub fn coast(self, x: f32, z: f32) -> f32 {
-        let edge = 106. + 9. * (x * 0.061).sin() + 14. * (self.noise(x, z, 26., 908) - 0.5);
-        edge - z
+        if self.is_classic() {
+            let edge = 106. + 9. * (x * 0.061).sin() + 14. * (self.noise(x, z, 26., 908) - 0.5);
+            return edge - z;
+        }
+        let g = self.geo();
+        let proj = x * g.coast_dir.x + z * g.coast_dir.y;
+        let perp = x * (-g.coast_dir.y) + z * g.coast_dir.x;
+        let edge = g.coast_dist
+            + 11.0 * (perp * g.coast_freq + g.coast_phase).sin()
+            + 16.0 * (self.noise(x + g.noise_off.x, z + g.noise_off.y, 26., 908) - 0.5);
+        edge - proj
     }
     pub fn stage(self, z: f32) -> f32 {
-        WATER + DROP * smooth(FALL - z) + 0.013 * (-z - 42.).max(0.)
+        if self.is_classic() {
+            return WATER + DROP * smooth(FALL - z) + 0.013 * (-z - 42.).max(0.);
+        }
+        let fz = self.fall_z();
+        let has_fall = self.coast(self.river(fz), fz) > 14.0;
+        if has_fall {
+            WATER + DROP * smooth(fz - z) + 0.013 * (-z - 42.).max(0.)
+        } else {
+            let mouth_fade = smooth((self.coast(self.river(z), z) - 8.0) / 12.0);
+            WATER + 0.010 * (-z - 42.).max(0.) * mouth_fade
+        }
     }
     pub fn width(self, z: f32) -> f32 {
-        1.68 + smooth((z.abs() - 40.) / 15.) * (0.97 + 0.91 * self.noise(z, 7., 13., 932))
-            + 2.4 * smooth((z - 81.) / 29.)
-            + 1.4 * smooth(1. - (z - FALL - 3.).abs() / 5.)
+        if self.is_classic() {
+            return 1.68 + smooth((z.abs() - 40.) / 15.) * (0.97 + 0.91 * self.noise(z, 7., 13., 932))
+                + 2.4 * smooth((z - 81.) / 29.)
+                + 1.4 * smooth(1. - (z - FALL - 3.).abs() / 5.);
+        }
+        let g = self.geo();
+        let rx = self.river(z);
+        let mouth = smooth((28.0 - self.coast(rx, z)) / 22.0);
+        let pool = smooth(1.0 - (z - g.fall_z - 3.0).abs() / 5.0);
+        g.river_width
+            + 0.75 * self.noise(z + g.noise_off.y, 7. + g.noise_off.x, 14., 932)
+            + 2.4 * mouth
+            + 1.3 * pool
     }
     pub fn outer(self, x: f32, z: f32, old: f32) -> f32 {
         let distance = x.abs().max(z.abs());
@@ -73,16 +102,16 @@ impl Region {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terrain::LAND;
+    use crate::terrain::land;
     #[test]
     fn river_is_continuous_from_headwaters_to_sea() {
         for z in (-128..=128).filter(|z: &i32| z.abs() > 40) {
-            let x = LAND.river(z as f32).round() as i32;
-            let bed = LAND.vertex(x, z);
-            assert!(LAND.outer_depth(x, z, bed) > 0.18, "dry channel at {x}/{z}");
+            let x = land().river(z as f32).round() as i32;
+            let bed = land().vertex(x, z);
+            assert!(land().outer_depth(x, z, bed) > 0.18, "dry channel at {x}/{z}");
         }
-        assert!(LAND.stage(FALL - 1.) - LAND.stage(FALL) >= DROP);
-        assert!(LAND.vertex(0, 125) < WATER);
+        assert!(land().stage(FALL - 1.) - land().stage(FALL) >= DROP);
+        assert!(land().vertex(0, 125) < WATER);
     }
 }
 
@@ -90,7 +119,7 @@ mod tests {
 // channels cut faster and the removed material settles on the lower cell.
 // A second, simultaneous talus pass softens unstable shoulders.
 pub(super) fn weather(h: &mut [f32], extent: i32) {
-    use crate::terrain::LAND;
+    use crate::terrain::land;
     let n = (2 * extent + 1) as usize;
     let mut softness = vec![0.; h.len()];
     let mut order = Vec::new();
@@ -103,14 +132,14 @@ pub(super) fn weather(h: &mut [f32], extent: i32) {
         }
         let (u, v) = (x as f32, z as f32);
         if h[i] < 0.36
-            || LAND.path(u, v) < 2.
-            || LAND.coast(u, v) < 6.
-            || (u - LAND.river(v)).abs() < LAND.width(v) + 1.2
+            || land().path(u, v) < 2.
+            || land().coast(u, v) < 6.
+            || (u - land().river(v)).abs() < land().width(v) + 1.2
         {
             continue;
         }
         softness[i] =
-            smooth((radius - 41) as f32 / 7.) * (0.25 + 0.75 * LAND.noise(u, v, 5., 1151));
+            smooth((radius - 41) as f32 / 7.) * (0.25 + 0.75 * land().noise(u, v, 5., 1151));
         order.push(i);
     }
     let mut delta = vec![0.; h.len()];
@@ -151,14 +180,14 @@ pub(super) fn weather(h: &mut [f32], extent: i32) {
 #[cfg(test)]
 mod erosion_tests {
     use super::*;
-    use crate::terrain::{LAND, Region};
+    use crate::terrain::{land, Region};
     #[test]
     fn erosion_is_deterministic_conservative_and_respects_the_basin() {
         let extent = 64;
         let raw: Vec<_> = (-extent..=extent)
             .flat_map(|z| {
                 (-extent..=extent).map(move |x| {
-                    let region = Region(LAND.0 + 1);
+                    let region = Region(land().0 + 1);
                     region.vertex(x, z)
                 })
             })
@@ -173,7 +202,7 @@ mod erosion_tests {
         for (i, (&before, &after)) in raw.iter().zip(&a).enumerate() {
             let x = (i % 129) as i32 - extent;
             let z = (i / 129) as i32 - extent;
-            if x.abs().max(z.abs()) <= 40 || LAND.path(x as f32, z as f32) < 2. {
+            if x.abs().max(z.abs()) <= 40 || land().path(x as f32, z as f32) < 2. {
                 assert_eq!(before, after);
             }
             change += f64::from(after - before);

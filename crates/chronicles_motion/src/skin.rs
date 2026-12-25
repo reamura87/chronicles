@@ -177,10 +177,12 @@ pub fn refine(points: &[Blend], quads: &[[u16; 4]]) -> Vec<Blend> {
 /// nearest most.
 pub fn under(skin: impl Iterator<Item = (Vec3, Blend)>, p: Vec3, reach: f32) -> Blend {
     let mut sum = Sum::default();
+    // Further away than this it carries less than a thousandth.
+    let far = 6.9 * reach * reach;
     for (at, blend) in skin {
-        let w = (-at.distance_squared(p) / (reach * reach)).exp();
-        if w > 1e-3 {
-            sum.add(&blend, w);
+        let off = at.distance_squared(p);
+        if off < far {
+            sum.add(&blend, (-off / (reach * reach)).exp());
         }
     }
     if sum.0.is_empty() {
