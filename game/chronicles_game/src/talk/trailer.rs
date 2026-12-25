@@ -1,6 +1,7 @@
 //! `--capture-trailer=FILE` plays a scene that a text file directs and
 //! records it, pictures and sound, at thirty pictures a second however long
-//! each of them takes. `ffmpeg` has to be on the path. The files are in
+//! each of them takes, upright, or 16:9 with `--wide`. `ffmpeg` has to be on
+//! the path. The files are in
 //! `tools/trailer`, one command a line after the second it is due:
 //!
 //! ```text
@@ -37,12 +38,26 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 const RATE: u32 = 30;
-/// Upright, as telephones show it.
-const SIZE: [u32; 2] = [1080, 1920];
+/// Upright, as telephones show it, or as a screen does.
+fn size() -> [u32; 2] {
+    if wide() { [1920, 1080] } else { [1080, 1920] }
+}
+
+fn wide() -> bool {
+    std::env::args().any(|a| a == "--wide")
+}
+
+fn folder() -> &'static str {
+    if wide() {
+        "target/trailer/wide"
+    } else {
+        "target/trailer"
+    }
+}
+
 /// The interface is as large as in a window 720 wide, unless the script has
 /// another `scale`.
 const SCALE: f32 = 1.5;
-const FOLDER: &str = "target/trailer";
 /// Pictures before the script begins, while the world is built up.
 const START: u32 = 150;
 
@@ -93,7 +108,7 @@ pub(crate) fn window() -> WindowPlugin {
     WindowPlugin {
         primary_window: Some(Window {
             title: "The Chronicles".into(),
-            resolution: WindowResolution::new(SIZE[0] as f32, SIZE[1] as f32)
+            resolution: WindowResolution::new(size()[0] as f32, size()[1] as f32)
                 .with_scale_factor_override(scale.unwrap_or(SCALE)),
             decorations: false,
             // It stays behind whatever the owner works with.
@@ -508,12 +523,12 @@ fn smoothly(t: f32) -> f32 {
 
 /// Opens the files of a take, and the thread that writes its pictures.
 fn begin(name: &str) -> Take {
-    std::fs::create_dir_all(FOLDER).expect("the folder of the trailer");
+    std::fs::create_dir_all(folder()).expect("the folder of the trailer");
     let (shots, taken) = sync_channel::<Shot>(6);
     let (tell, done) = channel();
-    let to = format!("{FOLDER}/{name}.mp4");
+    let to = format!("{}/{name}.mp4", folder());
     std::thread::spawn(move || write(&to, &taken, &tell));
-    let sound = std::fs::File::create(format!("{FOLDER}/{name}.f32")).expect("a sound file");
+    let sound = std::fs::File::create(format!("{}/{name}.f32", folder())).expect("a sound file");
     Take {
         shots,
         asked: 0,
@@ -534,7 +549,8 @@ fn write(to: &str, taken: &Receiver<Shot>, tell: &Sender<u64>) {
                     format,
                     TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
                 );
-                let size = format!("{}x{}", SIZE[0], SIZE[1]);
+                let [wide, high] = size();
+                let size = format!("{wide}x{high}");
                 Command::new("ffmpeg")
                     .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt"])
                     .args([if bgra { "bgra" } else { "rgba" }, "-s", &size, "-r"])
