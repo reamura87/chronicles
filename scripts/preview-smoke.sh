@@ -27,8 +27,13 @@ wait_landscape() {
 ulimit -c unlimited
 crash() {
   local core="/tmp/core.$pid"
+  # The process stays until its memory is written, which takes a while.
+  for attempt in $(seq 1 120); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
   test -s "$core" || return 0
-  gdb -batch -ex 'bt 40' -ex 'info registers rip rsp' -ex 'x/3i $pc' -ex 'thread apply all bt 6' \
+  timeout 300 gdb -batch -iex 'set debuginfod enabled off' -ex 'bt 40' -ex 'info registers rip rsp' -ex 'x/3i $pc' -ex 'thread apply all bt 6' \
     "$binary" "$core" >preview-evidence/crash.txt 2>&1 || true
   grep -Ev '^\[New LWP' preview-evidence/crash.txt | head -90
 }
@@ -48,7 +53,8 @@ xdotool windowfocus "$window"
 }
 capture() {
   kill -0 "$pid"
-  import -window "$window" -define png:compression-level=1 "preview-evidence/$1.png"
+  # Without its window, `import` waits for a click on another one.
+  timeout 30 import -window "$window" -define png:compression-level=1 "preview-evidence/$1.png"
 }
 read_hud() {
     capture "$1"
