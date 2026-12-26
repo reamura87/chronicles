@@ -88,6 +88,9 @@ pub struct Face {
 
 /// Worked out from the common clock, so that whoever draws a face can ask.
 pub fn face(c: &Common, part: usize) -> Face {
+    if c.resisted {
+        return Face::default();
+    }
     let t = c.age;
     let out = c.parting();
     if c.deed == Deed::Hug {
@@ -430,6 +433,55 @@ pub(super) fn play(
     dt: f32,
 ) -> Moment {
     let (c, t) = (&w.common, w.common.age);
+    if c.resisted {
+        let out = c.parting();
+        let step = if out >= 0. {
+            3
+        } else if t >= 0.45 {
+            2
+        } else {
+            1
+        };
+        if w.part == 0 {
+            if step <= 2 {
+                a.bend(0.18);
+                a.head.x += 0.08;
+            } else {
+                let recoil = swell(out, 0., 0.12, 0.35, 0.40);
+                a.bend(-0.16 * recoil);
+                sh.shift.z -= 0.04 * recoil;
+            }
+        } else {
+            let dodge = if step == 1 { 0.45 } else { 1.0 };
+            a.bend(-0.18 * dodge);
+            a.head.y += 0.55 * dodge;
+            a.shrug(0.08, 0.16);
+            a.look = 1.0;
+            let shove = if step == 3 {
+                swell(out, 0., 0.12, 0.35, 0.35) * 0.14
+            } else {
+                0.0
+            };
+            for k in 0..2 {
+                let far = -bone::sign(k);
+                let push = seen.on(
+                    seen.who.marks.heart.by(0.085 * far, 0.04, 0.0),
+                    Vec3::new(-0.12 * far, 0.94, 0.30).normalize(),
+                    Touch::Palm,
+                );
+                a.hands[k] = Hold::On(
+                    push.gap(0.02 + 0.02 * k as f32 + shove)
+                        .elbow(0.58 * bone::sign(k), -0.65, 0.15, 0.9),
+                );
+                a.digits[k] = Digits::flat();
+            }
+        }
+        return Moment {
+            step,
+            pace: Pace::of(0.50),
+            over: out > 0.85,
+        };
+    }
     let own = |k: u64| unit(me.own ^ c.seed, 90 + k);
     let b = Beats::of(c);
     let out = c.parting();

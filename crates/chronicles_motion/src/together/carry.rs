@@ -349,6 +349,7 @@ pub(super) fn play(w: &With, me: &Me, seen: &Seen, a: &mut Aim) -> Moment {
         (0, 3) => Pace::of(LIFTS).keep(0).keep(1),
         (0, 5) => Pace::of(0.95).keep(0).keep(1),
         (0, 6) => Pace::of(0.85).hand(0, 0., 0.45),
+        (_, 1 | 2 | 5 | 6) if c.limp => Pace::of(0.85).hips(0., 0.85).trunk(0., 0.85),
         (_, 1) => Pace::of(0.70).hand(1, 0.10, 0.62).hand(0, 0.2, 0.7),
         (_, 2) => Pace::of(0.70).keep(1).hand(0, 0.10, 0.6),
         (_, 3) => Pace::of(LIFTS)
@@ -398,6 +399,12 @@ fn bears(w: &With, me: &Me, seen: &Seen, a: &mut Aim, step: u32) {
         }
         3 => {
             plan.fits[0].hold(a);
+            // Subtle bracing sway when the target struggles against the hold.
+            if w.common.resisted {
+                let t = w.common.age;
+                a.twist(0.05 * (t * 3.4).sin());
+                a.lean(0.03 * (t * 2.6).cos());
+            }
             // The eyes are free for the way, or for the one in the arms.
             a.look = 0.75;
         }
@@ -436,6 +443,206 @@ fn borne(plan: &Plan, w: &With, me: &Me, seen: &Seen, a: &mut Aim, step: u32) {
     let c = &w.common;
     let r = &plan.cradle;
     let who = seen.who;
+    let t = c.age;
+    if c.resisted && !c.limp {
+        if step <= 2 {
+            a.bend(-0.12);
+            a.twist(0.22 * (t * 4.0).sin());
+            a.shrug(0.08, 0.14);
+            a.look = 0.9;
+            // Carrier stands on the target's left (+X): left arm pushes their near shoulder,
+            // right arm braces defensively instead of reaching behind the back.
+            let near_shoulder = Spot {
+                bone: CHEST,
+                at: who.skeleton.at(1, bone::ARM) + Vec3::new(0.03, 0.04, 0.06),
+                out: Vec3::new(0.55, 0.60, 0.58).normalize(),
+            };
+            a.hands[1] = Hold::On(
+                seen.on(
+                    near_shoulder,
+                    Vec3::new(-0.45, 0.65, -0.61).normalize(),
+                    Touch::Palm,
+                )
+                .gap(0.02)
+                .elbow(0.65, -0.45, 0.20, 0.8),
+            );
+            a.digits[1] = Digits::flat();
+            a.hands[0] = Hold::Hang(Hang {
+                forward: 0.55 + 0.16 * (t * 4.5).sin(),
+                out: 0.42,
+                inward: -0.05,
+                elbow: 1.00,
+                roll: 0.20,
+                wrist: [-0.12, 0.0],
+                plumb: 0.35,
+            });
+            a.digits[0] = Digits::splay();
+            return;
+        }
+        if step == 3 {
+            let chest = &who.joints.all[CHEST];
+            let by = Quat::IDENTITY.slerp((chest.turn * r.chest_turn.inverse()).normalize(), 0.75);
+            let at = chest.at + by * (r.at - r.chest);
+            let mut legs = r.legs;
+            for (k, leg) in legs.iter_mut().enumerate() {
+                let phase = 5.2 * t + if k == 0 { 0.0 } else { PI };
+                leg.thigh.x += 0.32 * phase.sin();
+                leg.knee = (leg.knee + 0.42 * (phase + 0.7).cos()).clamp(0.2, 2.0);
+                leg.foot += 0.35 * phase.sin();
+            }
+            a.laid = Some(Laid {
+                at: seen.place(at),
+                turn: (seen.turn * by * r.turn).normalize(),
+                legs,
+                much: [1.; 2],
+            });
+            a.weight = 0.;
+            curled(a, r.curl * 0.65, r.neck);
+            a.waist.y += 0.24 * (t * 3.4).sin();
+            a.chest.x -= 0.14 + 0.08 * (t * 4.1).cos();
+            a.head += Vec3::new(-0.14, 0.34 * (t * 2.9).sin(), 0.16 * (t * 2.2).cos());
+            a.look = 0.9;
+            // Both hands push & beat against the carrier's chest/shoulder without crossing.
+            let wave = (t * 4.6).sin();
+            let lat = (t * 3.1).cos();
+            let right_spot = Spot {
+                bone: CHEST,
+                at: who.marks.heart.at + Vec3::new(0.03 * lat, 0.03 * wave, 0.0),
+                out: who.marks.heart.out,
+            };
+            a.hands[0] = Hold::On(
+                seen.on(
+                    right_spot,
+                    Vec3::new(0.62, 0.76, 0.18).normalize(),
+                    Touch::Palm,
+                )
+                .gap(0.015 + 0.055 * wave.max(0.))
+                .elbow(-0.60, -0.72, 0.18, 0.8),
+            );
+            a.digits[0] = if wave > 0.2 {
+                Digits::flat()
+            } else {
+                Digits::wrap()
+            };
+            let flail = (t * 4.8 + 1.8).sin();
+            a.hands[1] = Hold::Hang(Hang {
+                forward: 0.78 + 0.16 * flail,
+                out: 0.18 + 0.08 * (t * 3.3).cos(),
+                inward: -0.08,
+                elbow: 1.05 - 0.22 * flail,
+                roll: -0.20,
+                wrist: [-0.18, 0.0],
+                plumb: 0.20,
+            });
+            a.digits[1] = if flail > 0.2 {
+                Digits::splay()
+            } else {
+                Digits::flat()
+            };
+            return;
+        }
+        if step == 5 {
+            a.bend(-0.12);
+            a.shrug(0.07, 0.14);
+            a.look = 1.0;
+            let near_shoulder = Spot {
+                bone: CHEST,
+                at: who.skeleton.at(1, bone::ARM) + Vec3::new(0.03, 0.04, 0.06),
+                out: Vec3::new(0.55, 0.60, 0.58).normalize(),
+            };
+            a.hands[1] = Hold::On(
+                seen.on(
+                    near_shoulder,
+                    Vec3::new(-0.45, 0.65, -0.61).normalize(),
+                    Touch::Palm,
+                )
+                .gap(0.06)
+                .elbow(0.65, -0.45, 0.20, 0.8),
+            );
+            a.digits[1] = Digits::flat();
+            a.hands[0] = Hold::Hang(Hang {
+                forward: 0.55 + 0.16 * (t * 4.5).sin(),
+                out: 0.42,
+                inward: -0.05,
+                elbow: 1.00,
+                roll: 0.20,
+                wrist: [-0.12, 0.0],
+                plumb: 0.35,
+            });
+            a.digits[0] = Digits::splay();
+            return;
+        }
+    }
+    if c.limp {
+        let ground_laid = || {
+            let ground_at = Vec3::new(r.at.x, 0.14 * who.scale, r.at.z);
+            Laid {
+                at: seen.place(ground_at),
+                turn: (seen.turn * r.turn).normalize(),
+                legs: [
+                    Bent {
+                        thigh: Vec3::new(0.25, -0.06, 0.),
+                        knee: 0.35,
+                        foot: 0.25,
+                    },
+                    Bent {
+                        thigh: Vec3::new(0.18, 0.08, 0.),
+                        knee: 0.25,
+                        foot: 0.20,
+                    },
+                ],
+                much: [1., 1.],
+            }
+        };
+        if step == 3 {
+            let chest = &who.joints.all[CHEST];
+            let by = Quat::IDENTITY.slerp((chest.turn * r.chest_turn.inverse()).normalize(), 0.75);
+            let at = chest.at + by * (r.at - r.chest);
+            a.laid = Some(Laid {
+                at: seen.place(at),
+                turn: (seen.turn * by * r.turn).normalize(),
+                legs: r.legs,
+                much: [1.; 2],
+            });
+            a.weight = 0.;
+            curled(a, r.curl, r.neck);
+            a.look = 0.;
+            a.hands[0] = Hold::Hang(Hang {
+                forward: 0.02,
+                out: 0.10,
+                elbow: 0.22,
+                plumb: 1.,
+                ..Hang::default()
+            });
+            a.hands[1] = Hold::Hang(Hang {
+                forward: 0.22,
+                out: 0.08,
+                inward: 0.08,
+                elbow: 0.35,
+                roll: 0.25,
+                wrist: [0.15, 0.0],
+                plumb: 0.85,
+            });
+            a.digits = [Digits::loose(); 2];
+        } else {
+            a.laid = Some(ground_laid());
+            a.weight = 0.;
+            curled(a, 0.08, Vec3::new(-0.18, 0.10, -0.10));
+            a.look = 0.;
+            let limp_arm = Hold::Hang(Hang {
+                forward: 0.05,
+                out: 0.18,
+                inward: 0.0,
+                elbow: 0.28,
+                roll: 0.15,
+                wrist: [0.10, 0.],
+                plumb: 1.0,
+            });
+            a.hands = [limp_arm; 2];
+            a.digits = [Digits::loose(); 2];
+        }
+        return;
+    }
     if step == 3 {
         let chest = &who.joints.all[CHEST];
         // The arms take the edge off what the chest does.
@@ -454,22 +661,10 @@ fn borne(plan: &Plan, w: &With, me: &Me, seen: &Seen, a: &mut Aim, step: u32) {
         });
         a.weight = 0.;
         curled(a, r.curl, r.neck);
-        a.look = if c.limp { 0. } else { 0.42 };
+        a.look = 0.42;
     } else if step == 2 {
         a.bend(-0.06);
         a.look = 0.5;
-    }
-    if c.limp {
-        if step == 3 {
-            a.hands[0] = Hold::Hang(Hang {
-                forward: 0.02,
-                out: 0.10,
-                elbow: 0.22,
-                plumb: 1.,
-                ..Hang::default()
-            });
-        }
-        return;
     }
     if step <= 5 {
         // Round the neck, to the far shoulder.

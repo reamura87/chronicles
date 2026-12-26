@@ -156,11 +156,23 @@ fn turn_range(s: &Skeleton, side: usize, upper: Quat) -> [f32; 2] {
 fn strain(x: f32, [plus, minus]: [f32; 2]) -> f32 {
     let r = if x > 0. { x / plus } else { -x / minus };
     let r2 = r * r;
-    // Gentle in the middle of the range and steep near its end. Past the end
-    // it hardly matters any more: the joint stops there anyway, and a hand a
-    // little off is better than an arm through the ribs.
+    // Gentle in the middle of the range and steep near its end, remaining
+    // strictly monotonic past the limit without overpowering trunk clearance.
     let s = 0.10 * r2 + 0.9 * r2 * r2 * r2;
-    s / (1. + s / 3.)
+    let base = s / (1. + s / 3.0);
+    let over = (r - 1.0).clamp(0.0, 2.0);
+    base + 0.25 * over * over
+}
+
+fn behind_back_penalty(s: &Skeleton, side: usize, upper: Quat) -> f32 {
+    let u = (upper * s.arm[side].upper).normalize_or(Vec3::NEG_Y);
+    if u.y >= 0.15 {
+        return 0.;
+    }
+    let outward = bone::sign(side) * u.x;
+    let back = (-0.20 - u.z).max(0.);
+    let cross = (-0.10 - outward).max(0.);
+    back * cross * 4.0
 }
 
 /// What it costs to have a point of the arm this deep in the trunk.
@@ -209,33 +221,47 @@ pub fn arm(
         let d = (h.out - axis * h.out.dot(axis)).try_normalize()?;
         Some((d.dot(second).atan2(d.dot(first)), h.speed))
     });
-    const N: usize = 24;
-    let mut sum = Vec2::ZERO;
-    let mut costs = [f32::MAX; N];
-    let mut least = f32::MAX;
-    for (i, c) in costs.iter_mut().enumerate() {
-        let a = i as f32 / N as f32 * TAU;
-        let Some((arm, links)) = try_at(a) else {
-            continue;
-        };
+    let eval = |a: f32| -> Option<(f32, Arm)> {
+        let (arm, links) = try_at(a)?;
         let [palm, thumb] = wrist_angles(s, side, arm.wrist);
         let fore = links.middle.lerp(links.end, 0.45);
-        *c = r.firm * (1. - a.cos())
+        let c = r.firm * (1. - a.cos())
             + was.map_or(0., |(w, _)| 0.35 * (1. - (a - w).cos()))
             + strain(palm, [WRIST[0], WRIST[1]])
             + strain(thumb, [WRIST[2], WRIST[3]])
             + strain(arm.roll, ROLL)
             + 0.8 * strain(arm_turn(s, side, arm.upper), turn_range(s, side, arm.upper))
+            + 6.0 * behind_back_penalty(s, side, arm.upper)
             + 22. * buried(inside(links.middle))
             + 18. * buried(inside(fore))
             + 14. * buried(inside(shoulder.lerp(links.middle, 0.62)));
-        least = least.min(*c);
+        Some((c, arm))
+    };
+    const N: usize = 24;
+    let mut sum = Vec2::ZERO;
+    let mut costs = [f32::MAX; N];
+    let mut least = f32::MAX;
+    let mut best_angle = 0.;
+    for (i, c) in costs.iter_mut().enumerate() {
+        let a = i as f32 / N as f32 * TAU;
+        let Some((cost, _)) = eval(a) else {
+            continue;
+        };
+        *c = cost;
+        if cost < least {
+            least = cost;
+            best_angle = a;
+        }
     }
     for (i, c) in costs.iter().enumerate() {
         let a = i as f32 / N as f32 * TAU;
         sum += Vec2::from_angle(a) * (-(c - least) * 16.).exp();
     }
-    let mut angle = sum.y.atan2(sum.x);
+    let mut angle = if sum.length_squared() < 1e-6 {
+        best_angle
+    } else {
+        sum.y.atan2(sum.x)
+    };
     let mut speed = 0.;
     if let Some((w, v)) = was {
         let mut swing = Spring { x: 0., v };
@@ -304,7 +330,7 @@ impl Arm {
         self.upper = (step * kept).normalize();
     }
 
-    /// Keeps every joint inside the range a person has.
+    /// Keeps every joint inside the range a person has with smooth easing.
     pub fn limit(&mut self, s: &Skeleton, side: usize) {
         self.elbow = self.elbow.clamp(0.02, ELBOW);
         self.roll = between(self.roll, ROLL[0] * 1.1, ROLL[1] * 1.1);
@@ -317,9 +343,12 @@ impl Arm {
                 between(thumb, WRIST[2] * 1.15, WRIST[3] * 1.15),
             ],
         );
-        // An arm straight up has no turn to speak of.
+        // Smoothly fade humerus twist clamp as the arm approaches straight overhead
+        // so there is no discontinuity or sudden skip near the antipode.
         let axis = s.arm[side].upper;
-        if (self.upper * axis).dot(axis) < -0.80 {
+        let dot = (self.upper * axis).dot(axis);
+        let w = smooth((dot + 0.90) / 0.12);
+        if w <= 1e-4 {
             return;
         }
         let turn = arm_turn(s, side, self.upper);
@@ -327,7 +356,7 @@ impl Arm {
         let kept = between(turn, range[0] * 1.15, range[1] * 1.15);
         if (turn - kept).abs() > 1e-5 {
             self.upper = (self.upper
-                * Quat::from_axis_angle(axis, (kept - turn) * bone::sign(side)))
+                * Quat::from_axis_angle(axis, (kept - turn) * w * bone::sign(side)))
             .normalize();
         }
     }

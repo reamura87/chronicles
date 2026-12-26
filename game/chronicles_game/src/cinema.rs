@@ -237,12 +237,13 @@ fn hands(
     mut rig: ResMut<CameraRig>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     buttons: Query<&Interaction>,
-    (talk, editor, planner, settings, creation): (
+    (talk, editor, planner, settings, creation, inventory): (
         Option<Res<talk::Talk>>,
         Option<Res<studio::Editor>>,
         Option<Res<build::Planner>>,
         Option<Res<settings::Settings>>,
         Option<Res<creation::Creation>>,
+        Option<Res<inventory::Inventory>>,
     ),
 ) {
     let c = &mut *cinema;
@@ -250,7 +251,8 @@ fn hands(
         || editor.is_some_and(|e| e.open)
         || planner.is_some_and(|p| p.open)
         || settings.is_some_and(|s| s.open)
-        || creation.is_some_and(|cr| cr.open);
+        || creation.is_some_and(|cr| cr.open)
+        || inventory.is_some_and(|inv| inv.open);
     let was = std::mem::replace(&mut c.busy, busy);
     if keys.just_pressed(KeyCode::KeyK) && !busy {
         c.on = !c.on;

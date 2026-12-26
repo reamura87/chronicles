@@ -185,6 +185,134 @@ impl Said {
     }
 }
 
+/// A persistent conversational topic introduced by the player or another
+/// villager and developed over one or more turns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopicThread {
+    /// Short human-readable label (2–4 content words, e.g. `"jembatan batu sungai"`).
+    pub label: String,
+    /// Stemmed lowercase content keywords for cross-turn recall.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    /// Who introduced or last discussed this topic with this person.
+    pub with: CharacterId,
+    /// Last simulation day this topic was discussed.
+    pub last_day: i64,
+    /// How many turns have developed this thread.
+    #[serde(default = "once")]
+    pub depth: u32,
+    /// Short snippet of what the partner said about it.
+    pub player_said: String,
+    /// Short snippet of this person's own developed response/thought.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub npc_thought: String,
+    /// Villagers this person has already shared this topic with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<CharacterId>,
+}
+
+/// Conversational filler, greetings, pronouns, and question words skipped
+/// when extracting a meaningful topic label from free-form text.
+const TOPIC_STOPWORDS: &[&str] = &[
+    // Indonesian
+    "halo", "hai", "selamat", "pagi", "siang", "sore", "malam", "apa", "kabar", "terima",
+    "kasih", "maaf", "permisi", "tolong", "coba", "kamu", "kau", "aku", "saya", "anda",
+    "kita", "kami", "mereka", "ini", "itu", "sini", "situ", "yang", "dan", "atau", "dengan",
+    "untuk", "dari", "pada", "kalau", "jika", "memang", "saja", "lagi", "juga", "sudah",
+    "belum", "akan", "bisa", "harus", "mau", "ingin", "bagaimana", "kenapa", "mengapa",
+    "siapa", "kapan", "dimana", "baik", "iya", "tidak", "bukan", "jangan", "ya", "oh", "eh",
+    "hm", "hmm", "aja", "kok", "sih", "lah", "kan", "dong", "deh", "nih", "tuh", "nihh",
+    "tadi", "barusan", "sekarang", "besok", "kemarin", "nanti", "dulu", "sedang", "sangat",
+    "sekali", "banget", "punya", "ada", "bikin", "buat", "kata", "bilang", "tanya", "jawab",
+    "cerita", "bicara", "ngobrol", "obrol", "sehat", "gimana", "kisanak", "orang", "asing",
+    "tentang", "soal", "bahas", "mengenai", "terus", "lalu", "benarkah", "sungguh", "serius",
+    "hebat", "bagus", "keren", "oke", "siap", "mantap", "wajar", "biasa", "lanjut", "cukup",
+    "gitu", "begitu", "seperti", "macam", "hal", "perkara", "urusan", "maksud", "maksudmu",
+    "yaudah", "baiklah", "sampai", "jumpa", "menurut", "menurutmu", "pendapat", "pendapatmu",
+    "pikir", "pikirmu",
+    // English
+    "hello", "hi", "hey", "good", "morning", "afternoon", "evening", "night", "thanks",
+    "thank", "sorry", "please", "you", "your", "yours", "what", "how", "why", "who", "when",
+    "where", "about", "think", "know", "tell", "just", "really", "very", "here", "there",
+    "well", "fine", "okay", "yes", "yeah", "nope", "not", "don", "cant", "will", "would",
+    "could", "should", "have", "has", "had", "been", "are", "was", "were", "with", "from",
+    "that", "this", "these", "those", "them", "they", "their", "our", "ours", "some", "more",
+    "much", "many", "very", "also", "then", "now", "today", "tomorrow", "yesterday", "doing",
+    "talk", "talking", "say", "said", "want", "like", "need", "going", "come", "look",
+    "sure", "great", "nice", "true", "right", "thing", "stuff", "matter", "bye", "goodbye",
+    "farewell", "opinion", "thoughts",
+];
+
+const MAX_TOPICS: usize = 16;
+const MAX_RECENT_THEMES: usize = 8;
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match trimmed.char_indices().nth(max) {
+        Some((i, _)) => {
+            let cut = trimmed[..i].rfind(' ').filter(|&p| p > max / 2).unwrap_or(i);
+            format!("{}...", &trimmed[..cut])
+        }
+        None => trimmed,
+    }
+}
+
+/// Extract a concise `(label, stemmed_keywords)` topic from a spoken line.
+pub fn extract_topic(text: &str, tokens: &[String]) -> Option<(String, Vec<String>)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut stems: Vec<String> = Vec::new();
+    for raw in tokens {
+        let low = raw.to_lowercase();
+        if low.len() < 3
+            || lang::is_function_word(&low)
+            || TOPIC_STOPWORDS.contains(&low.as_str())
+        {
+            continue;
+        }
+        let stem = lang::stem_id(&low).to_owned();
+        if stem.len() < 3 || TOPIC_STOPWORDS.contains(&stem.as_str()) {
+            continue;
+        }
+        if !stems.contains(&stem) {
+            words.push(low);
+            stems.push(stem);
+        }
+        if stems.len() >= 6 {
+            break;
+        }
+    }
+    let valid = stems.len() >= 2
+        || (stems.len() == 1 && stems[0].len() >= 4 && trimmed.chars().count() >= 6);
+    if !valid {
+        return None;
+    }
+    let label = clip_chars(&words.iter().take(4).cloned().collect::<Vec<_>>().join(" "), 48);
+    if label.is_empty() {
+        return None;
+    }
+    Some((label, stems))
+}
+
+/// Whether text mentions children, feeding kids, or childcare in EN/ID.
+pub fn mentions_children(text: &str) -> bool {
+    let low = text.to_lowercase();
+    [
+        "anak",
+        "child",
+        "children",
+        "little one",
+        "menyuapi",
+        "mengasuh",
+        "menjaga anak",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Memory {
     pub episodes: Vec<Episode>,
@@ -203,6 +331,12 @@ pub struct Memory {
     /// Terrible news they have not seen for themselves yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tidings: Vec<Tiding>,
+    /// Persistent developed conversation topics (oldest first, newest last).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<TopicThread>,
+    /// Recent conversation theme tags used to rotate variety across talks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_themes: Vec<String>,
 }
 
 /// Whether two lines are the same words, whatever their capitals and stops.
@@ -511,6 +645,225 @@ impl Memory {
         found.truncate(limit);
         found
     }
+
+    /// Record a conversation theme tag (keeps the last `MAX_RECENT_THEMES`).
+    pub fn note_theme(&mut self, theme: &str) {
+        let tag = theme.trim().to_lowercase();
+        if tag.is_empty() {
+            return;
+        }
+        self.recent_themes.push(tag);
+        if self.recent_themes.len() > MAX_RECENT_THEMES {
+            let excess = self.recent_themes.len() - MAX_RECENT_THEMES;
+            self.recent_themes.drain(..excess);
+        }
+    }
+
+    /// Count how many times `theme` appeared in the last `window` theme entries.
+    pub fn recent_theme_hits(&self, theme: &str, window: usize) -> usize {
+        let tag = theme.trim().to_lowercase();
+        self.recent_themes
+            .iter()
+            .rev()
+            .take(window)
+            .filter(|t| t.as_str() == tag)
+            .count()
+    }
+
+    fn stems_of(tokens: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for t in tokens {
+            let low = t.to_lowercase();
+            if low.len() < 3
+                || lang::is_function_word(&low)
+                || TOPIC_STOPWORDS.contains(&low.as_str())
+            {
+                continue;
+            }
+            let stem = lang::stem_id(&low).to_owned();
+            if stem.len() >= 3 && !TOPIC_STOPWORDS.contains(&stem.as_str()) && !out.contains(&stem) {
+                out.push(stem);
+            }
+        }
+        out
+    }
+
+    fn keyword_match(thread: &TopicThread, stems: &[String]) -> (usize, usize) {
+        let mut shared = 0_usize;
+        let mut strong = 0_usize;
+        for s in stems {
+            if thread.keywords.iter().any(|k| k == s) {
+                shared += 1;
+                if s.len() >= 4 {
+                    strong += 1;
+                }
+            }
+        }
+        (shared, strong)
+    }
+
+    /// Find a remembered topic thread matching `tokens`, preferring threads
+    /// developed with `with`, then newest and deepest.
+    pub fn matching_topic(&self, with: &CharacterId, tokens: &[String]) -> Option<&TopicThread> {
+        let stems = Self::stems_of(tokens);
+        if stems.is_empty() || self.topics.is_empty() {
+            return None;
+        }
+        self.topics
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let (shared, strong) = Self::keyword_match(t, &stems);
+                if shared >= 2 || strong >= 1 {
+                    let same_person = usize::from(t.with == *with);
+                    Some(((same_person, shared, t.depth, t.last_day, i), t))
+                } else {
+                    None
+                }
+            })
+            .max_by_key(|(score, _)| *score)
+            .map(|(_, t)| t)
+    }
+
+    /// Record or develop a topic thread using both the partner's input and
+    /// this person's own response so neutral/creative discussions persist.
+    pub fn develop_topic(
+        &mut self,
+        with: &CharacterId,
+        day: i64,
+        player_text: &str,
+        tokens: &[String],
+        npc_reply: &str,
+        is_player: bool,
+    ) -> Option<(String, u32)> {
+        let stems = Self::stems_of(tokens);
+        let extracted = extract_topic(player_text, tokens);
+        let existing = if stems.is_empty() {
+            None
+        } else {
+            self.topics.iter().rposition(|t| {
+                let (shared, strong) = Self::keyword_match(t, &stems);
+                t.with == *with && (shared >= 2 || strong >= 1)
+            })
+        };
+
+        if let Some(idx) = existing {
+            let mut thread = self.topics.remove(idx);
+            thread.depth = thread.depth.saturating_add(1);
+            thread.last_day = day;
+            if !player_text.trim().is_empty() {
+                thread.player_said = clip_chars(player_text, 96);
+            }
+            if !npc_reply.trim().is_empty() {
+                thread.npc_thought = clip_chars(npc_reply, 110);
+            }
+            for s in stems {
+                if thread.keywords.len() >= 6 {
+                    break;
+                }
+                if !thread.keywords.contains(&s) {
+                    thread.keywords.push(s);
+                }
+            }
+            thread.shared_with.clear();
+            let result = (thread.label.clone(), thread.depth);
+            self.topics.push(thread);
+            return Some(result);
+        }
+
+        let (label, keywords) = extracted?;
+        let thread = TopicThread {
+            label: label.clone(),
+            keywords,
+            with: with.clone(),
+            last_day: day,
+            depth: 1,
+            player_said: clip_chars(player_text, 96),
+            npc_thought: clip_chars(npc_reply, 110),
+            shared_with: Vec::new(),
+        };
+        if self.topics.len() >= MAX_TOPICS {
+            // Evict oldest, lowest-depth non-`with` thread first (or oldest overall).
+            let victim = self
+                .topics
+                .iter()
+                .enumerate()
+                .min_by_key(|(i, t)| {
+                    let keep_player = usize::from(is_player && t.with == *with);
+                    (keep_player, t.depth, t.last_day, *i)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.topics.remove(victim);
+        }
+        self.topics.push(thread);
+        Some((label, 1))
+    }
+
+    /// Return up to `limit` most recent/deepest topic threads with `with`.
+    pub fn topics_with(&self, with: &CharacterId, limit: usize) -> Vec<&TopicThread> {
+        let mut found: Vec<(usize, &TopicThread)> = self
+            .topics
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.with == *with)
+            .collect();
+        found.sort_by_key(|(i, t)| std::cmp::Reverse((t.last_day, t.depth, *i)));
+        found.truncate(limit);
+        found.into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// Return up to `limit` most recent topic threads originating from someone else.
+    pub fn other_topics(&self, exclude: &CharacterId, limit: usize) -> Vec<&TopicThread> {
+        let mut found: Vec<(usize, &TopicThread)> = self
+            .topics
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.with != *exclude)
+            .collect();
+        found.sort_by_key(|(i, t)| std::cmp::Reverse((t.last_day, t.depth, *i)));
+        found.truncate(limit);
+        found.into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// Mark a topic as already shared with `listener`.
+    pub fn mark_topic_shared(&mut self, label: &str, listener: &CharacterId) {
+        if let Some(t) = self.topics.iter_mut().find(|t| t.label == label)
+            && !t.shared_with.contains(listener)
+        {
+            t.shared_with.push(listener.clone());
+        }
+    }
+
+    /// Adopt a topic thread heard from another villager into memory so it can
+    /// resurface in future conversations with the player or others.
+    pub fn adopt_shared_topic(&mut self, from: &CharacterId, day: i64, thread: &TopicThread) {
+        if let Some(existing) = self.topics.iter_mut().find(|t| {
+            t.label == thread.label || Self::keyword_match(t, &thread.keywords).0 >= 2
+        }) {
+            existing.last_day = existing.last_day.max(day);
+            existing.depth = existing.depth.max(thread.depth);
+            if existing.npc_thought.is_empty() {
+                existing.npc_thought = thread.npc_thought.clone();
+            }
+            return;
+        }
+        let mut adopted = thread.clone();
+        adopted.with = from.clone();
+        adopted.last_day = day;
+        adopted.shared_with = vec![from.clone()];
+        if self.topics.len() >= MAX_TOPICS {
+            let victim = self
+                .topics
+                .iter()
+                .enumerate()
+                .min_by_key(|(i, t)| (t.depth, t.last_day, *i))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.topics.remove(victim);
+        }
+        self.topics.push(adopted);
+    }
 }
 
 #[cfg(test)]
@@ -565,5 +918,60 @@ mod tests {
         m.fade(Some(&player), 10);
         assert_eq!(m.episodes.len(), 10);
         assert_eq!(m.player.count(Deed::Theft), 1);
+    }
+
+    #[test]
+    fn topic_threads_extract_evolve_and_survive_serde_roundtrip() {
+        let mut m = Memory::default();
+        let aru: CharacterId = "aru".into();
+        let sena: CharacterId = "sena".into();
+
+        // Plain greeting yields no topic thread.
+        let greet_tokens = lang::tokenize("Halo selamat pagi apa kabar?");
+        assert!(extract_topic("Halo selamat pagi apa kabar?", &greet_tokens).is_none());
+
+        // Neutral interesting topic creates a thread even with low emotional weight.
+        let line1 = "Bagaimana kalau kita bangun jembatan batu di sungai?";
+        let t1 = lang::tokenize(line1);
+        let dev1 = m.develop_topic(
+            &aru,
+            3,
+            line1,
+            &t1,
+            "Ide bagus, batu di hulu cukup kuat untuk menahan arus.",
+            true,
+        );
+        assert_eq!(dev1.as_ref().map(|(_, d)| *d), Some(1));
+        assert!(m.topics[0].label.contains("jembatan"));
+
+        // Follow-up develops the same thread and increments depth.
+        let line2 = "Jembatan itu bisa dipakai saat banjir datang.";
+        let t2 = lang::tokenize(line2);
+        let dev2 = m.develop_topic(
+            &aru,
+            4,
+            line2,
+            &t2,
+            "Kalau begitu tiangnya harus kita tancapkan lebih dalam.",
+            true,
+        );
+        assert_eq!(dev2.as_ref().map(|(_, d)| *d), Some(2));
+        assert_eq!(m.topics.len(), 1);
+        assert_eq!(m.topics[0].depth, 2);
+
+        // Sharing & round-trip serde check.
+        m.note_theme("children");
+        m.mark_topic_shared(&m.topics[0].label.clone(), &sena);
+        assert_eq!(m.recent_theme_hits("children", 4), 1);
+        assert!(m.matching_topic(&aru, &lang::tokenize("soal jembatan tadi")).is_some());
+
+        let json = serde_json::to_string(&m).expect("serialize memory");
+        let back: Memory = serde_json::from_str(&json).expect("deserialize memory");
+        assert_eq!(back, m);
+
+        // Backward compat: older JSON without topics/recent_themes still parses.
+        let old = r#"{"episodes":[],"player":{"entries":{}},"promises":[]}"#;
+        let old_m: Memory = serde_json::from_str(old).expect("old memory parses");
+        assert!(old_m.topics.is_empty() && old_m.recent_themes.is_empty());
     }
 }

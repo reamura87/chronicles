@@ -14,6 +14,7 @@ use terrain::smooth;
 
 mod dread;
 pub(crate) mod fauna_audio;
+pub(crate) mod timber_audio;
 mod synth;
 use synth::{Mixer, RATE};
 
@@ -162,6 +163,9 @@ struct Bus {
     /// Lock-free packed procedural fauna vocalizations.
     fauna: [AtomicU32; 4],
     fauna_cursor: AtomicU32,
+    /// Lock-free packed procedural woodcutting & axe combat SFX.
+    timber: [AtomicU32; 4],
+    timber_cursor: AtomicU32,
     speech: talk::voice::Channel,
     speech_gain: AtomicU32,
 }
@@ -186,6 +190,22 @@ impl Sound {
         let packed = fauna_audio::pack_call(species, variant, gain, pan, pitch);
         let slot = (self.0.fauna_cursor.fetch_add(1, Relaxed) as usize) % self.0.fauna.len();
         self.0.fauna[slot].store(packed, Relaxed);
+    }
+
+    pub(crate) fn trigger_timber(
+        &self,
+        sfx: timber_audio::TimberSfx,
+        variant: u8,
+        gain: f32,
+        pan: f32,
+        pitch: f32,
+    ) {
+        if gain <= 0.015 {
+            return;
+        }
+        let packed = timber_audio::pack_sfx(sfx, variant, gain, pan, pitch);
+        let slot = (self.0.timber_cursor.fetch_add(1, Relaxed) as usize) % self.0.timber.len();
+        self.0.timber[slot].store(packed, Relaxed);
     }
 }
 /// What has just happened that can be heard, since the frame before.
@@ -351,11 +371,13 @@ impl Iterator for Stream {
         if self.block == 0 {
             let levels = std::array::from_fn(|i| f32::from_bits(self.bus.targets[i].load(Relaxed)));
             let fauna_calls = std::array::from_fn(|i| self.bus.fauna[i].swap(0, Relaxed));
+            let timber_sfx = std::array::from_fn(|i| self.bus.timber[i].swap(0, Relaxed));
             self.mixer.set(
                 levels,
                 self.bus.contact.swap(0, Relaxed),
                 self.bus.happens.swap(0, Relaxed),
                 fauna_calls,
+                timber_sfx,
             );
         }
         self.block = self.block.wrapping_add(1);

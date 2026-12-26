@@ -236,6 +236,34 @@ impl WorldState {
         Ok(true)
     }
 
+    /// Relocates a dead character's body within the walk area bounds (e.g.
+    /// when picked up, placed down, or thrown). Living characters are left
+    /// untouched and return `Ok(false)`.
+    pub fn move_body(
+        &mut self,
+        id: &CharacterId,
+        to: GroundPoint,
+        area: &WalkArea,
+    ) -> Result<bool, WorldError> {
+        if self.character_life(id)?.is_alive() {
+            return Ok(false);
+        }
+        if to.x < area.bounds.min.x
+            || to.x > area.bounds.max.x
+            || to.z < area.bounds.min.z
+            || to.z > area.bounds.max.z
+        {
+            return Ok(false);
+        }
+        let state = self
+            .spatial
+            .get_mut(id)
+            .ok_or_else(|| WorldError::CharacterNotPlaced(id.clone()))?;
+        state.stop();
+        state.position = to;
+        Ok(true)
+    }
+
     fn require_walker(&self, character: &CharacterId) -> Result<(), WorldError> {
         if !self.character_life(character)?.is_alive() {
             return Err(WorldError::CharacterAlreadyDead(character.clone()));
@@ -445,5 +473,22 @@ mod tests {
         assert_eq!(world.step_controlled(&id, at(0,1), &area).unwrap().unwrap().to, at(0,1));
         world.kill_character(&id).unwrap();
         assert!(world.step_controlled(&id, at(0,1), &area).is_err());
+    }
+
+    #[test]
+    fn move_body_relocates_dead_characters_and_ignores_living() {
+        let (mut world, id) = setup();
+        world.place_character(&id, at(0, 0)).unwrap();
+        let area = WalkArea {
+            bounds: WalkRect { min: at(-5, -5), max: at(5, 5) },
+            obstacles: vec![WalkRect { min: at(2, 2), max: at(2, 2) }],
+        };
+        assert_eq!(world.move_body(&id, at(3, 1), &area), Ok(false));
+        assert_eq!(world.spatial_state(&id).unwrap().position(), at(0, 0));
+        world.kill_character(&id).unwrap();
+        assert_eq!(world.move_body(&id, at(9, 0), &area), Ok(false));
+        assert_eq!(world.spatial_state(&id).unwrap().position(), at(0, 0));
+        assert_eq!(world.move_body(&id, at(3, 1), &area), Ok(true));
+        assert_eq!(world.spatial_state(&id).unwrap().position(), at(3, 1));
     }
 }

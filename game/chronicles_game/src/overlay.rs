@@ -25,6 +25,9 @@ struct SettingsToggle;
 #[derive(Component)]
 struct CreationToggle;
 
+#[derive(Component)]
+struct InventoryToggle;
+
 pub struct Overlay;
 
 impl Plugin for Overlay {
@@ -95,6 +98,25 @@ fn spawn(mut commands: Commands) {
                 ));
             });
             row.spawn((
+                InventoryToggle,
+                Button,
+                Node {
+                    padding: UiRect::axes(Val::Px(7.), Val::Px(3.)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.14, 0.12, 0.08, 0.72)),
+            ))
+            .with_children(|button| {
+                button.spawn((
+                    Text::new("Inventori  J"),
+                    TextFont {
+                        font_size: 12.,
+                        ..default()
+                    },
+                    TextColor(QUIET),
+                ));
+            });
+            row.spawn((
                 SettingsToggle,
                 Button,
                 Node {
@@ -141,8 +163,10 @@ fn toggle(
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Query<&Interaction, (Changed<Interaction>, With<Toggle>)>,
     settings_btns: Query<&Interaction, (Changed<Interaction>, With<SettingsToggle>)>,
+    inv_btns: Query<&Interaction, (Changed<Interaction>, With<InventoryToggle>)>,
     creation_btns: Query<&Interaction, (Changed<Interaction>, With<CreationToggle>)>,
     mut settings: Option<ResMut<settings::Settings>>,
+    mut inventory: Option<ResMut<inventory::Inventory>>,
     mut creation: Option<ResMut<creation::Creation>>,
     mut panel: ResMut<Panel>,
     mut labels: Query<&mut Text, With<ToggleLabel>>,
@@ -154,6 +178,12 @@ fn toggle(
         c.open = !c.open;
     }
     let creating = creation.as_deref().is_some_and(|c| c.open);
+    if !creating
+        && inv_btns.iter().any(|i| *i == Interaction::Pressed)
+        && let Some(inv) = inventory.as_deref_mut()
+    {
+        inv.open = !inv.open;
+    }
     if !creating
         && settings_btns.iter().any(|i| *i == Interaction::Pressed)
         && let Some(s) = settings.as_deref_mut()

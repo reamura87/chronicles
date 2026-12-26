@@ -170,6 +170,68 @@ fn feeling(folk: Option<&folk::Folk>, i: usize) -> Option<(Cue, f32)> {
     Some((Cue::of_emotion(e), amount))
 }
 
+/// Arrange 2+ NPCs along a conversational semi-circle arc facing `me_home`
+/// with stable lateral ordering so speaker swaps never make NPCs trade places.
+fn group_spots(
+    me_home: Vec3,
+    members: &[(usize, Vec3)],
+    open: &dyn Fn(Vec3) -> bool,
+) -> Vec<(usize, Vec3)> {
+    let n = members.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let centroid = members.iter().fold(Vec3::ZERO, |acc, &(_, p)| acc + p) / n as f32;
+    let forward = (centroid - me_home).with_y(0.).normalize_or(Vec3::Z);
+    let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+
+    let mut sorted = members.to_vec();
+    sorted.sort_by(|&(ia, pa), &(ib, pb)| {
+        let la = (pa - me_home).dot(right);
+        let lb = (pb - me_home).dot(right);
+        la.total_cmp(&lb).then_with(|| ia.cmp(&ib))
+    });
+
+    let r0 = if n >= 4 { 2.15 } else { 1.95 };
+    let step = (0.56_f32).min(1.8 / (n - 1).max(1) as f32);
+    let radii = [r0, 1.75, 1.55, 2.20];
+    let tweaks = [0., 0.2, -0.2, 0.42, -0.42, 0.7, -0.7];
+    let mut placed: Vec<(usize, Vec3)> = Vec::with_capacity(n);
+
+    for (k, &(idx, _)) in sorted.iter().enumerate() {
+        let base_theta = (k as f32 - 0.5 * (n - 1) as f32) * step;
+        let clearance = |pt: Vec3| {
+            let mut min_d = (pt - me_home).with_y(0.).length();
+            for &(_, other) in &placed {
+                min_d = min_d.min((pt - other).with_y(0.).length());
+            }
+            min_d
+        };
+        let mut chosen = None;
+        let mut best: Option<(f32, Vec3)> = None;
+        'search: for &r in &radii {
+            for &dt in &tweaks {
+                let theta = base_theta + dt;
+                let dir = Quat::from_rotation_y(-theta) * forward;
+                let pt = me_home + dir * r;
+                let clr = clearance(pt);
+                if open(pt) && clr >= 0.85 {
+                    chosen = Some(pt);
+                    break 'search;
+                }
+                if best.is_none_or(|(b, _)| clr > b) {
+                    best = Some((clr, pt));
+                }
+            }
+        }
+        let spot = chosen
+            .or_else(|| best.map(|(_, p)| p))
+            .unwrap_or_else(|| me_home + forward * r0);
+        placed.push((idx, spot));
+    }
+    placed
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 pub(super) fn play(
     talk: Res<Talk>,
@@ -186,7 +248,11 @@ pub(super) fn play(
         Option<Res<daylight::Day>>,
         Option<Res<settings::Settings>>,
     ),
-    (session, fauna_pet): (Option<Res<SimulationSession>>, Option<Res<fauna::Petting>>),
+    (session, fauna_pet, timber): (
+        Option<Res<SimulationSession>>,
+        Option<Res<fauna::Petting>>,
+        Option<Res<crate::timber::Timber>>,
+    ),
     (together, chats, ailing, alarm, blade, cries): (
         Res<Together>,
         Res<chat::Chats>,
@@ -212,27 +278,52 @@ pub(super) fn play(
     let neural_on = game_settings.as_deref().is_none_or(|s| s.neural_animation);
     let me = player.index;
     let s = talk.session.as_ref();
+    let in_group = s.is_some() && !talk.companions.is_empty();
     // Two who open a talk in each other's arms make room first, and keep it
-    // for as long as they talk.
-    let room = s.and_then(|s| {
-        let (a, b) = (stands[me]?, stands[s.partner]?);
-        let homes = [a.home, b.home];
-        let act = s.worn();
-        let who = persona(s.partner, &cast, folk, &seeds);
-        let like = bearing::distance(who, act.cue, act.strength);
-        let near = parts[s.partner].apart.unwrap_or(like);
-        let others: Vec<Vec3> = (0..count)
-            .filter(|&k| k != me && k != s.partner)
+    // for as long as they talk. Multi-party talks use an arc around the player.
+    let room = if in_group {
+        None
+    } else {
+        s.and_then(|s| {
+            let (a, b) = (stands[me]?, stands[s.partner]?);
+            let homes = [a.home, b.home];
+            let act = s.worn();
+            let who = persona(s.partner, &cast, folk, &seeds);
+            let like = bearing::distance(who, act.cue, act.strength);
+            let near = parts[s.partner].apart.unwrap_or(like);
+            let others: Vec<Vec3> = (0..count)
+                .filter(|&k| k != me && k != s.partner)
+                .filter_map(|k| Some(stands[k]?.at))
+                .collect();
+            let open = |to: Vec3| {
+                footing(control.as_deref(), to)
+                    && others.iter().all(|o| (*o - to).with_y(0.).length() > 0.55)
+            };
+            let kept = parts[me].room.filter(|r| r.holds(homes));
+            kept.or_else(|| Room::between(homes, [a.at, b.at], near, &open))
+        })
+    };
+    parts[me].room = room;
+    let group_slots: Vec<(usize, Vec3)> = if in_group
+        && let Some(me_stand) = stands[me]
+    {
+        let group_ids = talk.participants();
+        let members: Vec<(usize, Vec3)> = group_ids
+            .iter()
+            .filter_map(|&idx| Some((idx, stands[idx]?.home)))
+            .collect();
+        let bystanders: Vec<Vec3> = (0..count)
+            .filter(|&k| k != me && !group_ids.contains(&k))
             .filter_map(|k| Some(stands[k]?.at))
             .collect();
         let open = |to: Vec3| {
             footing(control.as_deref(), to)
-                && others.iter().all(|o| (*o - to).with_y(0.).length() > 0.55)
+                && bystanders.iter().all(|o| (*o - to).with_y(0.).length() > 0.55)
         };
-        let kept = parts[me].room.filter(|r| r.holds(homes));
-        kept.or_else(|| Room::between(homes, [a.at, b.at], near, &open))
-    });
-    parts[me].room = room;
+        group_spots(me_stand.home, &members, &open)
+    } else {
+        Vec::new()
+    };
     // The listener first: the player's figure answers what they do.
     let mut order: Vec<usize> = (0..count).collect();
     order.sort_by_key(|&i| s.is_none_or(|s| s.partner != i));
@@ -255,10 +346,24 @@ pub(super) fn play(
         let taken = share.as_ref().is_some_and(|s| s.begun || s.stand.is_some());
         let partner = s.map(|s| s.partner);
         let mut blow = None;
-        // Who talks, and with whom: with the player, in real time, or with
-        // another resident while the world goes on.
-        let spoken = match s.filter(|_| partner == Some(i)) {
-            Some(s) => Some((s, me)),
+        // Who talks, and with whom: with the player (including group companions),
+        // with another NPC during live group banter, or in background chats.
+        let spoken = match talk.session_of(i) {
+            Some(ses) => {
+                let with = if in_group
+                    && let Some(btarget) = talk.banter_target
+                    && let Some(active) = s
+                {
+                    if i == active.partner {
+                        btarget
+                    } else {
+                        active.partner
+                    }
+                } else {
+                    me
+                };
+                Some((ses, with))
+            }
             None => chats.side(i),
         };
 
@@ -388,8 +493,9 @@ pub(super) fn play(
                 (d.speech, d.mood.round) = (frame.open, frame.round);
             }
         } else if let Some((s, with)) = spoken {
-            let real = partner == Some(i);
+            let real = talk.session_of(i).is_some();
             d.awake = real;
+            let _ = partner;
             let other = stands[with];
             d.toward = other.map(|o| o.at);
             d.look = other.map(|o| o.eyes);
@@ -474,7 +580,12 @@ pub(super) fn play(
                     home + bearing::place(home, o.home, Some(0.5 * (gap + near)))
                 };
                 let most = if real { f32::INFINITY } else { LEANS };
-                if let Some(room) = room.filter(|_| real) {
+                if real
+                    && let Some(&(_, spot)) = group_slots.iter().find(|&&(idx, _)| idx == i)
+                {
+                    d.aside = (spot - home).with_y(0.);
+                    d.yields = true;
+                } else if let Some(room) = room.filter(|_| real) {
                     let there = room.other(near);
                     // Shut in, they still do not stand in each other.
                     let blocked = !footing(control.as_deref(), there);
@@ -531,7 +642,9 @@ pub(super) fn play(
                 let other = stands[s.partner];
                 d.toward = other.map(|o| o.at);
                 d.look = other.map(|o| o.eyes);
-                if let Some(room) = room {
+                if in_group {
+                    (d.aside, d.yields) = (Vec3::ZERO, true);
+                } else if let Some(room) = room {
                     (d.aside, d.yields) = (room.back, true);
                 }
                 let speaks = s.speaking > 0.;
@@ -751,12 +864,96 @@ pub(super) fn play(
             let helper = ailing.beside(i).and_then(|k| stands[k]);
             lie(&mut d, who, &pose, &ailing, i, helper);
             part.gestures = Gestures::default();
+            if together.limp_carried(i) {
+                // Keep dead face/pallor/fixed gaze, but let carry::borne drive the cradled body.
+                d.down = None;
+            }
             d.buried = i != me
                 && folk.is_some_and(|f| {
                     let p = f.society.get(f.mind(i));
                     p.and_then(|p| p.death)
                         .is_some_and(|day| day < f.society.date)
                 });
+        } else if let Some(age) = together.throw_cue(i)
+            && !editor.open
+            && share.is_none()
+        {
+            d.awake = true;
+            d.act = Some(chronicles_motion::person::Doing {
+                act: Gesture::WardOff,
+                own: who.seed,
+                seed: 0x7468_726f,
+                strength: 0.9,
+                age,
+                turn: 0x7468_726f,
+            });
+        } else if let Some(s) = blade.strike.filter(|s| s.with_axe)
+            && !editor.open
+            && share.is_none()
+        {
+            let [attacker, victim] = s.who;
+            if i == attacker {
+                if let Some(v) = stands[victim] {
+                    d.toward = Some(v.chest);
+                    d.look = Some(v.eyes);
+                }
+                d.awake = true;
+                d.act = Some(chronicles_motion::person::Doing {
+                    act: Gesture::ChopTree,
+                    own: who.seed,
+                    seed: 0x6178_656b,
+                    strength: 1.0,
+                    age: s.age,
+                    turn: 0x6178_656b,
+                });
+                d.bearing.tense = d.bearing.tense.max(0.85);
+            } else if i == victim && s.age >= s.times.hit {
+                if let Some(a) = stands[attacker] {
+                    d.toward = Some(a.chest);
+                    d.look = Some(a.eyes);
+                }
+                d.awake = true;
+                d.mood.squint = d.mood.squint.max(0.82);
+                d.mood.open = d.mood.open.max(0.55);
+                d.act = Some(chronicles_motion::person::Doing {
+                    act: Gesture::Buckle,
+                    own: who.seed,
+                    seed: 0x6178_6576,
+                    strength: 1.0,
+                    age: (s.age - s.times.hit).max(0.),
+                    turn: 0x6178_6576,
+                });
+            }
+        } else if let Some((attacker, victim, age, is_punch)) = talk.strike_cue
+            && !editor.open
+        {
+            if i == attacker && age < 0.75 {
+                d.awake = true;
+                d.act = Some(chronicles_motion::person::Doing {
+                    act: Gesture::AlmostSlap,
+                    own: who.seed,
+                    seed: if is_punch { 0x7075_6e63 } else { 0x736c_6170 },
+                    strength: if is_punch { 1.0 } else { 0.85 },
+                    age,
+                    turn: if is_punch { 0x7075_6e63 } else { 0x736c_6170 },
+                });
+            } else if i == victim && age > 0.12 && age < 0.85 {
+                d.awake = true;
+                d.mood.squint = d.mood.squint.max(0.75);
+                d.mood.open = d.mood.open.max(0.45);
+                d.act = Some(chronicles_motion::person::Doing {
+                    act: if is_punch {
+                        Gesture::Buckle
+                    } else {
+                        Gesture::Wince
+                    },
+                    own: who.seed,
+                    seed: if is_punch { 0x6275_636b } else { 0x7769_6e63 },
+                    strength: if is_punch { 0.95 } else { 0.80 },
+                    age: age - 0.12,
+                    turn: if is_punch { 0x6275_636b } else { 0x7769_6e63 },
+                });
+            }
         }
         if let Some((frame, cue)) = cries.frame(i).filter(|_| !editor.open) {
             // What pain does to the mouth stays, under what it cries.
@@ -796,6 +993,29 @@ pub(super) fn play(
             d.bearing.toward = d.bearing.toward.max(0.5);
             d.bearing.droop = d.bearing.droop.max(0.18);
         }
+        if i == me
+            && !editor.open
+            && s.is_none()
+            && !ailing.lies(i)
+            && share.is_none()
+            && let Some(t) = timber.as_deref()
+            && let Some((act, turn, age, target)) = t.active_act()
+        {
+            if let Some(pos) = target {
+                d.toward = Some(pos);
+                d.look = Some(pos);
+            }
+            d.awake = true;
+            d.act = Some(chronicles_motion::person::Doing {
+                act,
+                own: who.seed,
+                seed: u64::from(turn),
+                strength: 1.0,
+                age,
+                turn,
+            });
+            d.bearing.tense = d.bearing.tense.max(0.45);
+        }
         if pose.direction != d {
             pose.direction = d;
         }
@@ -810,6 +1030,10 @@ fn skin_contact_act(act: Option<Gesture>) -> bool {
         Some(
             Gesture::Tend
                 | Gesture::Pet
+                | Gesture::ChopTree
+                | Gesture::LimbTree
+                | Gesture::SplitLog
+                | Gesture::DragLog
                 | Gesture::TieHair
                 | Gesture::LetDownHair
                 | Gesture::TuckHair
@@ -988,6 +1212,12 @@ fn ebbs(d: &mut figure::Direction, who: Persona, pose: &figure::Pose, down: Down
 /// What shows in the face of somebody who has somebody dear at hand, by their
 /// own way of showing it, and more so while they look at each other.
 fn fond(share: &together::Share, glance: f32) -> Option<(Cue, f32)> {
+    if share.resisting {
+        return Some((Cue::Angry, 0.90));
+    }
+    if share.resisted {
+        return None;
+    }
     let near = !matches!(share.deed, Deed::Handshake | Deed::Salim);
     let cue = if near && share.warmth > 0.6 {
         Cue::Love
@@ -1097,4 +1327,46 @@ fn regard(
     d.bearing.toward -= 0.8 * shy;
     d.bearing.closed = (d.bearing.closed + 0.5 * shy).min(1.);
     d.bearing.tense = (d.bearing.tense + 0.4 * shy + 0.3 * between.sore * near).min(1.);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_spots_separates_npcs_and_preserves_seat_order_across_speaker_swaps() {
+        let me = Vec3::ZERO;
+        let pair_ab = [(1, Vec3::new(-0.8, 0., -1.4)), (2, Vec3::new(0.8, 0., -1.4))];
+        let pair_ba = [(2, Vec3::new(0.8, 0., -1.4)), (1, Vec3::new(-0.8, 0., -1.4))];
+        let spots_ab = group_spots(me, &pair_ab, &|_| true);
+        let spots_ba = group_spots(me, &pair_ba, &|_| true);
+        assert_eq!(spots_ab.len(), 2);
+        assert_eq!(
+            spots_ab, spots_ba,
+            "seat order must not swap when active speaker changes"
+        );
+        let d_pair = (spots_ab[0].1 - spots_ab[1].1).with_y(0.).length();
+        assert!(d_pair >= 0.85, "two NPCs too close: {d_pair}");
+        for &(_, p) in &spots_ab {
+            assert!(
+                (p - me).with_y(0.).length() >= 0.85,
+                "NPC too close to player: {p}"
+            );
+        }
+
+        let trio = [
+            (1, Vec3::new(-1.0, 0., -1.5)),
+            (2, Vec3::new(0.0, 0., -1.6)),
+            (3, Vec3::new(1.0, 0., -1.5)),
+        ];
+        let spots_trio = group_spots(me, &trio, &|_| true);
+        assert_eq!(spots_trio.len(), 3);
+        for i in 0..spots_trio.len() {
+            assert!((spots_trio[i].1 - me).with_y(0.).length() >= 0.85);
+            for j in (i + 1)..spots_trio.len() {
+                let d = (spots_trio[i].1 - spots_trio[j].1).with_y(0.).length();
+                assert!(d >= 0.85, "trio NPCs {i} and {j} too close: {d}");
+            }
+        }
+    }
 }

@@ -23,10 +23,17 @@ fn basin(i: usize) -> u32 {
     if x == EXTENT {
         return 0;
     }
-    if x.abs().max(z.abs()) > R {
-        return (land().outer_depth(x, z, land().vertex(x, z)) * 1000.).round() as u32;
+    let r = land();
+    if !r.is_classic() {
+        let bed = r.vertex(x, z);
+        return r
+            .water_level(x as f32, z as f32)
+            .map_or(0, |lvl| ((lvl - bed) * 1000.).round().max(0.) as u32);
     }
-    ((WATER - land().vertex(x, z)) * 1000.).round().max(0.) as u32
+    if x.abs().max(z.abs()) > R {
+        return (r.outer_depth(x, z, r.vertex(x, z)) * 1000.).round() as u32;
+    }
+    ((WATER - r.vertex(x, z)) * 1000.).round().max(0.) as u32
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

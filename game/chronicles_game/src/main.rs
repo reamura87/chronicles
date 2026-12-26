@@ -1,11 +1,14 @@
 use bevy::render::view::RenderLayers;
 mod gathering;
+mod inventory;
+mod timber;
 mod hydro;
 mod water_view;
 
 #[derive(Resource)]
 struct WaterSurvey;
 mod terrain;
+mod geology;
 mod relief;
 mod breeze;
 mod portrait;
@@ -119,8 +122,20 @@ struct SimulationHud;
 struct ResidentVisual(CharacterId);
 
 fn preview_engine(market_day: bool) -> SimulationEngine {
+    preview_engine_at_hour(market_day, 0)
+}
+
+fn preview_engine_at_hour(market_day: bool, start_hour: u32) -> SimulationEngine {
     let start_date = GameDate::new(2026, 1, 1).expect("valid start date");
-    let mut simulation = SimulationEngine::new(start_date, terrain::land().0, if market_day { needs::MARKET_DAY_TICKS } else { 4 });
+    let period = if market_day { needs::MARKET_DAY_TICKS } else { 4 };
+    let mut simulation = SimulationEngine::new(start_date, terrain::land().0, period);
+    // Advance clock before spawning residents so walking routes stay valid and needs do not drain.
+    if start_hour > 0 {
+        let advance_ticks = (u64::from(period) * u64::from(start_hour % 24)) / 24;
+        for _ in 0..advance_ticks {
+            let _ = simulation.advance();
+        }
+    }
 
     for resident in RESIDENTS {
         simulation
@@ -148,6 +163,36 @@ fn preview_engine(market_day: bool) -> SimulationEngine {
 
     needs::start(&mut simulation, market_day);
     simulation
+}
+
+fn place_debug_002_pair(simulation: &mut SimulationEngine, control: &direct::Control) {
+    use chronicles_core::BiologicalNeedKind::{Food, Sleep, Water};
+    // Stand Luma (2) and Sena (1) face-to-face right in front of Aru (0, 0),
+    // spaced 1.6m apart with clear space behind them for the group arc & camera.
+    for (idx, pos) in [
+        (1, GroundPoint { x: -8, z: -14 }),
+        (2, GroundPoint { x: 8, z: -14 }),
+    ] {
+        if control.area.open(pos) {
+            let _ = simulation.relocate_debug(&direct::actor(idx), pos, &control.area);
+        }
+        let _ = simulation.execute(SimulationCommand::SetWalkingRoute {
+            character: direct::actor(idx),
+            route: None,
+        });
+    }
+    // Keep all three residents comfortable at midday so needs::plan never sends
+    // Sena or Luma off to debug-001 need sites even after a conversation ends.
+    for idx in 0..3 {
+        let character = direct::actor(idx);
+        for kind in [Food, Water, Sleep] {
+            let _ = simulation.execute(SimulationCommand::SetBiologicalNeedLevel {
+                character: character.clone(),
+                kind,
+                level: 95,
+            });
+        }
+    }
 }
 
 fn main() {
@@ -255,7 +300,16 @@ fn main() {
         && !std::env::args().any(|a| {
             a == "--skip-creation" || a.starts_with("--capture") || a.starts_with("--profile")
         });
-    let mut simulation = preview_engine(!patrol);
+    let mut simulation = preview_engine_at_hour(
+        !patrol,
+        if terrain::is_debug_002() {
+            12
+        } else if terrain::is_debug_003() {
+            8
+        } else {
+            0
+        },
+    );
     let mut app = App::new();
     if !patrol && !legacy && !debug_001 {
         let (active_roster, proc_sim, mut proc_ctrl, mut proc_village, proc_folk) =
@@ -283,6 +337,12 @@ fn main() {
         let mut initial_weather = weather::Weather::default();
         initial_weather.start_clear(simulation.tick() + 360);
         app.insert_resource(active_roster)
+            .insert_resource(save::Slot {
+                directory: "saves".into(),
+                autosave: true,
+                dirty: false,
+                message: String::new(),
+            })
             .insert_resource(initial_weather)
             .insert_resource(proc_village)
             .insert_resource(proc_folk)
@@ -301,9 +361,17 @@ fn main() {
     } else if !patrol && !legacy {
         roster::Roster::classic().activate();
         app.init_resource::<roster::Roster>();
+        let pure_debug_002 = terrain::is_debug_002();
+        let pure_debug_003 = terrain::is_debug_003();
         simulation.rescale_day(DAY).expect("valid world clock");
-        println!("Debug 001 (Aru/Sena/Luma) | World seed {} | one hour per day at 1x",terrain::land().0);
-        let player=direct::initialize(&mut simulation);
+        if pure_debug_002 {
+            println!("Debug 002 (Midday 3-Person Talk: Aru + Luma & Sena) | 12:00 | Dekati Luma/Sena lalu tekan Enter untuk gabung");
+        } else if pure_debug_003 {
+            println!("Debug 003 (Woodcutting & Axe Combat) | 08:00 | Klik Kiri: Tebang/Bersihkan/Belah | G: Tarik Log | E: Simpan Papan | Y: Tebas NPC dengan Kapak");
+        } else {
+            println!("Debug 001 (Aru/Sena/Luma) | World seed {} | one hour per day at 1x",terrain::land().0);
+        }
+        let mut player=direct::initialize(&mut simulation);
         let mut control=direct::Control::default();
         if std::env::args().any(|arg|arg=="--harvest-preview") {
             // Reproduce the west grove through normal collision-checked steps.
@@ -399,7 +467,68 @@ fn main() {
             let path=if river {"saves/river-preview"}else if at_sea {"saves/ocean-preview"}else{"saves/expedition-preview"};
             app.insert_resource(save::Slot{directory:path.into(),..default()});
         }
-        app.insert_resource(folk::Folk::new(&simulation));
+        let pure_debug_001 = std::env::args().any(|arg| arg == "--debug-001");
+        let has_preview_slot = std::env::args().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--grove-preview"
+                    | "--crossing-preview"
+                    | "--talk-preview"
+                    | "--hair-preview"
+                    | "--desert-preview"
+                    | "--water-preview"
+                    | "--ocean-preview"
+                    | "--river-preview"
+                    | "--expedition-preview"
+                    | "--build-preview"
+            )
+        });
+        if pure_debug_003 && !has_preview_slot {
+            if let Some((_tree, spot)) = timber::debug_003_spawn(&control) {
+                let _ = simulation.relocate_debug(&direct::actor(player.index), spot, &control.area);
+            }
+            let mut initial_weather = weather::Weather::default();
+            initial_weather.start_clear(simulation.tick() + 360);
+            app.insert_resource(initial_weather);
+            app.insert_resource(timber::Timber::with_debug_axe());
+            app.insert_resource(save::Slot {
+                directory: "saves/debug-003".into(),
+                autosave: true,
+                dirty: false,
+                message: String::new(),
+            });
+            player.feedback = "Debug 003: Kapak siap! Klik Kiri: Tebang/Bersihkan/Belah | G: Tarik Log | E: Simpan Papan | Y: Tebas NPC dengan Kapak".into();
+            app.insert_resource(folk::Folk::new_debug_001(&simulation));
+        } else if pure_debug_002 && !has_preview_slot {
+            place_debug_002_pair(&mut simulation, &control);
+            let mut initial_weather = weather::Weather::default();
+            initial_weather.start_clear(simulation.tick() + 360);
+            app.insert_resource(initial_weather);
+            app.insert_resource(save::Slot {
+                directory: "saves/debug-002".into(),
+                autosave: true,
+                dirty: false,
+                message: String::new(),
+            });
+            let mut folk_res = folk::Folk::new_debug_002(&simulation);
+            let mut chats = talk::init_debug_002_chat(&mut folk_res, &mut simulation);
+            let _ = &mut chats;
+            app.insert_resource(chats);
+            app.insert_resource(folk_res);
+        } else if pure_debug_001 && !has_preview_slot {
+            let mut initial_weather = weather::Weather::default();
+            initial_weather.start_clear(simulation.tick() + 360);
+            app.insert_resource(initial_weather);
+            app.insert_resource(save::Slot {
+                directory: "saves/debug-001".into(),
+                autosave: true,
+                dirty: false,
+                message: String::new(),
+            });
+            app.insert_resource(folk::Folk::new_debug_001(&simulation));
+        } else {
+            app.insert_resource(folk::Folk::new(&simulation));
+        }
         if std::env::args().any(|arg| arg == "--build-preview") {
             let mut v = build::Village::default();
             build::seed_preview(&mut v);
@@ -460,9 +589,10 @@ fn main() {
             distance: if legacy || patrol || std::env::args().any(|arg|arg=="--water-preview") {13.} else {19.},
         })
         .init_resource::<PreviewVision>()
-        .add_systems(Startup, (setup_scene, studio::spawn, studio::spawn_generator, studio::spawn_sound, vision::spawn_screen, needs::sync_site_props))
+        .add_systems(Startup, (setup_scene, studio::spawn, studio::spawn_generator, studio::spawn_sound, vision::spawn_screen, needs::sync_site_props, timber::spawn_prompt))
         .add_plugins(PreviewControls)
         .add_plugins(settings::SettingsPlugin)
+        .add_plugins(inventory::InventoryPlugin)
         .add_plugins(creation::CreationPlugin)
         .add_plugins(overlay::Overlay)
         .run();
@@ -478,9 +608,16 @@ impl Plugin for PreviewControls {
         app.add_plugins((talk::Conversations, build::VillageBuild));
         app.add_systems(PreUpdate,studio::listen.after(bevy::input::InputSystem).before(bevy::ui::UiSystem::Focus));
         app.init_resource::<roster::Roster>()
+            .init_resource::<timber::Timber>()
             .init_resource::<Assets<bevy::render::mesh::skinning::SkinnedMeshInverseBindposes>>()
-            .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Generator>().init_resource::<studio::Desk>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<figure::blood::Spilt>().init_resource::<Assets<portrait::Portrait>>().init_resource::<Assets<cloth::Cloth>>().init_resource::<Assets<figure::blood::liquid::Blood>>()
-            .init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
+            .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Generator>().init_resource::<studio::Desk>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<figure::blood::Spilt>().init_resource::<Assets<portrait::Portrait>>().init_resource::<Assets<cloth::Cloth>>().init_resource::<Assets<figure::blood::liquid::Blood>>();
+        let reset = std::env::args().any(|a| a == "--reset");
+        if reset {
+            app.add_systems(Startup, save::reset_world_save);
+        } else if !std::env::args().any(|a| a == "--fresh") {
+            app.add_systems(Startup, save::autoload_world);
+        }
+        app.init_resource::<market::Player>().init_resource::<save::Slot>().add_systems(
             Update,
             (
                 roster::sync_active,
@@ -499,7 +636,7 @@ impl Plugin for PreviewControls {
                     vision::update_vision,
                     advance_simulation,
                     planet::rebase.run_if(resource_exists::<direct::Control>),
-                ).chain().run_if(save::ordinary_frame).run_if(studio::closed).run_if(build::closed).run_if(settings::closed).run_if(creation::closed),
+                ).chain().run_if(save::ordinary_frame).run_if(studio::closed).run_if(build::closed).run_if(settings::closed).run_if(creation::closed).run_if(inventory::closed),
                 sync_camera.run_if(legacy_controls),
                 vision::sync_screen,
                 travel::marker.run_if(legacy_controls),
@@ -507,6 +644,13 @@ impl Plugin for PreviewControls {
                 (render_residents,direct::interpolate.run_if(resource_exists::<direct::Control>)).chain(),
                 viewpoint::look.run_if(resource_exists::<direct::Control>),
                 (figure::animate,direct::follow.run_if(resource_exists::<direct::Control>)).chain(),
+                timber::step
+                    .after(figure::animate)
+                    .run_if(resource_exists::<direct::Control>)
+                    .run_if(resource_exists::<Assets<Mesh>>)
+                    .run_if(resource_exists::<Assets<StandardMaterial>>)
+                    .run_if(resource_exists::<Assets<breeze::Foliage>>)
+                    .run_if(resource_exists::<Assets<Image>>),
                 (figure::joints,figure::drape,figure::blood::bleed,figure::pupils,figure::weep,figure::blink,figure::fasten).chain().run_if(resource_exists::<Assets<Mesh>>),
                 (viewpoint::isolate,viewpoint::sync,viewpoint::lighting,viewpoint::shade).chain().run_if(resource_exists::<direct::Control>),
                 figure::move_hair.after(weather::update).run_if(resource_exists::<Assets<Mesh>>),
@@ -1731,14 +1875,14 @@ mod tests {
         let world=app.world_mut();
         assert_eq!(world.resource::<Assets<Image>>().len(),4);
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
-        // Seven meshes per resident (including the welded skin), excluding hidden blueprint ghosts and village site props.
-        assert_eq!(world.query_filtered::<&Mesh3d,(Without<build::GhostVisual>, Without<needs::VillageSiteProp>)>().iter(world).count(),21);
+        // Seven meshes per resident (including the welded skin), excluding hidden blueprint ghosts, village site props, and timber props.
+        assert_eq!(world.query_filtered::<&Mesh3d,(Without<build::GhostVisual>, Without<needs::VillageSiteProp>, Without<timber::TimberVisual>)>().iter(world).count(),21);
         keys(&mut app,&[KeyCode::Tab,KeyCode::KeyI],0);
         let world=app.world_mut();
         let t=world.query_filtered::<&Transform,With<Camera3d>>().single(world).unwrap();
         assert!((t.translation.x-2.0).abs()<0.001);
         assert_eq!(world.resource::<market::Player>().index,0);
-        assert_eq!(world.query_filtered::<&Mesh3d,(Without<build::GhostVisual>, Without<needs::VillageSiteProp>)>().iter(world).count(),21);
+        assert_eq!(world.query_filtered::<&Mesh3d,(Without<build::GhostVisual>, Without<needs::VillageSiteProp>, Without<timber::TimberVisual>)>().iter(world).count(),21);
         let visible=|app:&mut App| {
             let world=app.world_mut();
             world.query_filtered::<&Visibility,With<figure::Pose>>().iter(world)
@@ -2077,5 +2221,86 @@ mod tests {
         assert_eq!(harvest_bag(&a,0).wood,0);
         assert!(!a.world().resource::<direct::Control>().area.open(tree));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn debug_002_startup_initializes_midday_without_panic() {
+        roster::Roster::classic().activate();
+        let mut sim = preview_engine_at_hour(true, 12);
+        sim.rescale_day(DAY).expect("valid world clock");
+        let player = direct::initialize(&mut sim);
+        assert_eq!(player.index, 0);
+        let control = direct::Control::default();
+        place_debug_002_pair(&mut sim, &control);
+        let mut folk_res = folk::Folk::new_debug_002(&sim);
+        let chats = talk::init_debug_002_chat(&mut folk_res, &mut sim);
+
+        let day = daylight::Day::sample(sim.tick(), sim.ticks_per_day(), 0.);
+        assert!((day.hour - 12.0).abs() < 0.05, "expected ~12:00, got {}", day.hour);
+
+        assert_eq!(
+            sim.world().spatial_state(&direct::actor(0)).unwrap().position(),
+            GroundPoint { x: 0, z: 0 }
+        );
+        assert_eq!(
+            sim.world().spatial_state(&direct::actor(1)).unwrap().position(),
+            GroundPoint { x: -8, z: -14 }
+        );
+        assert_eq!(
+            sim.world().spatial_state(&direct::actor(2)).unwrap().position(),
+            GroundPoint { x: 8, z: -14 }
+        );
+
+        // All three needs must be comfortable at startup in debug-002.
+        for idx in [1, 2] {
+            let n = sim.world().biological_needs(&direct::actor(idx)).unwrap();
+            assert!(n.food >= 90, "resident {idx} food too low: {}", n.food);
+            assert!(n.water >= 90, "resident {idx} water too low: {}", n.water);
+            assert!(n.sleep >= 90, "resident {idx} sleep too low: {}", n.sleep);
+        }
+
+        assert!(matches!(chats.side(2), Some((_, 1))), "expected Luma & Sena conversing");
+        assert!(folk_res.along(1), "Sena must be held in Errand::Along");
+        assert!(folk_res.along(2), "Luma must be held in Errand::Along");
+
+        // Advance 20 ticks of the exact simulation loop while conversing: both stay put.
+        for _ in 0..20 {
+            if needs::advance(&mut sim, Some(&control.area)) {
+                folk_res.tick_with_village(&mut sim, &control, 0, None);
+                needs::pack_spares(&mut sim);
+                needs::plan(&mut sim, 0, true, &folk_res.kept());
+            }
+            sim.drain_events();
+        }
+        for (idx, expected) in [
+            (1, GroundPoint { x: -8, z: -14 }),
+            (2, GroundPoint { x: 8, z: -14 }),
+        ] {
+            let st = sim.world().spatial_state(&direct::actor(idx)).unwrap();
+            assert_eq!(st.position(), expected, "resident {idx} walked while talking");
+            assert!(st.destination().is_none(), "resident {idx} got a destination while talking");
+            assert!(st.need_visit().is_none(), "resident {idx} started a need visit while talking");
+        }
+
+        // After release, advance 10 more ticks: neither resumes a debug-001 patrol or need trip.
+        folk_res.release(&mut sim, &control.area, 1);
+        folk_res.release(&mut sim, &control.area, 2);
+        for _ in 0..10 {
+            if needs::advance(&mut sim, Some(&control.area)) {
+                folk_res.tick_with_village(&mut sim, &control, 0, None);
+                needs::pack_spares(&mut sim);
+                needs::plan(&mut sim, 0, true, &folk_res.kept());
+            }
+            sim.drain_events();
+        }
+        for (idx, expected) in [
+            (1, GroundPoint { x: -8, z: -14 }),
+            (2, GroundPoint { x: 8, z: -14 }),
+        ] {
+            let st = sim.world().spatial_state(&direct::actor(idx)).unwrap();
+            assert_eq!(st.position(), expected, "resident {idx} drifted after release");
+            assert!(st.destination().is_none(), "resident {idx} got a destination after release");
+            assert!(st.need_visit().is_none(), "resident {idx} started a need visit after release");
+        }
     }
 }

@@ -433,6 +433,11 @@ pub fn fallback(
     avoid: Option<&str>,
 ) -> (String, String) {
     let addr = address(society, npc, player, lang);
+    if let Some(m) = &j.manipulation {
+        let target_name = m.target.as_ref().map(|id| society.name_of(id));
+        let line = super::manipulate::fallback_reply(m, &addr, target_name.as_deref(), lang);
+        return (line, String::new());
+    }
     let parts = j.stance == Stance::Leaving && j.acts.contains(&Act::Farewell);
     let sour = npc.bonds.get(&player.id).is_some_and(|b| b.regard() < -0.1);
     let list = if parts {
@@ -562,6 +567,14 @@ pub fn fallback(
         if let Some(answer) = about_topic(society, npc, a, lang) {
             text = answer;
         }
+    } else if matches!(j.stance, Stance::Engaged | Stance::Warm | Stance::Polite)
+        && let Some(thread) = npc.memory.matching_topic(&player.id, &a.tokens)
+    {
+        let label = &thread.label;
+        text = match lang {
+            Lang::En => format!("Right, about {label} again — what do you think we should do next, {addr}?"),
+            Lang::Id => format!("Iya, soal {label} lagi — menurutmu langkah berikutnya bagaimana, {addr}?"),
+        };
     }
     if a.question && j.stance == Stance::Engaged {
         if let Some(l) = society

@@ -89,6 +89,8 @@ const REACH: f32 = 2.2;
 const HEARING: f32 = 20.;
 /// Seconds to wait for the whole answer, the model's loading included.
 const PATIENCE: f32 = 75.;
+/// Seconds to wait for trailing JSON metadata after the reply text finished and speech ended.
+const TRAILING_GRACE: f32 = 1.6;
 /// The longest line the player may type.
 const LONGEST: usize = 240;
 /// Seconds a finished conversation lingers before the scene lets go.
@@ -108,8 +110,14 @@ enum Typed {
     Debug,
     /// Shows what can be done without a word, or hides it.
     Reach,
+    /// Cycle which participant receives physical touch in a group talk.
+    TargetCycle(isize),
     /// One of those things, by its place in the row.
     Touch(usize),
+    /// Direct hostile physical action (`8` slap, `9` punch).
+    Hostile(HostileAction),
+    /// Select a participant arc on the left side of the dialogue capsule.
+    PickParticipant(usize),
     /// The left button of the mouse, wherever the pointer is.
     Click,
     /// Open or close the blade target menu mid-conversation (`Y` or button).
@@ -124,14 +132,22 @@ enum Typed {
     BladeAbortWithText(String),
 }
 
-/// What the player can do without a word, as the row that Tab opens has it.
-const TOUCHES: [(&str, Touch); 6] = [
+/// Hostile physical actions offered inside the Enemy section of the action menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostileAction {
+    Slap,
+    Punch,
+}
+
+/// What the player can do without a word, as the action menu that Tab opens has it.
+const TOUCHES: [(&str, Touch); 7] = [
     ("Jabat tangan", Touch::Handshake),
     ("Salim", Touch::Salim),
     ("Peluk", Touch::Hug),
     ("Cium", Touch::KissCheek),
-    ("Gandeng", Touch::HandInHand),
+    ("Gandeng tangan", Touch::HandInHand),
     ("Gendong", Touch::Carry),
+    ("Cium mesra", Touch::KissLips),
 ];
 
 /// When two who agree on a touch come to it.
@@ -152,24 +168,34 @@ struct Meant {
     waited: f32,
     /// The player asked first, and waits for a yes.
     asks: bool,
+    /// Executed despite refusal, triggering active struggle/resistance.
+    resisted: bool,
+    /// True when the initiator is strong enough to overpower & carry.
+    can_overpower: bool,
 }
 
 impl Meant {
-    fn new(answer: Answer, asks: bool) -> Self {
+    fn new(answer: Answer, asks: bool, resisted: bool, can_overpower: bool) -> Self {
         let own = answer.by == Speaker::Npc;
-        let when = match answer.wish.touch {
-            // The words before it are half of it.
-            Touch::KissLips => When::Said(0.25),
-            t if t.lasts() => When::Said(0.8),
-            Touch::KissCheek | Touch::KissBrow if own => When::Said(0.15),
-            _ if own => When::Begun(0.4),
-            _ => When::Heard,
+        let when = if resisted {
+            When::Heard
+        } else {
+            match answer.wish.touch {
+                // The words before it are half of it.
+                Touch::KissLips => When::Said(0.25),
+                t if t.lasts() => When::Said(0.8),
+                Touch::KissCheek | Touch::KissBrow if own => When::Said(0.15),
+                _ if own => When::Begun(0.4),
+                _ => When::Heard,
+            }
         };
         Self {
             answer,
             when,
             waited: 0.,
             asks,
+            resisted,
+            can_overpower,
         }
     }
 }
@@ -472,8 +498,21 @@ struct Waiting {
     answer: Option<Option<Spoken>>,
     /// When the first words of the reply arrived.
     heard: Option<f32>,
+    /// When the reply text itself finished arriving (`Partial::said`).
+    said: Option<f32>,
+    /// Latest partial reply received while the voice is still writing trailing fields.
+    last_heard: Option<Partial>,
     /// When the whole answer arrived.
     whole: Option<f32>,
+}
+
+fn partial_spoken(p: &Partial) -> Spoken {
+    Spoken {
+        reading: None,
+        reply: p.reply.clone(),
+        gesture: p.gesture.clone(),
+        body: Vec::new(),
+    }
 }
 
 pub(super) struct Session {
@@ -495,6 +534,8 @@ pub(super) struct Session {
     pub moment: String,
     pub ended: bool,
     pub leaving: bool,
+    /// Exit the conversation once an overpowered carry's protest line finishes.
+    pending_carry_exit: bool,
     /// Real seconds since the conversation opened.
     pub age: f32,
     /// Real seconds since the last line was fully spoken.
@@ -586,6 +627,7 @@ impl Session {
             moment: String::new(),
             ended: false,
             leaving: false,
+            pending_carry_exit: false,
             age: 0.,
             quiet: 0.,
             speaking: 0.,
@@ -616,18 +658,20 @@ impl Session {
 
     /// They say something of their own accord.
     fn says(&mut self, society: &chronicles_mind::Society, saying: &among::Saying) {
+        self.say_raw(society, saying.stance, &saying.raw);
+    }
+
+    /// Perform a tagged dialogue line directly without mutating the player's
+    /// own conversation history (used for live NPC-to-NPC banter in group talks).
+    fn say_raw(&mut self, society: &chronicles_mind::Society, stance: Stance, raw: &str) {
         self.wear();
         self.passage = Passage::default();
-        self.stance = Some(saying.stance);
+        self.stance = Some(stance);
         let (npc, other) = (&self.conversation.npc, &self.conversation.player);
-        self.rest = resting(society, npc, other, saying.stance);
-        let performance = self.conversation.perform(
-            society,
-            saying.stance,
-            &Passage::default(),
-            &saying.raw,
-            false,
-        );
+        self.rest = resting(society, npc, other, stance);
+        let performance =
+            self.conversation
+                .perform(society, stance, &Passage::default(), raw, false);
         self.log.push(Entry::performed(&performance, String::new()));
         self.quiet = 0.;
     }
@@ -639,8 +683,9 @@ impl Session {
         let pace = self.tempo() * self.pace;
         let line = self.log.len();
         let leaving = self.leaving;
+        let live = self.live && !self.reply_complete();
         if let Some(last) = self.log.last_mut().filter(|e| !e.done() && !leaving) {
-            self.narration.live = self.live;
+            self.narration.live = live;
             let heard = last.npc
                 && sounds.is_some_and(|bus| {
                     self.narration
@@ -651,6 +696,7 @@ impl Session {
             }
             return;
         }
+        self.narration.live = live;
         if let Some(bus) = sounds {
             self.narration.stop(bus);
         }
@@ -700,9 +746,22 @@ impl Session {
         self.log.last().filter(|e| e.npc && !e.done())
     }
 
+    /// Whether the streamed reply text itself has already closed (`Partial::said`).
+    fn reply_complete(&self) -> bool {
+        self.waiting.as_ref().is_some_and(|w| w.said.is_some())
+    }
+
+    /// Streamed speech caught up to every word received so far while more words are still arriving.
+    fn mid_stream_pause(&self) -> bool {
+        self.live
+            && !self.reply_complete()
+            && self.log.last().is_some_and(|e| e.npc && e.done())
+    }
+
     /// Thinking: before the reply, or stopped in the middle of it.
     pub fn pondering(&self) -> bool {
         self.thinking().is_some()
+            || self.mid_stream_pause()
             || self
                 .speaking_line()
                 .and_then(Entry::holding)
@@ -799,6 +858,14 @@ impl Session {
                 return Act {
                     cue: Cue::Think,
                     strength: thought.strength,
+                    variant: showing(e.shown as usize, Cue::Think),
+                    tint: Some(face.map_or(self.rest, |(_, m)| (m.cue, m.strength))),
+                };
+            }
+            if self.mid_stream_pause() {
+                return Act {
+                    cue: Cue::Think,
+                    strength: 0.55 + 0.45 * (1. - self.quick),
                     variant: showing(e.shown as usize, Cue::Think),
                     tint: Some(face.map_or(self.rest, |(_, m)| (m.cue, m.strength))),
                 };
@@ -1273,9 +1340,72 @@ impl Speech {
     }
 }
 
+#[derive(Clone, Debug)]
+enum GroupStep {
+    ChimeIn {
+        partner: usize,
+        player_line: String,
+        first_speaker: String,
+        first_reply: String,
+        open_to_all: bool,
+    },
+    WitnessTouch {
+        witness: usize,
+        target: usize,
+        touch: Touch,
+        welcomed: bool,
+        reaction: chronicles_mind::dialogue::group::TouchWitnessReaction,
+    },
+    Depart {
+        partner: usize,
+        reason: chronicles_mind::dialogue::group::DepartureReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum GroupFloor {
+    NpcBanter,
+    #[default]
+    AwaitingPlayer,
+}
+
+struct GroupBanter {
+    pair: [usize; 2],
+    lines: among::Chat,
+    convs: [Conversation; 2],
+    exchanges: u32,
+    seed: u64,
+    cooldown: f32,
+    pending_reply: Option<(usize, among::Saying)>,
+}
+
 #[derive(Resource, Default)]
 pub(super) struct Talk {
     pub session: Option<Session>,
+    /// Additional NPCs participating in a multi-party group conversation.
+    pub(super) companions: Vec<Session>,
+    /// Which participant receives `Tab` physical interactions in a group talk.
+    pub(super) touch_target: usize,
+    /// Who currently holds the conversational floor in a multi-party talk.
+    pub(super) floor: GroupFloor,
+    /// Listener NPC index while an NPC is speaking to another NPC in banter.
+    pub(super) banter_target: Option<usize>,
+    /// Live NPC-to-NPC banter state that pauses whenever it is the player's turn.
+    banter: Option<GroupBanter>,
+    /// Last few `(speaker, text)` lines from ongoing NPC-to-NPC banter.
+    recent_banter: Vec<(String, String)>,
+    /// Seconds the player has stayed silent after a non-question line in group mode.
+    player_silent_secs: f32,
+    /// True when an NPC asked the player a question or invited the player's turn.
+    pub(super) question_pending: bool,
+    /// Queued multi-party follow-up turns (chime-ins, witness reactions, departures).
+    queue: std::collections::VecDeque<GroupStep>,
+    /// Pending chime-in candidate awaiting the primary speaker's reply.
+    pending_chime_in: Option<(usize, String, bool)>,
+    /// Pending departure awaiting the departing NPC's parting line to commit.
+    pending_departure: Option<(usize, chronicles_mind::dialogue::group::DepartureReason)>,
+    /// Pending affectionate touch awaiting `commit()` to trigger bystander reactions.
+    pending_touch_witness: Option<(usize, Touch)>,
     /// The resident in reach of the player, offered by the prompt.
     pub near: Option<usize>,
     pub debug: bool,
@@ -1294,6 +1424,8 @@ pub(super) struct Talk {
     near_dwell: (Option<usize>, f32),
     /// A resident coming over, or waiting beside the player, to ask something.
     pub caller: Option<usize>,
+    /// Active slap/punch strike cue `(attacker, victim, age, is_punch)`.
+    pub strike_cue: Option<(usize, usize, f32, bool)>,
 }
 
 impl Talk {
@@ -1301,6 +1433,185 @@ impl Talk {
     pub fn still(&self) -> bool {
         self.session.is_some()
     }
+
+    /// Whether a voice reply is still actively being generated or streamed.
+    pub fn working(&self) -> bool {
+        self.session.as_ref().is_some_and(Session::working) || !self.queue.is_empty()
+    }
+
+    /// Active participant resident indices (`session.partner` first, then `companions`).
+    pub fn participants(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(1 + self.companions.len());
+        if let Some(s) = &self.session {
+            out.push(s.partner);
+        }
+        for c in &self.companions {
+            out.push(c.partner);
+        }
+        out
+    }
+
+    /// Borrow whichever live session belongs to resident `i`.
+    pub(super) fn session_of(&self, i: usize) -> Option<&Session> {
+        if let Some(s) = self.session.as_ref().filter(|s| s.partner == i) {
+            return Some(s);
+        }
+        self.companions.iter().find(|c| c.partner == i)
+    }
+
+    /// Bring participant `partner` into the active focused `self.session`,
+    /// preserving typed input and touch menu state across speaker turns.
+    pub(super) fn focus(&mut self, partner: usize) -> bool {
+        if self.session.as_ref().is_some_and(|s| s.partner == partner) {
+            return true;
+        }
+        let Some(pos) = self.companions.iter().position(|c| c.partner == partner) else {
+            return false;
+        };
+        let mut next = self.companions.remove(pos);
+        if let Some(mut prev) = self.session.take() {
+            next.input = std::mem::take(&mut prev.input);
+            next.reaching = prev.reaching;
+            next.age = prev.age;
+            next.grave |= prev.grave;
+            self.companions.push(prev);
+        }
+        self.session = Some(next);
+        true
+    }
+
+    /// Remove `partner` from the group conversation (swapping in a remaining
+    /// companion if `partner` was currently focused).
+    pub(super) fn remove_companion(&mut self, partner: usize) {
+        if let Some(pos) = self.companions.iter().position(|c| c.partner == partner) {
+            self.companions.remove(pos);
+        } else if self.session.as_ref().is_some_and(|s| s.partner == partner) {
+            if let Some(mut next) = self.companions.pop() {
+                if let Some(prev) = self.session.take() {
+                    next.input = prev.input;
+                    next.reaching = prev.reaching;
+                    next.age = prev.age;
+                }
+                self.session = Some(next);
+            } else {
+                self.session = None;
+            }
+        }
+        self.queue.retain(|step| match step {
+            GroupStep::ChimeIn { partner: p, .. } | GroupStep::Depart { partner: p, .. } => {
+                *p != partner
+            }
+            GroupStep::WitnessTouch { witness, .. } => *witness != partner,
+        });
+        if self.touch_target == partner {
+            self.touch_target = self.session.as_ref().map_or(0, |s| s.partner);
+        }
+        if self.companions.is_empty() {
+            self.banter = None;
+            self.recent_banter.clear();
+            self.banter_target = None;
+            self.floor = GroupFloor::AwaitingPlayer;
+            self.question_pending = false;
+            self.player_silent_secs = 0.;
+        }
+    }
+
+    fn push_recent_banter(&mut self, speaker: &str, text: &str) {
+        let cleaned = plain(text);
+        if cleaned.trim().is_empty() {
+            return;
+        }
+        self.recent_banter.push((speaker.to_owned(), cleaned));
+        if self.recent_banter.len() > 4 {
+            let drop_n = self.recent_banter.len() - 4;
+            self.recent_banter.drain(0..drop_n);
+        }
+    }
+
+    /// Cycle which participant receives physical touch in a group conversation.
+    pub(super) fn cycle_touch_target(&mut self, delta: isize) {
+        let all = self.participants();
+        if all.is_empty() {
+            return;
+        }
+        let cur = all
+            .iter()
+            .position(|&p| p == self.touch_target)
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(all.len() as isize) as usize;
+        self.touch_target = all[next];
+    }
+
+    /// Start ongoing NPC-to-NPC banter inside a newly joined group conversation.
+    fn start_group_banter(&mut self, folk: &mut folk::Folk, pair: [usize; 2], seed: u64) {
+        let minds = pair.map(|i| folk.mind(i).clone());
+        let Ok(c0) = Conversation::between(&mut folk.society, &minds[0], &minds[1], 0.35) else {
+            return;
+        };
+        let Ok(c1) = Conversation::between(&mut folk.society, &minds[1], &minds[0], 0.35) else {
+            return;
+        };
+        self.banter = Some(GroupBanter {
+            pair,
+            lines: among::Chat::new(&minds[0], &minds[1], 8, seed),
+            convs: [c0, c1],
+            exchanges: 0,
+            seed,
+            cooldown: 0.35,
+            pending_reply: None,
+        });
+        self.floor = GroupFloor::NpcBanter;
+        self.banter_target = None;
+        self.question_pending = false;
+        self.player_silent_secs = 0.;
+    }
+
+    /// Pause NPC-to-NPC banter so the group listens and waits for the player.
+    fn yield_floor_to_player(&mut self, bus: Option<&voice::Channel>, hush_banter: bool) {
+        let was_bantering = self.banter_target.is_some();
+        self.floor = GroupFloor::AwaitingPlayer;
+        self.banter_target = None;
+        self.player_silent_secs = 0.;
+        if let Some(b) = &mut self.banter {
+            b.pending_reply = None;
+            b.exchanges = 0;
+        }
+        if hush_banter
+            && was_bantering
+            && let Some(s) = self.session.as_mut()
+        {
+            if let Some(last) = s.log.last_mut().filter(|e| !e.done()) {
+                last.finish();
+            }
+            if let Some(bus) = bus {
+                s.narration.stop(bus);
+            }
+        }
+    }
+
+    fn clear_group(&mut self) {
+        self.companions.clear();
+        self.queue.clear();
+        self.pending_chime_in = None;
+        self.pending_departure = None;
+        self.pending_touch_witness = None;
+        self.banter = None;
+        self.recent_banter.clear();
+        self.banter_target = None;
+        self.floor = GroupFloor::AwaitingPlayer;
+        self.question_pending = false;
+        self.player_silent_secs = 0.;
+    }
+}
+
+/// Immediately start the live Luma & Sena midday conversation for `--debug-002`.
+pub(super) fn init_debug_002_chat(
+    folk: &mut folk::Folk,
+    engine: &mut SimulationEngine,
+) -> chat::Chats {
+    let mut chats = chat::Chats::default();
+    chats.start_now(folk, engine, [2, 1], 8, profile::SEED ^ 0xD002);
+    chats
 }
 
 /// Reset all transient resident-index social/conversation state when swapping
@@ -1512,6 +1823,8 @@ fn capture(
                 turned -= 1.;
                 continue;
             }
+            Key::ArrowLeft if open => Typed::TargetCycle(-1),
+            Key::ArrowRight if open => Typed::TargetCycle(1),
             Key::Space => {
                 queued_text = true;
                 Typed::Text(" ".into())
@@ -1519,9 +1832,11 @@ fn capture(
             _ => match &e.text {
                 Some(text) if !ctrl => {
                     let digit = text.parse::<usize>().ok().filter(|_| open);
-                    match digit.filter(|n| (1..=TOUCHES.len()).contains(n)) {
-                        Some(n) => Typed::Touch(n - 1),
-                        None => {
+                    match digit {
+                        Some(n) if (1..=TOUCHES.len()).contains(&n) => Typed::Touch(n - 1),
+                        Some(8) => Typed::Hostile(HostileAction::Slap),
+                        Some(9) => Typed::Hostile(HostileAction::Punch),
+                        _ => {
                             queued_text = true;
                             Typed::Text(text.to_string())
                         }
@@ -1584,15 +1899,30 @@ fn approach(
     speech: Res<Speech>,
     mut clock: Option<ResMut<Time<Virtual>>>,
     mut hail: ResMut<hail::Hail>,
-    (together, mut ailing): (Res<Together>, ResMut<ailing::Ailing>),
+    (mut together, mut ailing): (ResMut<Together>, ResMut<ailing::Ailing>),
     (voices, booth, time, real): (
         Res<Voices>,
         Res<Booth>,
         Res<Time>,
         Option<Res<Time<Real>>>,
     ),
+    (day, sun_preview): (
+        Option<Res<daylight::Day>>,
+        Option<Res<daylight::SunPreview>>,
+    ),
+    (mut chats, sound): (ResMut<chat::Chats>, Option<Res<soundscape::Sound>>),
 ) {
     let dt = real.map_or(time.delta_secs(), |r| r.delta_secs()).min(0.1);
+    if let Some(day) = day.as_deref() {
+        let minutes = sun_preview
+            .as_deref()
+            .and_then(daylight::SunPreview::hour)
+            .map_or_else(
+                || (day.hour.rem_euclid(24.) * 60.) as u16 % 1440,
+                |h| u16::from(h % 24) * 60,
+            );
+        folk.society.set_clock_minutes(minutes);
+    }
     // The model loads as soon as the world is up, so it is ready by the
     // first conversation instead of keeping the first listener waiting.
     speech.wake();
@@ -1613,30 +1943,75 @@ fn approach(
         return;
     }
     let Some(here) = spot(engine, me) else { return };
-    // Someone who came over to ask comes first, then the nearest.
+    // Someone who came over to ask comes first, then living NPCs before corpses, then nearest.
     let caller = talk.caller;
     talk.near = (0..roster::len())
-        .filter(|&i| i != me && identity::alive(engine, &direct::actor(i)))
-        // Whoever lies there needs a hand and not a word.
-        .filter(|&i| !ailing.lies(i) || ailing.needs(i))
-        .filter(|&i| !ailing.dying(i))
-        .filter(|&i| ailing.tends(i).is_none() && ailing.tends(me).is_none())
+        .filter(|&i| i != me)
+        .filter(|&i| {
+            let id = direct::actor(i);
+            if identity::alive(engine, &id) {
+                (!ailing.lies(i) || ailing.needs(i))
+                    && !ailing.dying(i)
+                    && ailing.tends(i).is_none()
+                    && ailing.tends(me).is_none()
+            } else {
+                let buried = folk
+                    .society
+                    .get(folk.mind(i))
+                    .and_then(|p| p.death)
+                    .is_some_and(|day| day < folk.society.date);
+                !buried
+                    && ailing.lies(i)
+                    && !together.busy(i)
+                    && together.thrown_state(i).is_none()
+            }
+        })
         .filter_map(|i| spot(engine, i).map(|p| (i, p.distance(here))))
         .filter(|(_, d)| *d <= REACH)
         .min_by(|a, b| {
+            let alive_a = identity::alive(engine, &direct::actor(a.0));
+            let alive_b = identity::alive(engine, &direct::actor(b.0));
             (Some(a.0) != caller)
                 .cmp(&(Some(b.0) != caller))
+                .then(alive_b.cmp(&alive_a))
                 .then(a.1.total_cmp(&b.1))
         })
         .map(|(i, _)| i);
     let Some(partner) = talk.near else {
         talk.near_dwell = (None, 0.);
+        // Eagerly prime the closest resident within 18m while the player approaches
+        // so the first conversation reply does not stall waiting for KV-cache prefill.
+        if talk.primed.is_none()
+            && matches!(speech.state(), VoiceState::Ready(_))
+            && let Some((closest, _)) = (0..roster::len())
+                .filter(|&i| {
+                    i != me && identity::alive(engine, &direct::actor(i)) && !ailing.lies(i)
+                })
+                .filter_map(|i| spot(engine, i).map(|p| (i, p.distance(here))))
+                .filter(|(_, d)| *d <= 18.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            && let (Some(npc), Some(player)) = (
+                folk.society.get(folk.mind(closest)),
+                folk.society.get(folk.mind(me)),
+            )
+            && speech.prime(&brief::dossier(&folk.society, npc, player))
+        {
+            talk.primed = Some(closest);
+        }
         return;
     };
     if talk.near_dwell.0 == Some(partner) {
         talk.near_dwell.1 += dt;
     } else {
         talk.near_dwell = (Some(partner), 0.);
+    }
+    if !identity::alive(engine, &direct::actor(partner)) {
+        if keys.just_pressed(KeyCode::Enter) {
+            together.carry_corpse(me, partner);
+            talk.near = None;
+            talk.near_dwell = (None, 0.);
+        }
+        return;
     }
     if ailing.lies(partner) {
         if keys.just_pressed(KeyCode::Enter) {
@@ -1648,7 +2023,7 @@ fn approach(
     }
     // Someone is in reach: once the player lingers briefly, the voice reads who
     // they are so the first answer comes quickly without thrashing on passersby.
-    if talk.near_dwell.1 >= 0.55
+    if talk.near_dwell.1 >= 0.25
         && talk.primed != Some(partner)
         && matches!(speech.state(), VoiceState::Ready(_))
         && let (Some(npc), Some(player)) = (
@@ -1668,11 +2043,20 @@ fn approach(
         .any(|p| p.distance(here) <= REACH * 2.);
     // Someone who came over to ask speaks first.
     let calling = hail.calling(partner).cloned();
+    let joined_other = chats.join(
+        partner,
+        engine,
+        sound.as_deref().map(soundscape::Sound::speech),
+    );
     match begin(
         &mut folk,
         me,
         partner,
-        if crowd { 0.35 } else { 0. },
+        if crowd || joined_other.is_some() {
+            0.35
+        } else {
+            0.
+        },
         &talk.weary,
     ) {
         Ok(mut session) => {
@@ -1687,6 +2071,27 @@ fn approach(
                 hail::open(&mut folk, &mut session, errand, &speech);
                 hail.answered();
                 talk.caller = None;
+            }
+            talk.clear_group();
+            talk.touch_target = partner;
+            if let Some((other, banter_lines)) = joined_other
+                && let Ok(mut other_session) = begin(&mut folk, me, other, 0.35, &talk.weary)
+            {
+                if let Some(tone) = Tone::of(&folk, &voices, other) {
+                    other_session.speaker = tone.speaker;
+                }
+                other_session.narration.engine = booth.engine;
+                info!(
+                    "talk: {} joins ongoing chat between {} and {}",
+                    roster::name(me),
+                    roster::name(partner),
+                    roster::name(other)
+                );
+                talk.companions.push(other_session);
+                talk.recent_banter = banter_lines;
+                let banter_seed =
+                    profile::SEED ^ ((folk.society.day as u64) << 16) ^ 0xB47E;
+                talk.start_group_banter(&mut folk, [partner, other], banter_seed);
             }
             talk.session = Some(session);
             talk.notice = None;
@@ -1829,8 +2234,11 @@ fn plain_marked(performance: &Performance) -> (String, Vec<(usize, Mark)>) {
 }
 
 fn chips(outcome: &Outcome) -> Vec<Chip> {
+    use chronicles_mind::bond::Romance;
+    use chronicles_mind::dialogue::judge::Effect;
+    use chronicles_mind::dialogue::{ManipulationOutcome, PressOutcome, Tactic};
     let c = outcome.changes;
-    [
+    let mut out: Vec<Chip> = [
         ("akrab", c.affection),
         ("hormat", c.respect),
         ("percaya", c.trust),
@@ -1844,7 +2252,66 @@ fn chips(outcome: &Outcome) -> Vec<Chip> {
         up: v > 0.,
         age: 0.,
     })
-    .collect()
+    .collect();
+    if let Some(m) = &outcome.judgement.manipulation {
+        let (label, up) = match m.outcome {
+            ManipulationOutcome::Worked => match m.tactic {
+                Tactic::Gaslight => ("terpedaya", true),
+                Tactic::GuiltTrip => ("merasa bersalah", true),
+                Tactic::BlameShift => ("teralihkan", true),
+                Tactic::LoveBomb => ("terpesona", true),
+                Tactic::Intimidate => ("tunduk", true),
+                Tactic::SowDoubt => ("terhasut", true),
+            },
+            ManipulationOutcome::Shaken => ("bimbang", true),
+            ManipulationOutcome::Backfired => ("sadar dimanipulasi", false),
+        };
+        out.push(Chip {
+            label,
+            up,
+            age: 0.,
+        });
+    }
+    if outcome.judgement.effects.contains(&Effect::Forgiven) {
+        out.push(Chip {
+            label: "memaafkan",
+            up: true,
+            age: 0.,
+        });
+    }
+    for eff in &outcome.judgement.effects {
+        if let Effect::Romance(r) = eff {
+            let label = match r {
+                Romance::Interested => Some("tertarik"),
+                Romance::Courting => Some("berpacaran"),
+                Romance::Betrothed => Some("bertunangan"),
+                _ => None,
+            };
+            if let Some(label) = label {
+                out.push(Chip {
+                    label,
+                    up: true,
+                    age: 0.,
+                });
+            }
+        }
+    }
+    match outcome.pressing {
+        Some(PressOutcome::Forced) => out.push(Chip {
+            label: "memaksa",
+            up: false,
+            age: 0.,
+        }),
+        Some(PressOutcome::Persuaded) if outcome.judgement.manipulation.is_none() => {
+            out.push(Chip {
+                label: "luluh",
+                up: true,
+                age: 0.,
+            })
+        }
+        _ => {}
+    }
+    out
 }
 
 fn describe(
@@ -1868,8 +2335,17 @@ fn describe(
             j.register, j.expected, j.face_threat, j.sincerity
         ),
         format!(
-            "affection {:+.3}  respect {:+.3}  trust {:+.3}  fear {:+.3}  resentment {:+.3}",
-            c.affection, c.respect, c.trust, c.fear, c.resentment
+            "affection {:+.3}  respect {:+.3}  trust {:+.3}  fear {:+.3}  resentment {:+.3}{}",
+            c.affection,
+            c.respect,
+            c.trust,
+            c.fear,
+            c.resentment,
+            if j.breakthrough > 0.001 {
+                format!("  (breakthrough +{:.3})", j.breakthrough)
+            } else {
+                String::new()
+            }
         ),
         format!(
             "patience {:.1}   reply {}{}",
@@ -1918,6 +2394,14 @@ fn describe(
             session.hear + session.passage.silence()
         ));
     }
+    if let Some(m) = &j.manipulation {
+        lines.push(format!(
+            "manip    {} -> {} (margin {:+.2})",
+            m.tactic.key(),
+            m.outcome.key(),
+            m.margin
+        ));
+    }
     lines.push(format!("face     {}", plain(&outcome.performance.script())));
     if !j.notes.is_empty() {
         lines.push(format!("notes: {}", j.notes.join("; ")));
@@ -1932,7 +2416,7 @@ fn commit(
     spoken: Option<Spoken>,
     weary: &mut Vec<(CharacterId, i64)>,
     together: &mut Together,
-) {
+) -> chronicles_mind::dialogue::Outcome {
     let Waiting {
         turn, heard, whole, ..
     } = waiting;
@@ -2026,13 +2510,13 @@ fn commit(
             s.quiet = 0.;
         }
     }
-    if outcome.ended {
+    // Non-ending pamit: only force-close on emergency runs (e.g. saving a child).
+    // Otherwise keep the conversation open so the player can press on or press Esc.
+    let _ = weary;
+    if outcome.ended && runs {
         s.ended = true;
-        // Whoever runs to see for themselves may well come back to talk.
-        if !runs {
-            weary.push((s.conversation.npc.clone(), folk.society.day));
-        }
     }
+    outcome
 }
 
 /// Speak what has arrived of a reply the voice is still writing, with the
@@ -2200,11 +2684,30 @@ fn put(
     } else {
         0.3
     };
-    // A touch that is welcome does not wait for the words of the reply.
+    // Accepted touches execute warmly; direct physical actions (!asks) execute
+    // even when refused so the player sees active resistance/struggle.
+    // Polite verbal permission questions (asks == true) still recoil on refusal.
     let answer = prepared.preview.touch;
     let asks = said.text.contains('?') || said.text.to_lowercase().contains("boleh");
-    s.touch = answer.filter(Answer::accepted).map(|a| Meant::new(a, asks));
-    let shrinks = answer.as_ref().and_then(recoil);
+    let (touch_plan, shrinks) = match answer {
+        Some(a) if a.accepted() => (Some(Meant::new(a, asks, false, false)), None),
+        Some(a)
+            if !asks
+                && a.wish.giver == Speaker::Player
+                && !matches!(
+                    a.welcome,
+                    Welcome::Refused(Refusal::Later | Refusal::Enough)
+                ) =>
+        {
+            let can_overpower = society
+                .get(&s.conversation.player)
+                .zip(society.get(&s.conversation.npc))
+                .is_some_and(|(p, n)| a.can_overpower(society, p, n));
+            (Some(Meant::new(a, false, true, can_overpower)), None)
+        }
+        other => (None, other.as_ref().and_then(recoil)),
+    };
+    s.touch = touch_plan;
     s.recoil = shrinks.map(|act| (act, s.age + s.hear + 0.15));
     let key = hash_str(&said.text) ^ (s.log.len() as u64 + 1);
     s.log.push(said);
@@ -2231,6 +2734,8 @@ fn put(
         asked: 0.,
         answer: None,
         heard: None,
+        said: None,
+        last_heard: None,
         whole: None,
     });
 }
@@ -2264,30 +2769,74 @@ fn reach(s: &mut Session, me: usize, player: bool, together: &mut Together, dt: 
         _ if m.answer.by == Speaker::Npc => [0.3, 0.],
         _ => [0., 0.12],
     };
-    together.begin(me, s.partner, player, &m.answer, wait);
-    // Two who go somewhere together do not stand and talk.
-    s.leaving |= m.answer.wish.touch.lasts();
+    together.begin(
+        me,
+        s.partner,
+        player,
+        &m.answer,
+        wait,
+        m.resisted,
+        m.can_overpower,
+    );
+    if m.resisted {
+        if m.answer.wish.touch == Touch::Carry && m.can_overpower {
+            // Wait until the angry protest line finishes before exiting into open-world carry.
+            s.pending_carry_exit = true;
+        }
+    } else {
+        // Two who go somewhere together do not stand and talk.
+        s.leaving |= m.answer.wish.touch.lasts();
+    }
 }
 
 /// Type, send, wait for the voice, reveal the reply, and let the scene go.
-#[allow(clippy::too_many_arguments)] // Bevy system parameters
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 fn converse(
     mut talk: ResMut<Talk>,
     mut blade: ResMut<blade::Blade>,
     sound: Option<Res<soundscape::Sound>>,
     mut folk: ResMut<folk::Folk>,
     speech: Res<Speech>,
-    time: Res<Time>,
-    real: Option<Res<Time<Real>>>,
-    mut clock: Option<ResMut<Time<Virtual>>>,
+    (time, real, mut clock): (
+        Res<Time>,
+        Option<Res<Time<Real>>>,
+        Option<ResMut<Time<Virtual>>>,
+    ),
+    (day, sun_preview): (
+        Option<Res<daylight::Day>>,
+        Option<Res<daylight::SunPreview>>,
+    ),
     mut together: ResMut<Together>,
     ailing: Res<ailing::Ailing>,
     player: Res<market::Player>,
-    buttons: Query<(&Interaction, &look::Reach)>,
-    kill_btn: Query<&Interaction, With<look::KillButton>>,
-    aim_rows: Query<(&Interaction, &aim::Row)>,
+    mut slot: Option<ResMut<save::Slot>>,
+    (buttons, hostile_btns, part_btns, target_btn, kill_btn, aim_rows): (
+        Query<(&Interaction, &look::Reach)>,
+        Query<(&Interaction, &look::HostileButton)>,
+        Query<(&Interaction, &look::ParticipantPick)>,
+        Query<&Interaction, With<look::TargetSwitch>>,
+        Query<&Interaction, With<look::KillButton>>,
+        Query<(&Interaction, &aim::Row)>,
+    ),
+    (mut sim_session, control): (Option<ResMut<SimulationSession>>, Option<Res<direct::Control>>),
 ) {
     let dt = real.map_or(time.delta_secs(), |r| r.delta_secs()).min(0.1);
+    if let Some((_, _, age, _)) = &mut talk.strike_cue {
+        *age += dt;
+        if *age > 0.90 {
+            talk.strike_cue = None;
+        }
+    }
+    if let Some(day) = day.as_deref() {
+        let minutes = sun_preview
+            .as_deref()
+            .and_then(daylight::SunPreview::hour)
+            .map_or_else(
+                || (day.hour.rem_euclid(24.) * 60.) as u16 % 1440,
+                |h| u16::from(h % 24) * 60,
+            );
+        folk.society.set_clock_minutes(minutes);
+    }
     speech.poll();
     if let Some((_, age)) = &mut talk.notice {
         *age += dt;
@@ -2312,6 +2861,7 @@ fn converse(
     if !s.read
         && s.waiting.is_none()
         && s.log.is_empty()
+        && s.input.is_empty()
         && matches!(speech.state(), VoiceState::Ready(_))
     {
         s.read = speech.prime(&s.conversation.dossier);
@@ -2322,7 +2872,11 @@ fn converse(
     }
     s.chips.retain(|c| c.age < 4.5);
     let mut struck_in_talk = false;
-    for mut typed in std::mem::take(&mut talk.typed) {
+    let mut queued_actions = std::mem::take(&mut talk.typed);
+    for mut typed in queued_actions.drain(..) {
+        let Some(s) = talk.session.as_mut() else {
+            break;
+        };
         if typed == Typed::Click {
             if blade.menu.is_some()
                 && let Some((_, row)) = aim_rows.iter().find(|(i, _)| **i != Interaction::None)
@@ -2330,6 +2884,17 @@ fn converse(
                 typed = Typed::BladePick(row.0);
             } else if kill_btn.iter().any(|i| *i != Interaction::None) {
                 typed = Typed::BladeToggle(None);
+            } else if s.reaching
+                && let Some((_, hbtn)) = hostile_btns.iter().find(|(i, _)| **i != Interaction::None)
+            {
+                typed = Typed::Hostile(hbtn.0);
+            } else if let Some((_, pbtn)) = part_btns.iter().find(|(i, _)| **i != Interaction::None) {
+                typed = Typed::PickParticipant(pbtn.0);
+            } else if s.reaching
+                && !talk.companions.is_empty()
+                && target_btn.iter().any(|i| *i != Interaction::None)
+            {
+                typed = Typed::TargetCycle(1);
             } else {
                 let over = buttons.iter().find(|(i, _)| **i != Interaction::None);
                 typed = match over {
@@ -2339,9 +2904,104 @@ fn converse(
                 };
             }
         }
-        let still = s.waiting.is_none() && !s.ended;
+        let still = s.waiting.is_none() && !s.ended && talk.queue.is_empty();
         match typed {
             Typed::Click => {}
+            Typed::TargetCycle(delta) => {
+                if !talk.companions.is_empty() {
+                    talk.cycle_touch_target(delta);
+                }
+            }
+            Typed::PickParticipant(slot) => {
+                if let Some(who) = talk.participants().get(slot).copied() {
+                    talk.touch_target = who;
+                    if !talk.companions.is_empty() {
+                        talk.focus(who);
+                    }
+                }
+            }
+            Typed::Hostile(action) => {
+                s.reaching = false;
+                if !talk.companions.is_empty() {
+                    let bus = sound.as_deref().map(soundscape::Sound::speech);
+                    talk.yield_floor_to_player(bus, true);
+                    talk.question_pending = false;
+                }
+                let target = if !talk.companions.is_empty()
+                    && talk.participants().contains(&talk.touch_target)
+                {
+                    talk.touch_target
+                } else {
+                    talk.session.as_ref().map_or(0, |ss| ss.partner)
+                };
+                if !talk.companions.is_empty() {
+                    talk.focus(target);
+                    talk.pending_chime_in = None;
+                    talk.pending_departure = None;
+                    talk.pending_touch_witness = None;
+                }
+                let attacker_id = folk.mind(player.index).clone();
+                let victim_id = folk.mind(target).clone();
+                let (site, depth, aff_d, res_d, fear_d, chip_label, cue_text) = match action {
+                    HostileAction::Slap => (
+                        chronicles_mind::body::Site::Head,
+                        0.16,
+                        -0.25,
+                        0.35,
+                        0.12,
+                        "tampar",
+                        "(menamparmu dengan keras)",
+                    ),
+                    HostileAction::Punch => (
+                        chronicles_mind::body::Site::Chest,
+                        0.34,
+                        -0.40,
+                        0.50,
+                        0.28,
+                        "pukul",
+                        "(memukulmu dengan keras)",
+                    ),
+                };
+                folk.society.hurt(
+                    &victim_id,
+                    site,
+                    depth,
+                    chronicles_mind::body::Cause::Blow,
+                    Some(&attacker_id),
+                    chronicles_mind::society::Witnesses::Nearby,
+                );
+                if let Some(victim) = folk.society.get_mut(&victim_id) {
+                    let bond = victim.bonds.entry(attacker_id.clone()).or_default();
+                    chronicles_mind::bond::push(&mut bond.affection, aff_d, -1.0, 1.0);
+                    chronicles_mind::bond::push(&mut bond.resentment, res_d, 0.0, 1.0);
+                    chronicles_mind::bond::push(&mut bond.fear, fear_d, 0.0, 1.0);
+                }
+                talk.strike_cue = Some((
+                    player.index,
+                    target,
+                    0.0,
+                    action == HostileAction::Punch,
+                ));
+                let s = talk.session.as_mut().unwrap();
+                if let Some(last) = s.log.last_mut().filter(|e| !e.done()) {
+                    last.finish();
+                }
+                s.chips.push(Chip {
+                    label: chip_label,
+                    up: false,
+                    age: 0.0,
+                });
+                s.wear();
+                let prepared = s.conversation.prepare(&folk.society, cue_text);
+                put(
+                    s,
+                    &folk.society,
+                    Some(&speech),
+                    prepared,
+                    Entry::said(cue_text.to_owned()),
+                    0.35,
+                );
+            }
             Typed::BladeToggle(pending) => {
                 if blade.menu.is_some() {
                     blade.menu = None;
@@ -2376,6 +3036,15 @@ fn converse(
                         type_into(&mut s.input, &ch.to_string(), LONGEST);
                     }
                     type_into(&mut s.input, &text, LONGEST);
+                    if !talk.companions.is_empty() && talk.floor == GroupFloor::NpcBanter {
+                        talk.floor = GroupFloor::AwaitingPlayer;
+                        talk.banter_target = None;
+                        talk.player_silent_secs = 0.;
+                        if let Some(b) = &mut talk.banter {
+                            b.pending_reply = None;
+                            b.exchanges = 0;
+                        }
+                    }
                 }
             }
             Typed::BladePick(k) => {
@@ -2391,15 +3060,44 @@ fn converse(
                 struck_in_talk = true;
                 break;
             }
-            Typed::Reach => s.reaching = !s.reaching && still,
+            Typed::Reach => {
+                s.reaching = !s.reaching && still;
+                if s.reaching && !talk.companions.is_empty() && talk.floor == GroupFloor::NpcBanter {
+                    talk.floor = GroupFloor::AwaitingPlayer;
+                    talk.banter_target = None;
+                    talk.player_silent_secs = 0.;
+                    if let Some(b) = &mut talk.banter {
+                        b.pending_reply = None;
+                        b.exchanges = 0;
+                    }
+                }
+            }
             Typed::Touch(n) => {
                 s.reaching = false;
+                if !talk.companions.is_empty() {
+                    let bus = sound.as_deref().map(soundscape::Sound::speech);
+                    talk.yield_floor_to_player(bus, true);
+                    talk.question_pending = false;
+                }
+                let s = talk.session.as_mut().unwrap();
                 if let Some(last) = s.log.last_mut().filter(|e| !e.done()) {
                     last.finish();
                 }
                 let Some((_, touch)) = TOUCHES.get(n).filter(|_| still) else {
                     continue;
                 };
+                if !talk.companions.is_empty() {
+                    let target = if talk.participants().contains(&talk.touch_target) {
+                        talk.touch_target
+                    } else {
+                        talk.session.as_ref().map_or(0, |ss| ss.partner)
+                    };
+                    talk.focus(target);
+                    talk.pending_touch_witness = Some((target, *touch));
+                    talk.pending_chime_in = None;
+                    talk.pending_departure = None;
+                }
+                let s = talk.session.as_mut().unwrap();
                 let wish = Wish {
                     touch: *touch,
                     giver: Speaker::Player,
@@ -2423,40 +3121,169 @@ fn converse(
             // The next line can be typed while the reply is being spoken.
             Typed::Text(text) if (s.waiting.is_none() || s.live) && !s.ended => {
                 s.reaching = false;
-                type_into(&mut s.input, &text, LONGEST)
+                type_into(&mut s.input, &text, LONGEST);
+                if !talk.companions.is_empty() && talk.floor == GroupFloor::NpcBanter {
+                    talk.floor = GroupFloor::AwaitingPlayer;
+                    talk.banter_target = None;
+                    talk.player_silent_secs = 0.;
+                    if let Some(b) = &mut talk.banter {
+                        b.pending_reply = None;
+                        b.exchanges = 0;
+                    }
+                }
             }
             Typed::Text(_) => {}
             Typed::Send => {
+                if !s.input.trim().is_empty() && talk.banter_target.is_some() {
+                    if let Some(last) = s.log.last_mut().filter(|e| !e.done()) {
+                        last.finish();
+                    }
+                    if let Some(bus) = sound.as_deref().map(soundscape::Sound::speech) {
+                        s.narration.stop(bus);
+                    }
+                    talk.banter_target = None;
+                    talk.floor = GroupFloor::AwaitingPlayer;
+                    talk.player_silent_secs = 0.;
+                    talk.question_pending = false;
+                    if let Some(b) = &mut talk.banter {
+                        b.pending_reply = None;
+                        b.exchanges = 0;
+                    }
+                }
                 if let Some(last) = s.log.last_mut().filter(|e| !e.done()) {
                     // Enter while they speak: hear the rest at once.
                     last.finish();
                 } else if s.ended {
                     s.leaving = true;
-                } else if s.waiting.is_none() && !s.input.trim().is_empty() {
-                    let line = std::mem::take(&mut s.input).trim().to_owned();
-                    if talk.debug && line.starts_with('/') {
-                        command(s, &mut folk, &speech, &line);
-                        continue;
+                } else if (s.waiting.is_none() || s.reply_complete())
+                    && !s.input.trim().is_empty()
+                {
+                    if s.reply_complete()
+                        && let Some(mut waiting) = s.waiting.take()
+                    {
+                        if let Some(ticket) = waiting.ticket {
+                            speech.cancel(ticket);
+                        }
+                        waiting.whole = Some(waiting.since);
+                        let spoken = waiting.last_heard.as_ref().map(partial_spoken);
+                        commit(
+                            &mut folk,
+                            s,
+                            waiting,
+                            spoken,
+                            &mut talk.weary,
+                            &mut together,
+                        );
+                        if let Some(slot) = slot.as_deref_mut()
+                            && slot.autosave
+                        {
+                            slot.dirty = true;
+                        }
                     }
-                    s.wear();
-                    let prepared = s.conversation.prepare(&folk.society, &line);
-                    let news = prepared.analysis.news.as_ref();
-                    s.grave |= news.is_some_and(|n| n.what == What::Despair);
-                    let long = 0.25 + line.chars().count() as f32 / 26.;
-                    put(
-                        s,
-                        &folk.society,
-                        Some(&speech),
-                        prepared,
-                        Entry::said(line),
-                        long,
-                    );
+                    if s.waiting.is_none() && !s.ended && !s.input.trim().is_empty() {
+                        talk.question_pending = false;
+                        talk.player_silent_secs = 0.;
+                        if !talk.companions.is_empty() {
+                            talk.floor = GroupFloor::AwaitingPlayer;
+                            talk.banter_target = None;
+                        }
+                        let line = std::mem::take(&mut s.input).trim().to_owned();
+                        if talk.debug && line.starts_with('/') {
+                            command(s, &mut folk, &speech, &line);
+                            continue;
+                        }
+                        if !talk.companions.is_empty() {
+                            use chronicles_mind::dialogue::{analyze::analyze, group};
+                            let participants = talk.participants();
+                            let participant_ids: Vec<CharacterId> =
+                                participants.iter().map(|&i| folk.mind(i).clone()).collect();
+                            let probe = analyze(&line, folk.society.era, folk.society.lang, "", &[]);
+                            let addressed =
+                                group::route_turn(&folk.society, &participant_ids, 0, &line, &probe);
+                            let target_partner = participants[addressed.primary];
+                            talk.focus(target_partner);
+                            let other_names: Vec<String> = participants
+                                .iter()
+                                .filter(|&&i| i != target_partner)
+                                .map(|&i| roster::name(i).to_owned())
+                                .collect();
+                            let player_name = roster::name(player.index).to_owned();
+                            let lang = folk.society.lang;
+                            let s = talk.session.as_mut().unwrap();
+                            s.wear();
+                            let mut prepared = s.conversation.prepare(&folk.society, &line);
+                            let departure = group::detect_departure(
+                                &line,
+                                &prepared.analysis,
+                                !addressed.open_to_all,
+                                prepared.preview.stance,
+                                prepared.preview.ends,
+                            );
+                            let banter_ctx = group::recent_banter_note(&talk.recent_banter);
+                            let with_banter = |note: String| {
+                                if banter_ctx.is_empty() {
+                                    note
+                                } else {
+                                    format!("{banter_ctx}\n\n{note}")
+                                }
+                            };
+                            if let Some(reason) = departure {
+                                let fb = group::departure_fallback(&player_name, reason, lang);
+                                prepared = prepared
+                                    .with_group(&with_banter(group::departure_note(reason)), Some(fb));
+                                talk.pending_departure = Some((target_partner, reason));
+                                talk.pending_chime_in = None;
+                            } else if !addressed.open_to_all {
+                                prepared = prepared.with_group(
+                                    &with_banter(group::group_direct_note(&s.name, &other_names)),
+                                    None,
+                                );
+                                talk.pending_chime_in = None;
+                                talk.pending_departure = None;
+                            } else {
+                                prepared = prepared.with_group(
+                                    &with_banter(group::group_open_note(&s.name, &other_names)),
+                                    None,
+                                );
+                                talk.pending_chime_in = addressed
+                                    .second
+                                    .map(|idx| (participants[idx], line.clone(), true));
+                                talk.pending_departure = None;
+                            }
+                            let news = prepared.analysis.news.as_ref();
+                            s.grave |= news.is_some_and(|n| n.what == What::Despair);
+                            let long = 0.25 + line.chars().count() as f32 / 26.;
+                            put(
+                                s,
+                                &folk.society,
+                                Some(&speech),
+                                prepared,
+                                Entry::said(line),
+                                long,
+                            );
+                        } else {
+                            s.wear();
+                            let prepared = s.conversation.prepare(&folk.society, &line);
+                            let news = prepared.analysis.news.as_ref();
+                            s.grave |= news.is_some_and(|n| n.what == What::Despair);
+                            let long = 0.25 + line.chars().count() as f32 / 26.;
+                            put(
+                                s,
+                                &folk.society,
+                                Some(&speech),
+                                prepared,
+                                Entry::said(line),
+                                long,
+                            );
+                        }
+                    }
                 }
             }
         }
     }
     if struck_in_talk {
         talk.session = None;
+        talk.clear_group();
         talk.depth = 0.;
         if std::mem::take(&mut talk.held_clock)
             && let Some(clock) = clock.as_deref_mut()
@@ -2465,6 +3292,9 @@ fn converse(
         }
         return;
     }
+    let Some(s) = talk.session.as_mut() else {
+        return;
+    };
     if s.leaving {
         blade.menu = None;
         blade.pending_char = None;
@@ -2514,8 +3344,25 @@ fn converse(
             .filter(|_| waiting.answer.is_none())
             .and_then(|t| speech.heard(t))
             .filter(|h| !h.reply.is_empty());
-        if heard.is_some() && waiting.heard.is_none() {
-            waiting.heard = Some(waiting.since);
+        if let Some(ref h) = heard {
+            if waiting.heard.is_none() {
+                waiting.heard = Some(waiting.since);
+            }
+            if h.said && waiting.said.is_none() {
+                waiting.said = Some(waiting.since);
+            }
+            waiting.last_heard = Some(h.clone());
+        }
+        if waiting.answer.is_none()
+            && let Some(said_at) = waiting.said
+            && s.log.last().is_some_and(|e| e.npc && e.done())
+            && waiting.since - said_at >= TRAILING_GRACE
+        {
+            if let Some(ticket) = waiting.ticket {
+                speech.cancel(ticket);
+            }
+            waiting.answer = Some(waiting.last_heard.as_ref().map(partial_spoken));
+            waiting.whole = Some(waiting.since);
         }
         // Whoever is being kissed answers afterwards. Streamed AI words appear
         // promptly instead of stalling behind the full slow-wit pause.
@@ -2523,7 +3370,7 @@ fn converse(
         if (waiting.since >= s.pause || ready_live) && !together.hush(s.partner) || s.leaving {
             match (waiting.answer.take(), heard) {
                 (Some(spoken), _) => {
-                    commit(
+                    let outcome = commit(
                         &mut folk,
                         s,
                         waiting,
@@ -2531,6 +3378,70 @@ fn converse(
                         &mut talk.weary,
                         &mut together,
                     );
+                    talk.question_pending = outcome.reply.contains('?');
+                    if let Some(slot) = slot.as_deref_mut()
+                        && slot.autosave
+                    {
+                        slot.dirty = true;
+                    }
+                    // Queue multi-party follow-ups after the active speaker commits.
+                    if let Some((depart_partner, reason)) = talk.pending_departure.take()
+                        && depart_partner == s.partner
+                    {
+                        talk.queue.push_back(GroupStep::Depart {
+                            partner: depart_partner,
+                            reason,
+                        });
+                    }
+                    if let Some((target, touch)) = talk.pending_touch_witness.take() {
+                        use chronicles_mind::dialogue::group;
+                        let welcomed = outcome.touch.is_some_and(|t| {
+                            !matches!(
+                                t.welcome,
+                                chronicles_mind::dialogue::touch::Welcome::Refused(_)
+                            )
+                        });
+                        let player_id = folk.mind(player.index).clone();
+                        let target_id = folk.mind(target).clone();
+                        let witness_ids: Vec<usize> = talk
+                            .companions
+                            .iter()
+                            .map(|c| c.partner)
+                            .filter(|&w| w != target)
+                            .collect();
+                        for witness in witness_ids {
+                            let witness_id = folk.mind(witness).clone();
+                            if let Some(reaction) = group::witness_touch(
+                                &mut folk.society,
+                                &player_id,
+                                &target_id,
+                                &witness_id,
+                                touch,
+                                welcomed,
+                            ) {
+                                talk.queue.push_back(GroupStep::WitnessTouch {
+                                    witness,
+                                    target,
+                                    touch,
+                                    welcomed,
+                                    reaction,
+                                });
+                            }
+                        }
+                    } else if let Some((second_partner, player_line, open_to_all)) =
+                        talk.pending_chime_in.take()
+                        && talk.companions.iter().any(|c| c.partner == second_partner)
+                    {
+                        let first_speaker = s.name.clone();
+                        let first_reply = outcome.reply.clone();
+                        talk.queue.push_back(GroupStep::ChimeIn {
+                            partner: second_partner,
+                            player_line,
+                            first_speaker,
+                            first_reply,
+                            open_to_all,
+                        });
+                    }
                 }
                 (None, Some(heard)) => {
                     speak_live(s, &folk.society, waiting.turn.stance(), &heard);
@@ -2543,21 +3454,343 @@ fn converse(
         }
     }
     let sounds = sound.as_deref().map(soundscape::Sound::speech);
-    s.goes(sounds, together.busy(s.partner), dt);
-    reach(s, player.index, true, &mut together, dt);
-    s.direct(dt);
-    // Nobody is left in the first moment of their tears.
-    if s.ended && s.quiet > LINGER + 1.8 * f32::from(s.act.cue == Cue::Cry) {
+    let active_partner = {
+        let s = talk.session.as_mut().unwrap();
+        s.goes(sounds, together.busy(s.partner), dt);
+        reach(s, player.index, true, &mut together, dt);
+        s.direct(dt);
+        s.partner
+    };
+    for c in &mut talk.companions {
+        c.age += dt;
+        c.direct(dt);
+    }
+    // Drain queued multi-party turns (chime-ins, witness reactions, departures)
+    // once the current speaker finishes speaking and any touch animation settles.
+    let step_ready = talk.session.as_ref().is_some_and(|s| {
+        s.waiting.is_none()
+            && !s.leaving
+            && s.log.last().is_none_or(|e| e.done())
+            && !together.busy(active_partner)
+            && match talk.queue.front() {
+                Some(GroupStep::WitnessTouch { .. }) => s.quiet >= 0.45,
+                _ => s.quiet >= 0.25,
+            }
+    });
+    if step_ready && let Some(step) = talk.queue.pop_front() {
+        use chronicles_mind::dialogue::{analyze::analyze, group};
+        match step {
+            GroupStep::ChimeIn {
+                partner,
+                player_line,
+                first_speaker,
+                first_reply,
+                open_to_all,
+            } => {
+                let probe = analyze(&player_line, folk.society.era, folk.society.lang, "", &[]);
+                let other_id = folk.mind(partner).clone();
+                if group::should_chime_in(
+                    &folk.society,
+                    &other_id,
+                    &player_line,
+                    &first_reply,
+                    &probe,
+                    open_to_all,
+                ) && talk.focus(partner)
+                {
+                    let player_name = roster::name(player.index).to_owned();
+                    let lang = folk.society.lang;
+                    let player_person = folk.society.get(folk.mind(player.index)).cloned();
+                    let npc_person = folk.society.get(&other_id).cloned();
+                    let fb = player_person
+                        .zip(npc_person)
+                        .map(|(pp, np)| {
+                            group::group_chime_in_fallback(
+                                &folk.society,
+                                &np,
+                                &pp,
+                                &player_line,
+                                &probe,
+                                lang,
+                            )
+                        });
+                    let banter_ctx = group::recent_banter_note(&talk.recent_banter);
+                    let s = talk.session.as_mut().unwrap();
+                    let base_note = group::group_chime_in_note(
+                        &s.name,
+                        &player_name,
+                        &player_line,
+                        &first_speaker,
+                        &first_reply,
+                    );
+                    let note = if banter_ctx.is_empty() {
+                        base_note
+                    } else {
+                        format!("{banter_ctx}\n\n{base_note}")
+                    };
+                    let prepared = s
+                        .conversation
+                        .prepare(&folk.society, &player_line)
+                        .with_group(&note, fb);
+                    put(
+                        s,
+                        &folk.society,
+                        Some(&speech),
+                        prepared,
+                        Entry::said(String::new()),
+                        0.2,
+                    );
+                }
+            }
+            GroupStep::WitnessTouch {
+                witness,
+                target,
+                touch,
+                welcomed,
+                reaction,
+            } => {
+                if talk.focus(witness) {
+                    let player_name = roster::name(player.index).to_owned();
+                    let target_name = roster::name(target).to_owned();
+                    let lang = folk.society.lang;
+                    let fb = group::witness_touch_fallback(&folk.society, reaction, &player_name, lang);
+                    let note = group::witness_touch_note(
+                        &folk.society,
+                        reaction,
+                        &player_name,
+                        &target_name,
+                        touch,
+                        welcomed,
+                    );
+                    let s = talk.session.as_mut().unwrap();
+                    let prepared = s
+                        .conversation
+                        .prepare(&folk.society, "")
+                        .with_group(&note, Some(fb));
+                    put(
+                        s,
+                        &folk.society,
+                        Some(&speech),
+                        prepared,
+                        Entry::said(String::new()),
+                        0.25,
+                    );
+                }
+            }
+            GroupStep::Depart { partner, reason } => {
+                let departed = roster::name(partner);
+                talk.remove_companion(partner);
+                if let (Some(sim), Some(ctrl)) = (sim_session.as_deref_mut(), control.as_deref()) {
+                    folk.release(&mut sim.0, &ctrl.area, partner);
+                    let _ = folk.seek(&mut sim.0, &ctrl.area, partner, folk::Folk::home(partner));
+                }
+                let why = match reason {
+                    chronicles_mind::dialogue::group::DepartureReason::RemindedOfErrand => {
+                        "pergi mengurus keperluannya"
+                    }
+                    _ => "meninggalkan percakapan",
+                };
+                talk.notice = Some((format!("{departed} {why}"), 0.));
+            }
+        }
+    }
+    if !talk.companions.is_empty() && blade.menu.is_none() {
+        step_group_banter(talk, &mut folk, player.index, &together, dt);
+    }
+    if talk.session.as_ref().is_some_and(|s| {
+        s.pending_carry_exit
+            && !s.leaving
+            && s.waiting.is_none()
+            && s.log.last().is_none_or(|e| e.done())
+            && s.quiet >= 0.4
+    }) && let Some(s) = talk.session.as_mut()
+    {
+        s.pending_carry_exit = false;
         s.leaving = true;
     }
-    if s.leaving && talk.depth <= 0. {
+    let s = talk.session.as_ref().unwrap();
+    let should_end = s.ended && s.quiet > LINGER + 1.8 * f32::from(s.act.cue == Cue::Cry);
+    let mut leaving = s.leaving;
+    if should_end {
+        if !talk.companions.is_empty() {
+            let exiting = s.partner;
+            talk.remove_companion(exiting);
+            if let (Some(sim), Some(ctrl)) = (sim_session.as_deref_mut(), control.as_deref()) {
+                folk.release(&mut sim.0, &ctrl.area, exiting);
+                let _ = folk.seek(&mut sim.0, &ctrl.area, exiting, folk::Folk::home(exiting));
+            }
+            leaving = false;
+        } else {
+            leaving = true;
+            talk.session.as_mut().unwrap().leaving = true;
+        }
+    }
+    if leaving && talk.depth <= 0. {
+        let exiting_ids: Vec<usize> = talk
+            .session
+            .iter()
+            .chain(talk.companions.iter())
+            .map(|s| s.partner)
+            .collect();
+        if let (Some(sim), Some(ctrl)) = (sim_session.as_deref_mut(), control.as_deref()) {
+            for idx in exiting_ids {
+                if folk.along(idx) && !together.busy(idx) {
+                    folk.release(&mut sim.0, &ctrl.area, idx);
+                }
+            }
+        }
         talk.session = None;
+        talk.clear_group();
         if std::mem::take(&mut talk.held_clock)
             && let Some(clock) = clock.as_deref_mut()
         {
             clock.unpause();
         }
     }
+}
+
+/// Drive ongoing NPC-to-NPC banter inside a multi-party conversation until
+/// it naturally invites the player's turn or the player begins typing.
+fn step_group_banter(
+    talk: &mut Talk,
+    folk: &mut folk::Folk,
+    player_index: usize,
+    together: &Together,
+    dt: f32,
+) {
+    let Some(active) = talk.session.as_ref() else {
+        return;
+    };
+    if active.waiting.is_some()
+        || active.leaving
+        || active.ended
+        || active.reaching
+        || !talk.queue.is_empty()
+        || together.busy(active.partner)
+    {
+        return;
+    }
+    if !active.input.is_empty() {
+        talk.floor = GroupFloor::AwaitingPlayer;
+        talk.banter_target = None;
+        talk.player_silent_secs = 0.;
+        return;
+    }
+    let line_done = active.log.last().is_none_or(|e| e.done());
+    if !line_done {
+        return;
+    }
+    let quiet = active.quiet;
+    if talk.floor == GroupFloor::AwaitingPlayer {
+        if talk.question_pending || talk.banter.is_none() {
+            return;
+        }
+        talk.player_silent_secs += dt;
+        if talk.player_silent_secs >= 10.0 {
+            talk.floor = GroupFloor::NpcBanter;
+            talk.player_silent_secs = 0.;
+            if let Some(b) = &mut talk.banter {
+                b.cooldown = 0.6;
+                b.exchanges = 0;
+            }
+        }
+        return;
+    }
+    let Some(mut banter) = talk.banter.take() else {
+        return;
+    };
+    if let Some((reply_slot, saying)) = banter.pending_reply.take() {
+        if quiet >= 0.45 {
+            let speaker_idx = banter.pair[reply_slot];
+            let listener_idx = banter.pair[1 - reply_slot];
+            if talk.focus(speaker_idx) {
+                talk.banter_target = Some(listener_idx);
+                let conv = &banter.convs[reply_slot];
+                let prepared = conv.hear(&folk.society, &saying);
+                let spoken = conv.answers(&folk.society, &saying, &prepared);
+                let stance = prepared.preview.stance;
+                let default_line = if folk.society.lang == Lang::Id {
+                    "[calm] Ya, aku mengerti."
+                } else {
+                    "[calm] Yes, I understand."
+                };
+                let reply_raw = spoken
+                    .as_ref()
+                    .map(|sp| sp.reply.as_str())
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        prepared
+                            .group_fallback
+                            .as_ref()
+                            .map(|(_, t)| t.as_str())
+                    })
+                    .unwrap_or(default_line);
+                let mut spoken_for_log = None;
+                if let Some(s) = talk.session.as_mut() {
+                    s.say_raw(&folk.society, stance, reply_raw);
+                    spoken_for_log = Some((s.name.clone(), reply_raw.to_owned()));
+                }
+                if let Some((who, raw)) = spoken_for_log {
+                    talk.push_recent_banter(&who, &raw);
+                }
+                let teller_id = folk.mind(listener_idx).clone();
+                let listener_id = folk.mind(speaker_idx).clone();
+                among::settles(&mut folk.society, &teller_id, &listener_id, &saying.matter);
+                banter.lines.answered(&saying.matter, stance, false);
+                banter.exchanges += 1;
+                banter.cooldown = 0.9;
+            }
+        } else {
+            banter.pending_reply = Some((reply_slot, saying));
+        }
+    } else {
+        banter.cooldown -= dt;
+        if banter.cooldown <= 0. && quiet >= 0.55 {
+            if banter.exchanges >= 2 {
+                let speaker_idx = banter.pair[0];
+                if talk.focus(speaker_idx) {
+                    talk.banter_target = None;
+                    let player_name = roster::name(player_index);
+                    let invite = if folk.society.lang == Lang::Id {
+                        format!("[curious 0.5] Bagaimana menurutmu, {player_name}?")
+                    } else {
+                        format!("[curious 0.5] What do you think, {player_name}?")
+                    };
+                    if let Some(s) = talk.session.as_mut() {
+                        s.say_raw(&folk.society, Stance::Engaged, &invite);
+                    }
+                    talk.floor = GroupFloor::AwaitingPlayer;
+                    talk.question_pending = true;
+                    talk.player_silent_secs = 0.;
+                    banter.exchanges = 0;
+                }
+            } else {
+                let next = banter.lines.goes_on(&folk.society, false).or_else(|| {
+                    banter.seed = banter.seed.wrapping_add(1);
+                    let minds = banter.pair.map(|i| folk.mind(i).clone());
+                    banter.lines = among::Chat::new(&minds[0], &minds[1], 8, banter.seed);
+                    banter.lines.goes_on(&folk.society, false)
+                });
+                if let Some((k, saying)) = next {
+                    let speaker_idx = banter.pair[k];
+                    let listener_idx = banter.pair[1 - k];
+                    if talk.focus(speaker_idx) {
+                        talk.banter_target = Some(listener_idx);
+                        let mut spoken_for_log = None;
+                        if let Some(s) = talk.session.as_mut() {
+                            s.says(&folk.society, &saying);
+                            spoken_for_log = Some((s.name.clone(), saying.text().to_owned()));
+                        }
+                        if let Some((who, txt)) = spoken_for_log {
+                            talk.push_recent_banter(&who, &txt);
+                        }
+                        banter.pending_reply = Some((1 - k, saying));
+                    }
+                }
+            }
+        }
+    }
+    talk.banter = Some(banter);
 }
 
 /// A resident as they wear their expressions: as quick as their mind is, and
@@ -3483,5 +4716,311 @@ mod tests {
         );
         assert!(late.intent.reach > early.intent.reach + 0.2);
         let _ = player;
+    }
+
+    #[test]
+    fn reply_complete_releases_live_tts_and_mid_stream_stall_shows_think() {
+        let mut app = village();
+        neighbours(&mut app);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        type_line(&mut app, "Aku mencintaimu");
+        app.world_mut()
+            .resource_scope(|world, mut talk: Mut<Talk>| {
+                let society = &world.resource::<folk::Folk>().society;
+                let s = talk.session.as_mut().unwrap();
+                let partial = Partial {
+                    gesture: "tersenyum".into(),
+                    reply: "[smile] Aku juga.".into(),
+                    said: false,
+                };
+                speak_live(s, society, Stance::Warm, &partial);
+                s.log.last_mut().unwrap().finish();
+                assert!(s.live && !s.reply_complete());
+                assert!(s.mid_stream_pause());
+                assert!(s.pondering());
+                assert_eq!(s.want().cue, Cue::Think);
+
+                s.goes(None, false, 0.016);
+                assert!(s.narration.live);
+
+                if let Some(w) = &mut s.waiting {
+                    w.said = Some(1.0);
+                    w.last_heard = Some(Partial {
+                        said: true,
+                        ..partial
+                    });
+                }
+        assert!(s.reply_complete());
+        assert!(!s.mid_stream_pause());
+        s.goes(None, false, 0.016);
+        assert!(!s.narration.live);
+        });
+    }
+
+    #[test]
+    fn joining_two_npc_chat_creates_three_person_conversation_and_supports_departure() {
+        let mut app = village();
+        {
+            let mut engine = app.world_mut().remove_resource::<SimulationSession>().unwrap().0;
+            let control = app.world_mut().remove_resource::<direct::Control>().unwrap();
+            let mut folk = folk::Folk::new_debug_002(&engine);
+            let _ = engine.relocate_debug(&direct::actor(0), GroundPoint { x: 0, z: 0 }, &control.area);
+            let _ = engine.relocate_debug(&direct::actor(1), GroundPoint { x: -6, z: -12 }, &control.area);
+            let _ = engine.relocate_debug(&direct::actor(2), GroundPoint { x: 6, z: -12 }, &control.area);
+            let chats = init_debug_002_chat(&mut folk, &mut engine);
+            app.world_mut().insert_resource(chats);
+            app.world_mut().insert_resource(folk);
+            app.world_mut().insert_resource(control);
+            app.world_mut().insert_resource(SimulationSession(engine));
+        }
+
+        // Player enters to join Luma & Sena's ongoing conversation -> 3-person talk.
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        {
+            let talk = app.world().resource::<Talk>();
+            let all = talk.participants();
+            assert_eq!(all.len(), 2, "expected both Luma and Sena in group talk: {all:?}");
+            assert!(all.contains(&1) && all.contains(&2));
+        }
+
+        // Reminding Sena about errands routes solely to Sena and leaves only Luma with Aru.
+        type_line(&mut app, "sena bukankah hari ini kamu ada urusan?");
+        for _ in 0..320 {
+            frame(&mut app, 20);
+        }
+        let talk = app.world().resource::<Talk>();
+        assert!(talk.session.is_some(), "talk should continue with Luma");
+        assert!(
+            talk.companions.is_empty(),
+            "Sena should have departed the group conversation"
+        );
+        assert_eq!(
+            talk.session.as_ref().unwrap().partner,
+            2,
+            "Luma should remain as the active conversation partner"
+        );
+    }
+
+    #[test]
+    fn group_banter_continues_then_hands_floor_to_player_and_yields_on_typing() {
+        let mut app = village();
+        {
+            let mut engine = app.world_mut().remove_resource::<SimulationSession>().unwrap().0;
+            let control = app.world_mut().remove_resource::<direct::Control>().unwrap();
+            let mut folk = folk::Folk::new_debug_002(&engine);
+            let _ = engine.relocate_debug(&direct::actor(0), GroundPoint { x: 0, z: 0 }, &control.area);
+            let _ = engine.relocate_debug(&direct::actor(1), GroundPoint { x: -8, z: -14 }, &control.area);
+            let _ = engine.relocate_debug(&direct::actor(2), GroundPoint { x: 8, z: -14 }, &control.area);
+            let chats = init_debug_002_chat(&mut folk, &mut engine);
+            app.world_mut().insert_resource(chats);
+            app.world_mut().insert_resource(folk);
+            app.world_mut().insert_resource(control);
+            app.world_mut().insert_resource(SimulationSession(engine));
+        }
+
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        assert_eq!(app.world().resource::<Talk>().floor, GroupFloor::NpcBanter);
+
+        let mut seen_speakers = std::collections::BTreeSet::new();
+        let mut saw_banter_target = false;
+        let mut handed_to_player = false;
+        for _ in 0..1200 {
+            frame(&mut app, 50);
+            let talk = app.world().resource::<Talk>();
+            if let Some(bt) = talk.banter_target {
+                saw_banter_target = true;
+                if let Some(s) = &talk.session {
+                    seen_speakers.insert(s.partner);
+                }
+                assert!(bt == 1 || bt == 2);
+            }
+            if talk.floor == GroupFloor::AwaitingPlayer && talk.question_pending {
+                handed_to_player = true;
+                break;
+            }
+        }
+        assert!(saw_banter_target, "NPCs should continue talking to each other after join");
+        assert!(
+            seen_speakers.len() >= 2,
+            "expected alternating speakers during banter, got {seen_speakers:?}"
+        );
+        assert!(
+            handed_to_player,
+            "expected banter to invite the player's turn after exchanges"
+        );
+        assert!(app.world().resource::<Talk>().banter_target.is_none());
+
+        // Starting to type during active banter immediately yields the floor to the player.
+        {
+            let mut folk = app.world_mut().remove_resource::<folk::Folk>().unwrap();
+            let mut talk = app.world_mut().resource_mut::<Talk>();
+            talk.start_group_banter(&mut folk, [2, 1], profile::SEED ^ 0xBEEF);
+            app.world_mut().insert_resource(folk);
+        }
+        assert_eq!(app.world().resource::<Talk>().floor, GroupFloor::NpcBanter);
+        press(&mut app, Key::Character("h".into()), Some("h"));
+        frame(&mut app, 16);
+        let talk = app.world().resource::<Talk>();
+        assert_eq!(talk.floor, GroupFloor::AwaitingPlayer);
+        assert!(talk.banter_target.is_none());
+    }
+
+    #[test]
+    fn farewell_keeps_conversation_open_for_pressing_or_persuasion() {
+        let mut app = village();
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        assert!(app.world().resource::<Talk>().session.is_some());
+
+        type_line(&mut app, "selamat tinggal");
+        for _ in 0..240 {
+            frame(&mut app, 20);
+        }
+        let talk = app.world().resource::<Talk>();
+        let s = talk.session.as_ref().expect("conversation must stay open after farewell");
+        assert!(s.conversation.reluctant, "NPC should want to leave (pamit)");
+        assert!(!s.ended, "session must remain open for pressing or persuasion");
+    }
+
+    #[test]
+    fn refused_touch_starts_resisted_together_animation_without_hushing_protest() {
+        let mut app = village();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>();
+        {
+            let mut engine = app.world_mut().remove_resource::<SimulationSession>().unwrap().0;
+            let control = app.world_mut().remove_resource::<direct::Control>().unwrap();
+            let mut folk = folk::Folk::new_debug_002(&engine);
+            let _ = engine.relocate_debug(&direct::actor(0), GroundPoint { x: 0, z: 0 }, &control.area);
+            let _ = engine.relocate_debug(&direct::actor(1), GroundPoint { x: -8, z: -14 }, &control.area);
+            let _ = engine.relocate_debug(&direct::actor(2), GroundPoint { x: 8, z: -14 }, &control.area);
+            let chats = init_debug_002_chat(&mut folk, &mut engine);
+            app.world_mut().insert_resource(chats);
+            app.world_mut().insert_resource(folk);
+            app.world_mut().insert_resource(control);
+            app.world_mut().insert_resource(SimulationSession(engine));
+        }
+
+        // Open direct conversation with Sena (resident 1) by starting a session via touch menu.
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        {
+            let mut talk = app.world_mut().resource_mut::<Talk>();
+            talk.focus(1);
+            talk.touch_target = 1;
+        }
+        // Trigger Tab -> 3 (Hug) on Sena (friendly but not romantic -> refused hug).
+        let mut saw_resisted = false;
+        press(&mut app, Key::Tab, None);
+        frame(&mut app, 16);
+        press(&mut app, Key::Character("3".into()), Some("3"));
+        for _ in 0..80 {
+            frame(&mut app, 25);
+            let together = app.world().resource::<Together>();
+            if let Some((pair, _)) = together.pair(1) {
+                assert!(pair.common.resisted, "refused hug must run with resisted=true");
+                assert!(!together.hush(1), "resisted touch must never hush protest dialogue");
+                saw_resisted = true;
+                break;
+            }
+        }
+        assert!(saw_resisted, "expected refused hug on Sena to launch resisted together pair");
+
+        // Trigger resisted Carry (Tab -> 6) on Sena (healthy male Aru overpowers female Sena).
+        let mut saw_carry = false;
+        for _ in 0..240 {
+            frame(&mut app, 25);
+            if app.world().resource::<Together>().pair(1).is_none()
+                && app
+                    .world()
+                    .resource::<Talk>()
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.waiting.is_none() && s.touch.is_none())
+            {
+                break;
+            }
+        }
+        {
+            let mut talk = app.world_mut().resource_mut::<Talk>();
+            talk.focus(1);
+            talk.touch_target = 1;
+            talk.queue.clear();
+        }
+        press(&mut app, Key::Tab, None);
+        frame(&mut app, 16);
+        press(&mut app, Key::Character("6".into()), Some("6"));
+        for _ in 0..80 {
+            frame(&mut app, 25);
+            let together = app.world().resource::<Together>();
+            if let Some((pair, _)) = together.pair(1)
+                && pair.common.deed == chronicles_motion::together::Deed::Carry
+            {
+                assert!(pair.common.resisted, "refused carry must run with resisted=true");
+                assert!(!together.hush(1), "resisted carry must never hush protest dialogue");
+                saw_carry = true;
+                break;
+            }
+        }
+        assert!(saw_carry, "expected refused carry on Sena to launch overpowered struggling carry");
+    }
+
+    #[test]
+    fn manipulation_and_milestone_chips_are_emitted_in_indonesian() {
+        use chronicles_mind::bond::Romance;
+        use chronicles_mind::dialogue::judge::Effect;
+        use chronicles_mind::dialogue::{Manipulation, ManipulationOutcome, Tactic};
+        let mut s = chronicles_mind::Society::generate(
+            11,
+            chronicles_mind::era::Era::Medieval,
+            chronicles_mind::culture::CultureKey::RiverCurrent,
+            20,
+            chronicles_mind::lang::Lang::Id,
+        );
+        let player = s.add_player(
+            "Aru",
+            chronicles_mind::soul::Sex::Male,
+            28,
+            chronicles_mind::soul::Rank::Commoner,
+            Some("farmer"),
+        );
+        let npc = s
+            .living()
+            .find(|p| p.id != player)
+            .unwrap()
+            .id
+            .clone();
+        let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+        let mut out = conv.say(&mut s, "Kamu salah lihat kok.", |_, _, _| None);
+        out.judgement.manipulation = Some(Manipulation {
+            tactic: Tactic::Gaslight,
+            outcome: ManipulationOutcome::Worked,
+            target: None,
+            margin: 0.25,
+        });
+        out.judgement.effects.push(Effect::Forgiven);
+        out.judgement
+            .effects
+            .push(Effect::Romance(Romance::Courting));
+        let labels: Vec<&str> = chips(&out).into_iter().map(|c| c.label).collect();
+        assert!(labels.contains(&"terpedaya"), "got {labels:?}");
+        assert!(labels.contains(&"memaafkan"), "got {labels:?}");
+        assert!(labels.contains(&"berpacaran"), "got {labels:?}");
+
+        out.judgement.manipulation = Some(Manipulation {
+            tactic: Tactic::GuiltTrip,
+            outcome: ManipulationOutcome::Backfired,
+            target: None,
+            margin: -0.3,
+        });
+        let backfire_labels: Vec<&str> = chips(&out).into_iter().map(|c| c.label).collect();
+        assert!(
+            backfire_labels.contains(&"sadar dimanipulasi"),
+            "got {backfire_labels:?}"
+        );
     }
 }

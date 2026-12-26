@@ -185,6 +185,108 @@ impl Chats {
         }
     }
 
+    /// Immediately begin an in-place conversation between two NPCs standing near
+    /// each other (used by `--debug-002` and multi-party tests).
+    pub(super) fn start_now(
+        &mut self,
+        folk: &mut folk::Folk,
+        engine: &mut SimulationEngine,
+        who: [usize; 2],
+        matters: usize,
+        seed: u64,
+    ) -> bool {
+        let Some(two) = Two::new(folk, who, matters, 0.25, seed) else {
+            return false;
+        };
+        for &i in &who {
+            // Hold both speakers in Errand::Along so needs::plan and folk.steer
+            // keep them standing still while talking (and clear any route/visit).
+            folk.take(engine, i);
+        }
+        if self.talk.is_none() {
+            self.talk = Some(two);
+        } else {
+            self.extra_talks.push(two);
+        }
+        true
+    }
+
+    /// Take over an ongoing 2-NPC chat containing `partner` without sending
+    /// either resident away, returning `(other_participant, recent_lines)` so
+    /// the player can join as a 3-person group conversation with banter memory.
+    pub(super) fn join(
+        &mut self,
+        partner: usize,
+        engine: &SimulationEngine,
+        bus: Option<&voice::Channel>,
+    ) -> Option<(usize, Vec<(String, String)>)> {
+        let extract = |two: &Two| -> Vec<(String, String)> {
+            let mut lines = Vec::new();
+            for s in &two.sides {
+                for e in s
+                    .log
+                    .iter()
+                    .rev()
+                    .filter(|e| e.npc && !e.text.trim().is_empty())
+                    .take(2)
+                {
+                    lines.push((s.name.clone(), e.text.trim().to_owned()));
+                }
+            }
+            if lines.len() > 4 {
+                lines.drain(0..(lines.len() - 4));
+            }
+            lines
+        };
+        if let Some(t) = self.talk.as_ref()
+            && let Some(k) = t.who.iter().position(|&w| w == partner)
+        {
+            let other = t.who[1 - k];
+            let mut recent = Vec::new();
+            if let Some(mut removed) = self.talk.take() {
+                recent = extract(&removed);
+                removed.hush(bus);
+            }
+            self.calm = 0.;
+            return Some((other, recent));
+        }
+        if let Some(idx) = self.extra_talks.iter().position(|t| t.who.contains(&partner)) {
+            let mut removed = self.extra_talks.remove(idx);
+            let k = removed.who.iter().position(|&w| w == partner)?;
+            let other = removed.who[1 - k];
+            let recent = extract(&removed);
+            removed.hush(bus);
+            self.calm = 0.;
+            return Some((other, recent));
+        }
+        let near_pair = |who: [usize; 2]| {
+            let (Some(a), Some(b)) = (place(engine, who[0]), place(engine, who[1])) else {
+                return false;
+            };
+            hail::metres(a, b) <= REACH * 1.6
+        };
+        if let Some(c) = self.coming.as_ref()
+            && let Some(k) = c.who.iter().position(|&w| w == partner)
+            && near_pair(c.who)
+        {
+            let other = c.who[1 - k];
+            self.coming = None;
+            self.calm = 0.;
+            return Some((other, Vec::new()));
+        }
+        if let Some(idx) = self
+            .extra_coming
+            .iter()
+            .position(|c| c.who.contains(&partner) && near_pair(c.who))
+        {
+            let removed = self.extra_coming.remove(idx);
+            let k = removed.who.iter().position(|&w| w == partner)?;
+            self.calm = 0.;
+            return Some((removed.who[1 - k], Vec::new()));
+        }
+        None
+    }
+
     /// What they say, the newest line first.
     pub(super) fn captions(&self) -> Vec<Caption<'_>> {
         let mut out: Vec<(f32, Caption)> = Vec::new();
@@ -574,6 +676,7 @@ pub(super) fn tend(
             chats.calm = 0.;
             let minds = who.map(|i| folk.mind(i).clone());
             if warm
+                && !crate::terrain::is_debug_002()
                 && !who.iter().any(|&i| together.busy(i))
                 && let Some((warmth, seconds)) =
                     among::strolls(&mut folk.society, &minds[0], &minds[1], seed)
@@ -607,6 +710,7 @@ pub(super) fn tend(
                 .all(|s| !s.ended && s.stance.is_none_or(|x| !x.is_hostile()));
             let minds = who.map(|i| folk.mind(i).clone());
             if warm
+                && !crate::terrain::is_debug_002()
                 && !who.iter().any(|&i| together.busy(i))
                 && let Some((warmth, seconds)) =
                     among::strolls(&mut folk.society, &minds[0], &minds[1], seed)

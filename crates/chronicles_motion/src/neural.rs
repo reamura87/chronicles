@@ -208,6 +208,10 @@ impl BodyIntent {
             Act::Cower => Self { valence: -0.92, arousal: 0.86, dominance: -0.94, openness: -0.90, toward: -0.68, reach: 0.48, height: -0.84, tempo: 1.35, symmetry: 0.85, tension: 0.90, ..Self::neutral() },
             Act::Tend => Self { valence: 0.35, arousal: 0.36, dominance: 0.10, openness: 0.24, toward: 0.70, reach: 0.66, height: -0.72, tempo: 0.74, symmetry: 0.55, tension: 0.30, ..Self::neutral() },
             Act::Pet => Self { valence: 0.70, arousal: 0.30, dominance: 0.08, openness: 0.30, toward: 0.58, reach: 0.62, height: -0.50, tempo: 0.80, symmetry: -0.45, tension: 0.12, ..Self::neutral() },
+            Act::ChopTree => Self { valence: 0.05, arousal: 0.78, dominance: 0.62, openness: 0.55, toward: 0.42, reach: 0.78, height: 0.25, tempo: 1.38, symmetry: 0.65, tension: 0.80, ..Self::neutral() },
+            Act::LimbTree => Self { valence: 0.05, arousal: 0.62, dominance: 0.35, openness: 0.35, toward: 0.55, reach: 0.66, height: -0.42, tempo: 1.18, symmetry: 0.60, tension: 0.68, ..Self::neutral() },
+            Act::SplitLog => Self { valence: 0.05, arousal: 0.82, dominance: 0.70, openness: 0.40, toward: 0.48, reach: 0.82, height: 0.45, tempo: 1.42, symmetry: 0.88, tension: 0.84, ..Self::neutral() },
+            Act::DragLog => Self { valence: -0.05, arousal: 0.52, dominance: 0.30, openness: -0.15, toward: 0.55, reach: 0.40, height: -0.22, tempo: 0.72, symmetry: 0.85, tension: 0.74, ..Self::neutral() },
             Act::Tell => Self { valence: 0.12, arousal: 0.52, dominance: 0.20, openness: 0.48, toward: 0.24, reach: 0.58, height: 0.16, tempo: 1.08, symmetry: 0.15, tension: 0.24, ..Self::neutral() },
         };
         // Modulate by strength & mood context so variations occupy a continuous manifold.

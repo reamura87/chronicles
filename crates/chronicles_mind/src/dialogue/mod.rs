@@ -17,14 +17,18 @@
 pub mod among;
 pub mod analyze;
 pub mod brief;
+pub mod group;
 pub mod judge;
 pub mod lexicon;
+pub mod manipulate;
 pub mod news;
 pub mod passage;
 pub mod perform;
 pub mod reply;
 pub mod situation;
 pub mod touch;
+
+pub use manipulate::{Manipulation, ManipulationOutcome, Tactic};
 
 use crate::act::Act;
 use crate::bond::{Romance, push};
@@ -259,6 +263,25 @@ pub struct Prepared {
     pub passage: Passage,
     /// Volatile part of the brief for the voice.
     pub moment: String,
+    /// Optional multi-party fallback `(stance, raw_reply)` when no LLM voices it.
+    pub group_fallback: Option<(Stance, String)>,
+}
+
+impl Prepared {
+    /// Attach multi-party context to the volatile prompt (`moment`) and an
+    /// optional offline fallback `(stance, raw_reply)` when no LLM voices it.
+    pub fn with_group(mut self, note: &str, fallback: Option<(Stance, String)>) -> Self {
+        if !note.is_empty() {
+            self.moment.push_str("\n\n[Group conversation]\n");
+            self.moment.push_str(note);
+            self.moment.push('\n');
+        }
+        if let Some((st, _)) = &fallback {
+            self.preview.stance = *st;
+        }
+        self.group_fallback = fallback;
+        self
+    }
 }
 
 /// Bond changes actually applied this turn.
@@ -271,6 +294,17 @@ pub struct Changes {
     pub resentment: f32,
 }
 
+/// What happened when the player kept talking after the NPC wanted to leave (pamit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PressOutcome {
+    /// Ordinary/careless/hostile words forced the unwilling NPC to stay -> lowers affection/bond.
+    Forced,
+    /// Sincere appeal made them hesitate, though they still want to leave.
+    Attempted,
+    /// Persuasive words genuinely convinced them to stay and keep talking -> raises affection/bond.
+    Persuaded,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
     pub reply: String,
@@ -279,6 +313,8 @@ pub struct Outcome {
     pub judgement: Judgement,
     pub changes: Changes,
     pub ended: bool,
+    /// Outcome when the player presses on past a farewell (`pamit`).
+    pub pressing: Option<PressOutcome>,
     /// Whether the reply came from the voice rather than templates.
     pub voiced: bool,
     /// Favours this line answered or fulfilled.
@@ -313,6 +349,21 @@ pub struct Conversation {
     /// Terrible news the player has just told them.
     #[serde(default)]
     pub news: Option<news::Tidings>,
+    /// True once the NPC wants to leave (`pamit`), cleared if persuaded to stay.
+    #[serde(default)]
+    pub reluctant: bool,
+    /// Consecutive turns the player forced the NPC to stay past farewell.
+    #[serde(default)]
+    pub pressed_turns: u8,
+    /// Recent manipulation tactics attempted in this conversation.
+    #[serde(default)]
+    pub recent_tactics: Vec<manipulate::Tactic>,
+    /// Conversational momentum built through varied constructive/persuasive turns.
+    #[serde(default)]
+    pub momentum: f32,
+    /// Total breakthrough affection granted so far in this conversation.
+    #[serde(default)]
+    pub conv_breakthrough: f32,
     turn: usize,
     recent: Vec<BTreeSet<String>>,
     ingratiating: Vec<bool>,
@@ -403,6 +454,11 @@ impl Conversation {
             favour,
             worn,
             news: None,
+            reluctant: false,
+            pressed_turns: 0,
+            recent_tactics: Vec::new(),
+            momentum: 0.0,
+            conv_breakthrough: 0.0,
             turn: 0,
             recent: Vec::new(),
             ingratiating: Vec::new(),
@@ -430,6 +486,11 @@ impl Conversation {
                 .filter(|x| **x)
                 .count(),
             turn: self.turn,
+            reluctant: self.reluctant,
+            pressed_turns: self.pressed_turns,
+            recent_tactics: &self.recent_tactics,
+            momentum: self.momentum,
+            conv_breakthrough: self.conv_breakthrough,
         }
     }
 
@@ -482,6 +543,7 @@ impl Conversation {
             preview,
             passage,
             moment,
+            group_fallback: None,
         }
     }
 
@@ -496,6 +558,7 @@ impl Conversation {
             analysis,
             preview,
             passage,
+            group_fallback,
             ..
         } = prepared;
         let reading = spoken.as_ref().and_then(|s| s.reading.clone());
@@ -522,7 +585,16 @@ impl Conversation {
         let changes = self.apply(society, &analysis, &judgement);
         let favours = self.settle(society, &analysis, &judgement);
         let day = society.day;
-        let stance = judgement.stance;
+        let mut stance = judgement.stance;
+        if let Some((fb_stance, _)) = &group_fallback
+            && *fb_stance == Stance::Hurt
+            && !matches!(
+                stance,
+                Stance::Hurt | Stance::Angry | Stance::Offended | Stance::Confronting
+            )
+        {
+            stance = Stance::Hurt;
+        }
         // The voice's words and the faces it wrote in them, unless it said nothing.
         let said = spoken
             .as_ref()
@@ -547,28 +619,31 @@ impl Conversation {
         let (performance, mut gesture) = match said {
             Some(said) => said,
             None => {
-                let (text, gesture) = match thanks {
-                    Some(thanks) => thanks,
-                    None => {
-                        let npc = society.get(&self.npc).expect("conversation partner exists");
-                        let player = society.get(&self.player).expect("player exists");
-                        let last = self
-                            .lines
-                            .iter()
-                            .rev()
-                            .find(|l| l.speaker == Speaker::Npc)
-                            .map(|l| l.text.as_str());
-                        reply::fallback(
-                            society,
-                            npc,
-                            player,
-                            &analysis,
-                            &judgement,
-                            analysis.lang,
-                            self.line_seed(society),
-                            last,
-                        )
-                    }
+                let (text, gesture) = match group_fallback {
+                    Some((_, fb_raw)) => (fb_raw, String::new()),
+                    None => match thanks {
+                        Some(thanks) => thanks,
+                        None => {
+                            let npc = society.get(&self.npc).expect("conversation partner exists");
+                            let player = society.get(&self.player).expect("player exists");
+                            let last = self
+                                .lines
+                                .iter()
+                                .rev()
+                                .find(|l| l.speaker == Speaker::Npc)
+                                .map(|l| l.text.as_str());
+                            reply::fallback(
+                                society,
+                                npc,
+                                player,
+                                &analysis,
+                                &judgement,
+                                analysis.lang,
+                                self.line_seed(society),
+                                last,
+                            )
+                        }
+                    },
                 };
                 (
                     self.perform(society, stance, &passage, &text, false),
@@ -579,6 +654,49 @@ impl Conversation {
         let reply = performance.text();
         if gesture.is_empty() && !performance.asides.is_empty() {
             gesture = clip(&performance.asides.join("; "), 160);
+        }
+        // Develop persistent topic threads and rotate recent conversation themes
+        // using BOTH the player's line and the NPC's reply so neutral/creative
+        // talks become durable memory for future conversations.
+        // Hostile insults stay in `memory.said` / `hearsay` rather than topics.
+        if let Some(i) = society.idx(&self.npc) {
+            let is_player = society.player.as_ref() == Some(&self.player);
+            let partner_name = player_name(society, &self.player);
+            let p = &mut society.people[i];
+            if !judgement.stance.is_hostile()
+                && judgement.felt() > -0.35
+                && let Some((label, depth)) = p.memory.develop_topic(
+                    &self.player,
+                    day,
+                    &analysis.text,
+                    &analysis.tokens,
+                    &reply,
+                    is_player,
+                )
+            {
+                p.memory.note_theme(&format!("topic:{label}"));
+                if is_player && (depth == 1 || depth == 2) {
+                    p.think(
+                        day,
+                        format!("{partner_name} and I talked about {label}."),
+                        format!("Aku dan {partner_name} berbincang soal {label}."),
+                    );
+                }
+            }
+            if crate::memory::mentions_children(&analysis.text)
+                || crate::memory::mentions_children(&reply)
+            {
+                p.memory.note_theme("children");
+            }
+            if analysis.topics.contains(&lexicon::Topic::Family) {
+                p.memory.note_theme("family");
+            }
+            if analysis.topics.contains(&lexicon::Topic::Work) {
+                p.memory.note_theme("work");
+            }
+            if analysis.topics.contains(&lexicon::Topic::Weather) {
+                p.memory.note_theme("weather");
+            }
         }
         self.lang = analysis.lang;
         self.lines.push(Line {
@@ -604,6 +722,30 @@ impl Conversation {
         }
         self.patience -= judgement.patience_cost;
         self.turn += 1;
+        self.conv_breakthrough += judgement.breakthrough;
+        if let Some(m) = &judgement.manipulation {
+            self.recent_tactics.push(m.tactic);
+            if self.recent_tactics.len() > 6 {
+                self.recent_tactics.remove(0);
+            }
+            match m.outcome {
+                manipulate::ManipulationOutcome::Worked => {
+                    self.momentum = (self.momentum + 0.35).min(1.5);
+                }
+                manipulate::ManipulationOutcome::Shaken => {
+                    self.momentum = (self.momentum + 0.12).min(1.5);
+                }
+                manipulate::ManipulationOutcome::Backfired => {
+                    self.momentum = (self.momentum - 0.50).max(0.0);
+                }
+            }
+        } else if judgement.repeated || judgement.stance.is_hostile() {
+            self.momentum = (self.momentum - 0.30).max(0.0);
+        } else if judgement.breakthrough > 0.01 || judgement.affection > 0.01 {
+            self.momentum = (self.momentum + 0.28).min(1.5);
+        } else {
+            self.momentum = (self.momentum - 0.05).max(0.0);
+        }
         // The feeling that stays is the one the next line finds.
         self.worn = passage
             .last()
@@ -611,6 +753,26 @@ impl Conversation {
             .or_else(|| performance.last_face())
             .unwrap_or(self.worn);
         self.ended = judgement.ends;
+        match judgement.pressing {
+            Some(PressOutcome::Persuaded) => {
+                self.reluctant = false;
+                self.pressed_turns = 0;
+                self.patience = self.patience.max(3.0);
+            }
+            Some(PressOutcome::Forced) => {
+                self.reluctant = true;
+                self.pressed_turns = self.pressed_turns.saturating_add(1);
+            }
+            Some(PressOutcome::Attempted) => {
+                self.reluctant = true;
+                self.patience = self.patience.max(1.0);
+            }
+            None => {
+                if judgement.ends && !judgement.news.as_ref().is_some_and(|n| n.leaves()) {
+                    self.reluctant = true;
+                }
+            }
+        }
         // Held without a word they are still where the news left them.
         if judgement.news.is_some() || !analysis.text.is_empty() {
             self.news = judgement.news.clone();
@@ -626,6 +788,7 @@ impl Conversation {
             stance: judgement.stance,
             touch: judgement.touch,
             ended: judgement.ends,
+            pressing: judgement.pressing,
             judgement,
             changes,
             voiced,
@@ -835,9 +998,14 @@ impl Conversation {
                 recalled: None,
                 asks,
                 news: None,
+                pressing: None,
+                breakthrough: 0.0,
+                familiarity: 0.0,
+                manipulation: None,
             },
             changes: Changes::default(),
             ended: false,
+            pressing: None,
             voiced,
             favours: Vec::new(),
             performance,
@@ -876,6 +1044,13 @@ impl Conversation {
             let b = p.bond(&player);
             b.contact(day, &rules);
             b.talk_affection(j.affection, day, &rules);
+            if j.breakthrough > 0.0 {
+                let damp = 1.0 - b.affection.max(0.0) * 0.45;
+                b.affection = (b.affection + j.breakthrough * damp).clamp(-1.0, 1.0);
+            }
+            if j.familiarity > 0.0 {
+                push(&mut b.familiarity, j.familiarity, 0.0, 1.0);
+            }
             push(&mut b.respect, j.respect, -1.0, 1.0);
             if j.trust > 0.0 {
                 b.reliable(j.trust * 0.5);
@@ -883,7 +1058,12 @@ impl Conversation {
                 b.betrayed(-j.trust * 0.3, &rules);
             }
             push(&mut b.fear, j.fear, 0.0, 1.0);
-            push(&mut b.resentment, j.resentment, 0.0, 1.0);
+            if j.resentment < 0.0 {
+                let ease = 0.55 + 0.45 * b.resentment;
+                b.resentment = (b.resentment + j.resentment * ease).clamp(0.0, 1.0);
+            } else {
+                push(&mut b.resentment, j.resentment, 0.0, 1.0);
+            }
             push(&mut b.attraction, j.attraction, 0.0, 1.0);
             if j.acts.iter().any(|x| x.ingratiating()) {
                 b.sincerity = b.sincerity * 0.85 + j.sincerity * 0.15;
@@ -905,6 +1085,41 @@ impl Conversation {
                 }
                 Stance::Flustered => p.affect.feel(Emotion::Love, 0.05),
                 _ => {}
+            }
+            if let Some(m) = &j.manipulation {
+                match (m.tactic, m.outcome) {
+                    (
+                        manipulate::Tactic::GuiltTrip,
+                        manipulate::ManipulationOutcome::Worked,
+                    )
+                    | (
+                        manipulate::Tactic::BlameShift,
+                        manipulate::ManipulationOutcome::Worked,
+                    ) => {
+                        p.affect.feel(Emotion::Shame, 0.22);
+                        p.affect.calm(Emotion::Anger, 0.65);
+                    }
+                    (manipulate::Tactic::Gaslight, manipulate::ManipulationOutcome::Worked) => {
+                        p.affect.calm(Emotion::Anger, 0.60);
+                        p.affect.feel(Emotion::Fear, 0.08);
+                    }
+                    (manipulate::Tactic::LoveBomb, manipulate::ManipulationOutcome::Worked) => {
+                        p.affect.feel(Emotion::Love, 0.22);
+                        p.affect.feel(Emotion::Joy, 0.14);
+                        p.affect.calm(Emotion::Anger, 0.70);
+                    }
+                    (
+                        manipulate::Tactic::Intimidate,
+                        manipulate::ManipulationOutcome::Worked,
+                    ) => {
+                        p.affect.feel(Emotion::Fear, 0.28);
+                    }
+                    (_, manipulate::ManipulationOutcome::Backfired) => {
+                        p.bond(&player).sincerity *= 0.80;
+                        p.affect.feel(Emotion::Anger, 0.22);
+                    }
+                    _ => {}
+                }
             }
             if !j.stance.is_hostile() {
                 p.needs.add(Need::Belonging, 0.03);
@@ -1007,6 +1222,53 @@ impl Conversation {
                     p.doing = *activity;
                     if let Some(place) = situation::place_for(p, *activity) {
                         p.place = place;
+                    }
+                }
+                Effect::Obligation(delta) => {
+                    let p = &mut society.people[i];
+                    push(&mut p.bond(&player).obligation, *delta, -1.0, 1.0);
+                }
+                Effect::GrievanceShift {
+                    intensity,
+                    certainty,
+                    excuse,
+                } => {
+                    let name = player_name(society, &player);
+                    let p = &mut society.people[i];
+                    if let Some(g) = p
+                        .grievances
+                        .iter_mut()
+                        .find(|g| g.against == player && g.open())
+                        && crate::conscience::manipulate_grievance(g, *intensity, *certainty, *excuse)
+                    {
+                        p.think(
+                            day,
+                            format!("Maybe I should let go of my anger toward {name}."),
+                            format!("Mungkin aku harus melepaskan amarahku pada {name}."),
+                        );
+                    }
+                }
+                Effect::PoisonBond { target, amount } => {
+                    let target_name = player_name(society, target);
+                    let p = &mut society.people[i];
+                    let tb = p.bond(target);
+                    push(&mut tb.affection, -amount, -1.0, 1.0);
+                    push(&mut tb.resentment, amount * 0.8, 0.0, 1.0);
+                    tb.betrayed(amount * 4.0, &rules);
+                    p.think(
+                        day,
+                        format!("I am starting to doubt {target_name}."),
+                        format!("Aku mulai meragukan {target_name}."),
+                    );
+                }
+                Effect::Forgiven => {
+                    let p = &mut society.people[i];
+                    p.affect.calm(Emotion::Anger, 0.65);
+                    p.affect.calm(Emotion::Sadness, 0.65);
+                    if let Some(said) = p.memory.said.get_mut(&player) {
+                        for s in said.iter_mut().filter(|s| s.felt < 0.0) {
+                            s.live *= 0.35;
+                        }
                     }
                 }
                 Effect::Complied | Effect::Refused | Effect::Persuaded => {}

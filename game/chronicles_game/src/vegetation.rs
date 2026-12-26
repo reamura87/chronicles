@@ -374,7 +374,121 @@ pub struct Cache {
     live:BTreeMap<Entity,(bool,bool,bool,Option<Entity>)>,
 }
 
-fn leaf_material(images:&mut Assets<Image>)->StandardMaterial {
+pub(crate) struct FelledTreeMeshes {
+    pub trunk: Mesh,
+    pub crown: Option<Mesh>,
+    pub stump: Mesh,
+    pub height: f32,
+    pub radius: f32,
+    pub bark_color: Vec3,
+}
+
+/// Computes the terrain-conforming resting tilt angle (radians) for a tree
+/// rooted at `root` falling along horizontal unit direction `dir`.
+pub(crate) fn fall_rest_angle(
+    root: Vec3,
+    dir: Vec2,
+    height: f32,
+    radius: f32,
+    earth: &terrain::Earth,
+) -> f32 {
+    let dir3 = Vec3::new(dir.x, 0., dir.y).normalize_or(Vec3::X);
+    let mut angle = 1.62f32;
+    for step in 1..=8 {
+        let reach = height * step as f32 / 8.;
+        let p = root + dir3 * reach;
+        let support = earth.height(p.x, p.z) - root.y + radius * 0.7;
+        angle = angle.min(reach.atan2(support));
+    }
+    angle.clamp(1.15, 2.05)
+}
+
+/// Builds a local-space cut tree stump (bark sides + pale heartwood top cap).
+fn cut_stump_mesh(radius: f32, bark: Vec3) -> Mesh {
+    let mut b = Batch::default();
+    let h = 0.40_f32;
+    let r_base = radius * 1.24;
+    let r_top = radius * 0.96;
+    let heart = Vec3::new(0.76, 0.62, 0.40);
+    let heart_ring = Vec3::new(0.62, 0.47, 0.28);
+    let segs = 14usize;
+    for i in 0..segs {
+        let a0 = TAU * i as f32 / segs as f32;
+        let a1 = TAU * (i + 1) as f32 / segs as f32;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let groove0 = 0.92 + 0.14 * ((i as f32 * 2.1).sin().abs());
+        let groove1 = 0.92 + 0.14 * (((i + 1) as f32 * 2.1).sin().abs());
+        let p00 = Vec3::new(c0 * r_base * groove0, -0.08, s0 * r_base * groove0);
+        let p10 = Vec3::new(c1 * r_base * groove1, -0.08, s1 * r_base * groove1);
+        let p01 = Vec3::new(c0 * r_top, h, s0 * r_top);
+        let p11 = Vec3::new(c1 * r_top, h, s1 * r_top);
+        let n0 = Vec3::new(c0, 0.12, s0).normalize();
+        let n1 = Vec3::new(c1, 0.12, s1).normalize();
+        let bc = bark * (0.78 + 0.26 * ((i % 3) as f32 * 0.5));
+        b.vertex(p00, n0, bc * 0.72);
+        b.vertex(p01, n0, bc);
+        b.vertex(p10, n1, bc * 0.72);
+        b.vertex(p10, n1, bc * 0.72);
+        b.vertex(p01, n0, bc);
+        b.vertex(p11, n1, bc);
+        // Pale exposed heartwood top cap with subtle outer ring tint.
+        let top_c = Vec3::new(0., h + 0.008, 0.);
+        let mid0 = Vec3::new(c0 * r_top * 0.58, h + 0.005, s0 * r_top * 0.58);
+        let mid1 = Vec3::new(c1 * r_top * 0.58, h + 0.005, s1 * r_top * 0.58);
+        b.vertex(top_c, Vec3::Y, heart);
+        b.vertex(mid1, Vec3::Y, heart_ring);
+        b.vertex(mid0, Vec3::Y, heart_ring);
+        b.vertex(mid0, Vec3::Y, heart_ring);
+        b.vertex(mid1, Vec3::Y, heart_ring);
+        b.vertex(p11, Vec3::Y, heart_ring * 0.85);
+        b.vertex(mid0, Vec3::Y, heart_ring);
+        b.vertex(p11, Vec3::Y, heart_ring * 0.85);
+        b.vertex(p01, Vec3::Y, heart_ring * 0.85);
+    }
+    b.mesh()
+}
+
+/// Builds exact species-accurate local-origin meshes for a felled tree:
+/// `trunk` (root at `(0,0,0)`), optional leaf `crown`, and remaining `stump`.
+pub(crate) fn felled_tree_parts(
+    prop: terrain::Prop,
+    zone: Option<biome::Zone>,
+    desert: bool,
+) -> FelledTreeMeshes {
+    let (x, z) = (scene_units(prop.x), scene_units(prop.z));
+    let kind = Species::habitat(
+        biome::at(zone, x, z),
+        land().biome(x, z, land().height(x, z)),
+        land().hash(prop.x, prop.z, 80),
+    );
+    let tree = Tree::grow(prop, Vec3::ZERO, kind);
+    let mut trunk = Batch::default();
+    tree.wood(&mut trunk, None);
+    let mut crown = Cards::default();
+    tree.shade(&mut crown, false, desert);
+    let crown_mesh = if crown.uv.is_empty() {
+        None
+    } else {
+        Some(
+            crown
+                .batch
+                .mesh()
+                .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, crown.uv),
+        )
+    };
+    let stump = cut_stump_mesh(tree.radius, tree.bark);
+    FelledTreeMeshes {
+        trunk: trunk.mesh(),
+        crown: crown_mesh,
+        stump,
+        height: tree.height,
+        radius: tree.radius,
+        bark_color: tree.bark,
+    }
+}
+
+pub(crate) fn leaf_material(images:&mut Assets<Image>)->StandardMaterial {
     StandardMaterial {
         base_color_texture:Some(images.add(foliage::texture(crate::profile::SEED))),alpha_mode:AlphaMode::Mask(0.38),
         cull_mode:None,double_sided:false,perceptual_roughness:0.87,

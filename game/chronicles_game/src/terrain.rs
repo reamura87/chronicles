@@ -7,11 +7,17 @@ pub const SIDE:i32=16;
 pub const LIMIT:i32=1280;
 pub const CHUNKS:i32=LIMIT/10/SIDE;
 pub const WATER:f32=-0.18;
+pub fn is_debug_002()->bool {
+    !cfg!(test) && std::env::args().skip(1).any(|arg| arg=="--debug-002")
+}
+pub fn is_debug_003()->bool {
+    !cfg!(test) && std::env::args().skip(1).any(|arg| arg=="--debug-003")
+}
 pub fn is_debug_001()->bool {
     if cfg!(test) {return true;}
     std::env::args().skip(1).any(|arg| {
         matches!(arg.as_str(),
-            "--debug-001"|"--patrol"|"--market-preview"|"--harvest-preview"|
+            "--debug-001"|"--debug-002"|"--debug-003"|"--patrol"|"--market-preview"|"--harvest-preview"|
             "--water-preview"|"--desert"|"--river-preview"|"--ocean-preview"|
             "--expedition-preview"|"--talk-preview"|"--plea-preview"|
             "--expression-preview"|"--build-preview")
@@ -117,6 +123,7 @@ pub fn chunk(x:f32,z:f32)->(i32,i32) {
     ((x.floor() as i32).div_euclid(SIDE),(z.floor() as i32).div_euclid(SIDE))
 }
 
+#[allow(dead_code)]
 #[derive(Clone,Copy,Debug)]
 pub struct Geo {
     pub river_base_x: f32,
@@ -192,8 +199,11 @@ impl Region {
     }
 
     /// Deterministic macro-geography layout derived solely from the world seed.
-    /// Pure stack math (O(1)).
+    /// Non-classic procedural worlds delegate directly to the non-noise `GeoWorld` solver.
     pub fn geo(self) -> Geo {
+        if !self.is_classic() {
+            return geology::GeoWorld::for_seed(self.0).macro_geo;
+        }
         use std::f32::consts::{PI, TAU};
         let h = |k: u64| self.hash(k as i32, (k >> 4) as i32, 0x6E00 + k * 13);
         let river_sign = if h(0) < 0.5 { -1.0 } else { 1.0 };
@@ -275,7 +285,7 @@ impl Region {
         if self.is_classic() {
             relief::FALL
         } else {
-            self.geo().fall_z
+            geology::GeoWorld::for_seed(self.0).fall_z
         }
     }
 
@@ -301,24 +311,28 @@ impl Region {
             return 17.5+2.0*(z*0.17).sin()+1.8*self.noise(4.,z,9.,6)
                 +smooth((z.abs()-40.)/24.)*(8.+7.*(z*0.091).sin()+7.*self.noise(6.,z,22.,932));
         }
-        let g = self.geo();
-        let meander = g.river_amp1 * (z * g.river_freq1 + g.river_phase1).sin()
-            + g.river_amp2 * (self.noise(4. + g.noise_off.x, z + g.noise_off.y, 16., 6) - 0.5) * 2.0
-            + smooth((z.abs() - 42.) / 28.) * 5.0 * (z * 0.06 + g.river_phase1).cos();
-        (g.river_base_x + g.river_slope * z + meander).clamp(-82.0, 82.0)
+        geology::GeoWorld::for_seed(self.0).river_x_at_z(z)
+    }
+
+    pub(crate) fn river_edge_dist(self, x: f32, z: f32) -> f32 {
+        if self.is_classic() {
+            return (x - self.river(z)).abs() - self.width(z);
+        }
+        geology::GeoWorld::for_seed(self.0).river_sample(x, z).edge_dist
+    }
+
+    pub(crate) fn water_level(self, x: f32, z: f32) -> Option<f32> {
+        if self.is_classic() {
+            return None;
+        }
+        geology::GeoWorld::for_seed(self.0).water_surface(x, z)
     }
 
     pub(crate) fn lake_distance(self, x: f32, z: f32) -> f32 {
         if self.is_classic() {
             return (x - LAKE.x).hypot((z - LAKE.y) * 0.82) - 4.6 - self.noise(x, z, 4., 7);
         }
-        let g = self.geo();
-        let d = Vec2::new(x, z) - g.lake_center;
-        let (s, c) = g.lake_angle.sin_cos();
-        let u = d.x * c + d.y * s;
-        let v = (-d.x * s + d.y * c) * g.lake_aspect;
-        let pert = (self.noise(x + g.noise_off.x, z + g.noise_off.y, 5.5, 7) - 0.5) * 2.2;
-        u.hypot(v) - g.lake_radius - pert
+        geology::GeoWorld::for_seed(self.0).lake_distance(x, z)
     }
 
     fn shore(self,x:f32,z:f32)->f32 {
@@ -327,8 +341,7 @@ impl Region {
             let lake=(x-LAKE.x).hypot((z-LAKE.y)*0.82)-4.6-self.noise(x,z,4.,7);
             return stream.min(lake);
         }
-        let stream = (x - self.river(z)).abs() - self.width(z);
-        stream.min(self.lake_distance(x, z))
+        self.river_edge_dist(x, z).min(self.lake_distance(x, z))
     }
 
     pub fn path(self,x:f32,z:f32)->f32 {
@@ -344,62 +357,7 @@ impl Region {
     }
 
     pub(crate) fn procedural_height(self, x: f32, z: f32) -> f32 {
-        let g = self.geo();
-        let nx = x + g.noise_off.x;
-        let nz = z + g.noise_off.y;
-        let radius = x.hypot(z);
-
-        // Domain-shifted rolling hills and fine surface detail.
-        let slow = self.noise(nx, nz, 22., 1);
-        let band = self.noise(nx, nz, 9.5, 2);
-        let detail = self.noise(nx, nz, 3.8, 3);
-        let ridge_field = 1.0 - (self.noise(nx, nz, 31., 861) * 2.0 - 1.0).abs();
-        let hills = (0.55 + 1.9 * slow + 0.85 * band) * g.hill_scale + 0.22 * detail;
-
-        // Primary and secondary seeded mountain massifs with ridged crests.
-        let p = Vec2::new(x, z);
-        let d1_vec = p - g.mtn1_center;
-        let perp1 = Vec2::new(-g.mtn1_ridge_dir.y, g.mtn1_ridge_dir.x);
-        let along1 = d1_vec.dot(g.mtn1_ridge_dir) * 0.72;
-        let across1 = d1_vec.dot(perp1) * 1.25;
-        let d1 = along1.hypot(across1) / g.mtn1_radius;
-        let w1 = smooth(1.0 - d1);
-        let peak1 = w1 * w1 * g.mtn1_height * (0.45 + 0.55 * ridge_field * ridge_field);
-
-        let d2 = p.distance(g.mtn2_center) / g.mtn2_radius;
-        let w2 = smooth(1.0 - d2);
-        let peak2 = w2 * w2 * g.mtn2_height * (0.5 + 0.5 * ridge_field);
-
-        // Gentle meadow glade near (0, 0) so spawn and prehistoric huts sit safely on dry ground.
-        let glade = smooth((radius - 9.0) / 14.0);
-        let glade_y = 0.72 + 0.16 * slow + 0.05 * band;
-        let raw_land = glade_y + (hills + peak1 + peak2 - glade_y) * glade;
-
-        // Carve winding seeded river channel & lake basin cleanly below water level.
-        let river_w = self.width(z);
-        let river_dist = (x - self.river(z)).abs() - river_w;
-        let stage_y = self.stage(z);
-        let river_bed = stage_y - 0.85 + 1.25 * smooth((river_dist + 1.1) / 2.1);
-        let with_river = if river_dist < 7.5 {
-            let t = smooth((river_dist - 0.45) / 7.0);
-            river_bed + (raw_land - river_bed) * t
-        } else {
-            raw_land
-        };
-
-        let lake_dist = self.lake_distance(x, z);
-        let lake_bed = WATER - 0.78 + 0.90 * smooth((lake_dist + 1.5) / 2.4);
-        let with_water = if lake_dist < 6.5 {
-            let t = smooth((lake_dist - 0.3) / 6.2);
-            lake_bed + (with_river - lake_bed) * t
-        } else {
-            with_river
-        };
-
-        // Carve seeded coastline direction grading via sandy beach into deep open ocean.
-        let coast = self.coast(x, z);
-        let beach = WATER + 0.16 * coast.clamp(-14.0, 9.0) + 0.11 * (detail - 0.5);
-        beach + (with_water - beach) * smooth((coast - 3.5) / 14.0)
+        geology::GeoWorld::for_seed(self.0).height(x, z)
     }
 
     fn unweathered(self,x:i32,z:i32)->f32 {
@@ -440,11 +398,33 @@ impl Region {
             else if self.noise(x,z,11.,5)>0.48 && x.hypot(z)>7. {Biome::Grove}
             else {Biome::Grass}
         } else {
-            let g = self.geo();
-            if self.shore(x,z)<1.4 || self.coast(x,z)<5.0 {Biome::Bank}
-            else if y>3.6 {Biome::Ridge}
-            else if self.noise(x+g.noise_off.x,z+g.noise_off.y,13.,5)>0.44 && x.hypot(z)>7.5 {Biome::Grove}
-            else {Biome::Grass}
+            use geology::Landform;
+            let gw = geology::GeoWorld::for_seed(self.0);
+            match gw.landform(x, z) {
+                Landform::Ocean
+                | Landform::Estuary
+                | Landform::Beach
+                | Landform::RiverChannel
+                | Landform::OxbowLake => Biome::Bank,
+                Landform::HighlandRidge | Landform::MountainPeak => Biome::Ridge,
+                Landform::Piedmont => Biome::Grove,
+                Landform::Floodplain => {
+                    if self.river_edge_dist(x, z) < 2.2 {
+                        Biome::Bank
+                    } else if x.hypot(z) > 10.5 && self.river_edge_dist(x, z) < 7.0 {
+                        Biome::Grove
+                    } else {
+                        Biome::Grass
+                    }
+                }
+                Landform::RiverTerrace | Landform::AlluvialPlain => {
+                    if y > 3.2 {
+                        Biome::Ridge
+                    } else {
+                        Biome::Grass
+                    }
+                }
+            }
         }
     }
 
@@ -472,7 +452,7 @@ impl Region {
                 let h=interpolate(u,v,|i,j|self.unweathered(i,j));
                 if classic {
                     if h<WATER+0.23 || (u.abs().max(v.abs())>40. && ((u-self.river(v)).abs()<self.width(v)+0.95 || self.coast(u,v)<3.)) {continue;}
-                } else if h<WATER+0.25 || (u-self.river(v)).abs()<self.width(v)+1.0 || self.lake_distance(u,v)<1.1 || self.coast(u,v)<3.2 {
+                } else if h<WATER+0.25 || self.river_edge_dist(u,v)<1.05 || self.lake_distance(u,v)<1.1 || self.coast(u,v)<3.2 {
                     continue;
                 }
                 let density=match self.biome(u,v,h) {
@@ -667,6 +647,24 @@ fn global_base_cache() -> &'static std::sync::RwLock<Option<std::sync::Arc<BaseC
 }
 
 fn build_base_cache(region: Region) -> BaseCache {
+    if !region.is_classic() {
+        let gw = geology::GeoWorld::for_seed(region.0);
+        let gw_ref = &gw;
+        let grid: Vec<f32> = (-BASE_EXTENT..=BASE_EXTENT)
+            .flat_map(|j| (-BASE_EXTENT..=BASE_EXTENT).map(move |i| gw_ref.height(i as f32, j as f32)))
+            .collect();
+        let mut joined = Vec::with_capacity(((2 * HALF + 1) * (2 * HALF)) as usize);
+        for z in -HALF..=HALF {
+            for x in -HALF..HALF {
+                joined.push(gw.height(x as f32, z as f32));
+            }
+        }
+        return BaseCache {
+            seed: region.0,
+            grid,
+            joined,
+        };
+    }
     let mut grid: Vec<_> = (-BASE_EXTENT..=BASE_EXTENT)
         .flat_map(|j| (-BASE_EXTENT..=BASE_EXTENT).map(move |i| region.unweathered(i, j)))
         .collect();

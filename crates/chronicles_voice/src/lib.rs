@@ -479,12 +479,12 @@ pub fn schema_text() -> &'static str {
     TEXT.get_or_init(|| {
         let acts: Vec<&str> = Act::ALL.iter().map(|a| a.key()).collect();
         let acts = serde_json::to_string(&acts).unwrap_or_else(|_| "[]".into());
-        let beat = r#"{"type":"object","properties":{"w":{"type":"integer"},"tone":{"type":"string","maxLength":36},"energy":{"type":"number"},"open":{"type":"number"},"reach":{"type":"number"},"lean":{"type":"number"},"tension":{"type":"number"},"height":{"type":"number"},"asym":{"type":"number"}},"required":["w","tone","energy","open","reach","lean","tension","height","asym"],"additionalProperties":false}"#;
+        let beat = r#"{"type":"object","properties":{"w":{"type":"integer"},"tone":{"type":"string","maxLength":20},"energy":{"type":"number"},"open":{"type":"number"},"reach":{"type":"number"},"lean":{"type":"number"},"tension":{"type":"number"},"height":{"type":"number"},"asym":{"type":"number"}},"required":["w","tone","energy","open","reach","lean","tension","height","asym"],"additionalProperties":false}"#;
         let kinds = [
             r#"{"type":"string","maxLength":220}"#.to_owned(),
-            r#"{"type":"string","maxLength":55}"#.to_owned(),
-            format!(r#"{{"type":"array","items":{beat},"maxItems":3}}"#),
-            format!(r#"{{"type":"array","items":{{"type":"string","enum":{acts}}},"maxItems":4}}"#),
+            r#"{"type":"string","maxLength":36}"#.to_owned(),
+            format!(r#"{{"type":"array","items":{beat},"maxItems":1}}"#),
+            format!(r#"{{"type":"array","items":{{"type":"string","enum":{acts}}},"maxItems":2}}"#),
             r#"{"type":"number"}"#.to_owned(),
             r#"{"type":"number"}"#.to_owned(),
             r#"{"type":"number"}"#.to_owned(),
@@ -1069,21 +1069,16 @@ impl Client {
                     &json!({"model": self.endpoint.model, "keep_alive": KEEP_ALIVE}),
                 );
             }
-            // A long prompt and a few tokens, so the graphics driver compiles
-            // its kernels for both now and not on the player's first line.
+            // Compile the JSON grammar once and prefill the real system prompt
+            // into the KV-cache instead of polluting it with filler text.
             Api::OpenAi => {
-                let url = format!("{}/v1/chat/completions", self.endpoint.base);
-                let filler = "The river runs past the village and the fields. ".repeat(80);
-                let _ = post(
-                    &agent(Duration::from_secs(600)),
-                    &url,
-                    &json!({
-                        "model": self.endpoint.model,
-                        "messages": [{"role": "user", "content": filler}],
-                        "max_tokens": 4,
-                        "stream": false,
-                    }),
+                let (url, mut body) = self.request(
+                    chronicles_mind::dialogue::Conversation::system(),
+                    "",
+                    "...",
                 );
+                body["max_tokens"] = json!(1);
+                let _ = post(&agent(Duration::from_secs(600)), &url, &body);
             }
         }
     }

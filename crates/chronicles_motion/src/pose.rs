@@ -221,8 +221,11 @@ impl Pose {
             let (thigh, shin, ankle) = bend_leg(s, hip, leg.ankle, leg.knee);
             let knee = hip + thigh * (s.at(side, bone::SHIN) - s.at(side, bone::THIGH));
             let over = trunk[PELVIS].turn.inverse() * thigh;
-            let (_, twist) = untwist(over, Vec3::Y);
-            let high = thigh * Quat::from_rotation_y(-twist * 0.85);
+            let (_, raw_twist) = untwist(over, Vec3::Y);
+            let align = (over * Vec3::NEG_Y).dot(Vec3::NEG_Y);
+            let safe = crate::math::smooth((align + 0.85) / 0.45);
+            let twist = (raw_twist * safe).clamp(-1.35, 1.35);
+            let high = thigh * Quat::from_rotation_y(-twist * 0.55);
             put(
                 &mut all,
                 bone::HIP,
@@ -257,21 +260,27 @@ impl Pose {
         let (collar, girdle, shoulder) = self.shoulder(s, chest, side);
         put(all, bone::CLAVICLE, collar, girdle);
         let upper = chest.turn * arm.upper;
-        let (_, twist) = untwist(girdle.inverse() * upper, rest.upper);
-        let high = upper * Quat::from_axis_angle(rest.upper, -twist * 0.8);
+        let rel = girdle.inverse() * upper;
+        let (_, raw_twist) = untwist(rel, rest.upper);
+        let align = (rel * rest.upper).dot(rest.upper);
+        let safe = crate::math::smooth((align + 0.98) / 0.08);
+        let unload = (raw_twist * 0.68 * safe).clamp(-0.82, 0.82);
+        let high = upper * Quat::from_axis_angle(rest.upper, -unload);
         put(all, bone::DELTOID, shoulder, girdle.slerp(high, 0.5));
         put(all, bone::ARM, shoulder, high);
         put(all, bone::ARM_LOW, shoulder, upper);
         let elbow = shoulder + upper * (s.at(side, bone::ELBOW) - s.at(side, bone::ARM));
         let fore = upper * Quat::from_axis_angle(rest.hinge, arm.elbow - rest.bend);
         put(all, bone::ELBOW, elbow, upper.slerp(fore, 0.5));
+        let safe_roll = arm.roll.clamp(-1.42, 1.42);
         let roll = |part: f32| {
-            fore * Quat::from_axis_angle(rest.lower, bone::sign(side) * arm.roll * part)
+            fore * Quat::from_axis_angle(rest.lower, bone::sign(side) * safe_roll * part)
         };
-        put(all, bone::FOREARM, elbow, roll(0.12));
-        put(all, bone::FOREARM_LOW, elbow, roll(0.72));
+        put(all, bone::FOREARM, elbow, roll(0.24));
+        put(all, bone::FOREARM_LOW, elbow, roll(0.64));
         let wrist = elbow + fore * (s.at(side, bone::HAND) - s.at(side, bone::ELBOW));
-        let hand = roll(1.) * arm.wrist;
+        let (clean_wrist, _) = untwist(arm.wrist, rest.lower);
+        let hand = roll(1.) * clean_wrist;
         put(all, bone::HAND, wrist, hand);
         for d in 0..5 {
             let (mut at, mut turn, mut from) = (wrist, hand, s.at(side, bone::HAND));

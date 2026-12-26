@@ -114,7 +114,7 @@ pub fn climate(x: f32, z: f32) -> Climate {
     let weather = active.noise(nx, nz, 17., 704);
     let temp = (14. + z * 0.238).min(32.-lat.abs()*0.56) + temp_bias + (inland - 0.5) * 10. - 0.58 * elevation.max(0.)
         + 5.2 * lee - 1.6 * lift;
-    let river = 1. - super::terrain::smooth(((x - active.river(z)).abs() - 2.) / 11.);
+    let river = 1. - super::terrain::smooth((active.river_edge_dist(x, z).max(0.) - 2.) / 11.);
     let ocean = 1. - super::terrain::smooth(active.ocean(x, z) / 19.);
     let regional = (0.46
         + moisture_bias

@@ -506,6 +506,18 @@ impl SimulationEngine {
         Ok(self.world.relocate_debug(actor,to,area)?)
     }
 
+    pub fn move_body(
+        &mut self,
+        actor: &chronicles_ids::CharacterId,
+        to: chronicles_core::GroundPoint,
+        area: &chronicles_core::WalkArea,
+    ) -> Result<bool, SimulationError> {
+        if self.is_paused() {
+            return Ok(false);
+        }
+        Ok(self.world.move_body(actor, to, area)?)
+    }
+
     /// Legacy scenarios have no implicit biological clock.
     pub fn advance(&mut self) -> bool {
         self.advance_with_needs(crate::metabolism::NeedPolicy::default())

@@ -287,13 +287,15 @@ pub fn wishes(society: &Society, asker: &Person, player: &Person, reach: &Reach)
         if let Some(child) = child {
             let working = if asker.doing == Activity::Work { 0.35 } else { 0.0 };
             let tired = 0.5 * (1.0 - asker.needs.get(Need::Rest)) + 0.3 * asker.affect.stress;
-            let small = if child.age(today) < 5 { 1.0 } else { 0.75 };
-            out.push((
-                Plea::Childcare {
-                    child: child.id.clone(),
-                },
-                ((working + tired) * small).clamp(0.0, 1.0),
-            ));
+            if tired >= 0.35 || (working > 0.0 && tired >= 0.25) {
+                let small = if child.age(today) < 5 { 1.0 } else { 0.75 };
+                out.push((
+                    Plea::Childcare {
+                        child: child.id.clone(),
+                    },
+                    ((working + tired) * small * 0.85).clamp(0.0, 1.0),
+                ));
+            }
         }
     }
 
@@ -343,6 +345,9 @@ fn recently(society: &Society, asker: &CharacterId, player: &CharacterId, plea: 
         .any(|f| {
             f.open()
                 || today - f.day < GAP_DAYS
+                || (matches!(plea, Plea::Childcare { .. })
+                    && f.plea.same_kind(plea)
+                    && today - f.settled < 3)
                 || (f.plea.same_kind(plea)
                     && matches!(f.answer, Answer::Refused | Answer::Broken)
                     && today - f.settled < AFTER_REFUSAL_DAYS)

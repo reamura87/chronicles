@@ -5,8 +5,11 @@ pub const FALL: f32 = -72.;
 pub const DROP: f32 = 6.4;
 
 impl Region {
-    // Warm-water arm of the ocean straddling the date line.
+    // Warm-water arm of the ocean straddling the date line (classic basin only).
     pub fn gulf(self,x:f32,z:f32)->f32 {
+        if !self.is_classic() {
+            return 999.0;
+        }
         let edge=super::terrain::HALF as f32-super::terrain::longitude(x).abs();
         let width=17.+self.hash(0,0,9702)*10.;
         let north=34.+self.hash(0,1,9703)*12.;
@@ -21,26 +24,13 @@ impl Region {
             let edge = 106. + 9. * (x * 0.061).sin() + 14. * (self.noise(x, z, 26., 908) - 0.5);
             return edge - z;
         }
-        let g = self.geo();
-        let proj = x * g.coast_dir.x + z * g.coast_dir.y;
-        let perp = x * (-g.coast_dir.y) + z * g.coast_dir.x;
-        let edge = g.coast_dist
-            + 11.0 * (perp * g.coast_freq + g.coast_phase).sin()
-            + 16.0 * (self.noise(x + g.noise_off.x, z + g.noise_off.y, 26., 908) - 0.5);
-        edge - proj
+        crate::geology::GeoWorld::for_seed(self.0).coast(x, z)
     }
     pub fn stage(self, z: f32) -> f32 {
         if self.is_classic() {
             return WATER + DROP * smooth(FALL - z) + 0.013 * (-z - 42.).max(0.);
         }
-        let fz = self.fall_z();
-        let has_fall = self.coast(self.river(fz), fz) > 14.0;
-        if has_fall {
-            WATER + DROP * smooth(fz - z) + 0.013 * (-z - 42.).max(0.)
-        } else {
-            let mouth_fade = smooth((self.coast(self.river(z), z) - 8.0) / 12.0);
-            WATER + 0.010 * (-z - 42.).max(0.) * mouth_fade
-        }
+        crate::geology::GeoWorld::for_seed(self.0).main_stage_at_z(z)
     }
     pub fn width(self, z: f32) -> f32 {
         if self.is_classic() {
@@ -48,14 +38,7 @@ impl Region {
                 + 2.4 * smooth((z - 81.) / 29.)
                 + 1.4 * smooth(1. - (z - FALL - 3.).abs() / 5.);
         }
-        let g = self.geo();
-        let rx = self.river(z);
-        let mouth = smooth((28.0 - self.coast(rx, z)) / 22.0);
-        let pool = smooth(1.0 - (z - g.fall_z - 3.0).abs() / 5.0);
-        g.river_width
-            + 0.75 * self.noise(z + g.noise_off.y, 7. + g.noise_off.x, 14., 932)
-            + 2.4 * mouth
-            + 1.3 * pool
+        crate::geology::GeoWorld::for_seed(self.0).main_width_at_z(z)
     }
     pub fn outer(self, x: f32, z: f32, old: f32) -> f32 {
         let distance = x.abs().max(z.abs());
@@ -86,6 +69,11 @@ impl Region {
         old + (surface - old) * mix
     }
     pub fn outer_depth(self, x: i32, z: i32, bed: f32) -> f32 {
+        if !self.is_classic() {
+            return crate::geology::GeoWorld::for_seed(self.0)
+                .water_surface(x as f32, z as f32)
+                .map_or(0.0, |lvl| (lvl - bed).max(0.0));
+        }
         if x.abs().max(z.abs()) <= 40 {
             return 0.;
         }

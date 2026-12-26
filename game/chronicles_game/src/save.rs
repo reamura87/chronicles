@@ -19,11 +19,21 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(super) struct Slot {
     pub directory: PathBuf,
     pub message: String,
+    /// Automatically persist world memories/state to this world's save file.
+    /// Default `false` so deterministic unit tests never touch disk unexpectedly.
+    pub autosave: bool,
+    /// Set when conversation memories/topics/bonds change and need flushing to disk.
+    pub dirty: bool,
 }
 
 impl Default for Slot {
     fn default() -> Self {
-        Self { directory: PathBuf::from("saves"), message: String::new() }
+        Self {
+            directory: PathBuf::from("saves"),
+            message: String::new(),
+            autosave: false,
+            dirty: false,
+        }
     }
 }
 
@@ -407,6 +417,38 @@ pub(super) fn ordinary_frame(keys: Res<ButtonInput<KeyCode>>) -> bool {
     !keys.just_pressed(KeyCode::F5) && !keys.just_pressed(KeyCode::F9)
 }
 
+/// Remove the persisted save file for the active world/debug slot so it starts fresh.
+pub(super) fn reset_world_save(world: &mut World) {
+    let save_path = path(world);
+    if save_path.is_file() {
+        match fs::remove_file(&save_path) {
+            Ok(()) => info!("save: reset removed {}", save_path.display()),
+            Err(err) => warn!("save: failed to reset {} ({err})", save_path.display()),
+        }
+    }
+    if let Some(mut slot) = world.get_resource_mut::<Slot>() {
+        slot.dirty = false;
+    }
+}
+
+/// Load persisted world memories on startup when autosave is enabled for this world.
+pub(super) fn autoload_world(world: &mut World) {
+    if !world.get_resource::<Slot>().is_some_and(|s| s.autosave) {
+        return;
+    }
+    if world.get_resource::<creation::Creation>().is_some_and(|c| c.open) {
+        return;
+    }
+    let save_path = path(world);
+    if !save_path.is_file() {
+        return;
+    }
+    match read_slot(world).and_then(|bytes| restore(world, &bytes)) {
+        Ok(()) => info!("save: loaded world memories from {}", save_path.display()),
+        Err(err) => warn!("save: skipped {} ({err})", save_path.display()),
+    }
+}
+
 pub(super) fn handle(world: &mut World) {
     if world.get_resource::<creation::Creation>().is_some_and(|c| c.open) {
         return;
@@ -417,11 +459,27 @@ pub(super) fn handle(world: &mut World) {
     } else if keys.just_pressed(KeyCode::F5) {
         save(world).map(|()| "Saved")
     } else {
+        let should_autosave = world
+            .get_resource::<Slot>()
+            .is_some_and(|s| s.autosave && s.dirty)
+            && world.get_resource::<talk::Talk>().is_none_or(|t| !t.working());
+        if should_autosave {
+            match save(world) {
+                Ok(()) => {
+                    world.resource_mut::<Slot>().dirty = false;
+                    debug!("save: autosaved world memories to {}", path(world).display());
+                }
+                Err(err) => warn!("save: autosave failed ({err})"),
+            }
+        }
         return;
     };
     let tick = world.resource::<SimulationSession>().0.tick();
     let status = match message {
-        Ok(label) => format!("{label} at tick {tick}"),
+        Ok(label) => {
+            world.resource_mut::<Slot>().dirty = false;
+            format!("{label} at tick {tick}")
+        }
         Err(error) => error.to_owned(),
     };
     world.resource_mut::<Slot>().message = status;
@@ -724,5 +782,132 @@ mod tests {
         );
         // Reset thread-local mirror back to classic so sibling tests stay isolated.
         roster::Roster::classic().activate();
+    }
+
+    #[test]
+    fn conversation_topic_memories_persist_per_world_save_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "chronicles-world-memories-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let build_world = |seed: u64| {
+            roster::Roster::classic().activate();
+            let mut app = crate::tests::direct_app();
+            let (proc_roster, proc_sim, proc_ctrl, proc_village, proc_folk) =
+                roster::build_procedural_world_with_options(roster::WorldOptions {
+                    seed,
+                    era: chronicles_mind::era::Era::Medieval,
+                    culture: None,
+                    resident_count: 6,
+                    player_name: Some("Bara".into()),
+                    player_male: Some(true),
+                });
+            app.world_mut()
+                .resource_mut::<SimulationSession>()
+                .0
+                .rescale_day(DAY)
+                .expect("valid world clock");
+            app.world_mut().resource_mut::<Slot>().directory = dir.clone();
+            app.world_mut().insert_resource(proc_roster);
+            app.world_mut().insert_resource(SimulationSession(proc_sim));
+            app.world_mut().insert_resource(proc_ctrl);
+            app.world_mut().insert_resource(proc_village);
+            app.world_mut().insert_resource(proc_folk);
+            app
+        };
+
+        let mut world_a = build_world(0xAAAA_0001);
+        let player_id = world_a.world().resource::<folk::Folk>().mind(0).clone();
+        let npc_id = world_a.world().resource::<folk::Folk>().mind(1).clone();
+        world_a
+            .world_mut()
+            .resource_mut::<folk::Folk>()
+            .society
+            .get_mut(&npc_id)
+            .unwrap()
+            .memory
+            .develop_topic(
+                &player_id,
+                3,
+                "Langit penuh bintang malam ini.",
+                &["bintang".into(), "malam".into()],
+                "Benar, tenang sekali rasanya.",
+                true,
+            );
+
+        save(world_a.world()).unwrap();
+        let path_a = path(world_a.world());
+        assert!(path_a.is_file());
+
+        // World B has its own separate save file and starts without World A's memory.
+        let world_b = build_world(0xBBBB_0002);
+        let path_b = path(world_b.world());
+        assert_ne!(path_a, path_b);
+        assert!(!path_b.exists());
+        let b_npc_id = world_b.world().resource::<folk::Folk>().mind(1).clone();
+        assert!(
+            world_b
+                .world()
+                .resource::<folk::Folk>()
+                .society
+                .get(&b_npc_id)
+                .unwrap()
+                .memory
+                .topics
+                .is_empty()
+        );
+
+        // Reloading World A restores the persisted topic memory.
+        let mut reloaded_a = build_world(0xAAAA_0001);
+        let bytes = read_slot(reloaded_a.world()).unwrap();
+        restore(reloaded_a.world_mut(), &bytes).unwrap();
+        let restored_topics = &reloaded_a
+            .world()
+            .resource::<folk::Folk>()
+            .society
+            .get(&npc_id)
+            .unwrap()
+            .memory
+            .topics;
+        assert_eq!(restored_topics.len(), 1);
+        assert_eq!(restored_topics[0].label, "bintang");
+
+        let _ = fs::remove_dir_all(&dir);
+        roster::Roster::classic().activate();
+    }
+
+    #[test]
+    fn reset_world_save_removes_slot_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "chronicles-reset-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut app = App::new();
+        app.insert_resource(Slot {
+            directory: dir.clone(),
+            autosave: true,
+            dirty: true,
+            message: String::new(),
+        })
+        .insert_resource(direct::Control::default())
+        .insert_resource(SimulationSession(preview_engine(true)));
+
+        let save_path = path(app.world());
+        fs::write(&save_path, b"dummy").unwrap();
+        assert!(save_path.is_file());
+
+        reset_world_save(app.world_mut());
+        assert!(!save_path.exists());
+        assert!(!app.world().resource::<Slot>().dirty);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -156,6 +156,10 @@ pub struct Society {
     /// What people asked the player, and what became of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favours: Vec<crate::favour::Favour>,
+    /// Current in-game time of day in minutes since midnight (`0..1440`),
+    /// synced from the host simulation clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_minutes: Option<u16>,
     /// What the host has reported of meals and sleep since the last dawn.
     #[serde(skip)]
     pub(crate) fed: BTreeMap<CharacterId, (f32, f32)>,
@@ -231,6 +235,7 @@ impl Society {
             next_person: 1,
             nature: Default::default(),
             favours: Vec::new(),
+            clock_minutes: None,
             fed: BTreeMap::new(),
             index: BTreeMap::new(),
         };
@@ -428,6 +433,19 @@ impl Society {
 
     fn move_household(&mut self, person: usize, household: u32) {
         self.people[person].household = household;
+    }
+
+    /// Set the current in-game clock in minutes since midnight (`0..1440`).
+    pub fn set_clock_minutes(&mut self, minutes: u16) {
+        self.clock_minutes = Some(minutes % 1440);
+    }
+
+    /// Set the current in-game clock from a 24-hour floating hour `[0, 24)`.
+    pub fn set_clock(&mut self, hour: f32) {
+        if hour.is_finite() {
+            let mins = (hour.rem_euclid(24.0) * 60.0).floor() as u16 % 1440;
+            self.clock_minutes = Some(mins);
+        }
     }
 
     pub fn household_members(&self, household: u32) -> Vec<usize> {

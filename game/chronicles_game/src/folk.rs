@@ -129,6 +129,127 @@ impl Folk {
         }
     }
 
+    /// Clean `--debug-001` village fixture: keeps only the 3 active residents
+    /// (`Aru`, `Sena`, `Luma`) with no phantom jobs, horses, children, offscreen
+    /// relatives, favours, or pre-baked memories. All memories developed during
+    /// play are stored in this world's save file (`saves/debug-001/player.json`).
+    pub fn new_debug_001(engine: &SimulationEngine) -> Self {
+        use chronicles_mind::soul::Need;
+        let mut folk = Self::new(engine);
+        let active: Vec<CharacterId> = folk.minds.clone();
+        for id in &active {
+            if let Some(p) = folk.society.get_mut(id) {
+                p.job = None;
+                p.children.clear();
+                p.bonds.retain(|other, _| active.contains(other));
+                for b in p.bonds.values_mut() {
+                    if b.kin == Some(chronicles_mind::bond::Kin::Child) {
+                        b.kin = None;
+                    }
+                }
+                p.memory = chronicles_mind::memory::Memory::default();
+                p.thoughts.clear();
+                p.grievances.clear();
+                p.doing = Activity::Leisure;
+                p.body = Body::of(0.);
+                p.needs.set(Need::Hunger, 0.9);
+                p.needs.set(Need::Rest, 0.9);
+                p.needs.set(Need::Comfort, 0.9);
+                p.needs.set(Need::Safety, 0.9);
+            }
+        }
+        folk.society.favours.clear();
+        folk.society.rumours.clear();
+        folk.society.nature.ongoing = None;
+        folk.society.nature.history.clear();
+        let day = daylight::Day::sample(engine.tick(), engine.ticks_per_day(), 0.);
+        folk.society.set_clock(day.hour);
+        folk
+    }
+
+    /// Clean `--debug-002` midday 3-person scenario fixture:
+    /// - Clock fixed at `12:00` (midday).
+    /// - `[0: Aru, 1: Sena, 2: Luma]` with zero phantom jobs, children, or memories.
+    /// - Aru <-> Luma: married spouse (`affection = 0.85`).
+    /// - Aru <-> Sena: friendly acquaintance (`affection = 0.25`, non-romantic).
+    /// - Luma <-> Sena: close friends (`affection = 0.65`).
+    pub fn new_debug_002(engine: &SimulationEngine) -> Self {
+        use chronicles_mind::bond::{Kin, Romance};
+        let mut folk = Self::new_debug_001(engine);
+        let [aru, sena, luma] = [
+            folk.minds[0].clone(),
+            folk.minds[1].clone(),
+            folk.minds[2].clone(),
+        ];
+        if let Some(p) = folk.society.get_mut(&aru) {
+            p.spouse = Some(luma.clone());
+            p.bonds.clear();
+            let bl = p.bond(&luma);
+            bl.kin = Some(Kin::Spouse);
+            bl.romance = Romance::Married;
+            bl.affection = 0.85;
+            bl.familiarity = 0.90;
+            bl.respect = 0.70;
+            bl.trust_good = 8.0;
+            bl.trust_bad = 0.5;
+            let bs = p.bond(&sena);
+            bs.kin = None;
+            bs.romance = Romance::None;
+            bs.affection = 0.25;
+            bs.familiarity = 0.55;
+            bs.respect = 0.35;
+            bs.trust_good = 4.0;
+            bs.trust_bad = 1.0;
+        }
+        if let Some(p) = folk.society.get_mut(&luma) {
+            p.spouse = Some(aru.clone());
+            p.bonds.clear();
+            let ba = p.bond(&aru);
+            ba.kin = Some(Kin::Spouse);
+            ba.romance = Romance::Married;
+            ba.affection = 0.85;
+            ba.familiarity = 0.90;
+            ba.respect = 0.70;
+            ba.trust_good = 8.0;
+            ba.trust_bad = 0.5;
+            let bs = p.bond(&sena);
+            bs.kin = None;
+            bs.romance = Romance::None;
+            bs.affection = 0.65;
+            bs.familiarity = 0.80;
+            bs.respect = 0.55;
+            bs.trust_good = 6.0;
+            bs.trust_bad = 0.5;
+        }
+        if let Some(p) = folk.society.get_mut(&sena) {
+            p.spouse = None;
+            p.bonds.clear();
+            let ba = p.bond(&aru);
+            ba.kin = None;
+            ba.romance = Romance::None;
+            ba.affection = 0.25;
+            ba.familiarity = 0.55;
+            ba.respect = 0.35;
+            ba.trust_good = 4.0;
+            ba.trust_bad = 1.0;
+            let bl = p.bond(&luma);
+            bl.kin = None;
+            bl.romance = Romance::None;
+            bl.affection = 0.65;
+            bl.familiarity = 0.80;
+            bl.respect = 0.55;
+            bl.trust_good = 6.0;
+            bl.trust_bad = 0.5;
+        }
+        folk.society.set_clock_minutes(12 * 60);
+        folk
+    }
+
+    /// Sync the host clock hour `[0, 24)` into the minds' society state.
+    pub fn sync_clock(&mut self, hour: f32) {
+        self.society.set_clock(hour);
+    }
+
     /// Build a `Folk` resource from a procedurally generated society & mind list.
     pub fn from_procedural(society: Society, minds: Vec<CharacterId>) -> Self {
         let n = minds.len();
@@ -195,6 +316,8 @@ impl Folk {
             self.heard = Some(now);
             self.society.weather(now);
         }
+        let day = daylight::Day::sample(engine.tick(), engine.ticks_per_day(), 0.);
+        self.sync_clock(day.hour);
         if self.society.player.as_ref() != Some(&self.minds[player]) {
             self.society.player = Some(self.minds[player].clone());
         }
@@ -1462,6 +1585,66 @@ mod tests {
             assert_eq!(sorted(&route), sorted(&rounds[k]), "{}", RESIDENTS[i].name);
             // Three days without a meal in this test: they may be slower.
             assert_eq!(route.units_per_tick, folk.pace(i));
+        }
+    }
+
+    #[test]
+    fn debug_001_fixture_starts_clean_without_phantom_jobs_children_or_memories() {
+        let engine = crate::preview_engine(true);
+        let folk = Folk::new_debug_001(&engine);
+        assert_eq!(folk.minds_slice().len(), RESIDENTS.len());
+        for id in folk.minds_slice() {
+            let p = folk.society.get(id).expect("active mind exists");
+            assert!(p.job.is_none(), "{} should have no phantom job", p.name);
+            assert!(p.children.is_empty(), "{} should have no phantom children", p.name);
+            assert!(
+                p.memory.said.is_empty()
+                    && p.memory.topics.is_empty()
+                    && p.memory.episodes.is_empty(),
+                "{} should start with clean memory",
+                p.name
+            );
+            assert!(
+                p.bonds.keys().all(|b| folk.minds_slice().contains(b)),
+                "{} should not bond to offscreen villagers",
+                p.name
+            );
+        }
+        assert!(folk.society.favours.is_empty());
+        assert!(folk.society.rumours.is_empty());
+        let expected_mins =
+            (daylight::Day::sample(engine.tick(), engine.ticks_per_day(), 0.).hour.rem_euclid(24.)
+                * 60.)
+                .floor() as u16
+                % 1440;
+        assert_eq!(folk.society.clock_minutes, Some(expected_mins));
+
+        let mut folk = folk;
+        folk.sync_clock(0.02);
+        assert_eq!(folk.society.clock_minutes, Some(1));
+    }
+
+    #[test]
+    fn debug_002_fixture_is_midday_with_married_luma_and_friendly_sena() {
+        use chronicles_mind::bond::{Kin, Romance};
+        let engine = crate::preview_engine(true);
+        let folk = Folk::new_debug_002(&engine);
+        assert_eq!(folk.society.clock_minutes, Some(12 * 60));
+        let [aru, sena, luma] = [folk.mind(0), folk.mind(1), folk.mind(2)];
+
+        let aru_p = folk.society.get(aru).unwrap();
+        let luma_p = folk.society.get(luma).unwrap();
+        let sena_p = folk.society.get(sena).unwrap();
+
+        assert_eq!(aru_p.bonds.get(luma).unwrap().kin, Some(Kin::Spouse));
+        assert_eq!(luma_p.bonds.get(aru).unwrap().romance, Romance::Married);
+        assert_eq!(aru_p.bonds.get(sena).unwrap().romance, Romance::None);
+        assert_eq!(sena_p.bonds.get(aru).unwrap().romance, Romance::None);
+        assert!(luma_p.bonds.get(sena).unwrap().affection > 0.5);
+        for p in [aru_p, luma_p, sena_p] {
+            assert!(p.job.is_none());
+            assert!(p.children.is_empty());
+            assert!(p.memory.topics.is_empty() && p.memory.said.is_empty());
         }
     }
 }

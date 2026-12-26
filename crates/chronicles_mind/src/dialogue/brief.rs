@@ -4,7 +4,7 @@
 //! 2. [`dossier`]: who this person is, fixed for one conversation;
 //! 3. [`moment`]: the conversation so far and the new line.
 use super::analyze::Analysis;
-use super::judge::{Judgement, Recall, Recalled, cares_about, status};
+use super::judge::{Judgement, Recall, Recalled, status};
 use super::passage::Passage;
 use super::situation::{verb, why_doing};
 use super::{Conversation, Speaker};
@@ -27,14 +27,18 @@ they are, what they remember and how they feel; you turn that into the words a r
 say back to the player, who types freely in English or Indonesian.
 
 The aim is that the player feels they are talking with a person, not a machine. People in conversation:
-- live in the weather: a storm, flood or drought is on everyone's mind and colours what they say;
+- only mention weather if a dangerous storm, flood, or drought is happening right now or the player brings it up — never drag ordinary rain, rivers, or weather metaphors into personal or romantic talks;
 - respond to what was actually said first: a question gets an answer, a request or order gets a yes or a no \
 with the person's real reason, news gets a reaction;
-- answer concisely and effectively: 1-2 short spoken sentences (ideally 8-26 words, strictly under 35 words). Every word must carry intent, feeling, or concrete detail — never ramble, never lecture, never repeat the player's question, and never pad with filler;
-- always speak from this person's real background — their era's worldview and vocabulary, their trade/work, social rank, culture, faith, temperament, and lived memories (for example, a Paleolithic hunter speaks starkly of tracks, meat, fire and spirits; a farmer speaks of soil, rain and harvest; a noble is terse or commanding; a weary villager is blunt and practical);
+- answer concisely and directly: 1-2 short spoken sentences (ideally 4-18 words, strictly under 25 words). Say what fits the moment with zero filler, zero forced similes/metaphors, and never repeat the player's question;
+- let their era, social rank, temperament, and bond shape HOW they speak (tone, warmth, formality), NOT what topic they drag in;
+- NEVER bring up jobs, trades, livestock, horses, farming, daily chores, current activity, weather, rivers, children, or background lore unless: (1) the player brings it up, (2) it continues a shared topic from an earlier conversation between you two, or (3) a real problem (injury, hunger, danger, severe storm) is actively affecting them right now;
 - have their own concerns and moods, and do not exist to please the player; they can be curt, evasive, \
 distracted, warm, teasing, wary or blunt as the moment calls for;
-- speak from their own life: their work, kin, ancestors, faith and what they have heard;
+- stay strictly grounded in what the player actually said, the immediate moment, or a topic the player previously brought up;
+- NEVER volunteer unmentioned proper names, houses, ancestors, family legends, house feuds, rulers, taxes, offscreen villagers, village rumours, or children unless the player explicitly asks about or mentions them first;
+- follow and develop whatever topic the player brings up — respond directly from this person's era, trade, rank, and worldview with a concrete thought, opinion, or follow-up question, and remember it for future talks;
+- when the player opens with a simple greeting, reply naturally and briefly without dumping lore or unasked topics; let the player steer the conversation (or gently revisit a topic the player previously introduced);
 - sometimes ask questions back, change the subject or decline to answer;
 - never list options, explain game mechanics, or summarise their own feelings in clinical terms.
 
@@ -77,10 +81,7 @@ Also return your own reading of the player's line, judged as this listener would
 The reply is what the person says aloud, with its face tags written in it as above. The gesture is a brief \
 third-person stage direction in the reply's language (for example 'lowers her eyes'), or empty: something \
 small they do with their eyes, face or hands while they stand there, for they do not sit, lie down or walk. \
-Also fill body with 1-3 word-anchored physical beats synced to the reply so the neural body animates naturally \
-with this character's background, era, emotion and exact words: each object has w (0-based word index in reply), \
-tone (short free-form body note like 'wide sweeping', 'wary lean back', 'warm open palms', 'sharp point'), \
-and numbers energy (0..1), open (-1..1), reach (0..1), lean (-1..1), tension (0..1), height (-1..1), asym (-1..1).";
+Also fill body with 0-1 compact physical beat (use empty [] for short replies under 7 words; at most 1 beat otherwise) synced to the reply so the neural body animates naturally: each object has w (0-based word index in reply), tone (2-3 words max like 'warm open palms' or 'wary lean back'), and 1-decimal numbers energy (0..1), open (-1..1), reach (0..1), lean (-1..1), tension (0..1), height (-1..1), asym (-1..1).";
 
 /// The fixed instructions for every voice request.
 pub fn system() -> &'static str {
@@ -172,45 +173,34 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     let _ = writeln!(s, "# Who you are voicing");
     let _ = writeln!(
         s,
-        "{}, a {}-year-old {} of {} ({}), in the {} (year {}).",
+        "{}, a {}-year-old {} of {}, in the {} (year {}).",
         npc.name,
         npc.age(today),
         if female { "woman" } else { "man" },
         c.people.en,
-        c.about.en,
         era.name().en,
         today.year
     );
     let title = npc.rank.title(era).en;
-    let work = npc
-        .job
-        .as_deref()
-        .and_then(job)
-        .map_or("no regular work".to_owned(), |j| j.name.en.to_owned());
-    let _ = writeln!(s, "Standing: {title}. Work: {work}.");
+    let _ = writeln!(s, "Standing: {title}.");
     if let Some(office) = society.realm.office_of(&npc.id) {
         let _ = writeln!(s, "Holds the office of {}.", office.title(era).en);
     }
-    if let Some(h) = society.households.get(npc.household as usize) {
-        let wealth = match h.wallet {
-            w if w < 10 => "poor, struggling to get by",
-            w if w < 60 => "getting by",
-            w if w < 300 => "comfortable",
-            _ => "wealthy",
-        };
+    if let Some(h) = society.households.get(npc.household as usize)
+        && h.wallet < 10
+    {
         let _ = writeln!(
             s,
-            "Household {}: {wealth}; money is counted in {}.",
-            h.name,
+            "Household means: poor, struggling to get by; money is counted in {}.",
             era.money().en
         );
     }
     let voice_cadence = if era == Era::Paleolithic {
         "blunt, concrete, elemental speech; no money, kings, farming, or writing"
     } else if era <= Era::Medieval {
-        "period-faithful address shaped by trade, custom, and rank"
+        "period-faithful address shaped by custom and rank"
     } else {
-        "direct everyday speech shaped by work and standing"
+        "direct everyday speech shaped by standing"
     };
     let manner_tone = match (npc.traits.extraversion, npc.traits.agreeableness) {
         (e, _) if e < 0.35 => "terse and guarded",
@@ -220,7 +210,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     };
     let _ = writeln!(
         s,
-        "\n## Voice & background\nTrade: {work}. Standing: {title}. Speech style: {voice_cadence}; temperament is {manner_tone}."
+        "\n## Voice & background\nStanding: {title}. Speech style: {voice_cadence}; temperament is {manner_tone}."
     );
     let _ = writeln!(s, "\n## Era and speech\n{}", era.speech_guide());
     let formality = match c.base_register {
@@ -268,7 +258,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     let _ = writeln!(
         s,
         "\n## Faith\n{} — {} Devotion: {}. Sacred place: {}. Swears by: \"{}\". Prays to: {} \
-(in Indonesian: {}; \"Tuanku\" and \"Paduka\" are for nobles, not for the divine).",
+(in Indonesian: {}; \"Tuanku\" and \"Paduka\" are for nobles, not for the divine) (background faith only — do not bring up religion unless the player asks or a brief oath fits naturally).",
         f.name.en,
         f.about.en,
         amount(npc.piety),
@@ -293,16 +283,6 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
         "Mind: {}",
         crate::wits::manner(crate::wits::quickness(npc, today))
     );
-    if !npc.psyche.moments.is_empty() {
-        let story: Vec<String> = npc
-            .psyche
-            .moments
-            .iter()
-            .take(3)
-            .map(|m| format!("{} ({})", m.en, m.year))
-            .collect();
-        let _ = writeln!(s, "Moments that made them: {}.", story.join("; "));
-    }
     let t = npc.traits;
     let _ = writeln!(
         s,
@@ -330,157 +310,36 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
         "Cares most for {}, {} and {}.",
         values[0].0, values[1].0, values[2].0
     );
-    let topics: Vec<String> = cares_about(society, npc)
-        .iter()
-        .map(|t| format!("{t:?}").to_lowercase())
-        .collect();
-    if !topics.is_empty() {
-        let _ = writeln!(s, "Warms to talk of: {}.", topics.join(", "));
-    }
 
     let _ = writeln!(s, "\n## Family and ancestors");
-    if let Some(house) = society.houses.get(npc.house as usize) {
-        let _ = writeln!(
-            s,
-            "Of {} (family honour {}).",
-            house.title(Lang::En),
-            amount(house.honour)
-        );
-        let told = |text: &str| house.legends.iter().any(|l| l.en == text);
-        for a in house
-            .ancestors
-            .iter()
-            .filter(|a| !a.remembered_for.is_empty() && !told(&a.remembered_for))
-            .take(2)
-        {
-            let _ = writeln!(
-                s,
-                "- Ancestor {} ({}): {}",
-                a.name,
-                years(society, a.died),
-                a.remembered_for
-            );
-        }
-        for l in house.legends.iter().take(2) {
-            let _ = writeln!(s, "- Family legend: {}", l.en);
-        }
-        for (other, strength) in house.feuds.iter().filter(|(_, x)| *x > 0.2) {
-            if let Some(h) = society.houses.get(*other as usize) {
-                let _ = writeln!(
-                    s,
-                    "- Old feud with the house of {} ({}).",
-                    h.name,
-                    amount(*strength)
-                );
-            }
-        }
-    }
-    let mut kin: Vec<(&crate::bond::Bond, &Person)> = npc
-        .bonds
-        .iter()
-        .filter(|(_, b)| b.kin.is_some())
-        .filter_map(|(id, b)| society.get(id).map(|p| (b, p)))
-        .collect();
-    kin.sort_by(|a, b| b.0.closeness().total_cmp(&a.0.closeness()));
-    for (b, p) in kin.iter().take(4) {
-        let rel = b
-            .kin
-            .map_or("kin", |k| k.name(p.sex == crate::soul::Sex::Female).en);
-        let state = if p.alive() {
-            format!("{} years old", p.age(today))
-        } else {
-            "dead".into()
-        };
-        let _ = writeln!(s, "- {rel}: {} ({state}), {}", p.name, level(b.affection));
-    }
-
-    let _ = writeln!(s, "\n## People they know");
-    let mut others: Vec<(&crate::bond::Bond, &Person)> = npc
-        .bonds
-        .iter()
-        .filter(|(id, b)| b.kin.is_none() && **id != player.id)
-        .filter_map(|(id, b)| society.get(id).map(|p| (b, p)))
-        .collect();
-    others.sort_by(|a, b| {
-        (b.0.familiarity + b.0.affection.abs()).total_cmp(&(a.0.familiarity + a.0.affection.abs()))
-    });
-    for (b, p) in others.iter().take(3) {
-        let role = p
-            .job
-            .as_deref()
-            .and_then(job)
-            .map_or(String::new(), |j| format!(" ({})", j.name.en));
-        let state = if p.alive() { "" } else { ", now dead" };
-        let _ = writeln!(
-            s,
-            "- {}{role}: {}{}{state}",
-            p.name,
-            level(b.regard()),
-            if b.romance == crate::bond::Romance::Courting {
-                ", courting"
-            } else {
-                ""
-            }
-        );
-    }
-    if let Some(ruler) = society
-        .realm
-        .holder(crate::politics::OfficeKind::Ruler)
-        .filter(|r| **r != npc.id)
-        .and_then(|r| society.get(r))
+    if let Some(house) = society.houses.get(npc.house as usize)
+        && !house.legends.is_empty()
     {
-        let tax = match society.realm.laws.tax {
-            t if t < 0.12 => "light",
-            t if t < 0.3 => "fair",
-            _ => "heavy",
-        };
         let _ = writeln!(
             s,
-            "The {} is {}. Taxes are {tax}; the mood of the people is {}.",
-            crate::politics::OfficeKind::Ruler.title(era).en,
-            ruler.name,
-            if society.realm.unrest > 0.4 {
-                "restless"
-            } else {
-                "calm"
-            }
+            "Family legend: private lineage and family history are kept in memory (never mention house names, ancestors, legends, feuds, or kin unless the player asks)."
         );
     }
-    let mut news: Vec<_> = npc
-        .memory
-        .episodes
-        .iter()
-        .filter(|e| e.actor != player.id && e.deed.spec().harm.max(e.deed.spec().benefit) >= 0.3)
-        .collect();
-    news.sort_by(|a, b| (b.salience * b.certainty).total_cmp(&(a.salience * a.certainty)));
-    for e in news.iter().take(3) {
-        let target = e
-            .target
-            .as_ref()
-            .map(|t| society.name_of(t))
-            .unwrap_or_default();
+    let young_kids = npc.bonds.iter().any(|(id, b)| {
+        b.kin == Some(crate::bond::Kin::Child)
+            && society
+                .get(id)
+                .is_some_and(|p| p.alive() && p.age(today) < 10)
+    });
+    if young_kids {
         let _ = writeln!(
             s,
-            "- They {} that {} {} {}.",
-            certainty(e.certainty),
-            society.name_of(&e.actor),
-            e.deed.spec().verb.en,
-            target
+            "Family note: children are private background only — do not bring them up unless the player asks or a childcare request is active."
         );
     }
 
     let _ = writeln!(s, "\n## The player");
     let p_title = player.rank.title(era).en;
-    let p_work = player
-        .job
-        .as_deref()
-        .and_then(job)
-        .map_or("", |j| j.name.en);
     let bond = npc.bonds.get(&player.id).cloned().unwrap_or_default();
     let knows_name = bond.familiarity > 0.15 || !npc.memory.about(&player.id, 1).is_empty();
     let _ = writeln!(
         s,
-        "The player: {}, a {}-year-old {} ({p_title}{}){}.",
+        "The player: {}, a {}-year-old {} ({p_title}){}.",
         if knows_name {
             player.name.as_str()
         } else {
@@ -491,11 +350,6 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             "woman"
         } else {
             "man"
-        },
-        if p_work.is_empty() {
-            String::new()
-        } else {
-            format!(", {p_work}")
         },
         society
             .realm
@@ -616,15 +470,37 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             format!("{:?}", g.deed).to_lowercase()
         );
     }
-    let thoughts: Vec<&str> = npc
-        .thoughts
-        .iter()
-        .rev()
-        .take(2)
-        .map(|t| t.en.as_str())
-        .collect();
+    let player_name_low = player.name.to_lowercase();
+    let thoughts: Vec<&str> = if player_name_low.is_empty() {
+        Vec::new()
+    } else {
+        npc.thoughts
+            .iter()
+            .rev()
+            .filter(|t| t.en.to_lowercase().contains(&player_name_low))
+            .take(2)
+            .map(|t| t.en.as_str())
+            .collect()
+    };
     if !thoughts.is_empty() {
         let _ = writeln!(s, "Recent thoughts: {}", thoughts.join(" / "));
+    }
+    let player_topics = npc.memory.topics_with(&player.id, 4);
+    if !player_topics.is_empty() {
+        let _ = writeln!(s, "\n## Ongoing & remembered topics");
+        for t in player_topics {
+            let when = super::reply::ago(Some((society.day - t.last_day).max(0)), Lang::En);
+            let thought = if t.npc_thought.is_empty() {
+                String::new()
+            } else {
+                format!("; {} responded \"{}\"", npc.name, t.npc_thought)
+            };
+            let _ = writeln!(
+                s,
+                "- Topic \"{}\" ({when}, developed {}x): {} said \"{}\"{thought}.",
+                t.label, t.depth, player.name, t.player_said
+            );
+        }
     }
     s
 }
@@ -709,6 +585,29 @@ fn seen(society: &Society, player: &Person) -> String {
     }
 }
 
+struct SituationFlags {
+    why: bool,
+    favour: bool,
+    weather: bool,
+}
+
+fn describe_clock(minutes: u16) -> (String, &'static str) {
+    let mins = minutes % 1440;
+    let h = mins / 60;
+    let m = mins % 60;
+    let phase = match h {
+        0 => "midnight, dark night sky",
+        1..=4 => "late night, dark sky",
+        5..=6 => "dawn / early morning",
+        7..=10 => "morning",
+        11..=13 => "midday / noon",
+        14..=16 => "afternoon",
+        17..=18 => "dusk / sunset",
+        _ => "night, dark sky",
+    };
+    (format!("{h:02}:{m:02}"), phase)
+}
+
 /// Where and how the listener is, and how they feel toward the player.
 fn situation(
     society: &Society,
@@ -716,31 +615,58 @@ fn situation(
     npc: &Person,
     player: &Person,
     patience: f32,
+    flags: SituationFlags,
 ) -> String {
+    let include_why = flags.why;
+    let include_favour = flags.favour;
+    let include_weather = flags.weather;
     let mut s = String::with_capacity(2048);
     let era = society.era;
-    let _ = writeln!(
-        s,
-        "Day {}, {}-{:02}-{:02}. {} is {} at the {}{}.",
-        society.day,
-        society.date.year,
-        society.date.month,
-        society.date.day,
-        npc.name,
-        npc.doing.name().en.to_lowercase(),
-        npc.place.name(era).en.to_lowercase(),
-        match conv.audience {
-            x if x > 0.6 => ", with many people around",
-            x if x > 0.2 => ", with a few people nearby",
-            _ => ", alone with the player",
-        }
-    );
-    let _ = writeln!(
-        s,
-        "Why they are doing it: {}",
-        why_doing(society, npc).say(Lang::En)
-    );
-    if society.nature.reported {
+    let clock_part = society
+        .clock_minutes
+        .map(|mins| {
+            let (hhmm, phase) = describe_clock(mins);
+            format!(", {hhmm} ({phase})")
+        })
+        .unwrap_or_default();
+    if include_why {
+        let _ = writeln!(
+            s,
+            "Day {}, {}-{:02}-{:02}{clock_part}. {} is {} at the {}{}.",
+            society.day,
+            society.date.year,
+            society.date.month,
+            society.date.day,
+            npc.name,
+            npc.doing.name().en.to_lowercase(),
+            npc.place.name(era).en.to_lowercase(),
+            match conv.audience {
+                x if x > 0.6 => ", with many people around",
+                x if x > 0.2 => ", with a few people nearby",
+                _ => ", alone with the player",
+            }
+        );
+        let _ = writeln!(
+            s,
+            "Why they are doing it: {}",
+            why_doing(society, npc).say(Lang::En)
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "Day {}, {}-{:02}-{:02}{clock_part}. {}.",
+            society.day,
+            society.date.year,
+            society.date.month,
+            society.date.day,
+            match conv.audience {
+                x if x > 0.6 => "With many people around",
+                x if x > 0.2 => "With a few people nearby",
+                _ => "Alone with the player",
+            }
+        );
+    }
+    if include_weather && society.nature.reported {
         let r = &society.rules.nature;
         let weather = crate::nature::describe(&society.nature, r, Lang::En);
         let n = &society.nature;
@@ -804,13 +730,53 @@ fn situation(
             ""
         }
     );
-    if urgency > 0.3 {
+    let grievance_softened = npc.grievances.iter().any(|g| g.against == player.id)
+        && !npc.grievances.iter().any(|g| {
+            g.against == player.id && g.open() && g.certainty >= 0.45 && g.intensity >= 0.30
+        })
+        && npc
+            .bonds
+            .get(&player.id)
+            .is_none_or(|b| b.resentment < 0.40);
+    if !grievance_softened {
+        let mut urgent_episodes: Vec<&crate::memory::Episode> = npc
+            .memory
+            .episodes
+            .iter()
+            .filter(|e| {
+                e.actor == player.id
+                    && society.day - e.day <= 3
+                    && e.deed.spec().harm >= 0.6
+                    && e.certainty >= 0.7
+            })
+            .collect();
+        urgent_episodes
+            .sort_by(|a, b| b.day.cmp(&a.day).then_with(|| b.salience.total_cmp(&a.salience)));
+        for e in urgent_episodes.into_iter().take(2) {
+            let target = e
+                .target
+                .as_ref()
+                .map(|t| society.name_of(t))
+                .unwrap_or_else(|| "someone".into());
+            let when = super::reply::ago(Some((society.day - e.day).max(0)), Lang::En);
+            let _ = writeln!(
+                s,
+                "URGENT REALITY - DO NOT IGNORE: {} personally witnessed {} {} {} ({when}). This event is an undeniable fact dominating {}'s mind right now. React directly to it - NEVER doubt whether it happened, NEVER ask why the player is saying it, and NEVER open with unrelated small talk or old topics.",
+                npc.name,
+                player.name,
+                e.deed.spec().verb.en,
+                target,
+                npc.name
+            );
+        }
+    }
+    if urgency > 0.65 {
         let _ = writeln!(s, "Pressing need: {}.", need.name().en.to_lowercase());
     }
     if npc.affect.get(Emotion::Grief) > 0.3 {
         let _ = writeln!(s, "They are grieving.");
     }
-    if npc.needs.get(Need::Hunger) < 0.4 {
+    if npc.needs.get(Need::Hunger) < 0.25 {
         let _ = writeln!(s, "They are hungry.");
     }
     if let Some(body) = crate::body::describe(society, npc) {
@@ -828,7 +794,10 @@ fn situation(
             );
         }
     }
-    let _ = writeln!(s, "The player looks {}.", seen(society, player));
+    let player_cond = seen(society, player);
+    if player_cond != "well" {
+        let _ = writeln!(s, "The player looks {player_cond}.");
+    }
     let b = npc.bonds.get(&player.id).cloned().unwrap_or_default();
     let _ = writeln!(
         s,
@@ -859,7 +828,9 @@ fn situation(
             _ => "gone",
         }
     );
-    if let Some(f) = conv.favour.and_then(|id| crate::favour::get(society, id)) {
+    if include_favour
+        && let Some(f) = conv.favour.and_then(|id| crate::favour::get(society, id))
+    {
         let _ = writeln!(
             s,
             "{} has asked the player for help{}: {}.",
@@ -888,6 +859,19 @@ fn situation(
     s
 }
 
+fn has_any_phrase(lower: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|p| lower.contains(p))
+}
+
+fn line_mentions_name(tokens: &[String], name: &str) -> bool {
+    name.split_whitespace().any(|part| {
+        let p = part
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        p.len() >= 3 && tokens.iter().any(|t| t.eq_ignore_ascii_case(&p))
+    })
+}
+
 /// The volatile part: the scene, the relationship now, the talk so far and the new line.
 pub fn moment(
     society: &Society,
@@ -899,7 +883,82 @@ pub fn moment(
     way: &Passage,
 ) -> String {
     let era = society.era;
-    let mut s = situation(society, conv, npc, player, conv.patience - j.patience_cost);
+    let include_why = j.explains || j.proposal.is_some();
+    let asks_family = a.topics.contains(&super::lexicon::Topic::Family);
+    let include_favour = conv.favour.is_some()
+        && ((conv.turn == 0
+            && (a
+                .acts
+                .iter()
+                .all(|(x, _)| matches!(x, Act::Greet | Act::SmallTalk))
+                || asks_family
+                || a.topics.contains(&super::lexicon::Topic::Money)))
+            || j.acts
+                .iter()
+                .any(|x| matches!(x, Act::Accept | Act::Refuse | Act::Promise)));
+    let lower_text = a.text.to_lowercase();
+    let asks_weather = has_any_phrase(
+        &lower_text,
+        &[
+            "hujan",
+            "cuaca",
+            "badai",
+            "banjir",
+            "kemarau",
+            "angin",
+            "mendung",
+            "sungai",
+            "air sungai",
+            "weather",
+            "rain",
+            "storm",
+            "flood",
+            "drought",
+            "wind",
+            "river",
+            "sky",
+        ],
+    );
+    let severe_weather = society.nature.reported
+        && (society.nature.severity(&society.rules.nature).acute() >= 0.45
+            || society.nature.ongoing.is_some()
+            || society.nature.warning(&society.rules.nature).is_some());
+    let is_romantic = a.topics.contains(&super::lexicon::Topic::Love)
+        || a.tender > 0.25
+        || a.acts
+            .iter()
+            .any(|(x, _)| matches!(x, Act::Confess | Act::Flirt))
+        || has_any_phrase(
+            &lower_text,
+            &[
+                "cinta",
+                "sayang",
+                "mencintaimu",
+                "menyayangimu",
+                "rindu",
+                "kangen",
+                "kasih",
+                "love you",
+                "adore",
+                "cherish",
+                "miss you",
+                "darling",
+                "sweetheart",
+            ],
+        );
+    let include_weather = society.nature.reported && (severe_weather || asks_weather);
+    let mut s = situation(
+        society,
+        conv,
+        npc,
+        player,
+        conv.patience - j.patience_cost,
+        SituationFlags {
+            why: include_why,
+            favour: include_favour,
+            weather: include_weather,
+        },
+    );
     let start = conv.lines.len().saturating_sub(8);
     if conv.lines.is_empty() {
         let _ = writeln!(s, "\nThe player approaches and speaks first.");
@@ -922,7 +981,7 @@ pub fn moment(
             s,
             "\nThe player says nothing, and {}.",
             match &a.touch {
-                Some(wish) => wish.begins(Lang::En),
+                Some(wish) => wish.begins(a.lang),
                 None => "waits",
             }
         );
@@ -989,6 +1048,528 @@ pub fn moment(
             echoes.join("; ")
         );
     }
+    // On-demand background recall: only inject names/lore/news when the player asked.
+    let mut asks_ancestors = a.topics.contains(&super::lexicon::Topic::Ancestors)
+        || has_any_phrase(
+            &lower_text,
+            &[
+                "leluhur",
+                "nenek moyang",
+                "silsilah",
+                "wangsa",
+                "marga",
+                "klan",
+                "legenda",
+                "sengketa",
+                "musuh keluarga",
+                "ancestor",
+                "lineage",
+                "feud",
+                "legend",
+                "clan",
+                "house",
+            ],
+        );
+    if !asks_ancestors
+        && let Some(house) = society.houses.get(npc.house as usize)
+        && (line_mentions_name(&a.tokens, &house.name)
+            || house.feuds.iter().filter(|(_, x)| *x > 0.2).any(|(other, _)| {
+                society
+                    .houses
+                    .get(*other as usize)
+                    .is_some_and(|h| line_mentions_name(&a.tokens, &h.name))
+            }))
+    {
+        asks_ancestors = true;
+    }
+    let mut asks_politics = a.topics.contains(&super::lexicon::Topic::Politics)
+        || has_any_phrase(
+            &lower_text,
+            &[
+                "pajak",
+                "raja",
+                "penguasa",
+                "adipati",
+                "tetua",
+                "kepala desa",
+                "pemimpin",
+                "hukum",
+                "pemerintah",
+                "ruler",
+                "king",
+                "lord",
+                "elder",
+                "tax",
+                "law",
+                "leader",
+            ],
+        );
+    if !asks_politics
+        && let Some(ruler) = society
+            .realm
+            .holder(crate::politics::OfficeKind::Ruler)
+            .filter(|r| **r != npc.id)
+            .and_then(|r| society.get(r))
+        && line_mentions_name(&a.tokens, &ruler.name)
+    {
+        asks_politics = true;
+    }
+    let asks_time = has_any_phrase(
+        &lower_text,
+        &[
+            "jam",
+            "pukul",
+            "waktu",
+            "siang",
+            "malam",
+            "pagi",
+            "sore",
+            "subuh",
+            "fajar",
+            "senja",
+            "gelap",
+            "terang",
+            "matahari",
+            "bulan",
+            "bintang",
+            "time",
+            "hour",
+            "clock",
+            "morning",
+            "noon",
+            "midday",
+            "afternoon",
+            "evening",
+            "night",
+            "midnight",
+            "dawn",
+            "dusk",
+            "dark",
+            "sun",
+            "moon",
+        ],
+    );
+    let asks_news = has_any_phrase(
+        &lower_text,
+        &[
+            "kabar desa",
+            "ada kabar",
+            "ada berita",
+            "berita",
+            "gosip",
+            "rumor",
+            "kabar orang",
+            "what's the news",
+            "any news",
+            "heard anything",
+            "gossip",
+            "rumour",
+        ],
+    );
+    let asks_work = a.topics.contains(&super::lexicon::Topic::Work)
+        || a.trade.is_some()
+        || include_why
+        || has_any_phrase(
+            &lower_text,
+            &[
+                "kerja",
+                "pekerjaan",
+                "dagang",
+                "tani",
+                "sawah",
+                "ladang",
+                "ternak",
+                "peternakan",
+                "kuda",
+                "tenun",
+                "pasar",
+                "berburu",
+                "nelayan",
+                "kayu",
+                "besi",
+                "work",
+                "job",
+                "trade",
+                "farm",
+                "horse",
+                "livestock",
+                "craft",
+                "hunt",
+                "market",
+                "smith",
+                "weave",
+            ],
+        );
+    let asks_past = has_any_phrase(
+        &lower_text,
+        &[
+            "masa lalu",
+            "cerita hidup",
+            "hidupmu",
+            "asal usul",
+            "riwayat",
+            "your past",
+            "your life",
+            "life story",
+            "backstory",
+        ],
+    );
+    let mut mentioned_people: Vec<chronicles_ids::CharacterId> = Vec::new();
+    for id in &a.mentions {
+        if *id != player.id && *id != npc.id && !mentioned_people.contains(id) {
+            mentioned_people.push(id.clone());
+        }
+    }
+    for id in npc.bonds.keys() {
+        if *id != player.id
+            && *id != npc.id
+            && !mentioned_people.contains(id)
+            && society
+                .get(id)
+                .is_some_and(|p| line_mentions_name(&a.tokens, &p.name))
+        {
+            mentioned_people.push(id.clone());
+        }
+        if mentioned_people.len() >= 3 {
+            break;
+        }
+    }
+    mentioned_people.truncate(3);
+
+    let mut recalled_lines: Vec<String> = Vec::new();
+    if asks_ancestors && let Some(house) = society.houses.get(npc.house as usize) {
+        recalled_lines.push(format!(
+            "Of {} (family honour {}).",
+            house.title(Lang::En),
+            amount(house.honour)
+        ));
+        let told = |text: &str| house.legends.iter().any(|l| l.en == text);
+        for anc in house
+            .ancestors
+            .iter()
+            .filter(|a| !a.remembered_for.is_empty() && !told(&a.remembered_for))
+            .take(2)
+        {
+            recalled_lines.push(format!(
+                "- Ancestor {} ({}): {}",
+                anc.name,
+                years(society, anc.died),
+                anc.remembered_for
+            ));
+        }
+        for l in house.legends.iter().take(2) {
+            recalled_lines.push(format!("- Family legend: {}", l.en));
+        }
+        for (other, strength) in house.feuds.iter().filter(|(_, x)| *x > 0.2) {
+            if let Some(h) = society.houses.get(*other as usize) {
+                recalled_lines.push(format!(
+                    "- Old feud with the house of {} ({}).",
+                    h.name,
+                    amount(*strength)
+                ));
+            }
+        }
+    }
+    if asks_family || include_favour {
+        let mut kin: Vec<(&crate::bond::Bond, &Person)> = npc
+            .bonds
+            .iter()
+            .filter(|(_, b)| b.kin.is_some())
+            .filter_map(|(id, b)| society.get(id).map(|p| (b, p)))
+            .collect();
+        kin.sort_by(|x, y| y.0.closeness().total_cmp(&x.0.closeness()));
+        for (b, p) in kin.iter().take(4) {
+            let rel = b
+                .kin
+                .map_or("kin", |k| k.name(p.sex == crate::soul::Sex::Female).en);
+            let age = p.age(society.date);
+            let state = if p.alive() {
+                format!("{age} years old")
+            } else {
+                "dead".into()
+            };
+            recalled_lines.push(format!("- {rel}: {} ({state}), {}", p.name, level(b.affection)));
+        }
+    }
+    if asks_politics
+        && let Some(ruler) = society
+            .realm
+            .holder(crate::politics::OfficeKind::Ruler)
+            .filter(|r| **r != npc.id)
+            .and_then(|r| society.get(r))
+    {
+        let tax = match society.realm.laws.tax {
+            t if t < 0.12 => "light",
+            t if t < 0.3 => "fair",
+            _ => "heavy",
+        };
+        recalled_lines.push(format!(
+            "The {} is {}. Taxes are {tax}; the mood of the people is {}.",
+            crate::politics::OfficeKind::Ruler.title(era).en,
+            ruler.name,
+            if society.realm.unrest > 0.4 {
+                "restless"
+            } else {
+                "calm"
+            }
+        ));
+    }
+    if asks_past && !npc.psyche.moments.is_empty() {
+        let story: Vec<String> = npc
+            .psyche
+            .moments
+            .iter()
+            .take(3)
+            .map(|m| format!("{} ({})", m.en, m.year))
+            .collect();
+        recalled_lines.push(format!("Moments that made them: {}.", story.join("; ")));
+    }
+    if asks_work {
+        match npc.job.as_deref().and_then(job) {
+            Some(j) => recalled_lines.push(format!("{}'s trade: {}.", npc.name, j.name.en)),
+            None => recalled_lines.push(format!("{} has no fixed trade.", npc.name)),
+        }
+        if let Some(j) = player.job.as_deref().and_then(job) {
+            recalled_lines.push(format!("{}'s trade: {}.", player.name, j.name.en));
+        }
+    }
+    for pid in &mentioned_people {
+        if let Some(p) = society.get(pid) {
+            let role = p
+                .job
+                .as_deref()
+                .and_then(job)
+                .map_or(String::new(), |j| format!(" ({})", j.name.en));
+            let state = if p.alive() { "" } else { ", now dead" };
+            let regard = npc.bonds.get(pid).map_or_else(
+                || "acquaintance".to_owned(),
+                |b| {
+                    format!(
+                        "{}{}",
+                        level(b.regard()),
+                        if b.romance == crate::bond::Romance::Courting {
+                            ", courting"
+                        } else {
+                            ""
+                        }
+                    )
+                },
+            );
+            recalled_lines.push(format!("- {}{role}: {regard}{state}", p.name));
+            let mut rel_eps: Vec<_> = npc
+                .memory
+                .episodes
+                .iter()
+                .filter(|e| e.actor == *pid || e.target.as_ref() == Some(pid))
+                .collect();
+            rel_eps.sort_by(|x, y| (y.salience * y.certainty).total_cmp(&(x.salience * x.certainty)));
+            let p_name_low = p.name.to_lowercase();
+            let mut attached = 0;
+            for e in rel_eps.iter().take(2) {
+                let target = e
+                    .target
+                    .as_ref()
+                    .map(|t| society.name_of(t))
+                    .unwrap_or_default();
+                recalled_lines.push(format!(
+                    "- They {} that {} {} {}.",
+                    certainty(e.certainty),
+                    society.name_of(&e.actor),
+                    e.deed.spec().verb.en,
+                    target
+                ));
+                attached += 1;
+            }
+            if attached < 2 {
+                for t in npc.memory.other_topics(&player.id, 4) {
+                    if t.with == *pid || t.player_said.to_lowercase().contains(&p_name_low) {
+                        let when =
+                            super::reply::ago(Some((society.day - t.last_day).max(0)), Lang::En);
+                        let from = society.name_of(&t.with);
+                        recalled_lines.push(format!(
+                            "- Topic \"{}\" ({when}): {from} said \"{}\".",
+                            t.label, t.player_said
+                        ));
+                        attached += 1;
+                        if attached >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if asks_news {
+        let mut news: Vec<_> = npc
+            .memory
+            .episodes
+            .iter()
+            .filter(|e| e.actor != player.id && e.deed.spec().harm.max(e.deed.spec().benefit) >= 0.3)
+            .collect();
+        news.sort_by(|x, y| (y.salience * y.certainty).total_cmp(&(x.salience * x.certainty)));
+        for e in news.iter().take(2) {
+            let target = e
+                .target
+                .as_ref()
+                .map(|t| society.name_of(t))
+                .unwrap_or_default();
+            recalled_lines.push(format!(
+                "- They {} that {} {} {}.",
+                certainty(e.certainty),
+                society.name_of(&e.actor),
+                e.deed.spec().verb.en,
+                target
+            ));
+        }
+        for t in npc.memory.other_topics(&player.id, 2) {
+            let when = super::reply::ago(Some((society.day - t.last_day).max(0)), Lang::En);
+            let from = society.name_of(&t.with);
+            recalled_lines.push(format!(
+                "- Topic \"{}\" ({when}): {from} said \"{}\".",
+                t.label, t.player_said
+            ));
+        }
+    }
+    if !recalled_lines.is_empty() {
+        let _ = writeln!(s, "\nRecalled background (only because the player asked):");
+        for line in recalled_lines {
+            let _ = writeln!(s, "{line}");
+        }
+    }
+
+    // Topic continuation, development, or fresh angle rotation.
+    let has_fresh_trauma = npc.memory.episodes.iter().any(|e| {
+        e.actor == player.id
+            && society.day - e.day <= 3
+            && e.deed.spec().harm >= 0.6
+            && e.certainty >= 0.7
+    });
+    let extracted_topic = crate::memory::extract_topic(&a.text, &a.tokens);
+    let only_greet_or_bye = !a.acts.is_empty()
+        && a.acts.iter().all(|(x, _)| {
+            matches!(
+                x,
+                Act::Greet | Act::Farewell | Act::SmallTalk | Act::Ask
+            )
+        })
+        && extracted_topic.is_none();
+    if has_fresh_trauma {
+        let _ = writeln!(
+            s,
+            "- Fresh witnessed trauma dominates this conversation: react to what {} did; do NOT bring up casual topics or earlier small talk.",
+            player.name
+        );
+    } else if let Some(t) = npc.memory.matching_topic(&player.id, &a.tokens) {
+        let when = super::reply::ago(Some((society.day - t.last_day).max(0)), Lang::En);
+        let earlier_npc = if t.npc_thought.is_empty() {
+            String::new()
+        } else {
+            format!(" and {} thought \"{}\"", npc.name, t.npc_thought)
+        };
+        let _ = writeln!(
+            s,
+            "- Continuing remembered topic \"{}\" ({when}): earlier {} said \"{}\"{earlier_npc}. Build on this naturally with a new thought, detail, or question.",
+            t.label, player.name, t.player_said
+        );
+    } else if let Some((label, _)) = extracted_topic {
+        let _ = writeln!(
+            s,
+            "- New topic from the player (\"{label}\"): engage directly with \"{label}\" from {}'s era and background, and develop it with a concrete opinion, detail, or follow-up question.",
+            npc.name
+        );
+    } else if only_greet_or_bye {
+        let mut angles: Vec<String> = Vec::new();
+        for t in npc.memory.topics_with(&player.id, 2) {
+            if npc
+                .memory
+                .recent_theme_hits(&format!("topic:{}", t.label), 3)
+                == 0
+            {
+                angles.push(format!(
+                    "revisit their remembered talk about \"{}\"",
+                    t.label
+                ));
+            }
+        }
+        angles.push(
+            "reply naturally to the greeting and ask what is on the player's mind or what brings them by"
+                .to_owned(),
+        );
+        angles.push(
+            "greet them warmly in character and ask how their day is going, letting the player choose the topic"
+                .to_owned(),
+        );
+        if society.nature.reported
+            && society.nature.severity(&society.rules.nature).acute() > 0.25
+            && npc.memory.recent_theme_hits("weather", 3) == 0
+        {
+            angles.push(
+                "briefly note the harsh weather and ask how the player is holding up".to_owned(),
+            );
+        }
+        let hash = crate::rand::hash_str(&npc.id.0)
+            ^ society.seed
+            ^ (society.day as u64).wrapping_mul(0x9E37_79B9)
+            ^ (conv.turn as u64).wrapping_mul(0x517C_C1B7);
+        let pick = &angles[(hash as usize) % angles.len()];
+        let _ = writeln!(
+            s,
+            "- Suggested fresh angle (if the player leaves the topic open): {pick}."
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "- Stay directly on the player's line and the ongoing thread; do NOT pivot to unrelated topics or unmentioned people."
+        );
+    }
+    let children_mentioned = conv
+        .lines
+        .iter()
+        .any(|l| crate::memory::mentions_children(&l.text))
+        || npc.memory.recent_theme_hits("children", 4) > 0
+        || npc.doing == crate::person::Activity::Family;
+    if !asks_family && !include_favour && children_mentioned {
+        let _ = writeln!(
+            s,
+            "- Do NOT mention children, feeding kids, or childcare in this reply; stay on the player's subject or a fresh topic."
+        );
+    }
+    if !asks_ancestors
+        && !asks_politics
+        && !asks_news
+        && mentioned_people.is_empty()
+        && j.asks.is_none()
+    {
+        let _ = writeln!(
+            s,
+            "- Do NOT volunteer unmentioned proper names, house names, ancestors, family legends, feuds, rulers, taxes, or offscreen villagers — stay strictly on what the player raised."
+        );
+    }
+    if is_romantic {
+        let _ = writeln!(
+            s,
+            "- Intimate and romantic moment: stay wholeheartedly focused on the player and your feelings for them — respond with warmth, sincerity, or tenderness fitting your bond; do NOT mention weather, rain, rivers, or mundane errands."
+        );
+    }
+    if !asks_weather && !severe_weather {
+        let _ = writeln!(
+            s,
+            "- Do NOT mention rain, weather, rivers, floods, or water metaphors unless the player brings them up."
+        );
+    }
+    if !asks_work {
+        let _ = writeln!(
+            s,
+            "- Do NOT bring up jobs, trades, livestock, horses, farming, markets, or daily chores unless the player mentions them or it is a remembered shared topic."
+        );
+    }
+    if asks_time && let Some(mins) = society.clock_minutes {
+        let (hhmm, phase) = describe_clock(mins);
+        let _ = writeln!(
+            s,
+            "- Current time of day is {hhmm} ({phase}). Answer accurately from this real time — do NOT contradict it."
+        );
+    }
     let acts: Vec<&str> = j.acts.iter().map(|x| x.key()).collect();
     let _ = writeln!(s, "- Acts read: {}.", acts.join(", "));
     if let Some(p) = &j.proposal {
@@ -1013,6 +1594,39 @@ pub fn moment(
         let _ = writeln!(
             s,
             "- The player asks what they are doing or why: answer with the reason above, in their own words."
+        );
+    }
+    if let Some(m) = &j.manipulation {
+        let target_name = m.target.as_ref().map(|id| society.name_of(id));
+        let _ = writeln!(
+            s,
+            "- Manipulation dynamic: {}",
+            super::manipulate::describe_for_brief(m, target_name.as_deref())
+        );
+    }
+    let progressed = j.affection + j.breakthrough >= 0.04
+        || j.resentment <= -0.05
+        || j.fear >= 0.10
+        || j.attraction >= 0.06
+        || j.effects.contains(&super::judge::Effect::Forgiven);
+    if progressed {
+        let shift = if j.effects.contains(&super::judge::Effect::Forgiven) {
+            "you finally forgive them and release your lingering grudge"
+        } else if j.fear >= 0.10 {
+            "fear settles in and you become more subdued and careful"
+        } else if j.attraction >= 0.06 {
+            "romantic tension and warmth grow unmistakably stronger"
+        } else if j.resentment <= -0.05 {
+            "your anger and resentment are noticeably easing"
+        } else {
+            "you are warming up and your guard is dropping"
+        };
+        let _ = writeln!(s, "- Emotional shift this turn: {shift}.");
+    }
+    if conv.lines.iter().any(|l| l.speaker == Speaker::Npc) {
+        let _ = writeln!(
+            s,
+            "- PROGRESS THE DIALOGUE: Do NOT repeat the same sentence structure or stock refusal from your previous line. Move the conversation and relationship forward based on the shift above."
         );
     }
     let _ = writeln!(s, "\nLikely reaction: {}.", j.stance.describe());
@@ -1057,11 +1671,29 @@ pub fn moment(
             "Every second counts to them: few words, short and breathless, and no [think]."
         );
     }
-    if j.ends {
-        let _ = writeln!(
-            s,
-            "This is the last thing they will say in this conversation."
-        );
+    match j.pressing {
+        Some(super::PressOutcome::Forced) => {
+            let _ = writeln!(
+                s,
+                "They already wanted to leave and the player is forcing them to stay with ordinary or careless words - react with irritation, impatience, or coldness at being held back."
+            );
+        }
+        Some(super::PressOutcome::Persuaded) => {
+            let _ = writeln!(
+                s,
+                "They were about to leave, but the player's words genuinely moved or persuaded them to stay and keep listening - acknowledge staying in their own words."
+            );
+        }
+        Some(super::PressOutcome::Attempted) => {
+            let _ = writeln!(
+                s,
+                "They still want to leave, yet pause briefly because the player is sincerely trying to hold them back."
+            );
+        }
+        None if j.ends => {
+            let _ = writeln!(s, "They want to excuse themselves and leave now (pamit).");
+        }
+        None => {}
     }
     let _ = writeln!(
         s,
@@ -1075,17 +1707,15 @@ pub fn moment(
         a.lang.name(),
         a.lang.name()
     );
-    let bg_work = npc
-        .job
-        .as_deref()
-        .and_then(job)
-        .map_or("villager", |j| j.name.en);
-    let bg_title = npc.rank.title(era).en;
+    if a.lang == Lang::Id {
+        let _ = writeln!(
+            s,
+            "CRITICAL LANGUAGE RULE: Write every single spoken word (outside English [face] tags) strictly in natural, fluent Indonesian. NEVER mix English words or sentences into an Indonesian reply."
+        );
+    }
     let _ = writeln!(
         s,
-        "Keep it crisp and natural: 1-2 short sentences (under 30 words), true to {}'s background ({bg_work}, {bg_title}, {}), with no filler.",
-        npc.name,
-        era.name().en
+        "Keep it crisp and natural: 1 short sentence (or at most 2 brief sentences, under 22 words) directly answering the player — no filler, no forced metaphors, and no unmentioned work, animals, weather, or background details."
     );
     if era < Era::Industrial && a.lang == Lang::Id {
         let _ = writeln!(
@@ -1101,7 +1731,21 @@ pub fn moment(
 /// player for the help in `conv.favour`.
 pub fn opening(society: &Society, conv: &Conversation, npc: &Person, player: &Person) -> String {
     let era = society.era;
-    let mut s = situation(society, conv, npc, player, conv.patience);
+    let include_weather = society.nature.reported
+        && (society.nature.severity(&society.rules.nature).acute() >= 0.45
+            || society.nature.ongoing.is_some());
+    let mut s = situation(
+        society,
+        conv,
+        npc,
+        player,
+        conv.patience,
+        SituationFlags {
+            why: false,
+            favour: true,
+            weather: include_weather,
+        },
+    );
     let lang = conv.lang;
     let plea = conv
         .favour
@@ -1177,7 +1821,7 @@ mod tests {
     fn brief_enforces_concise_replies_and_includes_npc_background() {
         let sys = system();
         assert!(sys.contains("1-2 short spoken sentences"));
-        assert!(sys.contains("strictly under 35 words"));
+        assert!(sys.contains("strictly under 25 words"));
 
         let s = Society::generate(42, Era::Paleolithic, CultureKey::RiverCurrent, 12, Lang::Id);
         let living: Vec<&Person> = s.people.iter().filter(|p| p.alive()).collect();
@@ -1190,5 +1834,517 @@ mod tests {
         assert!(dos.contains("## Voice & background"));
         assert!(dos.contains("blunt, concrete, elemental speech"));
         assert_eq!(address(&s, &npc, &stranger, Lang::Id), "orang asing");
+    }
+
+    #[test]
+    fn debug_001_luma_aru_does_not_fixate_on_children_when_player_changes_topic() {
+        let mut s = Society::generate(42, Era::Medieval, CultureKey::RiverCurrent, 40, Lang::Id);
+        // Pick a married couple with a young child, matching debug-001 (Aru + Luma).
+        let (luma_id, aru_id, child_id) = s
+            .living()
+            .filter(|p| p.sex == crate::soul::Sex::Female)
+            .find_map(|p| {
+                let husband = p.spouse.clone()?;
+                let child = p
+                    .children
+                    .iter()
+                    .find(|c| s.get(c).is_some_and(|k| k.alive() && k.age(s.date) < 10))?
+                    .clone();
+                Some((p.id.clone(), husband, child))
+            })
+            .expect("society has a married couple with a young child");
+        s.player = Some(aru_id.clone());
+        s.get_mut(&aru_id).unwrap().is_player = true;
+        s.get_mut(&aru_id).unwrap().name = "Aru".into();
+        {
+            let luma = s.get_mut(&luma_id).unwrap();
+            luma.name = "Luma".into();
+            luma.doing = crate::person::Activity::Family;
+            luma.needs.set(Need::Rest, 0.2);
+        }
+        // Attach an active Childcare favour to test that a new player topic suppresses it.
+        let fav = crate::favour::raise(
+            &mut s,
+            &luma_id,
+            &aru_id,
+            crate::favour::Plea::Childcare { child: child_id },
+            0.7,
+        );
+        let mut conv = Conversation::begin(&mut s, &luma_id, 0.0).unwrap();
+        assert_eq!(conv.favour, Some(fav));
+
+        // Turn 1: Aru introduces a totally different topic (building a stone bridge).
+        let prep = conv.prepare(&s, "Bagaimana kalau kita bangun jembatan batu di sungai?");
+        assert!(
+            !prep.moment.contains("little ones need feeding"),
+            "moment should NOT inject children reason unprompted:\n{}",
+            prep.moment
+        );
+        assert!(
+            !prep.moment.contains("look after"),
+            "moment should NOT nag about childcare when player changes topic:\n{}",
+            prep.moment
+        );
+        assert!(
+            prep.moment.contains("Do NOT mention children"),
+            "moment should guard against repeating children:\n{}",
+            prep.moment
+        );
+        assert!(
+            prep.moment.contains("New topic from the player"),
+            "moment should instruct LLM to develop the player's new topic:\n{}",
+            prep.moment
+        );
+
+        let spoken = crate::dialogue::Spoken {
+            reading: None,
+            reply: "[smile] Ide bagus, Aru! Batu hitam di hulu cukup kuat untuk menahan arus."
+                .into(),
+            gesture: "menunjuk ke arah sungai".into(),
+            body: Vec::new(),
+        };
+        conv.commit(&mut s, prep, Some(spoken));
+
+        // Next conversation must remember & develop the bridge topic in both dossier and moment.
+        let conv2 = Conversation::begin(&mut s, &luma_id, 0.0).unwrap();
+        assert!(
+            conv2.dossier.contains("## Ongoing & remembered topics"),
+            "dossier should surface developed topics:\n{}",
+            conv2.dossier
+        );
+        assert!(
+            conv2.dossier.contains("jembatan"),
+            "dossier should remember the stone bridge topic:\n{}",
+            conv2.dossier
+        );
+        let prep2 = conv2.prepare(&s, "Soal jembatan kemarin, batu mana yang cocok?");
+        assert!(
+            prep2.moment.contains("Continuing remembered topic"),
+            "moment should continue the remembered topic:\n{}",
+            prep2.moment
+        );
+        assert!(
+            prep2.moment.contains("Batu hitam di hulu"),
+            "moment should carry Luma's earlier developed thought:\n{}",
+            prep2.moment
+        );
+    }
+
+    #[test]
+    fn open_greetings_rotate_conversation_focus_without_repeating_children() {
+        let mut s = Society::generate(99, Era::Medieval, CultureKey::RiverCurrent, 20, Lang::Id);
+        let aru_id = s.people[0].id.clone();
+        let luma_id = s.people[1].id.clone();
+        s.player = Some(aru_id.clone());
+        s.get_mut(&aru_id).unwrap().is_player = true;
+        {
+            let luma = s.get_mut(&luma_id).unwrap();
+            luma.doing = crate::person::Activity::Family;
+            luma.memory.note_theme("children");
+        }
+        let conv = Conversation::begin(&mut s, &luma_id, 0.0).unwrap();
+        let prep = conv.prepare(&s, "Halo, apa kabar?");
+        assert!(
+            prep.moment.contains("Suggested fresh angle"),
+            "open greeting should suggest a fresh angle:\n{}",
+            prep.moment
+        );
+        assert!(
+            prep.moment.contains("Do NOT mention children"),
+            "recent children theme should suppress repeating children:\n{}",
+            prep.moment
+        );
+        assert!(!prep.moment.contains("little ones need feeding"));
+    }
+
+    fn setup_lore_world() -> (
+        Society,
+        chronicles_ids::CharacterId,
+        chronicles_ids::CharacterId,
+        chronicles_ids::CharacterId,
+        chronicles_ids::CharacterId,
+    ) {
+        let mut s = Society::generate(42, Era::Medieval, CultureKey::RiverCurrent, 40, Lang::Id);
+        let aru_id = s.people[0].id.clone();
+        let luma_id = s.people[1].id.clone();
+        let baskara_id = s.people[2].id.clone();
+        let ruler_id = s.people[3].id.clone();
+        s.player = Some(aru_id.clone());
+        {
+            let aru = s.get_mut(&aru_id).unwrap();
+            aru.is_player = true;
+            aru.name = "Aru".into();
+        }
+        {
+            let baskara = s.get_mut(&baskara_id).unwrap();
+            baskara.name = "Baskara".into();
+        }
+        {
+            let ruler = s.get_mut(&ruler_id).unwrap();
+            ruler.name = "PrabowoRaja".into();
+        }
+        s.realm
+            .offices
+            .retain(|o| o.kind != crate::politics::OfficeKind::Ruler);
+        s.realm.offices.push(crate::politics::Office {
+            kind: crate::politics::OfficeKind::Ruler,
+            holder: Some(ruler_id.clone()),
+            since: s.day,
+        });
+        let luma_house = s.get(&luma_id).unwrap().house as usize;
+        let rival_house = (luma_house + 1) % s.houses.len();
+        s.houses[rival_house].name = "Tirtasari".into();
+        {
+            let house = &mut s.houses[luma_house];
+            house.name = "Tirtayasa".into();
+            house.ancestors.clear();
+            house.ancestors.push(crate::family::Ancestor {
+                name: "MbahLeluhur".into(),
+                sex: crate::soul::Sex::Male,
+                generation: 2,
+                born: s.date.year - 120,
+                died: s.date.year - 60,
+                remembered_for: "built the old dike".into(),
+            });
+            house.legends.clear();
+            house.legends.push(crate::family::Legend {
+                kind: crate::family::LegendKind::Feud,
+                ancestor: "MbahLeluhur".into(),
+                year: s.date.year - 60,
+                honour: 0.4,
+                other_house: Some(rival_house as u32),
+                en: "MbahLeluhur crossed Tirtasari long ago.".into(),
+                id: "MbahLeluhur berseteru dengan Tirtasari dahulu.".into(),
+            });
+            house.feuds.clear();
+            house.feuds.push((rival_house as u32, 0.7));
+        }
+        let ep_day = s.day - 1;
+        {
+            let luma = s.get_mut(&luma_id).unwrap();
+            luma.name = "Luma".into();
+            let b = luma.bond(&baskara_id);
+            b.kin = None;
+            b.familiarity = 0.8;
+            b.affection = 0.5;
+            luma.memory.episodes.push(crate::memory::Episode {
+                story: 999_001,
+                day: ep_day,
+                deed: crate::deed::Deed::Theft,
+                actor: baskara_id.clone(),
+                target: Some(ruler_id.clone()),
+                source: crate::memory::Source::Rumour,
+                certainty: 0.7,
+                salience: 0.9,
+                feeling: -0.3,
+                permanent: false,
+                note: String::new(),
+            });
+        }
+        (s, aru_id, luma_id, baskara_id, ruler_id)
+    }
+
+    #[test]
+    fn unraised_names_and_lore_never_leak_into_dossier_or_normal_turns() {
+        let (mut s, _aru_id, luma_id, _baskara_id, _ruler_id) = setup_lore_world();
+        let conv = Conversation::begin(&mut s, &luma_id, 0.0).unwrap();
+
+        assert!(conv.dossier.contains("Family legend"));
+        assert!(conv.dossier.contains("Never heard of"));
+        for forbidden in [
+            "Tirtayasa",
+            "Tirtasari",
+            "MbahLeluhur",
+            "PrabowoRaja",
+            "Baskara",
+        ] {
+            assert!(
+                !conv.dossier.contains(forbidden),
+                "dossier leaked unraised name {forbidden}:\n{}",
+                conv.dossier
+            );
+        }
+
+        let greet = conv.prepare(&s, "Halo, apa kabar?");
+        assert!(
+            greet
+                .moment
+                .contains("Do NOT volunteer unmentioned proper names"),
+            "missing unmentioned-name guard:\n{}",
+            greet.moment
+        );
+        assert!(
+            !greet.moment.contains("ask what "),
+            "greeting angle injected an offscreen villager:\n{}",
+            greet.moment
+        );
+        for forbidden in [
+            "Tirtayasa",
+            "Tirtasari",
+            "MbahLeluhur",
+            "PrabowoRaja",
+            "Baskara",
+        ] {
+            assert!(
+                !greet.moment.contains(forbidden),
+                "greeting moment leaked unraised name {forbidden}:\n{}",
+                greet.moment
+            );
+        }
+
+        let topic = conv.prepare(&s, "Soal pasar?");
+        assert!(
+            topic.moment.contains("New topic from the player"),
+            "short topic 'Soal pasar?' should be captured:\n{}",
+            topic.moment
+        );
+        assert!(
+            topic
+                .moment
+                .contains("Do NOT volunteer unmentioned proper names"),
+            "missing unmentioned-name guard on custom topic:\n{}",
+            topic.moment
+        );
+        for forbidden in [
+            "Tirtayasa",
+            "Tirtasari",
+            "MbahLeluhur",
+            "PrabowoRaja",
+            "Baskara",
+        ] {
+            assert!(
+                !topic.moment.contains(forbidden),
+                "custom topic moment leaked unraised name {forbidden}:\n{}",
+                topic.moment
+            );
+        }
+    }
+
+    #[test]
+    fn on_demand_lore_appears_only_when_player_asks() {
+        let (mut s, _aru_id, luma_id, _baskara_id, _ruler_id) = setup_lore_world();
+        let conv = Conversation::begin(&mut s, &luma_id, 0.0).unwrap();
+
+        let anc = conv.prepare(&s, "Ceritakan tentang leluhur dan sengketa keluargamu");
+        assert!(
+            anc.moment.contains("Tirtayasa")
+                && anc.moment.contains("MbahLeluhur")
+                && anc.moment.contains("Tirtasari"),
+            "ancestor question should recall house/ancestor/feud:\n{}",
+            anc.moment
+        );
+
+        let pol = conv.prepare(&s, "Siapa penguasa desa dan bagaimana pajaknya?");
+        assert!(
+            pol.moment.contains("PrabowoRaja") && pol.moment.contains("Taxes are"),
+            "politics question should recall ruler and taxes:\n{}",
+            pol.moment
+        );
+
+        let who = conv.prepare(&s, "Apa kabar Baskara?");
+        assert!(
+            who.moment.contains("Baskara"),
+            "mentioning Baskara should recall Baskara:\n{}",
+            who.moment
+        );
+    }
+
+    #[test]
+    fn romantic_confession_omits_ordinary_weather_and_river_cliches() {
+        let mut s = Society::generate(42, Era::Medieval, CultureKey::RiverCurrent, 40, Lang::Id);
+        let aru_id = s.people[0].id.clone();
+        let luma_id = s.people[1].id.clone();
+        s.player = Some(aru_id.clone());
+        {
+            let aru = s.get_mut(&aru_id).unwrap();
+            aru.is_player = true;
+            aru.name = "Aru".into();
+        }
+        {
+            let luma = s.get_mut(&luma_id).unwrap();
+            luma.name = "Luma".into();
+            let b = luma.bond(&aru_id);
+            b.affection = 0.8;
+            b.romance = crate::bond::Romance::Married;
+            b.kin = Some(crate::bond::Kin::Spouse);
+        }
+        s.weather(crate::nature::Conditions::rain(0.3));
+        let conv = Conversation::begin(&mut s, &luma_id, 0.0).unwrap();
+        assert!(
+            !conv.dossier.contains("The flood is both a blessing"),
+            "dossier should not prime river/flood cliches:\n{}",
+            conv.dossier
+        );
+        for line in ["Aku mencintaimu, Luma.", "Aku menyayangimu."] {
+            let prep = conv.prepare(&s, line);
+            assert!(
+                !prep.moment.contains("Weather:"),
+                "ordinary rain should not be injected during romance:\n{}",
+                prep.moment
+            );
+            assert!(
+                prep.moment.contains("Intimate and romantic moment"),
+                "romantic focus cue missing:\n{}",
+                prep.moment
+            );
+            assert!(
+                prep.moment.contains("Do NOT mention rain, weather, rivers"),
+                "anti-weather/river guard missing:\n{}",
+                prep.moment
+            );
+        }
+    }
+
+    #[test]
+    fn severe_storm_or_weather_question_still_includes_weather() {
+        let mut s = Society::generate(17, Era::Medieval, CultureKey::RiverCurrent, 20, Lang::Id);
+        let player_id = s.people[0].id.clone();
+        let npc_id = s.people[1].id.clone();
+        s.player = Some(player_id.clone());
+        s.get_mut(&player_id).unwrap().is_player = true;
+
+        s.weather(crate::nature::Conditions::rain(0.3));
+        let conv = Conversation::begin(&mut s, &npc_id, 0.0).unwrap();
+        let asked = conv.prepare(&s, "Hujan deras ya hari ini?");
+        assert!(
+            asked.moment.contains("Weather:"),
+            "weather question should include weather:\n{}",
+            asked.moment
+        );
+
+        s.weather(crate::nature::Conditions::cyclone(30.0));
+        let storm = conv.prepare(&s, "Aku mencintaimu.");
+        assert!(
+            storm.moment.contains("Weather:"),
+            "severe storm should still include weather:\n{}",
+            storm.moment
+        );
+    }
+
+    #[test]
+    fn jobs_and_background_activity_are_omitted_unless_asked() {
+        let mut s = Society::generate(42, Era::Medieval, CultureKey::RiverCurrent, 20, Lang::Id);
+        let aru_id = s.people[0].id.clone();
+        let luma_id = s.people[1].id.clone();
+        s.player = Some(aru_id.clone());
+        {
+            let aru = s.get_mut(&aru_id).unwrap();
+            aru.is_player = true;
+            aru.name = "Aru".into();
+            aru.job = Some("herder".into());
+        }
+        {
+            let luma = s.get_mut(&luma_id).unwrap();
+            luma.name = "Luma".into();
+            luma.job = Some("farmer".into());
+            luma.doing = crate::person::Activity::Work;
+            let b = luma.bond(&aru_id);
+            b.affection = 0.8;
+            b.romance = crate::bond::Romance::Married;
+            b.kin = Some(crate::bond::Kin::Spouse);
+        }
+        let conv = Conversation::begin(&mut s, &luma_id, 0.0).unwrap();
+        for forbidden in ["herder", "farmer", "Work:", "Trade:"] {
+            assert!(
+                !conv.dossier.contains(forbidden),
+                "dossier leaked job info {forbidden}:\n{}",
+                conv.dossier
+            );
+        }
+        let love = conv.prepare(&s, "Aku menyayangimu, Luma.");
+        for forbidden in ["herder", "farmer", "working at", "The player looks well"] {
+            assert!(
+                !love.moment.contains(forbidden),
+                "moment leaked {forbidden} during unrelated talk:\n{}",
+                love.moment
+            );
+        }
+        assert!(
+            love.moment
+                .contains("Do NOT bring up jobs, trades, livestock, horses"),
+            "anti-work/horse guard missing:\n{}",
+            love.moment
+        );
+
+        let work = conv.prepare(&s, "Bagaimana pekerjaanmu bertani hari ini?");
+        assert!(
+            work.moment.contains("farmer") && work.moment.contains("herder"),
+            "asking about work should recall trades on demand:\n{}",
+            work.moment
+        );
+    }
+
+    #[test]
+    fn midnight_clock_is_grounded_in_situation_and_time_questions() {
+        let mut s = Society::generate(7, Era::Medieval, CultureKey::RiverCurrent, 20, Lang::Id);
+        let aru_id = s.people[0].id.clone();
+        let luma_id = s.people[1].id.clone();
+        s.player = Some(aru_id.clone());
+        s.get_mut(&aru_id).unwrap().is_player = true;
+
+        s.set_clock_minutes(1);
+        let conv = Conversation::begin(&mut s, &luma_id, 0.0).unwrap();
+        let night = conv.prepare(&s, "Sekarang sudah malam atau siang?");
+        assert!(
+            night.moment.contains("00:01")
+                && night.moment.contains("midnight")
+                && night.moment.contains("Answer accurately from this real time"),
+            "midnight clock missing or ungrounded:\n{}",
+            night.moment
+        );
+
+        s.set_clock_minutes(12 * 60);
+        let noon = conv.prepare(&s, "Sekarang jam berapa?");
+        assert!(
+            noon.moment.contains("12:00") && noon.moment.contains("midday"),
+            "noon clock missing or ungrounded:\n{}",
+            noon.moment
+        );
+    }
+
+    #[test]
+    fn fresh_witnessed_murder_dominates_brief_and_suppresses_casual_topics() {
+        let mut s = Society::generate(9, Era::Medieval, CultureKey::RiverCurrent, 20, Lang::Id);
+        let aru_id = s.people[0].id.clone();
+        let luma_id = s.people[1].id.clone();
+        let sena_id = s.people[2].id.clone();
+        let sena_name = s.people[2].name.clone();
+        s.player = Some(aru_id.clone());
+        s.get_mut(&aru_id).unwrap().is_player = true;
+        {
+            let day = s.day;
+            let luma = s.get_mut(&luma_id).unwrap();
+            luma.memory.develop_topic(
+                &aru_id,
+                day,
+                "Kita bicara kebaikan desa",
+                &["kita".into(), "bicara".into(), "kebaikan".into(), "desa".into()],
+                "Iya",
+                true,
+            );
+            luma.memory.episodes.push(crate::memory::Episode {
+                story: 1,
+                day,
+                deed: crate::deed::Deed::Murder,
+                actor: aru_id.clone(),
+                target: Some(sena_id),
+                source: Source::Witnessed,
+                certainty: 1.0,
+                salience: 1.0,
+                feeling: -1.0,
+                permanent: true,
+                note: String::new(),
+            });
+        }
+        let conv = Conversation::begin(&mut s, &luma_id, 0.0).unwrap();
+        let prep = conv.prepare(&s, "Halo");
+        assert!(prep.moment.contains("URGENT REALITY"), "{}", prep.moment);
+        assert!(prep.moment.contains(&sena_name), "{}", prep.moment);
+        assert!(prep.moment.contains("CRITICAL LANGUAGE RULE"), "{}", prep.moment);
+        assert!(
+            !prep.moment.contains("revisit their remembered talk"),
+            "casual topic leaked during fresh murder trauma:\n{}",
+            prep.moment
+        );
     }
 }
