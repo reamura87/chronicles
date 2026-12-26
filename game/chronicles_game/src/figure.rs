@@ -561,6 +561,24 @@ impl Pose{
         let here=self.body.place();
         Transform::from_translation(here.point(at)).with_rotation(Quat::from_rotation_y(here.facing)*turn).with_scale(Vec3::splat(here.scale))
     }
+    /// The woodcutting axe held in the right hand: local +Y runs up the haft
+    /// along the closed fist's thumb axis, and local +Z faces forward out of
+    /// the knuckles along the sharpened cutting edge.
+    pub(super) fn axe(&self)->Transform {
+        use chronicles_motion::bone;
+        let s=&self.body.person.body.skeleton;
+        let joints=self.body.person.joints();
+        let hand=&joints.all[bone::of(0,bone::HAND)];
+        let p=&s.palm[0];
+        let at=hand.at+hand.turn*(p.along*0.068+p.face*0.018);
+        let up=(hand.turn*(p.thumb*0.94+p.along*0.34)).normalize_or(Vec3::Y);
+        let fwd=(hand.turn*p.along).reject_from(up).normalize_or(Vec3::Z);
+        let right=up.cross(fwd).normalize_or(Vec3::X);
+        let fwd=right.cross(up).normalize_or(Vec3::Z);
+        let turn=Quat::from_mat3(&Mat3::from_cols(right,up,fwd));
+        let here=self.body.place();
+        Transform::from_translation(here.point(at)).with_rotation(Quat::from_rotation_y(here.facing)*turn).with_scale(Vec3::splat(here.scale))
+    }
     /// Where the feet are, and the head.
     pub(super) fn length(&self)->[Vec3;2] {
         use chronicles_motion::bone::{self,FOOT,HEAD};
@@ -840,10 +858,12 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         // Compute distance-based crowd LOD so distant NPCs skip expensive hair/cloth/IK.
         // During an active player conversation, cull bystanders so the GPU/CPU serves the LLM.
         let dist=t.translation.distance(focus_pos);
+        let thrown=who.and_then(|i|together.thrown_state(i));
         let in_talk=talking_partner.is_some_and(|partner|
             me.as_ref()==Some(&resident.0) || who==Some(partner) || pose.direction.awake
                 || who.is_some_and(|i|together.busy(i)));
-        let important=editor.open || view.portrait() || pose.direction.awake
+        let important=editor.open || view.portrait() || pose.direction.awake || thrown.is_some()
+            || who.is_some_and(|i|together.busy(i))
             || me.as_ref()==Some(&resident.0) || who==Some(selection.0);
         pose.lod=if talking_partner.is_some() && !editor.open {
             if in_talk {0} else {3}
@@ -875,7 +895,7 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         if jumped {pose.trail.carry(moved);}
         pose.previous=position;
         pose.stride=Stride {passed,position,moved,jumped,..default()};
-        if role.is_none_or(|r|r==talk::Role::Free) {pose.goes(running,dt,wall,&afloat,(who,&others));}
+        if role.is_none_or(|r|r==talk::Role::Free) && thrown.is_none() {pose.goes(running,dt,wall,&afloat,(who,&others));}
     }
     // Two who hold each other go as one.
     for pair in &mut together.pairs {
@@ -886,16 +906,27 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         let who=known(&resident.0);
         let direction=pose.direction;
         let mut s=pose.stride;
-        let stand=pose.at();
-        s.afloat=afloat(stand);
-        s.flat=s.afloat || view.portrait();
-        s.level=height(stand.x,stand.z).unwrap_or(s.position.y)+if s.afloat {0.09} else {0.};
-        t.translation=stand.with_y(s.level);
-        t.rotation=Quat::from_rotation_y(pose.facing);
-        s.place=Place {root:t.translation,facing:pose.facing,scale:pose.profile.scale()};
-
         let borne=who.and_then(|i|together.role(i))==Some(talk::Role::Borne);
-        if s.jumped || s.afloat || borne {s.travel=Travel::Carried;}
+        if let Some(th)=who.and_then(|i|together.thrown_state(i)) {
+            s.afloat=afloat(th.pos);
+            s.flat=s.afloat || view.portrait();
+            s.level=height(th.pos.x,th.pos.z).unwrap_or(th.pos.y)+if s.afloat {0.09} else {0.};
+            pose.trail.led(th.pos.with_y(s.level),Vec3::ZERO);
+            pose.facing=th.facing;
+            t.translation=Vec3::new(th.pos.x,th.pos.y.max(s.level),th.pos.z);
+            t.rotation=Quat::from_rotation_y(th.facing);
+            s.travel=Travel::Carried;
+            s.place=Place {root:t.translation,facing:th.facing,scale:pose.profile.scale()};
+        } else {
+            let stand=pose.at();
+            s.afloat=afloat(stand);
+            s.flat=s.afloat || view.portrait();
+            s.level=height(stand.x,stand.z).unwrap_or(s.position.y)+if s.afloat {0.09} else {0.};
+            t.translation=stand.with_y(s.level);
+            t.rotation=Quat::from_rotation_y(pose.facing);
+            s.place=Place {root:t.translation,facing:pose.facing,scale:pose.profile.scale()};
+            if s.jumped || s.afloat || borne {s.travel=Travel::Carried;}
+        }
         let stride=view.study();
         if let Some(phase)=stride {
             // The studio shows the walk on the spot, by the clock or frame by

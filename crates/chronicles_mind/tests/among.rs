@@ -336,3 +336,48 @@ fn only_two_who_love_each_other_walk_hand_in_hand() {
     assert_eq!(walks[0], 0);
     assert!(walks[1] >= 5, "{walks:?}");
 }
+
+#[test]
+fn npcs_share_player_developed_topics_and_rotate_themes() {
+    let mut v = village(7);
+    let (one, two, player) = (v.one.clone(), v.two.clone(), v.player.clone());
+    v.friends(&one, &two, 0.8);
+    v.friends(&player, &one, 0.8);
+
+    // Player develops a topic with NPC one.
+    let mut c = Conversation::begin(&mut v.s, &one, 0.0).unwrap();
+    let prep = c.prepare(&v.s, "Kita sebaiknya membuat menara pandang kayu di bukit utara.");
+    c.commit(
+        &mut v.s,
+        prep,
+        Some(chronicles_mind::dialogue::Spoken {
+            reading: None,
+            reply: "[smile] Dari bukit utara kita bisa melihat rombongan jauh sebelum tiba.".into(),
+            gesture: String::new(),
+            body: Vec::new(),
+        }),
+    );
+    assert_eq!(v.person(&one).memory.topics.len(), 1);
+    let label = v.person(&one).memory.topics[0].label.clone();
+
+    // NPC one shares the player-developed topic with NPC two in public (not private).
+    let mut saw_topic = false;
+    for seed in 0..24 {
+        if let Some(saying) = brings_up(&v.s, &one, &two, &[], false, seed)
+            && matches!(saying.matter, Matter::Topic(_))
+        {
+            assert!(saying.text().contains(&label), "{}", saying.text());
+            settles(&mut v.s, &one, &two, &saying.matter);
+            saw_topic = true;
+            break;
+        }
+    }
+    assert!(saw_topic, "expected NPC one to share player topic '{label}' with NPC two");
+    // NPC two now remembers the shared topic and both recorded recent theme tags.
+    assert!(
+        v.person(&two).memory.topics.iter().any(|t| t.label == label),
+        "NPC two should adopt the shared topic"
+    );
+    assert!(v.person(&one).memory.recent_theme_hits(&format!("topic:{label}"), 4) > 0);
+    assert!(v.person(&two).memory.recent_theme_hits(&format!("topic:{label}"), 4) > 0);
+}

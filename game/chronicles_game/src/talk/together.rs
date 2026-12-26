@@ -129,6 +129,21 @@ struct Wanted {
     lasting: f32,
     /// Where a blade goes.
     place: Option<Place>,
+    /// True when the target actively resists unwelcome physical contact.
+    resisted: bool,
+    /// True when carrying a limp/dead body.
+    limp: bool,
+}
+
+/// Active ballistic throw of a corpse.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Thrown {
+    pub who: usize,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub facing: f32,
+    pub spin: f32,
+    pub age: f32,
 }
 
 /// Two people in the middle of it.
@@ -174,7 +189,8 @@ impl Pair {
                 turn,
                 hand: 0,
                 changed: f32::INFINITY,
-                limp: false,
+                limp: w.limp,
+                resisted: w.resisted,
                 place: w.place,
             },
             plan: Plan::default(),
@@ -208,6 +224,8 @@ impl Pair {
             of: self.of,
             lasting: self.lasting,
             place: self.common.place,
+            resisted: self.common.resisted,
+            limp: self.common.limp,
         }
     }
 
@@ -236,7 +254,7 @@ impl Pair {
     }
 
     fn lasts(&self) -> bool {
-        self.common.deed.lasts()
+        self.common.deed.lasts() && !(self.common.resisted && self.common.deed == Deed::HandInHand)
     }
 
     /// Lets go, or lets it be.
@@ -266,6 +284,12 @@ impl Pair {
         let begins = self.common.deed.begins();
         self.begun = if self.escort.is_some() {
             gap < apart + begins
+        } else if self.common.limp {
+            let carrier_ok = self.ground.is_some_and(|g| {
+                let places = g.places([apart, aside], self.plan.turned(&self.common));
+                turn(facing[0], places[0].1).abs() < 0.70
+            });
+            carrier_ok && gap < apart.hypot(2. * aside) + 0.55
         } else {
             let there = self.ground.is_some_and(|g| {
                 let places = g.places([apart, aside], self.plan.turned(&self.common));
@@ -294,6 +318,10 @@ pub(super) struct Share {
     /// How glad they are of each other, 0 to 1. Whoever is being comforted
     /// is not.
     pub warmth: f32,
+    /// True when this interaction is unwelcome and met with resistance.
+    pub resisted: bool,
+    /// True when this participant is the resisting target (`part == 1`).
+    pub resisting: bool,
 }
 
 /// Everybody who does something with somebody else.
@@ -303,12 +331,17 @@ pub(crate) struct Together {
     /// What comes next, once those two are free for it.
     wanted: Vec<Wanted>,
     turns: u32,
+    /// Corpses currently flying through the air after being thrown.
+    pub thrown: Vec<Thrown>,
+    /// Brief heave animation pulse for the thrower `(who, age)`.
+    pub throw_pulse: Option<(usize, f32)>,
 }
 
 impl Together {
-    /// Two do what they have agreed on in a talk: `other` is the one who was
-    /// spoken to, and `me` the `player` or another resident. `wait` is how
-    /// long each of them takes to set out, `me` first.
+    /// Two do what they have agreed on (or what `me` attempts despite refusal)
+    /// in a talk: `other` is the one who was spoken to, and `me` the `player`
+    /// or another resident. `wait` is how long each of them takes to set out.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin(
         &mut self,
         me: usize,
@@ -316,26 +349,67 @@ impl Together {
         player: bool,
         a: &Answer,
         wait: [f32; 2],
+        resisted: bool,
+        can_overpower: bool,
     ) {
-        let deed = deed(a.wish.touch);
-        let first = match deed {
-            Deed::Handshake | Deed::Hug => a.by == Speaker::Player,
-            // The one at the keys leads.
-            Deed::HandInHand => true,
-            _ => a.wish.giver == Speaker::Player,
+        let mut deed = deed(a.wish.touch);
+        let (who, pair_wait, warmth, comfort) = if resisted {
+            // A weaker initiator cannot lift a heavier target; fall back to a
+            // resisted grab/hug that gets shoved off instead.
+            if deed == Deed::Carry && !can_overpower {
+                deed = Deed::Hug;
+            }
+            ([me, other], wait, 0., 0.)
+        } else {
+            let first = match deed {
+                Deed::Handshake | Deed::Hug => a.by == Speaker::Player,
+                // The one at the keys leads.
+                Deed::HandInHand => true,
+                _ => a.wish.giver == Speaker::Player,
+            };
+            let shy = matches!(a.welcome, chronicles_mind::dialogue::touch::Welcome::Shy);
+            let warmth = a.warmth * if shy { 0.8 } else { 1. };
+            (
+                if first { [me, other] } else { [other, me] },
+                if first { wait } else { [wait[1], wait[0]] },
+                warmth,
+                a.comfort,
+            )
         };
-        let shy = matches!(a.welcome, chronicles_mind::dialogue::touch::Welcome::Shy);
-        let warmth = a.warmth * if shy { 0.8 } else { 1. };
+        let by = if resisted {
+            0
+        } else {
+            usize::from(who[0] != me)
+        };
         self.want(Wanted {
-            who: if first { [me, other] } else { [other, me] },
+            who,
             deed,
             warmth,
-            comfort: a.comfort,
-            wait: if first { wait } else { [wait[1], wait[0]] },
-            by: usize::from(!first),
+            comfort,
+            wait: pair_wait,
+            by,
             of: player.then_some(me),
             lasting: if player { f32::INFINITY } else { STROLLS },
             place: None,
+            resisted,
+            limp: false,
+        });
+    }
+
+    /// `me` picks up a corpse and carries it limp in their arms.
+    pub(super) fn carry_corpse(&mut self, me: usize, corpse: usize) {
+        self.want(Wanted {
+            who: [me, corpse],
+            deed: Deed::Carry,
+            warmth: 0.,
+            comfort: 0.,
+            wait: [0., 0.],
+            by: 0,
+            of: Some(me),
+            lasting: f32::INFINITY,
+            place: None,
+            resisted: false,
+            limp: true,
         });
     }
 
@@ -351,6 +425,8 @@ impl Together {
             of: player.then_some(me),
             lasting: f32::INFINITY,
             place: Some(at),
+            resisted: false,
+            limp: false,
         });
     }
 
@@ -366,6 +442,8 @@ impl Together {
             of: Some(me),
             lasting: f32::INFINITY,
             place: None,
+            resisted: false,
+            limp: false,
         });
     }
 
@@ -381,6 +459,8 @@ impl Together {
             of: None,
             lasting: seconds,
             place: None,
+            resisted: false,
+            limp: false,
         });
     }
 
@@ -409,6 +489,35 @@ impl Together {
     pub(super) fn carries(&self, i: usize) -> bool {
         self.pair(i)
             .is_some_and(|(p, _)| p.common.deed == Deed::Carry)
+    }
+
+    /// Whether `i` is actively holding a corpse aloft and ready to place or throw.
+    #[allow(dead_code)]
+    pub(super) fn carries_corpse(&self, i: usize) -> bool {
+        self.pair(i).is_some_and(|(p, k)| {
+            k == 0
+                && p.common.deed == Deed::Carry
+                && p.common.limp
+                && p.begun
+                && p.common.aloft()
+                && p.common.leave.is_none()
+        })
+    }
+
+    /// Whether `i` is a corpse currently carried limp inside a `Pair`.
+    pub(super) fn limp_carried(&self, i: usize) -> bool {
+        self.pair(i)
+            .is_some_and(|(p, k)| k == 1 && p.common.deed == Deed::Carry && p.common.limp && p.begun)
+    }
+
+    /// Active ballistic throw state for `i`, if airborne.
+    pub(crate) fn thrown_state(&self, i: usize) -> Option<Thrown> {
+        self.thrown.iter().copied().find(|t| t.who == i)
+    }
+
+    /// Heave pulse age for thrower `i`, if recently threw a body.
+    pub(super) fn throw_cue(&self, i: usize) -> Option<f32> {
+        self.throw_pulse.filter(|(who, _)| *who == i).map(|(_, age)| age)
     }
 
     /// Whether `i` is in the middle of it with a knife, or about to be.
@@ -455,16 +564,22 @@ impl Together {
     }
 
     /// The lips of `i` have something else to do than to speak, or the words
-    /// belong after it.
+    /// belong after it. Resisted contact never hushes angry protest dialogue.
     pub(super) fn hush(&self, i: usize) -> bool {
         let kiss = |d: Deed| d.kiss();
         self.pair(i).is_some_and(|(p, _)| {
             let c = &p.common;
-            kiss(c.deed) && c.leave.is_none() && c.parting() < -0.25
+            !c.resisted && kiss(c.deed) && c.leave.is_none() && c.parting() < -0.25
         }) || self
             .wanted
             .iter()
-            .any(|w| w.who.contains(&i) && kiss(w.deed))
+            .any(|w| !w.resisted && w.who.contains(&i) && kiss(w.deed))
+    }
+
+    /// Whether `i` is involved in an unwelcome resisted interaction right now.
+    pub(super) fn resisted(&self, i: usize) -> bool {
+        self.pair(i).is_some_and(|(p, _)| p.common.resisted)
+            || self.wanted.iter().any(|w| w.resisted && w.who.contains(&i))
     }
 
     pub(super) fn share(&self, i: usize) -> Option<Share> {
@@ -482,11 +597,13 @@ impl Together {
             },
             begun: p.begun,
             deed: p.common.deed,
-            warmth: if p.begun {
+            warmth: if p.begun && !p.common.resisted {
                 p.common.warmth * (1. - p.common.comfort)
             } else {
                 0.
             },
+            resisted: p.common.resisted,
+            resisting: p.common.resisted && k == 1,
         })
     }
 
@@ -504,6 +621,9 @@ impl Together {
             .pair(me)
             .filter(|(p, _)| p.lasts() && p.common.leave.is_none())?;
         Some(match (p.common.deed, k) {
+            (Deed::Carry, 0) if p.common.limp && p.begun && p.common.aloft() => "Letakkan",
+            (Deed::Carry, 0) if p.common.limp => "Batal angkat",
+            (Deed::Carry, 0) if p.common.resisted => "Lepaskan",
             (Deed::Carry, 0) => "Turunkan",
             (Deed::Carry, _) => "Minta turun",
             _ => "Lepas tangan",
@@ -553,6 +673,10 @@ fn fit(common: Common, a: Partner, b: Partner) -> Result<Task<Plan>, Box<Plan>> 
 pub(super) fn follow(engine: &mut SimulationEngine, c: &direct::Control, i: usize, at: Vec3) {
     let id = direct::actor(i);
     let goal = c.point(at);
+    if !identity::alive(engine, &id) {
+        let _ = engine.move_body(&id, goal, &c.area);
+        return;
+    }
     for _ in 0..8 {
         let Some(p) = engine.world().spatial_state(&id).map(|s| s.position()) else {
             return;
@@ -663,14 +787,19 @@ pub(super) fn tend(
         pairs,
         wanted,
         turns,
+        thrown,
+        throw_pulse,
     } = &mut *together;
+    let mut thrown_new = Vec::new();
+    let throw_key = !talking && keys.just_pressed(KeyCode::KeyG);
     let free = |pairs: &[Pair], w: &Wanted| {
         !pairs
             .iter()
             .any(|p| p.who.iter().any(|i| w.who.contains(i)))
     };
     wanted.retain(|w| {
-        if !free(pairs, w) || talking && w.deed.lasts() && w.of.is_some() {
+        let delay_for_talk = talking && w.deed.lasts() && !w.resisted && !w.limp && w.of.is_some();
+        if !free(pairs, w) || delay_for_talk {
             return true;
         }
         *turns = turns.wrapping_add(1) % TURNS;
@@ -682,12 +811,16 @@ pub(super) fn tend(
     pairs.retain_mut(|p| {
         let mine = p.who.contains(&me);
         let companion = p.who[1 - p.by];
-        let (deed, lasts) = (p.common.deed, p.lasts());
-        // Whoever has fallen lets go of everything.
+        let (deed, lasts, is_limp) = (p.common.deed, p.lasts(), p.common.limp);
+        // Whoever has fallen lets go of everything (except a carried corpse).
         let stands = |i: usize| identity::alive(engine, &direct::actor(i)) && !ailing.lies(i);
-        let alive = p.who.iter().all(|&i| stands(i));
         let [Some(a), Some(b)] = p.who.map(|i| bodies[i]) else {
             return false;
+        };
+        let alive = if is_limp && deed == Deed::Carry {
+            stands(p.who[0]) && !b.buried()
+        } else {
+            p.who.iter().all(|&i| stands(i))
         };
         // The player has become somebody else, or one of them.
         let changed = p.of.map_or(mine, |i| i != me);
@@ -699,18 +832,42 @@ pub(super) fn tend(
         }
         let (at, facing) = ([a.at(), b.at()], [a.facing, b.facing]);
 
+        // Throwing a carried corpse with G launches it on a ballistic arc.
+        if mine
+            && is_limp
+            && deed == Deed::Carry
+            && p.begun
+            && p.common.aloft()
+            && p.common.leave.is_none()
+            && throw_key
+        {
+            let ground_y = control.ground_y(at[0].x, at[0].z);
+            let fwd = ahead(facing[0]);
+            thrown_new.push(Thrown {
+                who: p.who[1],
+                pos: Vec3::new(at[0].x, ground_y + 0.92, at[0].z) + fwd * 0.42,
+                vel: fwd * 4.4 + Vec3::Y * 2.15,
+                facing: facing[0] + std::f32::consts::FRAC_PI_2,
+                spin: 2.4,
+                age: 0.,
+            });
+            *throw_pulse = Some((me, 0.));
+            talk.notice = Some((format!("Melempar tubuh {}", roster::name(p.who[1])), 0.));
+            return false;
+        }
+
         // What makes them let go.
         let place = control.point(at[p.by]);
         let edge = place.x.abs().max(place.z.abs()) as f32 > terrain::LIMIT as f32 - EDGE * 10.;
         let wet = control.afloat(at[p.by].x, at[p.by].z);
         let far = (at[1] - at[0]).with_y(0.).length() > 6.;
-        // Nobody goes along for ever: hunger, thirst and sleep call.
-        let long = lasts && p.common.age > LONG && p.common.leave.is_none();
+        // Nobody goes along for ever: hunger, thirst and sleep call (corpses have no needs).
+        let long = lasts && !is_limp && p.common.age > LONG && p.common.leave.is_none();
         let calls = needs::pressing(engine, companion).filter(|_| long);
         // Two residents have their own day to get on with.
-        let own_way = lasts && (p.common.age > p.lasting || folk.danger());
+        let own_way = lasts && !is_limp && (p.common.age > p.lasting || folk.danger());
         let enough = if mine {
-            talking || enough
+            (talking && !(p.common.resisted && deed == Deed::Carry)) || enough
         } else {
             spoken_to || own_way
         };
@@ -776,7 +933,7 @@ pub(super) fn tend(
             };
         }
         let sets_out = p.ready && p.wait.iter().any(|w| *w <= 0.);
-        if sets_out && lasts && !folk.along(companion) {
+        if sets_out && lasts && !is_limp && !folk.along(companion) {
             folk.take(engine, companion);
         }
         let leader = p.who[p.by];
@@ -784,7 +941,7 @@ pub(super) fn tend(
             let state = engine.world().spatial_state(&direct::actor(leader));
             state.map(|s| s.position())
         };
-        if sets_out && deed == Deed::HandInHand {
+        if sets_out && deed == Deed::HandInHand && !p.common.resisted {
             if p.escort.is_none() {
                 let from = place(engine).filter(|_| p.of.is_none());
                 let mut ahead = facing[0];
@@ -804,7 +961,7 @@ pub(super) fn tend(
         } else if sets_out && p.ground.is_none() {
             let open = |to: Vec3| footing(Some(&control), to);
             let rests = (lasts && !(mine && talking)).then_some(p.by);
-            let rests = if stab { Some(1) } else { rests };
+            let rests = if stab || is_limp { Some(1) } else { rests };
             p.ground = meets(p, at, facing, rests, &open);
             if p.ground.is_none() {
                 return false;
@@ -864,6 +1021,34 @@ pub(super) fn tend(
         true
     });
     wanted.extend(again);
+    thrown.extend(thrown_new);
+    if let Some((_, age)) = throw_pulse {
+        *age += own;
+        if *age > 0.55 {
+            *throw_pulse = None;
+        }
+    }
+    thrown.retain_mut(|t| {
+        t.age += own;
+        t.vel.y -= 9.81 * own;
+        let next = t.pos + t.vel * own;
+        if !control.area.open(control.point(next)) && !control.afloat(next.x, next.z) {
+            t.vel.x = 0.;
+            t.vel.z = 0.;
+            t.pos.y = next.y;
+        } else {
+            t.pos = next;
+        }
+        t.facing += t.spin * own;
+        follow(engine, &control, t.who, t.pos);
+        let ground_y = control.ground_y(t.pos.x, t.pos.z);
+        if t.pos.y <= ground_y || t.age > 3.0 {
+            t.pos.y = ground_y;
+            follow(engine, &control, t.who, t.pos);
+            return false;
+        }
+        true
+    });
     // Whoever is alone again, or was saved like that, goes back to what they
     // were doing.
     for i in 0..count {

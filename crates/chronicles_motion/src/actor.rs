@@ -195,15 +195,13 @@ impl Limb {
     /// more than half a circle does not go on the other way round.
     fn nearest(&self, to: &Self, was: &[f32; ARM]) -> [f32; ARM] {
         let mut off = self.from(to);
-        for i in [0, 5] {
-            let v = Vec3::new(off[i], off[i + 1], off[i + 2]);
-            let was = Vec3::new(was[i], was[i + 1], was[i + 2]);
-            let long = v.length();
-            if long > 1e-3 {
-                let round = v * (1. - TAU / long);
-                if round.distance_squared(was) < v.distance_squared(was) {
-                    off[i..i + 3].copy_from_slice(&round.to_array());
-                }
+        let v = Vec3::new(off[0], off[1], off[2]);
+        let prev = Vec3::new(was[0], was[1], was[2]);
+        let long = v.length();
+        if long > 1e-3 {
+            let round = v * (1. - TAU / long);
+            if round.length() < 4.0 && round.distance_squared(prev) < v.distance_squared(prev) {
+                off[0..3].copy_from_slice(&round.to_array());
             }
         }
         off

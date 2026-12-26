@@ -107,7 +107,7 @@ fn agree(app: &mut App, who: usize, touch: Touch, giver: Speaker) {
         pressed: 0,
     };
     let mut together = app.world_mut().resource_mut::<Together>();
-    together.begin(ME, who, true, &answer, [0.1, 0.3]);
+    together.begin(ME, who, true, &answer, [0.1, 0.3], false, false);
 }
 
 #[test]
@@ -399,6 +399,8 @@ fn there_is_ground_for_a_knife_wherever_two_can_stand_by_the_river() {
             of: Some(0),
             lasting: f32::INFINITY,
             place: Some(Place::Belly),
+            resisted: false,
+            limp: false,
         },
         0,
     );
@@ -431,4 +433,60 @@ fn there_is_ground_for_a_knife_wherever_two_can_stand_by_the_river() {
     }
     println!("{} of {all} without ground: {:?}", none.len(), none.first());
     assert!(all > 1000 && none.is_empty(), "{} of {all}", none.len());
+}
+
+#[test]
+fn carry_corpse_queues_limp_carry_offers_letakkan_and_thrown_lands() {
+    let mut together = Together::default();
+    together.carry_corpse(0, 2);
+    assert_eq!(together.wanted.len(), 1);
+    assert!(together.wanted[0].limp);
+    assert!(!together.wanted[0].resisted);
+    let mut p = Pair::new(together.wanted.pop().unwrap(), 1);
+    p.ready = true;
+    p.plan.apart = 0.35;
+    p.plan.aside = 0.05;
+    let g = Ground {
+        middle: Vec3::new(0., 0., 0.25),
+        way: 0.,
+    };
+    p.ground = Some(g);
+    let places = g.places(p.stance(), p.plan.turned(&p.common));
+    // Corpse facing is PI away from places[1].1 (cannot turn itself); pickup must still begin.
+    p.goes(
+        [places[0].0, places[1].0],
+        [places[0].1, places[1].1 + PI],
+        0.016,
+    );
+    assert!(p.begun, "limp carry must begin without waiting for corpse to turn");
+    together.pairs.push(p);
+    assert_eq!(together.offer(0), Some("Batal angkat"));
+    together.pairs[0].common.age = 2.0;
+    assert!(together.carries_corpse(0));
+    assert!(together.limp_carried(2));
+    assert_eq!(together.offer(0), Some("Letakkan"));
+
+    let mut th = Thrown {
+        who: 2,
+        pos: Vec3::new(0., 0.92, 0.42),
+        vel: Vec3::new(0., 2.15, 4.4),
+        facing: 0.,
+        spin: 2.4,
+        age: 0.,
+    };
+    let mut peak_y = th.pos.y;
+    for _ in 0..120 {
+        let dt = 1. / 60.;
+        th.age += dt;
+        th.vel.y -= 9.81 * dt;
+        th.pos += th.vel * dt;
+        peak_y = peak_y.max(th.pos.y);
+        if th.pos.y <= 0. {
+            th.pos.y = 0.;
+            break;
+        }
+    }
+    assert!(peak_y > 1.10, "expected ballistic arc, peak_y={peak_y}");
+    assert!(th.pos.z > 1.8, "expected forward travel, z={}", th.pos.z);
+    assert_eq!(th.pos.y, 0.);
 }

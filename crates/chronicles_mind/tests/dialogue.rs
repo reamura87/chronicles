@@ -510,3 +510,293 @@ fn a_ruler_can_send_someone_to_work() {
     assert_eq!(out.stance, Stance::Obeying);
     assert_eq!(s.get(&npc).unwrap().doing, Activity::Work);
 }
+
+#[test]
+fn pressing_past_farewell_ordinary_words_drops_affection_and_persuasion_raises_it() {
+    use chronicles_mind::dialogue::PressOutcome;
+    let (mut s, player) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+
+    // First, NPC wants to leave (pamit) via farewell.
+    let bye = talk(&mut s, &mut conv, "Selamat tinggal.");
+    assert_eq!(bye.stance, Stance::Leaving);
+    assert!(conv.reluctant, "conversation should enter reluctant state after farewell");
+
+    // 1. Pressing on with ordinary small talk forces them to stay -> drops affection & raises resentment.
+    let aff_before_force = affection(&s, &npc, &player);
+    let forced = talk(&mut s, &mut conv, "Cuaca hari ini biasa saja.");
+    assert_eq!(forced.pressing, Some(PressOutcome::Forced), "{:?}", forced.stance);
+    assert!(
+        affection(&s, &npc, &player) < aff_before_force,
+        "forcing with small talk should lower affection"
+    );
+    assert!(forced.changes.resentment > 0.0, "forcing should raise resentment");
+    assert!(conv.reluctant, "still reluctant after forced turn");
+
+    // 2. Sincere persuasive appeal convinces them to stay -> clears reluctant & raises affection/trust.
+    let aff_before_persuade = affection(&s, &npc, &player);
+    let persuaded = talk(
+        &mut s,
+        &mut conv,
+        "Tunggu sebentar, dengarkan aku dulu. Tolong, aku benar-benar menyesal dan ada hal penting yang harus kujelaskan.",
+    );
+    assert_eq!(
+        persuaded.pressing,
+        Some(PressOutcome::Persuaded),
+        "expected Persuaded, got {:?} ({:?})",
+        persuaded.pressing,
+        persuaded.judgement.notes
+    );
+    assert!(!conv.reluctant, "persuasion should clear reluctant state");
+    assert!(
+        affection(&s, &npc, &player) > aff_before_persuade,
+        "persuasion should increase affection"
+    );
+    assert!(persuaded.changes.trust > 0.0, "persuasion should build trust");
+}
+
+#[test]
+fn progressive_apology_and_repair_resolves_grievance_and_lifts_bond() {
+    let (mut s, player) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);
+    {
+        let p = s.get_mut(&npc).unwrap();
+        p.traits.agreeableness = 0.78;
+        p.traits.emotionality = 0.65;
+        let b = p.bond(&player);
+        b.affection = 0.45;
+        b.resentment = 0.45;
+        b.trust_good = 4.0;
+        b.trust_bad = 1.5;
+        b.familiarity = 0.8;
+    }
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    talk(&mut s, &mut conv, "Dasar bodoh, kau menyebalkan!");
+    let start_resent = s.get(&npc).unwrap().bonds.get(&player).unwrap().resentment;
+    let start_aff = affection(&s, &npc, &player);
+
+    // Varied sincere repair turns progressively heal the grievance and lift affection.
+    let o1 = talk(
+        &mut s,
+        &mut conv,
+        "Maafkan aku, aku berjanji tidak akan menyakitimu lagi.",
+    );
+    let o2 = talk(
+        &mut s,
+        &mut conv,
+        "Aku benar-benar menyesal, aku sangat menghargaimu dan aku di sini untukmu.",
+    );
+    let o3 = talk(
+        &mut s,
+        &mut conv,
+        "Terima kasih sudah mau mendengarkanku, aku jujur takut kehilanganmu.",
+    );
+    let end_resent = s.get(&npc).unwrap().bonds.get(&player).unwrap().resentment;
+    let end_aff = affection(&s, &npc, &player);
+    assert!(
+        end_resent < start_resent - 0.08,
+        "resentment should drop noticeably: {start_resent} -> {end_resent} (stances: {:?}, {:?}, {:?})",
+        o1.stance,
+        o2.stance,
+        o3.stance
+    );
+    assert!(
+        end_aff > start_aff + 0.06,
+        "affection should progress noticeably: {start_aff} -> {end_aff}"
+    );
+    let open = s
+        .get(&npc)
+        .unwrap()
+        .grievances
+        .iter()
+        .any(|g| g.against == player && g.open());
+    assert!(!open, "varied sincere repair should resolve the grievance");
+}
+
+#[test]
+fn guilt_trip_and_gaslight_manipulate_susceptible_npc_and_backfire_when_spammed() {
+    use chronicles_mind::dialogue::{ManipulationOutcome, Tactic};
+    let (mut s, player) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);
+    {
+        let p = s.get_mut(&npc).unwrap();
+        p.traits.agreeableness = 0.88;
+        p.traits.emotionality = 0.85;
+        p.traits.conscientiousness = 0.25;
+        p.traits.honesty = 0.30;
+        p.dispositions.clear();
+        let b = p.bond(&player);
+        b.affection = 0.65;
+        b.resentment = 0.20;
+        b.trust_good = 5.0;
+        b.trust_bad = 1.0;
+        b.familiarity = 0.8;
+    }
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    let gt = talk(
+        &mut s,
+        &mut conv,
+        "Aku sudah berkorban banyak demi kamu, kamu tega sekali.",
+    );
+    let m1 = gt
+        .judgement
+        .manipulation
+        .expect("should detect guilt-trip");
+    assert_eq!(m1.tactic, Tactic::GuiltTrip);
+    assert_eq!(m1.outcome, ManipulationOutcome::Worked);
+    assert!(
+        s.get(&npc).unwrap().bonds.get(&player).unwrap().obligation > 0.15,
+        "guilt-trip should build emotional obligation"
+    );
+
+    // Switching tactic to gaslight benefits from combo synergy.
+    let gl = talk(
+        &mut s,
+        &mut conv,
+        "Kamu salah lihat kok, itu cuma perasaanmu saja.",
+    );
+    let m2 = gl
+        .judgement
+        .manipulation
+        .expect("should detect gaslight");
+    assert_eq!(m2.tactic, Tactic::Gaslight);
+    assert_eq!(m2.outcome, ManipulationOutcome::Worked);
+
+    // Spamming the same tactic repeatedly triggers backfire and drops sincerity.
+    let _ = talk(&mut s, &mut conv, "Kamu terlalu sensitif, itu cuma bayanganmu.");
+    let spam = talk(
+        &mut s,
+        &mut conv,
+        "Itu tidak pernah terjadi, pikiranmu saja yang berlebihan.",
+    );
+    let m3 = spam.judgement.manipulation.expect("should detect gaslight");
+    assert_eq!(m3.outcome, ManipulationOutcome::Backfired);
+    assert!(spam.changes.resentment > 0.0);
+}
+
+#[test]
+fn blame_shift_and_sow_doubt_poison_third_party_bond() {
+    use chronicles_mind::dialogue::{ManipulationOutcome, Tactic};
+    let (mut s, player) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);
+    let third = someone(&s, |p| p.id != npc && p.age(s.date) > 20);
+    let third_name = s.get(&third).unwrap().name.clone();
+    {
+        let p = s.get_mut(&npc).unwrap();
+        p.traits.agreeableness = 0.7;
+        p.traits.honesty = 0.3;
+        p.dispositions.clear();
+        let b = p.bond(&player);
+        b.affection = 0.7;
+        b.trust_good = 6.0;
+        b.trust_bad = 1.0;
+        b.familiarity = 0.9;
+        let tb = p.bond(&third);
+        tb.affection = 0.4;
+        tb.trust_good = 2.0;
+        tb.trust_bad = 1.0;
+    }
+    let before_aff = s.get(&npc).unwrap().bonds.get(&third).unwrap().affection;
+    let before_trust = s.get(&npc).unwrap().bonds.get(&third).unwrap().trust();
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    let out = talk(
+        &mut s,
+        &mut conv,
+        &format!("Jangan percaya {third_name}, dia munafik di belakangmu."),
+    );
+    let m = out.judgement.manipulation.expect("should detect sow doubt");
+    assert_eq!(m.tactic, Tactic::SowDoubt);
+    assert_eq!(m.outcome, ManipulationOutcome::Worked);
+    let after_tb = s.get(&npc).unwrap().bonds.get(&third).unwrap();
+    assert!(
+        after_tb.affection < before_aff,
+        "sowing doubt should lower affection toward third party"
+    );
+    assert!(
+        after_tb.trust() < before_trust,
+        "sowing doubt should lower trust toward third party"
+    );
+}
+
+#[test]
+fn love_bomb_and_flirt_progress_romance_stages() {
+    use chronicles_mind::bond::Romance;
+    use chronicles_mind::dialogue::{ManipulationOutcome, Tactic};
+    let (mut s, player) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| {
+        p.rank == Rank::Commoner && p.age(s.date) > 20 && p.spouse.is_none()
+    });
+    {
+        let p = s.get_mut(&npc).unwrap();
+        p.traits.emotionality = 0.85;
+        p.traits.honesty = 0.30;
+        p.dispositions.clear();
+        let b = p.bond(&player);
+        b.affection = 0.25;
+        b.attraction = 0.35;
+        b.familiarity = 0.60;
+        b.trust_good = 4.0;
+        b.trust_bad = 1.0;
+    }
+    let start_aff = affection(&s, &npc, &player);
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    let lb = talk(
+        &mut s,
+        &mut conv,
+        "Cuma kamu satu-satunya di hidupku, kau segalanya bagiku.",
+    );
+    let m = lb.judgement.manipulation.expect("should detect love bomb");
+    assert_eq!(m.tactic, Tactic::LoveBomb);
+    assert_eq!(m.outcome, ManipulationOutcome::Worked);
+    assert_eq!(
+        s.get(&npc).unwrap().bonds.get(&player).unwrap().romance,
+        Romance::Interested
+    );
+
+    let fl = talk(&mut s, &mut conv, "Senyummu manis sekali, sayang.");
+    assert!(fl.judgement.breakthrough > 0.0);
+    assert!(
+        affection(&s, &npc, &player) > start_aff + 0.10,
+        "love-bomb + flirt should noticeably raise affection"
+    );
+    assert_eq!(
+        s.get(&npc).unwrap().bonds.get(&player).unwrap().romance,
+        Romance::Courting
+    );
+}
+
+#[test]
+fn intimidate_coerces_fearful_npc_and_stops_leaving() {
+    use chronicles_mind::dialogue::{ManipulationOutcome, PressOutcome, Tactic};
+    let (mut s, player) = world(Era::Medieval, Rank::Sovereign);
+    let npc = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);
+    {
+        let p = s.get_mut(&npc).unwrap();
+        p.traits.emotionality = 0.90;
+        p.traits.conscientiousness = 0.20;
+        p.dispositions.clear();
+        let b = p.bond(&player);
+        b.fear = 0.35;
+    }
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    let bye = talk(&mut s, &mut conv, "Selamat tinggal.");
+    assert_eq!(bye.stance, Stance::Leaving);
+    assert!(conv.reluctant);
+
+    let fear_before = s.get(&npc).unwrap().bonds.get(&player).unwrap().fear;
+    let coer = talk(
+        &mut s,
+        &mut conv,
+        "Ingat siapa aku, jangan macam-macam kalau kau tahu akibatnya.",
+    );
+    let m = coer.judgement.manipulation.expect("should detect intimidate");
+    assert_eq!(m.tactic, Tactic::Intimidate);
+    assert_eq!(m.outcome, ManipulationOutcome::Worked);
+    assert_eq!(coer.pressing, Some(PressOutcome::Persuaded));
+    assert!(!conv.reluctant, "fearful NPC should stay instead of leaving");
+    assert!(
+        s.get(&npc).unwrap().bonds.get(&player).unwrap().fear > fear_before + 0.15,
+        "intimidation should noticeably raise fear"
+    );
+}

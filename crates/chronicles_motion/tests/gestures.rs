@@ -348,3 +348,392 @@ fn aim_morph_and_tell_phrases_blend_continuously_without_freezing() {
         assert!(hand < 125., "{first:?}->{second:?} hand jolt {hand:.1}");
     }
 }
+
+fn assert_no_arm_twist(
+    label: &str,
+    s: &Skeleton,
+    pose: &chronicles_motion::pose::Pose,
+    j: &Joints,
+    check_behind_back: bool,
+) {
+    use chronicles_motion::math::untwist;
+    for side in 0..2 {
+        let rest = &s.arm[side];
+        let sx = bone::sign(side);
+        let arm = &pose.arm[side];
+        assert!(
+            arm.roll.abs() <= 1.70,
+            "{label} side={side}: roll={} exceeds 1.70",
+            arm.roll
+        );
+        let upper_rel = j.all[bone::of(side, bone::ARM)].turn.inverse()
+            * j.all[bone::of(side, bone::ARM_LOW)].turn;
+        let upper_twist = untwist(upper_rel, rest.upper).1.abs();
+        assert!(
+            upper_twist < 0.85,
+            "{label} side={side}: upper twist jump {upper_twist:.3} rad"
+        );
+        let delt_rel = j.all[bone::of(side, bone::DELTOID)].turn.inverse()
+            * j.all[bone::of(side, bone::ARM)].turn;
+        let delt_twist = untwist(delt_rel, rest.upper).1.abs();
+        assert!(
+            delt_twist < 0.85,
+            "{label} side={side}: deltoid twist jump {delt_twist:.3} rad"
+        );
+        let fore_rel = j.all[bone::of(side, bone::FOREARM)].turn.inverse()
+            * j.all[bone::of(side, bone::FOREARM_LOW)].turn;
+        let fore_twist = untwist(fore_rel, rest.lower).1.abs();
+        assert!(
+            fore_twist < 0.65,
+            "{label} side={side}: forearm twist jump {fore_twist:.3} rad"
+        );
+        let wrist_rel = j.all[bone::of(side, bone::FOREARM_LOW)].turn.inverse()
+            * j.all[bone::of(side, bone::HAND)].turn;
+        let wrist_twist = untwist(wrist_rel, rest.lower).1.abs();
+        assert!(
+            wrist_twist < 0.65,
+            "{label} side={side}: wrist twist jump {wrist_twist:.3} rad"
+        );
+        if check_behind_back {
+            let u = (arm.upper * rest.upper).normalize_or(glam::Vec3::NEG_Y);
+            assert!(
+                !(u.z < -0.25 && sx * u.x < -0.22),
+                "{label} side={side}: upper arm crossed behind spine u={u:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn universal_arm_rigging_has_no_candy_wrapper_twist_or_behind_back_arms() {
+    use chronicles_motion::{
+        gait::Gait,
+        math::signed,
+        neural::{BodyIntent, NeuralDrive},
+        pose::Pose,
+        together::{Common, Deed, Partner, Plan, With},
+    };
+    use glam::Quat;
+    use std::f32::consts::PI;
+
+    // 1. All 59 Acts on both male and female builds.
+    for broad in [true, false] {
+        for (idx, &act) in Act::ALL.iter().enumerate() {
+            let mut p = person(broad, 100 + idx as u64);
+            let s = p.body.skeleton.clone();
+            for frame in 0..90 {
+                let t = frame as f32 * 0.04;
+                p.step(
+                    way(),
+                    &Ask {
+                        act: Some(Doing {
+                            act,
+                            own: 100 + idx as u64,
+                            seed: 55 + idx as u64,
+                            strength: 0.95,
+                            age: t,
+                            turn: 1,
+                        }),
+                        look: Some(OTHER),
+                        ..Ask::default()
+                    },
+                );
+                if frame % 6 == 0 {
+                    assert_no_arm_twist(
+                        &format!("act={act:?} broad={broad} t={t:.2}"),
+                        &s,
+                        &p.body.pose,
+                        p.joints(),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Neural motion rollout.
+    for broad in [true, false] {
+        let mut p = person(broad, 777);
+        let s = p.body.skeleton.clone();
+        let intents = [
+            BodyIntent::from_keywords("warm open welcoming smile"),
+            BodyIntent::from_keywords("angry tense point accuse"),
+            BodyIntent::from_keywords("sad shy guarded fold"),
+        ];
+        for (k, intent) in intents.into_iter().enumerate() {
+            for frame in 0..75 {
+                let drive = NeuralDrive {
+                    intent,
+                    lookahead: if frame % 20 < 8 { 0.7 } else { 0.1 },
+                    expressiveness: 0.95,
+                    blend: 1.0,
+                    talking: true,
+                    seed: 900 + k as u64,
+                };
+                p.step(
+                    way(),
+                    &Ask {
+                        speech: 0.6,
+                        stress: 0.5,
+                        neural: Some(drive),
+                        look: Some(OTHER),
+                        ..Ask::default()
+                    },
+                );
+                if frame % 5 == 0 {
+                    assert_no_arm_twist(
+                        &format!("neural k={k} broad={broad} f={frame}"),
+                        &s,
+                        &p.body.pose,
+                        p.joints(),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. All `together` deeds (accepted AND resisted), including Carry steps 1/2/3/5.
+    let make_partner = |male: bool, root: Vec3, facing: f32| {
+        let skeleton = Skeleton::plain(male);
+        let marks = Marks::measure(&skeleton, &Plain { broad: male });
+        let joints = Pose::rest(&skeleton).joints(&skeleton);
+        Partner {
+            skeleton,
+            marks,
+            joints,
+            root,
+            facing,
+            scale: 1.0,
+            gait: Gait::default(),
+        }
+    };
+    let deeds = [
+        Deed::Carry,
+        Deed::Hug,
+        Deed::KissLips,
+        Deed::Handshake,
+        Deed::Salim,
+        Deed::HandInHand,
+    ];
+    for deed in deeds {
+        for resisted in [false, true] {
+            let mut a = person(true, 11);
+            let mut b = person(false, 22);
+            let sa = a.body.skeleton.clone();
+            let sb = b.body.skeleton.clone();
+            let pa = make_partner(true, Vec3::ZERO, 0.0);
+            let pb = make_partner(false, Vec3::new(0.0, 0.0, 0.45), PI);
+            let init_common = Common {
+                deed,
+                seed: 42,
+                age: 0.0,
+                leave: None,
+                warmth: 0.6,
+                comfort: 0.4,
+                turn: 1,
+                hand: 0,
+                changed: f32::INFINITY,
+                limp: false,
+                resisted,
+                place: None,
+            };
+            let plan = Plan::new(&init_common, &pa, &pb);
+            let total_frames = if deed == Deed::Carry { 180 } else { 120 };
+            let leave_at = if deed == Deed::Carry { 2.1 } else { 1.4 };
+            let (b_root, b_facing) = if deed == Deed::Carry {
+                plan.carried(Vec3::ZERO, 0.0)
+            } else {
+                (Vec3::new(0.0, 0.0, plan.apart), PI)
+            };
+            for frame in 0..total_frames {
+                let t = frame as f32 * DT;
+                let common = Common {
+                    age: t,
+                    leave: (t >= leave_at).then_some(t - leave_at),
+                    ..init_common
+                };
+                let seen_a = a.seen(Vec3::ZERO, 0.0, 1.0);
+                let seen_b = b.seen(b_root, b_facing, 1.0);
+                let ask = Ask {
+                    look: Some(OTHER),
+                    ..Ask::default()
+                };
+                a.step_with(
+                    way(),
+                    &ask,
+                    Some(&With {
+                        common,
+                        part: 0,
+                        other: &seen_b,
+                        plan: &plan,
+                    }),
+                );
+                b.step_with(
+                    Way {
+                        root: b_root,
+                        facing: b_facing,
+                        ..way()
+                    },
+                    &ask,
+                    Some(&With {
+                        common,
+                        part: 1,
+                        other: &seen_a,
+                        plan: &plan,
+                    }),
+                );
+                if frame >= 4 && frame % 4 == 0 {
+                    assert_no_arm_twist(
+                        &format!("deed={deed:?} resisted={resisted} part=0 t={t:.2}"),
+                        &sa,
+                        &a.body.pose,
+                        a.joints(),
+                        true,
+                    );
+                    let check_part1_back = !(deed == Deed::Carry && !resisted && t >= 1.25);
+                    assert_no_arm_twist(
+                        &format!("deed={deed:?} resisted={resisted} part=1 t={t:.2}"),
+                        &sb,
+                        &b.body.pose,
+                        b.joints(),
+                        check_part1_back,
+                    );
+                }
+            }
+        }
+    }
+
+    // 3b. Limp corpse Carry (steps 1/2/3/5): corpse stays low on ground before lift
+    // and after set-down, lifts aloft in step 3, and keeps all arm bones untwisted.
+    {
+        let mut a = person(true, 33);
+        let mut b = person(false, 44);
+        let sa = a.body.skeleton.clone();
+        let sb = b.body.skeleton.clone();
+        let pa = make_partner(true, Vec3::ZERO, 0.0);
+        let pb = make_partner(false, Vec3::new(0.0, 0.0, 0.45), PI);
+        let init_common = Common {
+            deed: Deed::Carry,
+            seed: 99,
+            age: 0.0,
+            leave: None,
+            warmth: 0.0,
+            comfort: 0.0,
+            turn: 1,
+            hand: 0,
+            changed: f32::INFINITY,
+            limp: true,
+            resisted: false,
+            place: None,
+        };
+        let plan = Plan::new(&init_common, &pa, &pb);
+        let (b_root, b_facing) = plan.carried(Vec3::ZERO, 0.0);
+        let leave_at = 2.4;
+        for frame in 0..240 {
+            let t = frame as f32 * DT;
+            let common = Common {
+                age: t,
+                leave: (t >= leave_at).then_some(t - leave_at),
+                ..init_common
+            };
+            let seen_a = a.seen(Vec3::ZERO, 0.0, 1.0);
+            let seen_b = b.seen(b_root, b_facing, 1.0);
+            let ask = Ask::default();
+            a.step_with(
+                way(),
+                &ask,
+                Some(&With {
+                    common,
+                    part: 0,
+                    other: &seen_b,
+                    plan: &plan,
+                }),
+            );
+            b.step_with(
+                Way {
+                    root: b_root,
+                    facing: b_facing,
+                    ..way()
+                },
+                &ask,
+                Some(&With {
+                    common,
+                    part: 1,
+                    other: &seen_a,
+                    plan: &plan,
+                }),
+            );
+            let pelvis_y = b.joints().all[bone::PELVIS].at.y;
+            if frame == 25 {
+                assert!(
+                    pelvis_y < 0.45,
+                    "limp corpse must stay lying on ground before lift, y={pelvis_y:.3}"
+                );
+            }
+            if frame == 135 {
+                assert!(
+                    pelvis_y > 0.70,
+                    "limp corpse must be lifted aloft in step 3, y={pelvis_y:.3}"
+                );
+            }
+            if frame == 220 {
+                assert!(
+                    pelvis_y < 0.45,
+                    "limp corpse must lower back onto ground, y={pelvis_y:.3}"
+                );
+            }
+            if frame >= 4 && frame % 4 == 0 {
+                assert_no_arm_twist(
+                    &format!("limp_carry part=0 t={t:.2}"),
+                    &sa,
+                    &a.body.pose,
+                    a.joints(),
+                    true,
+                );
+                assert_no_arm_twist(
+                    &format!("limp_carry part=1 t={t:.2}"),
+                    &sb,
+                    &b.body.pose,
+                    b.joints(),
+                    true,
+                );
+            }
+        }
+    }
+
+    // 4. Overhead & extreme random arm poses passed through limit + Pose::joints().
+    for broad in [true, false] {
+        let s = Skeleton::plain(broad);
+        for i in 0..120 {
+            let mut pose = Pose::rest(&s);
+            for side in 0..2 {
+                let key = i * 2 + side as u64;
+                let q = if i < 20 {
+                    // Explicitly sweep straight overhead near the ±PI singularity.
+                    Quat::from_rotation_x(-2.6 - 0.55 * (i as f32 / 19.0))
+                        * Quat::from_axis_angle(s.arm[side].upper, signed(1, key) * 2.5)
+                } else {
+                    Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        signed(2, key) * PI,
+                        signed(3, key) * PI,
+                        signed(4, key) * PI,
+                    )
+                };
+                pose.arm[side].upper = q.normalize();
+                pose.arm[side].elbow = 0.0 + 2.8 * (signed(5, key) * 0.5 + 0.5);
+                pose.arm[side].roll = signed(6, key) * 3.0;
+                pose.arm[side].wrist = Quat::from_euler(
+                    glam::EulerRot::XYZ,
+                    signed(7, key) * 2.0,
+                    signed(8, key) * 2.0,
+                    signed(9, key) * 2.0,
+                );
+                pose.arm[side].limit(&s, side);
+            }
+            let j = pose.joints(&s);
+            assert_no_arm_twist(&format!("extreme broad={broad} i={i}"), &s, &pose, &j, false);
+        }
+    }
+}

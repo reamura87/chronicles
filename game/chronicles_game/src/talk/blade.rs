@@ -209,6 +209,7 @@ pub(crate) struct Strike {
     pub place: Place,
     pub age: f32,
     pub times: Thrust,
+    pub with_axe: bool,
     over: bool,
 }
 
@@ -231,6 +232,10 @@ pub(crate) struct Blade {
     pub(super) in_talk: bool,
     /// What has been chosen, until the two are at it.
     asked: Option<(usize, usize)>,
+    /// True when the player currently holds a woodcutting axe.
+    pub with_axe: bool,
+    /// Standalone lethal axe cleave strike (does not spawn the small knife).
+    pub(crate) axe_strike: Option<Strike>,
     pub strike: Option<Strike>,
     pub cuts: Vec<Vec<Cut>>,
     tempers: Vec<Option<Temper>>,
@@ -358,11 +363,19 @@ pub(super) fn choose(
     player: Option<Res<market::Player>>,
     editor: Option<Res<studio::Editor>>,
     (together, ailing): (Res<Together>, Res<Ailing>),
+    (timber, session): (
+        Option<Res<crate::timber::Timber>>,
+        Option<Res<SimulationSession>>,
+    ),
 ) {
     let (Some(control), Some(player)) = (control, player) else {
         return;
     };
     let me = player.index;
+    blade.with_axe = timber
+        .as_deref()
+        .zip(session.as_deref())
+        .is_some_and(|(t, s)| t.has_axe(&s.0, me));
     if talk.session.is_some() {
         // Inside a conversation, `talk::capture` and `talk::converse` drive the blade menu.
         return;
@@ -445,6 +458,10 @@ pub(super) fn tend(
     mut ailing: ResMut<Ailing>,
     chats: Res<chat::Chats>,
     cast: Res<figure::Cast>,
+    (timber, sound): (
+        Option<Res<crate::timber::Timber>>,
+        Option<Res<soundscape::Sound>>,
+    ),
     time: Res<Time>,
 ) {
     let engine = &mut session.0;
@@ -467,6 +484,9 @@ pub(super) fn tend(
         both.map_or(f32::INFINITY, |(a, b)| a.distance(b))
     };
     let alive = |engine: &SimulationEngine, i: usize| identity::alive(engine, &direct::actor(i));
+    blade.with_axe = timber
+        .as_deref()
+        .is_some_and(|t| t.has_axe(engine, me));
 
     if let Some(of) = blade.menu
         && (far(engine, me, of) > STAYS || !alive(engine, of) || ailing.lies(of))
@@ -482,7 +502,35 @@ pub(super) fn tend(
         if !folk.along(of) {
             folk.take(engine, of);
         }
-        together.stab(me, of, PLACES[k].0, true);
+        if blade.with_axe {
+            blade.axe_strike = Some(Strike {
+                who: [me, of],
+                place: PLACES[k].0,
+                age: 0.,
+                times: Thrust {
+                    drawn: 0.0,
+                    cocked: 0.14,
+                    goes: 0.22,
+                    hit: 0.44,
+                    pulls: 0.64,
+                    free: 0.76,
+                    ends: 0.98,
+                },
+                with_axe: true,
+                over: false,
+            });
+            if let Some(snd) = sound.as_deref() {
+                snd.trigger_timber(
+                    soundscape::timber_audio::TimberSfx::AxeSwing,
+                    0,
+                    0.85,
+                    0.0,
+                    0.95,
+                );
+            }
+        } else {
+            together.stab(me, of, PLACES[k].0, true);
+        }
     }
 
     // Where the two are with it.
@@ -497,26 +545,49 @@ pub(super) fn tend(
         )
     });
     let before = blade.strike;
-    blade.strike = match (now, before) {
-        (Some((who, place, age, times)), _) => Some(Strike {
-            who,
-            place,
-            age,
-            times,
-            over: false,
-        }),
-        // Whatever stops them, a blade that is in comes out again.
-        (None, Some(s)) if s.hit() && !s.over => Some(Strike {
-            age: s.age + dt,
-            over: s.age > s.times.ends,
-            ..s
-        }),
-        _ => None,
-    };
+    if let Some(mut ax) = blade.axe_strike {
+        ax.age += dt;
+        if ax.age >= ax.times.ends {
+            blade.axe_strike = None;
+            blade.strike = None;
+        } else {
+            blade.axe_strike = Some(ax);
+            blade.strike = Some(ax);
+        }
+    } else {
+        blade.strike = match (now, before) {
+            (Some((who, place, age, times)), _) => Some(Strike {
+                who,
+                place,
+                age,
+                times,
+                with_axe: false,
+                over: false,
+            }),
+            // Whatever stops them, a blade that is in comes out again.
+            (None, Some(s)) if s.hit() && !s.over && !s.with_axe => Some(Strike {
+                age: s.age + dt,
+                over: s.age > s.times.ends,
+                ..s
+            }),
+            _ => None,
+        };
+    }
     if let Some(s) = blade.strike {
         let [by, of] = s.who;
         let was = before.map_or(0., |b| b.age);
         if s.hit() && was < s.times.hit {
+            if s.with_axe
+                && let Some(snd) = sound.as_deref()
+            {
+                snd.trigger_timber(
+                    soundscape::timber_audio::TimberSfx::AxeCleaveNpc,
+                    0,
+                    0.96,
+                    0.0,
+                    0.96,
+                );
+            }
             wounds(blade, (folk.as_mut(), engine), &mut ailing, &cast, s, me);
             for i in (0..roster::len()).filter(|&i| i != by && i != of) {
                 if i == me || !alive(engine, i) || ailing.busy(i) || far(engine, i, of) > SEES {
@@ -644,7 +715,11 @@ fn wounds(
 ) {
     let [by, of] = s.who;
     let names = [by, of].map(roster::name);
-    info!("talk: {} stabs {} ({:?})", names[0], names[1], s.place);
+    if s.with_axe {
+        info!("talk: {} cleaves {} with axe ({:?})", names[0], names[1], s.place);
+    } else {
+        info!("talk: {} stabs {} ({:?})", names[0], names[1], s.place);
+    }
     let (a, b) = (folk.mind(by).clone(), folk.mind(of).clone());
     let seed = cast
         .profiles

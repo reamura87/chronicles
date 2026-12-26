@@ -81,6 +81,52 @@ const LETS_GO: f32 = 0.43;
 
 pub(super) fn play(w: &With, me: &Me, seen: &Seen, a: &mut Aim) -> Moment {
     let (c, t) = (&w.common, w.common.age);
+    if c.resisted {
+        let out = c.parting();
+        let step = if out >= 0. {
+            3
+        } else if t >= 0.50 {
+            2
+        } else {
+            1
+        };
+        if w.part == 0 {
+            if step <= 2 {
+                a.bend(0.06);
+                a.hands[0] = Hold::Hang(Hang {
+                    forward: 0.72,
+                    out: 0.30,
+                    elbow: 0.55,
+                    plumb: 0.45,
+                    ..Hang::default()
+                });
+                a.digits[0] = Digits::give();
+            } else {
+                a.bend(-0.08);
+            }
+        } else {
+            a.twist(-0.26);
+            a.bend(-0.10);
+            a.shrug(0.07, 0.14);
+            a.look = 1.0;
+            let shove = swell(out, 0., 0.12, 0.30, 0.30);
+            a.hands[0] = Hold::Hang(Hang {
+                forward: 0.65 + 0.25 * shove,
+                out: 0.34,
+                inward: -0.10,
+                elbow: 1.05 - 0.35 * shove,
+                roll: -0.25,
+                wrist: [-0.25, 0.0],
+                plumb: 0.35,
+            });
+            a.digits[0] = Digits::flat();
+        }
+        return Moment {
+            step,
+            pace: Pace::of(0.55),
+            over: out > 0.80,
+        };
+    }
     let own = |k: u64| unit(me.own ^ c.seed, 100 + k);
     let start = if w.part == 0 {
         0.

@@ -123,10 +123,22 @@ impl<'a> Frame<'a> {
         let [a,b]=self.c.motion.previous_flux.get(index(x,z)).copied().unwrap_or_default();
         let flux=Vec2::new(a as f32,b as f32).lerp(Vec2::new(u as f32,v as f32),self.alpha);
         // Sub-grid drift fades with the last water in the channel.
+        let r = terrain::land();
+        if !r.is_classic() {
+            let rs = crate::geology::GeoWorld::for_seed(r.0).river_sample(x as f32, z as f32);
+            if rs.edge_dist < 0.85 && rs.flow_dir.length_squared() > 0.01 {
+                return flux
+                    + rs.flow_dir
+                        * 23.
+                        * terrain::smooth(self.depth(x, z) / 0.32)
+                        * (1. - terrain::smooth(flux.length() / 22.));
+            }
+            return flux;
+        }
         let z=z as f32;
-        let river=terrain::land().river(z);
-        if (x as f32-river).abs()<terrain::land().width(z)+0.75 && z.abs()>1.5 {
-            let tangent=Vec2::new(terrain::land().river(z+0.5)-terrain::land().river(z-0.5),1.).normalize();
+        let river=r.river(z);
+        if (x as f32-river).abs()<r.width(z)+0.75 && z.abs()>1.5 {
+            let tangent=Vec2::new(r.river(z+0.5)-r.river(z-0.5),1.).normalize();
             flux+tangent*23.*terrain::smooth(self.depth(x,z as i32)/0.32)*(1.-terrain::smooth(flux.length()/22.))
         } else {flux}
     }

@@ -419,7 +419,9 @@ pub(crate) fn bleed(
         let mut b = std::mem::take(&mut spilt.bled[i]);
         let strike = blade.strike.filter(|s| s.who[0] == i);
         if let Some(s) = strike {
-            armed = Some((pose.knife(), s));
+            if !s.with_axe {
+                armed = Some((pose.knife(), s));
+            }
             if s.hit() {
                 b.flecks[0] = b.flecks[0].max(0.30);
                 b.flecks[1] = b.flecks[1].max(0.55);

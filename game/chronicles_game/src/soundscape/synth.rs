@@ -170,6 +170,7 @@ pub(super) struct Mixer {
     step: Step,
     dread: dread::Dread,
     fauna: fauna_audio::Bank,
+    timber: timber_audio::Bank,
     rumble: Filter,
     sub: Filter,
     samples: u32,
@@ -185,16 +186,25 @@ impl Mixer {
             step: default(),
             dread: default(),
             fauna: default(),
+            timber: default(),
             rumble: default(),
             sub: default(),
             samples: 0,
         }
     }
-    pub(super) fn set(&mut self, levels: Levels, contact: u32, happens: u32, fauna_calls: [u32; 4]) {
+    pub(super) fn set(
+        &mut self,
+        levels: Levels,
+        contact: u32,
+        happens: u32,
+        fauna_calls: [u32; 4],
+        timber_sfx: [u32; 4],
+    ) {
         self.targets = levels;
         if levels[MASTER] > 0. {
             self.dread.happen(happens);
             self.fauna.trigger_many(fauna_calls);
+            self.timber.trigger_many(timber_sfx);
         }
         if contact != 0 && levels[MASTER] > 0. {
             self.step.trigger(contact, &mut self.rand);
@@ -219,6 +229,7 @@ impl Mixer {
         let much = self.gains[DREAD];
         let [near, wide] = self.dread.sample(&mut self.rand, much);
         let fauna_s = self.fauna.sample(&mut self.rand);
+        let timber_s = self.timber.sample(&mut self.rand);
         // The world goes dull in ears that ring.
         let dull = 1. - 0.80 * much;
         let bass = self.rumble.low(self.rand.next(), 0.034);
@@ -238,6 +249,7 @@ impl Mixer {
                 * (0.64 + 0.36 * (1.6 * t + side).cos())
                 * self.gains[INSECTS];
             *sample = (((noise + birds + insects + thunder + fauna_s[i]) * dull
+                + timber_s[i]
                 + step * (1. + side * self.step.pan)
                 + near
                 + side * wide)
@@ -254,7 +266,7 @@ mod tests {
     #[test]
     fn continuous_stereo_output_stays_bounded_and_fades_to_silence() {
         let mut mixer = Mixer::new();
-        mixer.set([1.; CHANNELS], 0, dread::STAB | dread::FALL, [0; 4]);
+        mixer.set([1.; CHANNELS], 0, dread::STAB | dread::FALL, [0; 4], [0; 4]);
         let mut difference = 0.;
         for _ in 0..5 * RATE {
             let [l, r] = mixer.frame();
@@ -262,7 +274,7 @@ mod tests {
             difference += (l - r).abs();
         }
         assert!(difference > 1.);
-        mixer.set([0.; CHANNELS], 0, 0, [0; 4]);
+        mixer.set([0.; CHANNELS], 0, 0, [0; 4], [0; 4]);
         for _ in 0..RATE / 2 {
             mixer.frame();
         }
@@ -275,7 +287,7 @@ mod tests {
         let mut energy = Vec::<f32>::new();
         for kind in 1..=6 {
             let mut mixer = Mixer::new();
-            mixer.set(levels, kind, 0, [0; 4]);
+            mixer.set(levels, kind, 0, [0; 4], [0; 4]);
             let power = (0..RATE / 3).map(|_| mixer.frame()[0].powi(2)).sum::<f32>();
             assert!(power > 0.1 && energy.iter().all(|e| (*e - power).abs() > 0.0001));
             assert_eq!(mixer.frame(), [0.; 2]);

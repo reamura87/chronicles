@@ -35,6 +35,10 @@ pub enum Matter {
     Greeting,
     Weather,
     Work,
+    /// Varied everyday observation or curiosity about village life and plans.
+    Curiosity,
+    /// A topic developed earlier with the player or another villager.
+    Topic(crate::memory::TopicThread),
     /// The other one does not look well.
     Care,
     Thanks,
@@ -158,17 +162,60 @@ fn matters(society: &Society, a: &Person, b: &Person, r: &AmongRules) -> Vec<(Ma
     let bond = a.bonds.get(&b.id).cloned().unwrap_or_default();
     let close = touch::nearness(&bond);
     let open = 0.55 + 0.6 * a.traits.extraversion;
+    let cooldown = |theme: &str| {
+        if a.memory.recent_theme_hits(theme, 4) > 0 {
+            0.25
+        } else {
+            1.0
+        }
+    };
     let mut out = vec![
         (
             Matter::Weather,
             if society.nature.reported {
-                r.weather + society.nature.severity(&society.rules.nature).acute()
+                (r.weather + society.nature.severity(&society.rules.nature).acute())
+                    * cooldown("weather")
             } else {
                 0.0
             },
         ),
-        (Matter::Work, if a.job.is_some() { r.work } else { 0.0 }),
+        (
+            Matter::Work,
+            if a.job.is_some() {
+                r.work * cooldown("work")
+            } else {
+                0.0
+            },
+        ),
+        (Matter::Curiosity, 0.24 * open * cooldown("curiosity")),
     ];
+    let shared_topic = a
+        .memory
+        .topics
+        .iter()
+        .filter(|t| {
+            t.with != b.id && !t.shared_with.contains(&b.id) && day - t.last_day <= 14
+        })
+        .max_by(|x, y| {
+            let score = |t: &crate::memory::TopicThread| {
+                let player_boost = if society.player.as_ref() == Some(&t.with) {
+                    1.25
+                } else {
+                    1.0
+                };
+                (0.42 + 0.12 * t.depth.min(3) as f32) * player_boost
+            };
+            score(x).total_cmp(&score(y))
+        });
+    if let Some(t) = shared_topic {
+        let player_boost = if society.player.as_ref() == Some(&t.with) {
+            1.25
+        } else {
+            1.0
+        };
+        let w = (0.42 + 0.12 * t.depth.min(3) as f32) * open * player_boost;
+        out.push((Matter::Topic(t.clone()), w));
+    }
     let sore = a
         .grievances
         .iter()
@@ -186,12 +233,18 @@ fn matters(society: &Society, a: &Person, b: &Person, r: &AmongRules) -> Vec<(Ma
         out.push((Matter::Sorry, 0.6 + a.affect.get(Emotion::Guilt)));
     }
     if lovers(a, &b.id) && bond.resentment < 0.35 && bond.affection > 0.15 {
-        out.push((Matter::Love, r.love * (0.6 + bond.affection)));
+        out.push((
+            Matter::Love,
+            r.love * (0.6 + bond.affection) * cooldown("love"),
+        ));
     }
     // An illness and a wound are seen sooner than a heavy heart.
     let low = touch::distress(b).max(1.6 * b.body.need_of_care());
     if low > r.care_from && bond.affection > 0.0 {
-        out.push((Matter::Care, (0.5 + low) * (0.5 + a.traits.agreeableness)));
+        out.push((
+            Matter::Care,
+            (0.5 + low) * (0.5 + a.traits.agreeableness) * cooldown("care"),
+        ));
     }
     if bond.obligation > 0.25 && bond.resentment < 0.2 {
         out.push((Matter::Thanks, bond.obligation));
@@ -283,6 +336,12 @@ fn say(
                 .replace("{p}", &society.name_of(by))
                 .replace("{w}", &said.quote());
         }
+        Matter::Topic(t) => {
+            let with_name = society.name_of(&t.with);
+            raw = raw
+                .replace("{p}", &with_name)
+                .replace("{topic}", &t.label);
+        }
         Matter::News(e) => {
             let me = lang.pick("me", "aku");
             let victim = match &e.target {
@@ -311,6 +370,7 @@ fn say(
         marriage: false,
         remembers: false,
         news: None,
+        tactic: None,
         activity: None,
         trade: None,
         why: false,
@@ -498,6 +558,14 @@ pub fn brings_up(
                         "[proud] The work went well today, {b}.",
                         "[proud] Hari ini kerjaku lancar, {b}.",
                     ),
+                    (
+                        "[curious] Do you think we have enough stores laid by, {b}?",
+                        "[curious] Menurutmu persediaan kita cukup sampai pekan depan, {b}?",
+                    ),
+                    (
+                        "[smile] {D} feels lighter when the road is quiet like this.",
+                        "[smile] {D} terasa lebih ringan kalau suasana tenang begini.",
+                    ),
                 ],
             );
             s.raw = s
@@ -505,6 +573,61 @@ pub fn brings_up(
                 .replace("{d}", &doing)
                 .replace("{D}", &capital(&doing));
             s.analysis.text = bare(&s.raw);
+            s
+        }
+        Matter::Curiosity => line(
+            matter,
+            Stance::Engaged,
+            Act::Ask,
+            &[
+                (
+                    "[curious] Have you seen anything unusual past the river today, {b}?",
+                    "[curious] Tadi di seberang sungai ada sesuatu yang janggal, {b}?",
+                ),
+                (
+                    "[smile] What are you planning to finish before dusk, {b}?",
+                    "[smile] Rencanamu hari ini mau menyelesaikan apa sebelum petang, {b}?",
+                ),
+                (
+                    "[think] I heard the elders trading old stories by the hearth last night.",
+                    "[think] Semalam para tetua bercerita panjang soal masa lalu desa ini.",
+                ),
+                (
+                    "[curious] Quiet around here today, isn't it, {b}?",
+                    "[curious] Desa terasa sepi hari ini ya, {b}?",
+                ),
+                (
+                    "[smile] I saw fine birds heading north at sunrise, {b}.",
+                    "[smile] Tadi fajar kulihat kawanan burung terbang rendah ke utara, {b}.",
+                ),
+                (
+                    "[think] Do you ever wonder what lies past the far ridge, {b}?",
+                    "[think] Pernah terpikir apa yang ada di balik bukit jauh sana, {b}?",
+                ),
+            ],
+        ),
+        Matter::Topic(t) => {
+            let mut s = line(
+                matter.clone(),
+                Stance::Engaged,
+                Act::Tell,
+                &[
+                    (
+                        "[curious] Earlier {p} and I talked about {topic}, {b}. It made me think — what do you make of it?",
+                        "[curious] Tadi aku dan {p} berbincang soal {topic}, {b}. Menurutmu sendiri bagaimana?",
+                    ),
+                    (
+                        "[think] {p} brought up {topic}, {b}. I have not stopped turning it over in my mind.",
+                        "[think] {p} sempat menyinggung soal {topic}, {b}. Sampai sekarang masih kupikirkan.",
+                    ),
+                    (
+                        "[smile] You should hear what {p} said about {topic}, {b}.",
+                        "[smile] Kau harus dengar pendapat {p} soal {topic}, {b}.",
+                    ),
+                ],
+            );
+            s.analysis.mentions = vec![t.with.clone()];
+            s.analysis.question = true;
             s
         }
         Matter::Care => {
@@ -618,6 +741,14 @@ pub fn brings_up(
                     (
                         "[smile] Your hands are cold. [love] Give them here.",
                         "[smile] Tanganmu dingin. [love] Sini, kuhangatkan.",
+                    ),
+                    (
+                        "[smile] Come sit by me once the dusk settles, {b}.",
+                        "[smile] Nanti saat senja turun, duduklah bersamaku sebentar, {b}.",
+                    ),
+                    (
+                        "[love] Walking beside you makes the village feel smaller, {b}.",
+                        "[love] Kalau ada kau di dekatku, hari terasa lebih ringan, {b}.",
                     ),
                 ],
             );
@@ -1341,6 +1472,38 @@ impl Conversation {
                     "[calm] Semoga hasilnya baik, {a}.",
                 ),
             ],
+            Matter::Curiosity => &[
+                (
+                    "[smile] Nothing strange yet, {a}, just the usual bustle.",
+                    "[smile] Belum ada yang aneh, {a}, hanya kesibukan biasa.",
+                ),
+                (
+                    "[think] I have been meaning to check the path before dark.",
+                    "[think] Aku berniat memeriksa jalan sebelum hari gelap.",
+                ),
+                (
+                    "[curious] True enough. Maybe something interesting will turn up soon.",
+                    "[curious] Benar juga. Siapa tahu sebentar lagi ada kabar baru.",
+                ),
+                (
+                    "[laugh] Now you have me curious too, {a}.",
+                    "[laugh] Jadi ikut penasaran juga aku, {a}.",
+                ),
+            ],
+            Matter::Topic(_) => &[
+                (
+                    "[think] That is worth mulling over, {a}. I see why you brought it up.",
+                    "[think] Menarik juga, {a}. Pantas masih kau pikirkan.",
+                ),
+                (
+                    "[curious] Really? Tell me more about what you two thought.",
+                    "[curious] Sungguh? Memangnya kalian menyimpulkan apa tadi?",
+                ),
+                (
+                    "[nod] Hmm, if that holds true, it could matter to all of us.",
+                    "[nod] Hmm, kalau memang begitu, itu bisa berpengaruh bagi desa ini.",
+                ),
+            ],
             Matter::Thanks => &[
                 (
                     "[smile] It was nothing, {a}.",
@@ -1575,7 +1738,33 @@ pub fn burden(society: &Society, a: &CharacterId, b: &CharacterId) -> Option<Mat
 pub fn settles(society: &mut Society, a: &CharacterId, b: &CharacterId, matter: &Matter) {
     let day = society.day;
     let rules = society.rules.among.clone();
+    // Record discussed theme tag on both villagers to prevent repetition across chats.
+    let theme_tag = match matter {
+        Matter::Weather => Some("weather".to_owned()),
+        Matter::Work => Some("work".to_owned()),
+        Matter::Curiosity => Some("curiosity".to_owned()),
+        Matter::Love => Some("love".to_owned()),
+        Matter::Care => Some("care".to_owned()),
+        Matter::Topic(t) => Some(format!("topic:{}", t.label)),
+        _ => None,
+    };
+    if let Some(tag) = theme_tag {
+        if let Some(p) = society.get_mut(a) {
+            p.memory.note_theme(&tag);
+        }
+        if let Some(p) = society.get_mut(b) {
+            p.memory.note_theme(&tag);
+        }
+    }
     match matter {
+        Matter::Topic(t) => {
+            if let Some(p) = society.get_mut(a) {
+                p.memory.mark_topic_shared(&t.label, b);
+            }
+            if let Some(p) = society.get_mut(b) {
+                p.memory.adopt_shared_topic(a, day, t);
+            }
+        }
         Matter::Grudge => {
             // Said is half forgiven, if the other one owns up to it.
             let owned = society.get(b).is_some_and(|p| {

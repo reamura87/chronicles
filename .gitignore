@@ -1,5 +1,5 @@
 /target
-/saves
+saves/
 *.tmp
 .DS_Store
 

@@ -407,7 +407,7 @@ impl Person {
         let marks = self.body.marks.clone();
         let doing = ask
             .act
-            .filter(|_| !walking && with.is_none() && down.is_none());
+            .filter(|d| (!walking || d.act == Act::DragLog) && with.is_none() && down.is_none());
         // Who goes hand in hand does with the rest of the body what they
         // would do anyway.
         let along = with.is_some_and(|w| w.common.deed == Deed::HandInHand);
@@ -603,7 +603,8 @@ impl Person {
             }
         }
         // Nobody takes long steps with somebody in the arms.
-        let load = with.is_some_and(|w| w.common.deed == Deed::Carry && w.part == 0);
+        let load = with.is_some_and(|w| w.common.deed == Deed::Carry && w.part == 0)
+            || doing.is_some_and(|d| d.act == Act::DragLog);
         let short = if load { 0.16 } else { 0. } + 0.20 * ail.weak.max(old) + 0.07 * heavy;
         self.body.walker.short += (short - self.body.walker.short) * (1. - (-3. * dt).exp());
         self.body.walker.wide = 0.026 * heavy + 0.014 * old;

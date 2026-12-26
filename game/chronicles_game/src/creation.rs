@@ -330,6 +330,11 @@ pub(super) fn render_seed_map(seed: u64) -> (Vec<u8>, MapStats) {
         }
     }
 
+    let gw = if classic {
+        None
+    } else {
+        Some(crate::geology::GeoWorld::for_seed(seed))
+    };
     let g = if classic { None } else { Some(region.geo()) };
     let mut rgba = vec![0_u8; MAP_SIZE * MAP_SIZE * 4];
     for py in 0..MAP_SIZE {
@@ -338,11 +343,11 @@ pub(super) fn render_seed_map(seed: u64) -> (Vec<u8>, MapStats) {
             let wx = -MAP_HALF_M + (px as f32 + 0.5) * step;
             let idx = py * MAP_SIZE + px;
             let h = heights[idx];
-            let river_d = (wx - region.river(wz)).abs() - region.width(wz);
+            let river_d = region.river_edge_dist(wx, wz);
             let lake_d = region.lake_distance(wx, wz);
             let coast_d = region.coast(wx, wz);
             let is_ocean = coast_d <= 0.0 || (h < terrain::WATER - 0.05 && coast_d < 10.0);
-            let is_fresh = river_d <= 0.25 || lake_d <= 0.2;
+            let is_fresh = river_d <= 0.35 || lake_d <= 0.25;
 
             // Directional NW hillshade.
             let hx = heights[py * MAP_SIZE + (px + 1).min(MAP_SIZE - 1)]
@@ -350,17 +355,68 @@ pub(super) fn render_seed_map(seed: u64) -> (Vec<u8>, MapStats) {
             let hz = heights[(py + 1).min(MAP_SIZE - 1) * MAP_SIZE + px]
                 - heights[py.saturating_sub(1) * MAP_SIZE + px];
             let n = Vec3::new(-hx, 2.6, -hz).normalize_or(Vec3::Y);
-            let shade = (0.60 + 0.55 * n.dot(Vec3::new(-0.55, 0.72, -0.42)).max(0.0)).clamp(0.45, 1.25);
+            let shade = (0.62 + 0.52 * n.dot(Vec3::new(-0.55, 0.72, -0.42)).max(0.0)).clamp(0.48, 1.24);
 
             let base_rgb: [f32; 3] = if is_ocean {
-                let depth = (-coast_d / 18.0).clamp(0.0, 1.0);
-                [
-                    0.15 * (1.0 - depth) + 0.05 * depth,
-                    0.46 * (1.0 - depth) + 0.19 * depth,
-                    0.60 * (1.0 - depth) + 0.36 * depth,
-                ]
+                // Oceanographic bathymetry: foreshore -> turquoise shelf -> shelf break -> deep slope.
+                let off = (-coast_d).max(0.0);
+                if off < 18.0 {
+                    let t = (off / 18.0).clamp(0.0, 1.0);
+                    [
+                        0.22 * (1.0 - t) + 0.11 * t,
+                        0.60 * (1.0 - t) + 0.44 * t,
+                        0.72 * (1.0 - t) + 0.62 * t,
+                    ]
+                } else if off < 44.0 {
+                    let t = ((off - 18.0) / 26.0).clamp(0.0, 1.0);
+                    [
+                        0.11 * (1.0 - t) + 0.06 * t,
+                        0.44 * (1.0 - t) + 0.26 * t,
+                        0.62 * (1.0 - t) + 0.46 * t,
+                    ]
+                } else {
+                    let t = ((off - 44.0) / 40.0).clamp(0.0, 1.0);
+                    [
+                        0.06 * (1.0 - t) + 0.03 * t,
+                        0.26 * (1.0 - t) + 0.13 * t,
+                        0.46 * (1.0 - t) + 0.29 * t,
+                    ]
+                }
             } else if is_fresh {
-                [0.16, 0.56, 0.74]
+                if coast_d < 20.0 {
+                    [0.14, 0.58, 0.76]
+                } else {
+                    [0.13, 0.50, 0.72]
+                }
+            } else if let Some(world) = &gw {
+                use crate::geology::Landform;
+                let mut col = match world.landform(wx, wz) {
+                    Landform::Beach => [0.85, 0.76, 0.53],
+                    Landform::Floodplain => [0.27, 0.55, 0.24],
+                    Landform::RiverTerrace => [0.39, 0.60, 0.27],
+                    Landform::AlluvialPlain => [0.35, 0.57, 0.25],
+                    Landform::Piedmont => [0.44, 0.50, 0.28],
+                    Landform::HighlandRidge => [0.49, 0.44, 0.32],
+                    Landform::MountainPeak => {
+                        let snow = ((h - 11.5) / 5.0).clamp(0.0, 1.0);
+                        [
+                            0.46 + 0.44 * snow,
+                            0.44 + 0.46 * snow,
+                            0.41 + 0.50 * snow,
+                        ]
+                    }
+                    Landform::Ocean | Landform::Estuary | Landform::RiverChannel | Landform::OxbowLake => {
+                        [0.15, 0.50, 0.68]
+                    }
+                };
+                if let Some(geo) = g {
+                    if geo.temp_bias > 2.8 && geo.moisture_bias < -0.04 {
+                        col = [col[0] * 1.24, col[1] * 1.04, col[2] * 0.72];
+                    } else if geo.temp_bias < -2.8 {
+                        col = [col[0] * 0.88, col[1] * 0.96, col[2] * 1.12];
+                    }
+                }
+                col
             } else if coast_d < 4.5 && h < terrain::WATER + 1.4 {
                 [0.82, 0.72, 0.49]
             } else if h > 11.5 {
@@ -378,20 +434,12 @@ pub(super) fn render_seed_map(seed: u64) -> (Vec<u8>, MapStats) {
                     0.29 * (1.0 - t) + 0.39 * t,
                 ]
             } else {
-                let mut col = match region.biome(wx, wz, h) {
+                match region.biome(wx, wz, h) {
                     terrain::Biome::Bank => [0.46, 0.52, 0.28],
                     terrain::Biome::Grass => [0.34, 0.56, 0.24],
                     terrain::Biome::Grove => [0.18, 0.39, 0.18],
                     terrain::Biome::Ridge => [0.47, 0.44, 0.34],
-                };
-                if let Some(geo) = g {
-                    if geo.temp_bias > 2.8 && geo.moisture_bias < -0.04 {
-                        col = [col[0] * 1.32, col[1] * 1.05, col[2] * 0.65];
-                    } else if geo.temp_bias < -2.8 {
-                        col = [col[0] * 0.85, col[1] * 0.96, col[2] * 1.15];
-                    }
                 }
-                col
             };
 
             let mut rgb = if is_ocean || is_fresh {

@@ -186,14 +186,20 @@ fn bearing(keys: GroundPoint, yaw: f32) -> Option<(Vec2, GroundPoint)> {
     Some((way, GroundPoint { x: step(way.x), z: step(way.y) }))
 }
 
-#[allow(clippy::too_many_arguments)] // Bevy system parameters
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 pub(super) fn input(
     keys: Res<ButtonInput<KeyCode>>,
+    (mouse, buttons, talk): (
+        Option<Res<ButtonInput<MouseButton>>>,
+        Query<&Interaction>,
+        Option<Res<talk::Talk>>,
+    ),
     cinema: Option<Res<cinema::Cinema>>,
     mut control: ResMut<Control>,
     mut player: ResMut<market::Player>,
     mut session: ResMut<SimulationSession>,
     mut rig: ResMut<CameraRig>,
+    mut timber: Option<ResMut<timber::Timber>>,
     time: Res<Time>,
 ) {
     let held = |key| i32::from(keys.pressed(key));
@@ -269,6 +275,28 @@ pub(super) fn input(
             player.feedback=control.excavate(&session.0,player.index,fill).into();
         } else if direction.x!=0 || direction.z!=0 {player.feedback.clear();}
         return;
+    }
+    if let Some(t) = timber.as_deref_mut()
+        && control.pending.is_none()
+    {
+        let talk_open = talk.as_deref().is_some_and(|tk| tk.session.is_some());
+        let over_ui = buttons.iter().any(|i| *i != Interaction::None);
+        let clicked = !talk_open
+            && !over_ui
+            && mouse
+                .as_deref()
+                .is_some_and(|m| m.just_pressed(MouseButton::Left));
+        if t.handle_input(
+            &mut control,
+            &mut player,
+            &mut session.0,
+            clicked,
+            keys.just_pressed(KeyCode::KeyE),
+            keys.just_pressed(KeyCode::KeyG),
+            direction.x != 0 || direction.z != 0,
+        ) {
+            return;
+        }
     }
     if keys.pressed(KeyCode::KeyE) && control.pending.is_none()
         && gathering::interact(&mut control,&mut player,&mut session.0,time.delta_secs()) {return;}
@@ -484,6 +512,7 @@ pub(super) fn refresh(
     selection: Res<ResidentSelection>,
     folk: Option<Res<folk::Folk>>,
     village: Option<Res<build::Village>>,
+    timber: Option<Res<timber::Timber>>,
     mut hud: Query<&mut Text, With<SimulationHud>>,
 ) {
     if let Ok(mut text) = hud.single_mut() {
@@ -546,6 +575,9 @@ pub(super) fn refresh(
             if let Some(v) = village.as_deref() {
                 text.0.push_str(&build::hud_line(v));
             }
+            if let Some(t) = timber.as_deref() {
+                text.0.push_str(&t.hud_line(&session.0, &control, player.index, p));
+            }
         }
     }
 }
@@ -594,7 +626,7 @@ fn panel(
         String::new()
     };
     format!(
-        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying {name}   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\nAchievements {achievements}    P Switch\n{prompt}\n{feedback}{extra}\n\nTab  Inspect {}  |  {activity}{mind}{village}\nWASD  Move    C  Eat    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
+        "THE CHRONICLES  |  MARKET DAY\n{status}  {speed}x   {:04}-{:02}-{:02}   Tick {}{}\n\nPlaying {name}   X {}   Z {}\nFood {}   Water {}   Sleep {}\nCoins {money}    Meals {}\nAchievements {achievements}    P Switch\n{prompt}\n{feedback}{extra}\n\nTab  Inspect {}  |  {activity}{mind}{village}\nWASD  Move    C  Eat    J  Inventori    Q/Z  Zoom\nSpace  Pause    1/2/4  Speed\nF5  Save    F9  Load\n{notice}",
         date.year, date.month, date.day, engine.tick(), needs::status(engine, player.index),
         at.x, at.z, levels.food, levels.water, levels.sleep, bag.food, inspected.name,
     )

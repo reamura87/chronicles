@@ -505,10 +505,11 @@ fn claim_home_tile(
     picked
 }
 
-/// Deterministic concentric seed-rotated building candidate origins (in decimetres).
+/// Deterministic river-terrace building candidate origins (in decimetres).
+/// For procedural worlds, houses fan organically along Hub 0's flat river
+/// terrace first and then onto outer tributary/confluence settlement terraces.
 pub(super) fn village_candidate_origins(seed: u64) -> Vec<(GroundPoint, HousePreset)> {
     use std::f32::consts::TAU;
-    let base_angle = (mix(seed, 7, 303) as f32 / u64::MAX as f32) * TAU;
     let presets = [
         HousePreset::FamilyHome,
         HousePreset::Cottage,
@@ -519,7 +520,52 @@ pub(super) fn village_candidate_origins(seed: u64) -> Vec<(GroundPoint, HousePre
         HousePreset::Cottage,
         HousePreset::FamilyHome,
     ];
-    let mut out = Vec::with_capacity(24);
+    let mut out = Vec::with_capacity(28);
+    let gw = crate::geology::GeoWorld::for_seed(seed);
+    if !gw.settlements().is_empty() && !terrain::Region(seed).is_classic() {
+        let mut idx = 0_usize;
+        for (s_idx, site) in gw.settlements().iter().enumerate() {
+            let away = (site.center - site.river_point).normalize_or(Vec2::X);
+            let along = Vec2::new(-away.y, away.x);
+            let slots: &[(f32, f32)] = if s_idx == 0 {
+                // Main starting village: spread along the flat riverfront terrace around (0, 0).
+                &[
+                    (0.0, -14.0),
+                    (0.0, 14.0),
+                    (11.0, -11.0),
+                    (11.0, 11.0),
+                    (14.0, 0.0),
+                    (-6.0, -18.0),
+                    (-6.0, 18.0),
+                    (16.0, -18.0),
+                    (16.0, 18.0),
+                    (22.0, 0.0),
+                ]
+            } else {
+                // Outer tributary settlements: compact hamlet on the dry terrace beside each branch.
+                &[
+                    (0.0, 0.0),
+                    (6.0, -9.0),
+                    (6.0, 9.0),
+                    (11.0, 0.0),
+                    (-3.0, -11.0),
+                    (-3.0, 11.0),
+                ]
+            };
+            for &(back, side) in slots {
+                let jitter_b = (mix(seed, idx as u64, 311) as f32 / u64::MAX as f32 - 0.5) * 3.0;
+                let jitter_s = (mix(seed, idx as u64, 317) as f32 / u64::MAX as f32 - 0.5) * 3.0;
+                let pt = site.center + away * (back + jitter_b) + along * (side + jitter_s);
+                let gx = pt.x.round() as i32 * 10;
+                let gz = pt.y.round() as i32 * 10;
+                let preset = presets[(idx + (mix(seed, idx as u64, 331) as usize % 3)) % presets.len()];
+                out.push((GroundPoint { x: gx, z: gz }, preset));
+                idx += 1;
+            }
+        }
+        return out;
+    }
+    let base_angle = (mix(seed, 7, 303) as f32 / u64::MAX as f32) * TAU;
     for ring in 0..3_usize {
         let count = 8_usize;
         let ring_r = match ring {
@@ -568,7 +614,7 @@ pub(super) fn preview_village_spots(seed: u64) -> Vec<Vec2> {
                 let pz = cz + dz as f32;
                 let h = region.procedural_height(px, pz);
                 if h <= terrain::WATER + 0.35
-                    || (px - region.river(pz)).abs() < region.width(pz) + 1.5
+                    || region.river_edge_dist(px, pz) < 1.4
                     || region.lake_distance(px, pz) < 1.5
                 {
                     wet = true;

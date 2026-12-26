@@ -104,6 +104,8 @@ pub struct Common {
     pub changed: f32,
     /// The one who is carried is not conscious.
     pub limp: bool,
+    /// True when the target actively resists/struggles against unwelcome contact.
+    pub resisted: bool,
     /// Where a blade goes.
     pub place: Option<Place>,
 }
@@ -202,6 +204,16 @@ impl Common {
 
     /// When they let go of their own accord.
     pub fn holds(&self) -> f32 {
+        if self.resisted {
+            return match self.deed {
+                Deed::Hug => 1.65,
+                Deed::Handshake | Deed::Salim => 1.35,
+                Deed::KissCheek | Deed::KissBrow | Deed::KissLips => 1.35,
+                Deed::HandInHand => 1.45,
+                Deed::Carry => f32::INFINITY,
+                Deed::Stab => Thrust::of(self).free,
+            };
+        }
         let (w, u) = (self.warmth, self.u(0));
         match self.deed {
             Deed::Handshake => 2.1 + 0.9 * w + 0.3 * u,
@@ -222,6 +234,13 @@ impl Common {
     /// How far apart they are now: metres, and each to the own left.
     pub fn stance(&self, plan: &Plan) -> [f32; 2] {
         let out = self.parting();
+        if self.resisted && !matches!(self.deed, Deed::Carry | Deed::Stab) {
+            let shove = smooth(out / 0.45);
+            return [
+                lerp(plan.apart, plan.apart + 0.55, shove),
+                lerp(plan.aside, 0., shove),
+            ];
+        }
         match self.deed {
             Deed::Hug | Deed::KissCheek | Deed::KissBrow | Deed::KissLips => {
                 // The arms have to come off a back first.
@@ -788,6 +807,46 @@ fn clasped(seen: &Seen, at: Vec3) -> (Vec3, Vec3, Vec3) {
 
 fn handshake(w: &With, me: &Me, seen: &Seen, a: &mut Aim) -> Moment {
     let (c, t) = (&w.common, w.common.age);
+    if c.resisted {
+        let out = c.parting();
+        let step = if out >= 0. {
+            3
+        } else if t >= 0.55 {
+            2
+        } else {
+            1
+        };
+        if w.part == 0 {
+            if step <= 2 {
+                let (at, along, face) = clasped(seen, Vec3::new(-0.05, 1.02, 0.40));
+                let spot = Spot {
+                    bone: OPEN,
+                    at: at - along * 0.04,
+                    out: -face,
+                };
+                a.hands[0] = Hold::On(Contact::new(spot, along, Touch::Palm).gap(0.03).elbow(-0.55, -0.80, -0.1, 0.7));
+                a.digits[0] = Digits::give();
+                a.bend(0.05);
+            } else {
+                a.bend(-0.08);
+            }
+        } else {
+            a.twist(-0.24);
+            a.bend(-0.08 - 0.06 * swell(out, 0., 0.1, 0.25, 0.3));
+            a.shrug(0.06, 0.12);
+            a.look = 1.0;
+            if step >= 2 {
+                let spot = seen.on(seen.who.marks.heart, Vec3::new(0., 0.9, 0.2), Touch::Palm);
+                a.hands[0] = Hold::On(spot.gap(0.05).elbow(-0.58, -0.65, 0.15, 0.9));
+                a.digits[0] = Digits::flat();
+            }
+        }
+        return Moment {
+            step,
+            pace: Pace::of(0.55),
+            over: out > 0.7,
+        };
+    }
     let own = |k: u64| unit(me.own ^ c.seed, 60 + k);
     let start = if w.part == 0 {
         0.
@@ -908,6 +967,39 @@ fn bent_over(a: &mut Aim, bend: f32, bowed: f32) {
 /// Part 0 is the younger one, who bows; part 1 lets the hand be taken.
 fn salim(w: &With, me: &Me, seen: &Seen, a: &mut Aim) -> Moment {
     let (c, t) = (&w.common, w.common.age);
+    if c.resisted {
+        let out = c.parting();
+        let step = if out >= 0. { 3 } else if t >= 0.55 { 2 } else { 1 };
+        if w.part == 0 {
+            if step <= 2 {
+                a.bend(0.18);
+                a.head.x += 0.12;
+                let (f, l) = seen.line();
+                let spot = Spot {
+                    bone: OPEN,
+                    at: seen.middle(Vec3::new(-0.03, 1.04, 0.38)),
+                    out: -(Vec3::Y * 0.8 + l * 0.6).normalize(),
+                };
+                a.hands[0] = Hold::On(Contact::new(spot, f * 0.8 + l * 0.6, Touch::Palm).elbow(-0.6, -0.8, -0.1, 0.7));
+                a.digits[0] = Digits::give();
+            } else {
+                a.bend(-0.08);
+            }
+        } else {
+            a.twist(-0.24);
+            a.bend(-0.10);
+            a.shrug(0.06, 0.12);
+            a.look = 1.0;
+            let push = seen.on(seen.who.marks.heart, Vec3::new(0., 0.9, 0.2), Touch::Palm);
+            a.hands[0] = Hold::On(push.gap(0.04).elbow(-0.58, -0.65, 0.15, 0.9));
+            a.digits[0] = Digits::flat();
+        }
+        return Moment {
+            step,
+            pace: Pace::of(0.55),
+            over: out > 0.7,
+        };
+    }
     let own = |k: u64| unit(me.own ^ c.seed, 70 + k);
     let (grip, bow, up) = (0.86, 1.00, c.holds() - 0.98);
     let out = c.parting();
@@ -1161,6 +1253,142 @@ fn go_round(seen: &Seen, fit: &Fit, k: usize, rests: &Contact, gone: f32, on: f3
 
 fn hug(w: &With, me: &Me, seen: &Seen, a: &mut Aim, sh: &mut Shake) -> Moment {
     let (c, t) = (&w.common, w.common.age);
+    if c.resisted {
+        let out = c.parting();
+        let close = 0.52;
+        let step = if out >= 0. {
+            if out < 0.85 { 3 } else { 4 }
+        } else if t >= close {
+            2
+        } else {
+            1
+        };
+        let fit = &w.plan.fits[w.part];
+        let who = seen.who;
+        if w.part == 0 {
+            // Giver wraps around; on shove-off (step 3) reels back.
+            match step {
+                1 => {
+                    a.bend(0.04);
+                    for k in 0..2 {
+                        a.hands[k] = Hold::Hang(Hang {
+                            forward: 0.78,
+                            out: 0.65,
+                            elbow: 0.68,
+                            plumb: 0.4,
+                            ..Hang::default()
+                        });
+                        a.digits[k] = Digits::give();
+                    }
+                }
+                2 => {
+                    fit.hold(a);
+                    beside(a);
+                    for k in 0..2 {
+                        let far = -bone::sign(k);
+                        let [px, y] = fit.palms[k];
+                        let spot = back(who, far * px, y);
+                        a.hands[k] = Hold::On(seen.on(spot, Vec3::new(0., 0.3, -0.95), Touch::Palm).gap(0.008));
+                        a.digits[k] = Digits::wrap();
+                    }
+                }
+                3 => {
+                    let recoil = swell(out, 0., 0.14, 0.38, 0.42);
+                    a.bend(-0.14 * recoil);
+                    sh.shift.z -= 0.04 * recoil;
+                    for k in 0..2 {
+                        a.hands[k] = Hold::Hang(Hang {
+                            forward: 0.45 * (1. - recoil),
+                            out: 0.62,
+                            elbow: 0.55,
+                            plumb: 0.55,
+                            ..Hang::default()
+                        });
+                        a.digits[k] = Digits::give();
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            // Resisting target: braces, twists & pushes against giver's facing shoulders, then shoves off angrily.
+            let shoulder_spot = |k: usize| {
+                // Facing each other: my right (k=0) faces their left (1-k).
+                let on = 1 - k;
+                let far = -bone::sign(k);
+                let s_at = who.skeleton.at(on, bone::ARM);
+                Spot {
+                    bone: CHEST,
+                    at: s_at + Vec3::new(-0.04 * far, -0.08, 0.10),
+                    out: Vec3::new(0.15 * far, 0.15, 0.97).normalize(),
+                }
+            };
+            let push_along = |k: usize| {
+                let far = -bone::sign(k);
+                Vec3::new(-0.18 * far, 0.96, -0.18).normalize()
+            };
+            match step {
+                1 => {
+                    a.bend(-0.08);
+                    a.shrug(0.08, 0.14);
+                    a.look = 1.0;
+                    for k in 0..2 {
+                        let gap = 0.06;
+                        a.hands[k] = Hold::On(
+                            seen.on(shoulder_spot(k), push_along(k), Touch::Palm)
+                                .gap(gap)
+                                .elbow(0.65 * bone::sign(k), -0.62, 0.18, 0.9),
+                        );
+                        a.digits[k] = Digits::flat();
+                    }
+                }
+                2 => {
+                    let x = t - close;
+                    let push = (TAU * 3.2 * x).sin();
+                    let twist = (TAU * 2.6 * x).sin();
+                    let shake_h = (TAU * 2.1 * x).sin();
+                    a.bend(-0.16 - 0.05 * push.abs());
+                    a.twist(0.28 * twist);
+                    a.shrug(0.09, 0.16);
+                    a.head += Vec3::new(-0.10, 0.38 * shake_h, 0.14);
+                    a.look = 0.9;
+                    sh.breath += 0.55;
+                    for k in 0..2 {
+                        let phase = if k == 0 { push } else { -push };
+                        a.hands[k] = Hold::On(
+                            seen.on(shoulder_spot(k), push_along(k), Touch::Palm)
+                                .gap(0.015 + 0.045 * phase.max(0.))
+                                .elbow(0.65 * bone::sign(k), -0.62, 0.18, 0.9),
+                        );
+                        a.digits[k] = Digits::flat();
+                    }
+                }
+                3 => {
+                    let shove = swell(out, 0., 0.12, 0.35, 0.35);
+                    a.bend(-0.06 - 0.10 * shove);
+                    a.shrug(0.06, 0.14);
+                    a.look = 1.0;
+                    for k in 0..2 {
+                        a.hands[k] = Hold::On(
+                            seen.on(shoulder_spot(k), push_along(k), Touch::Palm)
+                                .gap(0.02 + 0.16 * shove)
+                                .elbow(0.65 * bone::sign(k), -0.62, 0.18, 0.9),
+                        );
+                        a.digits[k] = Digits::flat();
+                    }
+                }
+                _ => {
+                    a.bend(-0.05);
+                    a.shrug(0.05, 0.12);
+                    a.look = 1.0;
+                }
+            }
+        }
+        return Moment {
+            step,
+            pace: Pace::of(0.55),
+            over: out > 1.15,
+        };
+    }
     let own = |k: u64| unit(me.own ^ c.seed, 80 + k);
     let fit = &w.plan.fits[w.part];
     let who = seen.who;
@@ -1356,5 +1584,86 @@ fn hug(w: &With, me: &Me, seen: &Seen, a: &mut Aim, sh: &mut Shake) -> Moment {
         step,
         pace,
         over: out > if linger { 3.1 } else { 1.6 },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_partner(male: bool, root: Vec3, facing: f32) -> Partner {
+        let skeleton = Skeleton::plain(male);
+        let marks = Marks::measure(&skeleton, &crate::marks::Plain { broad: male });
+        let joints = crate::pose::Pose::rest(&skeleton).joints(&skeleton);
+        Partner {
+            skeleton,
+            marks,
+            joints,
+            root,
+            facing,
+            scale: 1.0,
+            gait: Gait::default(),
+        }
+    }
+
+    #[test]
+    fn resisted_hug_and_resisted_carry_animate_pushing_and_kicking() {
+        let a = test_partner(true, Vec3::ZERO, 0.0);
+        let b = test_partner(false, Vec3::new(0.0, 0.0, 0.45), PI);
+
+        let hug_common = Common {
+            deed: Deed::Hug,
+            seed: 42,
+            age: 0.9,
+            leave: None,
+            warmth: 0.0,
+            comfort: 0.0,
+            turn: 1,
+            hand: 0,
+            changed: f32::INFINITY,
+            limp: false,
+            resisted: true,
+            place: None,
+        };
+        let hug_plan = Plan::new(&hug_common, &a, &b);
+        let me_b = Me {
+            skeleton: &b.skeleton,
+            marks: &b.marks,
+            joints: &b.joints,
+            root: b.root,
+            facing: b.facing,
+            scale: b.scale,
+            gait: Gait::default(),
+            own: 7,
+            clock: 0.9,
+        };
+        let seen_a = Seen::new(&a, b.root, b.facing, b.scale);
+        let mut aim1 = Aim::plainly();
+        let mut sh1 = Shake::default();
+        let mut near = Vec3::ZERO;
+        let m1 = play(&With { common: hug_common, part: 1, other: &a, plan: &hug_plan }, &me_b, &seen_a, &mut aim1, &mut sh1, &mut near, 0.016);
+        assert_eq!(m1.step, 2);
+        assert!(matches!(aim1.hands[0], Hold::On(_)));
+        assert!(aim1.waist.y.abs() > 0.01 || aim1.head.y.abs() > 0.01);
+
+        let carry_common_1 = Common {
+            deed: Deed::Carry,
+            age: 1.8,
+            ..hug_common
+        };
+        let carry_common_2 = Common {
+            age: 2.3,
+            ..carry_common_1
+        };
+        let carry_plan = Plan::new(&carry_common_1, &a, &b);
+        let (mut ca1, mut ca2) = (Aim::plainly(), Aim::plainly());
+        let (mut csh1, mut csh2) = (Shake::default(), Shake::default());
+        play(&With { common: carry_common_1, part: 1, other: &a, plan: &carry_plan }, &me_b, &seen_a, &mut ca1, &mut csh1, &mut near, 0.016);
+        play(&With { common: carry_common_2, part: 1, other: &a, plan: &carry_plan }, &me_b, &seen_a, &mut ca2, &mut csh2, &mut near, 0.016);
+        let l1 = ca1.laid.expect("resisted carry must keep target lifted");
+        let l2 = ca2.laid.expect("resisted carry must keep target lifted");
+        assert!((l1.legs[0].thigh.x - l2.legs[0].thigh.x).abs() > 0.05, "legs must kick asynchronously");
+        assert!((0.2..=2.0).contains(&l1.legs[0].knee) && (0.2..=2.0).contains(&l2.legs[0].knee));
+        assert!(matches!(ca1.hands[0], Hold::On(_)) && matches!(ca1.hands[1], Hold::Hang(_)));
     }
 }

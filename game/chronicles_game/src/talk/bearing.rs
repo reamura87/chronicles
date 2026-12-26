@@ -692,6 +692,10 @@ pub(super) fn name(act: Gesture) -> &'static str {
         Cower => "Cowers",
         Tend => "Kneels down to help",
         Pet => "Pets an animal",
+        ChopTree => "Chops a tree",
+        LimbTree => "Clears branches",
+        SplitLog => "Splits a log",
+        DragLog => "Drags a log",
         Tell => "Talks with the hands",
     }
 }

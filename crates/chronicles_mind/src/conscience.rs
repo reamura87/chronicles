@@ -240,11 +240,41 @@ pub fn apology(g: &mut Grievance, sincerity: f32, amends: f32, forgiveness: f32)
     g.amends = clamp01(g.amends + amends);
     let relief = (worth * 0.35 + amends * 0.5) * (0.6 + forgiveness * 0.8);
     g.intensity = clamp01(g.intensity - relief);
-    if g.stage == Stage::Committed && g.intensity < 0.3 {
+    if g.intensity <= 0.12 || g.weight() <= 0.10 {
+        g.stage = Stage::Resolved;
+        g.response = Some(Response::Forgive);
+    } else if g.stage == Stage::Committed && g.intensity < 0.3 {
         g.stage = Stage::Weighing;
         g.response = None;
     }
     relief
+}
+
+/// Apply a psychological or reparative shift directly to a grievance.
+/// Returns `true` when this shift resolves the grievance.
+pub fn manipulate_grievance(
+    g: &mut Grievance,
+    intensity_delta: f32,
+    certainty_delta: f32,
+    excuse_delta: f32,
+) -> bool {
+    if g.stage == Stage::Resolved {
+        return false;
+    }
+    g.intensity = clamp01(g.intensity + intensity_delta);
+    g.certainty = clamp01(g.certainty + certainty_delta);
+    g.excuse = clamp01(g.excuse + excuse_delta);
+    if g.intensity <= 0.12 || g.certainty <= 0.18 || g.weight() <= 0.10 {
+        g.stage = Stage::Resolved;
+        g.response = Some(Response::LetGo);
+        true
+    } else {
+        if g.stage == Stage::Committed && g.intensity < 0.35 {
+            g.stage = Stage::Weighing;
+            g.response = None;
+        }
+        false
+    }
 }
 
 fn names<'a>(sit: &'a Situation) -> (&'a str, &'a str) {

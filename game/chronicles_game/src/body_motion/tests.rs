@@ -252,6 +252,7 @@ fn two_who_embrace_or_kiss_meet_softly_and_do_not_sink_into_each_other() {
                         hand: 0,
                         changed: f32::INFINITY,
                         limp: false,
+                        resisted: false,
                         place: None,
                     };
                     let plan = Plan::new(&common, &one.seen(), &two.seen());
@@ -487,6 +488,7 @@ fn a_kiss_lands_where_it_is_meant_whoever_is_taller() {
                                 hand: 0,
                                 changed: f32::INFINITY,
                                 limp: false,
+                                resisted: false,
                                 place: None,
                             };
                             let more = 100. * (who[0].scale() - who[1].scale());
@@ -552,6 +554,7 @@ fn a_knife_finds_the_place_it_is_meant_for() {
                         hand: 0,
                         changed: f32::INFINITY,
                         limp: false,
+                        resisted: false,
                         place: Some(place),
                     };
                     let plan = Plan::new(&common, &one.seen(), &two.seen());

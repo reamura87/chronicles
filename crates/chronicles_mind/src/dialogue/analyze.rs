@@ -79,6 +79,9 @@ pub struct Analysis {
     /// Terrible news it brings.
     #[serde(default)]
     pub news: Option<News>,
+    /// Psychological manipulation tactic detected in this line, if any.
+    #[serde(default)]
+    pub tactic: Option<super::manipulate::Tactic>,
     /// Human-readable cues, shown to the voice and in debugging.
     pub cues: Vec<String>,
 }
@@ -428,6 +431,21 @@ pub fn analyze(
         ));
     }
 
+    let tactic = if news.is_none() {
+        super::manipulate::detect(&padded, &mentions)
+    } else {
+        None
+    };
+    if let Some(t) = tactic {
+        cues.push(t.cue().to_owned());
+        if t == super::manipulate::Tactic::Gaslight {
+            acts.retain(|(a, _)| *a != Act::Compliment);
+        }
+        if t == super::manipulate::Tactic::Intimidate {
+            acts.retain(|(a, _)| *a != Act::SmallTalk);
+        }
+    }
+
     acts.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     acts.dedup_by_key(|a| a.0);
     if acts.is_empty() {
@@ -467,6 +485,7 @@ pub fn analyze(
         gesture: String::new(),
         remembers,
         news,
+        tactic,
         cues,
     }
 }

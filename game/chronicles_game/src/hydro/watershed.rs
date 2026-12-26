@@ -39,7 +39,7 @@ fn sites() -> Arc<(u64, Vec<Site>)> {
                 climate,
                 foehn: (biome::exposure(u, v, climate.elevation).1 * 5.).round() as u64,
                 sea: region.ocean(u, v) <= 0.,
-                channel: (u - region.river(v)).abs() < region.width(v) + 0.6,
+                channel: region.river_edge_dist(u, v) < 0.7,
                 retention: (9. + 18. * climate.moisture + 10. * region.hash(x, z, 6302)) as u8,
                 phase: (region.hash(x, z, 6303) * 256.) as u64,
             }

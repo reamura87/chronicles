@@ -225,6 +225,8 @@ pub(super) fn open(folk: &mut folk::Folk, s: &mut Session, errand: Errand, speec
         asked: 0.,
         answer: None,
         heard: None,
+        said: None,
+        last_heard: None,
         whole: None,
     });
     info!("talk: {} comes over to ask: {about}", s.name);

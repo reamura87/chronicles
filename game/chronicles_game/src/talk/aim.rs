@@ -201,7 +201,11 @@ pub(super) fn show(
             }
             Bit::Title => {
                 let line = shown.map_or(String::new(), |i| {
-                    format!("Tusuk {} di mana?", roster::name(i))
+                    if blade.with_axe {
+                        format!("Tebas {} dengan kapak di mana?", roster::name(i))
+                    } else {
+                        format!("Tusuk {} di mana?", roster::name(i))
+                    }
                 });
                 if let Some(mut text) = text
                     && text.0 != line

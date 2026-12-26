@@ -213,6 +213,15 @@ impl Answer {
         !matches!(self.welcome, Welcome::Refused(_))
     }
 
+    /// True when a stronger player can physically lift an unwilling NPC into a
+    /// struggling carry (all refusals except `Heavy`, which means too heavy).
+    pub fn can_overpower(&self, society: &Society, giver: &Person, target: &Person) -> bool {
+        self.wish.touch == Touch::Carry
+            && self.wish.giver == Speaker::Player
+            && matches!(self.welcome, Welcome::Refused(why) if why != Refusal::Heavy)
+            && lifts(society, giver, target)
+    }
+
     /// Somebody who was told no, and goes on.
     pub fn forced(&self) -> bool {
         self.pressed > 0
@@ -359,7 +368,10 @@ pub(super) fn heard(tokens: &[String], named: bool) -> Option<Wish> {
 }
 
 /// Strength against weight, both against a grown man's.
-fn lifts(society: &Society, who: &Person, whom: &Person) -> bool {
+pub fn lifts(society: &Society, who: &Person, whom: &Person) -> bool {
+    if who.body.vigour < 0.35 {
+        return false;
+    }
     let build = |p: &Person| if p.sex == Sex::Female { 0.80 } else { 1.0 };
     let age = who.age(society.date) as f32;
     let years = if age < 50.0 {
@@ -631,6 +643,17 @@ pub(super) fn felt(npc: &mut Person, a: &Answer) {
     let near = !matches!(a.wish.touch, Touch::Handshake | Touch::Salim);
     match a.welcome {
         Welcome::Refused(why) => {
+            if !matches!(why, Refusal::Later | Refusal::Heavy | Refusal::Enough)
+                && a.wish.giver == Speaker::Player
+            {
+                let bonus = if a.wish.touch == Touch::Carry {
+                    0.16
+                } else {
+                    0.0
+                };
+                npc.affect
+                    .feel(Emotion::Anger, (0.22 + bonus) * a.wish.touch.offends());
+            }
             if a.forced() || why == Refusal::Afraid {
                 npc.affect
                     .feel(Emotion::Fear, 0.12 * a.wish.touch.offends());
@@ -665,12 +688,32 @@ pub(super) fn stance(npc: &Person, a: &Answer) -> Stance {
         };
     }
     match (a.welcome, a.wish.touch) {
-        (Welcome::Refused(why), _) => match why {
+        (Welcome::Refused(why), touch) => match why {
             Refusal::Heavy | Refusal::Enough | Refusal::Later => Stance::Warm,
             Refusal::Watched | Refusal::Unwed => Stance::Flustered,
             Refusal::Afraid => Stance::Afraid,
             Refusal::Sore if npc.has(Disposition::HotTempered) => Stance::Angry,
             Refusal::Sore => Stance::Cold,
+            Refusal::Taken
+            | Refusal::Distant
+            | Refusal::Unwilling
+            | Refusal::Kin
+            | Refusal::Young
+                if a.wish.giver == Speaker::Player =>
+            {
+                if matches!(
+                    touch,
+                    Touch::Hug
+                        | Touch::Carry
+                        | Touch::KissCheek
+                        | Touch::KissBrow
+                        | Touch::KissLips
+                ) {
+                    Stance::Angry
+                } else {
+                    Stance::Offended
+                }
+            }
             _ => Stance::Uncomfortable,
         },
         (_, Touch::Handshake | Touch::Salim) => Stance::Warm,
@@ -939,6 +982,42 @@ pub(super) fn words(a: &Answer) -> &'static [Pair] {
 }
 
 fn refusal(why: Refusal, wish: Wish) -> &'static [Pair] {
+    if wish.giver == Speaker::Player
+        && !matches!(why, Refusal::Heavy | Refusal::Later | Refusal::Enough)
+        && wish.touch == Touch::Carry
+    {
+        return &[
+            (
+                "Let go—let go of me! Put me down right now!",
+                "Lepaskan—lepaskan aku! Turunkan aku sekarang!",
+            ),
+            (
+                "Hey! Put me down! Stop holding me!",
+                "Hei! Turunkan aku! Lepaskan tanganmu!",
+            ),
+        ];
+    }
+    if wish.giver == Speaker::Player
+        && !matches!(
+            why,
+            Refusal::Heavy | Refusal::Later | Refusal::Enough | Refusal::Afraid
+        )
+        && matches!(
+            wish.touch,
+            Touch::Hug | Touch::KissCheek | Touch::KissBrow | Touch::KissLips | Touch::HandInHand
+        )
+    {
+        return &[
+            (
+                "Let go—let go of me! Don't touch me!",
+                "Lepaskan—lepaskan aku! Jangan sentuh aku!",
+            ),
+            (
+                "Back off! Stop grabbing me!",
+                "Menjauh! Jangan pegang-pegang aku!",
+            ),
+        ];
+    }
     match why {
         Refusal::Young => &[("No. That would not be right.", "Tidak. Itu tidak pantas.")],
         Refusal::Kin => &[(
@@ -1044,6 +1123,38 @@ pub(super) fn describe(a: &Answer, name: &str) -> String {
         Welcome::Willing => "they let it happen, and it is happening now as they speak",
         Welcome::Shy => "they are shy about it but want it, and it is happening now as they speak",
         Welcome::Refused(why) => {
+            if a.wish.giver == Speaker::Player
+                && !matches!(why, Refusal::Later | Refusal::Heavy | Refusal::Enough)
+            {
+                let action = if a.wish.touch == Touch::Carry {
+                    format!(
+                        "The player is physically lifting {name} against their will right now; {name} is actively struggling, kicking, and pushing at the player's chest while shouting angrily to be let go and put down (e.g., \"Lepaskan—lepaskan aku! Turunkan aku sekarang!\")."
+                    )
+                } else {
+                    format!(
+                        "The player physically reaches in to grab {name} ({what}) despite refusal; {name} is actively blocking, resisting, and shoving the player back right now while shouting angrily in the middle of the struggle (e.g., \"Lepaskan! Jangan sentuh aku!\")."
+                    )
+                };
+                return format!(
+                    "{action} Reason refused: {}. React furiously right in the middle of the action.",
+                    match why {
+                        Refusal::Young => "one of the two is not grown up",
+                        Refusal::Kin => "the two are kin",
+                        Refusal::Taken => "one of the two is bound to somebody else",
+                        Refusal::Sore => "they are still hurt or angry",
+                        Refusal::Afraid => "they are afraid of the player",
+                        Refusal::Distant => "they are not that close",
+                        Refusal::Unwilling => "they do not feel that way",
+                        Refusal::Watched => "people are watching",
+                        Refusal::Unwed => "not before they are married",
+                        _ => "unwelcome physical contact",
+                    }
+                ) + if a.forced() {
+                    " The player was told no before and goes on: they are past being polite."
+                } else {
+                    ""
+                };
+            }
             return format!(
                 "{who}: {what}. They do not want it and draw back: {}. Nothing happens; the reply turns it down.",
                 match why {
@@ -1211,5 +1322,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn refused_hug_and_overpowered_carry_yield_angry_stance_and_struggle_brief() {
+        use crate::culture::CultureKey;
+        use crate::era::Era;
+        let mut s = Society::generate(42, Era::Medieval, CultureKey::RiverCurrent, 12, Lang::Id);
+        let aru_idx = s.people.iter().position(|p| p.sex == Sex::Male && p.age(s.date) >= 20).unwrap();
+        let sena_idx = s.people.iter().position(|p| p.sex == Sex::Female && p.age(s.date) >= 20 && p.id != s.people[aru_idx].id).unwrap();
+        let aru = s.people[aru_idx].clone();
+        let mut sena = s.people[sena_idx].clone();
+        sena.bonds.clear();
+
+        let carry = Answer {
+            wish: Wish {
+                touch: Touch::Carry,
+                giver: Speaker::Player,
+                open: false,
+            },
+            by: Speaker::Player,
+            welcome: Welcome::Refused(Refusal::Distant),
+            warmth: 0.0,
+            comfort: 0.0,
+            pressed: 0,
+        };
+        assert!(carry.can_overpower(&s, &aru, &sena), "healthy male Aru should overpower Sena");
+        assert_eq!(stance(&sena, &carry), Stance::Angry);
+        let desc = describe(&carry, "Sena");
+        assert!(!desc.contains("Nothing happens"), "{desc}");
+        assert!(desc.contains("struggling") && desc.contains("kicking"), "{desc}");
+
+        let hug = Answer {
+            wish: Wish {
+                touch: Touch::Hug,
+                giver: Speaker::Player,
+                open: false,
+            },
+            by: Speaker::Player,
+            welcome: Welcome::Refused(Refusal::Unwilling),
+            warmth: 0.0,
+            comfort: 0.0,
+            pressed: 0,
+        };
+        assert_eq!(stance(&sena, &hug), Stance::Angry);
+        let hdesc = describe(&hug, "Sena");
+        assert!(!hdesc.contains("Nothing happens"), "{hdesc}");
+        assert!(hdesc.contains("shoving") || hdesc.contains("blocking"), "{hdesc}");
+        let mut s_copy = s.clone();
+        felt(&mut s_copy.people[sena_idx], &hug);
+        assert!(s_copy.people[sena_idx].affect.get(Emotion::Anger) > 0.0);
+        let _ = &mut s;
     }
 }

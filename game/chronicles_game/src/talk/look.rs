@@ -18,10 +18,15 @@ use chronicles_mind::soul::Emotion;
 use chronicles_mind::wits;
 use water_view::mirror::MainCamera;
 
-const INK: Color = Color::srgba(0.02, 0.026, 0.03, 0.8);
-const GOLD: Color = Color::srgb(0.96, 0.77, 0.46);
-const PAPER: Color = Color::srgb(0.94, 0.93, 0.88);
-const DIM: Color = Color::srgb(0.6, 0.65, 0.63);
+const INK: Color = Color::srgba(0.082, 0.132, 0.152, 0.93);
+const SLATE_ELEVATED: Color = Color::srgba(0.114, 0.178, 0.204, 0.95);
+const SLATE_RECESSED: Color = Color::srgba(0.056, 0.092, 0.108, 0.94);
+const SLATE_HAIRLINE: Color = Color::srgba(0.38, 0.52, 0.56, 0.36);
+const GOLD: Color = Color::srgb(0.98, 0.65, 0.54);
+const PAPER: Color = Color::srgb(0.93, 0.96, 0.97);
+const DIM: Color = Color::srgb(0.58, 0.69, 0.72);
+const CORAL_ACCENT: Color = Color::srgb(1.00, 0.58, 0.49);
+const NEUTRAL_ACCENT: Color = Color::srgb(0.45, 0.76, 0.84);
 /// The listener's face is framed with this vertical field of view.
 const FOV: f32 = 0.62;
 /// How far past the listener the settled shot shows the world, in metres.
@@ -54,6 +59,7 @@ type Piece<'a> = (
     Option<&'a mut BackgroundColor>,
     Option<&'a mut BorderColor>,
     Option<&'a mut ImageNode>,
+    Option<&'a mut BoxShadow>,
     Option<&'a Interaction>,
 );
 /// Rows of a reply that are seen at a time, and the height of one. The rest of
@@ -95,6 +101,8 @@ pub(crate) struct Cut {
     pub far: f32,
     /// Which side of the player the camera has taken, 1 for the right.
     side: Option<f32>,
+    /// Exponentially smoothed focal point across multi-party speaker turns.
+    group_focus: Option<Vec3>,
     /// How much it is about hands that meet, `[0, 1]`.
     hands: f32,
     /// How much of the sun is behind the listener, `[0, 1]`.
@@ -104,17 +112,425 @@ pub(crate) struct Cut {
     shadows: Option<(f32, CascadeShadowConfig)>,
 }
 
-/// A button of the row of touches: one of them, or the one that opens it.
+/// A button of the categorized action panel: one of them, or the circular toggle button.
 #[derive(Component)]
 pub(super) struct Reach(pub Option<usize>);
 
-/// The button in the conversation footer that draws the knife (`Y bunuh`).
+/// A hostile action button (`Slap` / `Punch`) in the Enemy category.
+#[derive(Component)]
+pub(super) struct HostileButton(pub HostileAction);
+
+/// Clickable left-side curved participant relation arc slot.
+#[derive(Component)]
+pub(super) struct ParticipantPick(pub usize);
+
+/// The button in the action panel that switches which participant receives physical actions.
+#[derive(Component)]
+pub(super) struct TargetSwitch;
+
+/// The button in the Enemy section that draws the knife (`Y Tusuk`).
 #[derive(Component)]
 pub(super) struct KillButton;
 
 /// The button that ends what goes on until somebody has had enough of it.
 #[derive(Component)]
 pub(super) struct Release;
+
+const MAX_ARC_SLOTS: usize = 6;
+const MAX_NAME_CHARS: usize = 9;
+const FRIENDLY_ACCENT: Color = Color::srgb(0.45, 0.88, 0.62);
+const ROMANTIC_ACCENT: Color = Color::srgb(1.00, 0.48, 0.64);
+const ENEMY_ACCENT: Color = Color::srgb(0.98, 0.38, 0.42);
+
+/// Zero-allocation two-layer tactile shadow: crisp drop shadow plus luminous edge glow.
+fn glow_shadow(drop_y: f32, drop_blur: f32, glow_blur: f32) -> BoxShadow {
+    BoxShadow(vec![
+        ShadowStyle {
+            color: Color::NONE,
+            x_offset: Val::Px(0.),
+            y_offset: Val::Px(drop_y),
+            spread_radius: Val::Px(0.),
+            blur_radius: Val::Px(drop_blur),
+        },
+        ShadowStyle {
+            color: Color::NONE,
+            x_offset: Val::Px(0.),
+            y_offset: Val::Px(0.),
+            spread_radius: Val::Px(0.),
+            blur_radius: Val::Px(glow_blur),
+        },
+    ])
+}
+
+/// Update both shadow layers in-place with zero heap allocations.
+fn tint_shadow(shadow: &mut BoxShadow, drop_alpha: f32, glow: Color) {
+    if let Some(drop) = shadow.0.first_mut() {
+        drop.color = Color::srgba(0.01, 0.02, 0.025, drop_alpha);
+    }
+    if let Some(ambient) = shadow.0.get_mut(1) {
+        ambient.color = glow;
+    }
+}
+
+/// Returns `(left, bottom, width, height)` for participant card `slot` out of `count` (`1..=6`),
+/// arranged along a smooth curved arc on the left of the dialogue panel with guaranteed >= 6px
+/// vertical clearance and zero overlap with adjacent cards or the main panel.
+fn slot_rect(slot: usize, count: usize, panel_left: f32, panel_bottom: f32) -> (f32, f32, f32, f32) {
+    if count <= 3 {
+        let card_w = 212.0_f32.min((panel_left - 24.).max(160.));
+        let card_h = 56.0;
+        let pitch = 64.0;
+        const INSETS: [f32; 3] = [14., 28., 46.];
+        let inset = INSETS[slot.min(2)];
+        let left = (panel_left - card_w - inset).max(10.);
+        let bottom = panel_bottom + 76. + slot as f32 * pitch;
+        (left, bottom, card_w, card_h)
+    } else {
+        let card_w = 204.0_f32.min((panel_left - 24.).max(156.));
+        let card_h = 46.0;
+        let pitch = 52.0;
+        const INSETS: [f32; 3] = [14., 26., 42.];
+        let is_top = slot < 3;
+        let idx = if is_top { slot } else { slot - 3 };
+        let inset = INSETS[idx.min(2)];
+        let left = (panel_left - card_w - inset).max(10.);
+        let bottom = if is_top {
+            panel_bottom + 122. + idx as f32 * pitch
+        } else {
+            (panel_bottom + 70. - idx as f32 * pitch).max(8.)
+        };
+        (left, bottom, card_w, card_h)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelationTier {
+    Married,
+    Romantic,
+    Kin,
+    Friendly,
+    Neutral,
+    Hostile,
+}
+
+impl RelationTier {
+    fn accent(self) -> Color {
+        match self {
+            Self::Married => CORAL_ACCENT,
+            Self::Romantic => ROMANTIC_ACCENT,
+            Self::Kin => Color::srgb(0.96, 0.76, 0.44),
+            Self::Friendly => FRIENDLY_ACCENT,
+            Self::Neutral => NEUTRAL_ACCENT,
+            Self::Hostile => ENEMY_ACCENT,
+        }
+    }
+
+    fn panel_bg(self) -> Color {
+        match self {
+            Self::Married => Color::srgba(0.102, 0.132, 0.148, 0.93),
+            Self::Romantic => Color::srgba(0.106, 0.124, 0.146, 0.93),
+            Self::Kin => Color::srgba(0.098, 0.136, 0.142, 0.93),
+            Self::Friendly => Color::srgba(0.075, 0.142, 0.146, 0.93),
+            Self::Neutral => INK,
+            Self::Hostile => Color::srgba(0.115, 0.116, 0.134, 0.94),
+        }
+    }
+
+    fn arc_bg(self) -> Color {
+        match self {
+            Self::Married => Color::srgba(0.138, 0.172, 0.194, 0.94),
+            Self::Romantic => Color::srgba(0.142, 0.164, 0.192, 0.94),
+            Self::Kin => Color::srgba(0.132, 0.176, 0.186, 0.94),
+            Self::Friendly => Color::srgba(0.104, 0.186, 0.188, 0.94),
+            Self::Neutral => SLATE_ELEVATED,
+            Self::Hostile => Color::srgba(0.152, 0.148, 0.166, 0.95),
+        }
+    }
+
+    fn bar_fill(self) -> Color {
+        self.accent()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RelationSummary {
+    who: usize,
+    name: String,
+    tier: RelationTier,
+    label: String,
+    fill: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArcLayoutMode {
+    TopOnly(usize),
+    TopAndBottom(usize),
+    CrowdBar,
+}
+
+fn arc_layout_mode(count: usize) -> ArcLayoutMode {
+    if count > MAX_ARC_SLOTS {
+        ArcLayoutMode::CrowdBar
+    } else if count > 3 {
+        ArcLayoutMode::TopAndBottom(count)
+    } else {
+        ArcLayoutMode::TopOnly(count)
+    }
+}
+
+fn truncate_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= MAX_NAME_CHARS {
+        name.to_uppercase()
+    } else {
+        let mut s: String = chars.into_iter().take(MAX_NAME_CHARS - 1).collect();
+        s.push('…');
+        s.to_uppercase()
+    }
+}
+
+fn classify_bond(
+    name: &str,
+    who: usize,
+    female: bool,
+    is_spouse: bool,
+    bond: Option<&chronicles_mind::bond::Bond>,
+) -> RelationSummary {
+    use chronicles_mind::bond::Romance;
+    let short_name = truncate_name(name);
+    let Some(b) = bond else {
+        return RelationSummary {
+            who,
+            name: short_name,
+            tier: if is_spouse {
+                RelationTier::Married
+            } else {
+                RelationTier::Neutral
+            },
+            label: if is_spouse { "Menikah" } else { "Kenalan" }.to_owned(),
+            fill: if is_spouse { 0.85 } else { 0.35 },
+        };
+    };
+    let (tier, label, score) = if is_spouse
+        || b.romance == Romance::Married
+        || b.kin == Some(chronicles_mind::bond::Kin::Spouse)
+    {
+        (
+            RelationTier::Married,
+            "Menikah".to_owned(),
+            (0.48 + 0.52 * b.affection.max(b.attraction).clamp(0., 1.) - 0.35 * b.resentment)
+                .clamp(0.10, 1.0),
+        )
+    } else if matches!(b.romance, Romance::Spurned | Romance::Estranged)
+        || b.resentment >= 0.45
+        || b.affection <= -0.30
+    {
+        (
+            RelationTier::Hostile,
+            if b.resentment >= 0.70 || b.affection <= -0.60 {
+                "Musuh".to_owned()
+            } else {
+                "Benci".to_owned()
+            },
+            (1.0 - b.resentment.max(-b.affection)).clamp(0.10, 0.75),
+        )
+    } else if b.fear >= 0.50 && b.affection < 0.25 {
+        (
+            RelationTier::Hostile,
+            "Takut".to_owned(),
+            (0.65 - 0.5 * b.fear).clamp(0.12, 0.65),
+        )
+    } else if matches!(
+        b.romance,
+        Romance::Courting | Romance::Betrothed | Romance::Interested
+    ) || (b.attraction >= 0.45 && b.affection >= 0.10)
+    {
+        let lbl = match b.romance {
+            Romance::Betrothed => "Tunangan",
+            Romance::Courting => "Kekasih",
+            _ => "Tertarik",
+        };
+        (
+            RelationTier::Romantic,
+            lbl.to_owned(),
+            0.40 + 0.60 * b.attraction.max(b.affection).clamp(0., 1.),
+        )
+    } else if let Some(kin) = b.kin {
+        (
+            RelationTier::Kin,
+            kin.name(female).get(Lang::Id).to_owned(),
+            0.45 + 0.55 * b.affection.max(0.2).clamp(0., 1.),
+        )
+    } else if b.affection >= 0.25 {
+        (
+            RelationTier::Friendly,
+            if b.affection >= 0.60 {
+                "Akrab".to_owned()
+            } else {
+                "Teman".to_owned()
+            },
+            0.35 + 0.65 * b.affection.clamp(0., 1.),
+        )
+    } else {
+        (
+            RelationTier::Neutral,
+            if b.familiarity >= 0.35 {
+                "Cukup kenal".to_owned()
+            } else {
+                "Kenalan".to_owned()
+            },
+            (0.30 + 0.35 * b.affection + 0.25 * b.familiarity).clamp(0.08, 0.75),
+        )
+    };
+    RelationSummary {
+        who,
+        name: short_name,
+        tier,
+        label,
+        fill: score.clamp(0.05, 1.0),
+    }
+}
+
+fn relation_summary(folk: Option<&folk::Folk>, me: usize, other: usize) -> RelationSummary {
+    let raw_name = roster::name(other);
+    let Some(folk) = folk else {
+        return classify_bond(&raw_name, other, false, false, None);
+    };
+    let me_id = folk.mind(me);
+    let other_id = folk.mind(other);
+    let other_p = folk.society.get(other_id);
+    let female = other_p.is_some_and(|p| p.sex == chronicles_mind::soul::Sex::Female);
+    let is_spouse = other_p.is_some_and(|p| p.spouse.as_ref() == Some(me_id))
+        || folk
+            .society
+            .get(me_id)
+            .is_some_and(|p| p.spouse.as_ref() == Some(other_id));
+    let bond = other_p.and_then(|p| p.bonds.get(me_id));
+    classify_bond(&raw_name, other, female, is_spouse, bond)
+}
+
+#[derive(Resource)]
+struct UiArt {
+    arc_top: Handle<Image>,
+    arc_bot: Handle<Image>,
+    icon_rings: Handle<Image>,
+    icon_heart: Handle<Image>,
+    icon_star: Handle<Image>,
+    icon_hostile: Handle<Image>,
+    icon_neutral: Handle<Image>,
+    icon_action: Handle<Image>,
+}
+
+fn rgba_image(width: u32, height: u32, pixel: impl Fn(f32, f32) -> [f32; 4]) -> Image {
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            let [r, g, b, a] = pixel(u, v);
+            for ch in [r, g, b, a] {
+                data.push((ch.clamp(0., 1.) * 255.).round() as u8);
+            }
+        }
+    }
+    Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+/// Anti-aliased curved ribbon texture hugging the top-left (or bottom-left)
+/// corner of the rounded dialogue capsule.
+fn arc_ribbon(flip_y: bool) -> Image {
+    rgba_image(180, 96, |u, raw_v| {
+        let v = if flip_y { 1. - raw_v } else { raw_v };
+        // Quarter-ellipse arc centred near bottom-right corner `(180, 96)`.
+        let px = u * 180. - 180.;
+        let py = v * 96. - 96.;
+        let d = ((px / 172.).powi(2) + (py / 88.).powi(2)).sqrt();
+        let outer = 1.00;
+        let inner = 0.62;
+        let body = ((outer - d) / 0.025).clamp(0., 1.) * ((d - inner) / 0.025).clamp(0., 1.);
+        let rim = (1. - ((d - outer + 0.02).abs() / 0.028)).clamp(0., 1.)
+            + 0.45 * (1. - ((d - inner - 0.015).abs() / 0.025)).clamp(0., 1.);
+        let shade = 0.80 + 0.25 * rim.clamp(0., 1.);
+        [shade, shade, shade, body]
+    })
+}
+
+fn rings_icon() -> Image {
+    rgba_image(24, 24, |u, v| {
+        let (x, y) = (u * 24., v * 24.);
+        let r1 = ((x - 9.2).hypot(y - 12.5) - 5.2).abs();
+        let r2 = ((x - 14.8).hypot(y - 12.5) - 5.2).abs();
+        let a = (1.45 - r1.min(r2)).clamp(0., 1.);
+        let gem = (2.1 - (x - 12.0).hypot(y - 6.8)).clamp(0., 1.);
+        let alpha = a.max(gem);
+        [1.0, 0.84 + 0.14 * gem, 0.46 + 0.40 * gem, alpha]
+    })
+}
+
+fn heart_icon() -> Image {
+    rgba_image(24, 24, |u, v| {
+        let x = (u - 0.5) * 2.5;
+        let y = (0.48 - v) * 2.5;
+        let d = (x * x + y * y - 0.52).powi(3) - x * x * y * y * y;
+        let a = ((-d) * 14.0).clamp(0., 1.);
+        [1.0, 0.68, 0.78, a]
+    })
+}
+
+fn star_icon() -> Image {
+    rgba_image(24, 24, |u, v| {
+        let x = (u - 0.5).abs() * 2.2;
+        let y = (v - 0.5).abs() * 2.2;
+        let d = x.powf(0.55) + y.powf(0.55);
+        let a = ((0.96 - d) * 6.5).clamp(0., 1.);
+        [0.42, 0.90, 0.58, a]
+    })
+}
+
+fn hostile_icon() -> Image {
+    rgba_image(24, 24, |u, v| {
+        let (x, y) = (u * 24., v * 24.);
+        let diamond = (x - 12.).abs() + (y - 12.).abs();
+        let rim = (1.2 - (diamond - 8.5).abs()).clamp(0., 1.);
+        let bar = ((1.3 - (x - 12.).abs()).clamp(0., 1.))
+            * (6.8..=13.8).contains(&y) as u8 as f32;
+        let dot = (1.6 - (x - 12.).hypot(y - 16.5)).clamp(0., 1.);
+        [0.98, 0.36, 0.36, rim.max(bar).max(dot)]
+    })
+}
+
+fn neutral_icon() -> Image {
+    rgba_image(24, 24, |u, v| {
+        let d = (u * 24. - 12.).hypot(v * 24. - 12.);
+        let ring = (1.2 - (d - 6.0).abs()).clamp(0., 1.);
+        let core = (2.2 - d).clamp(0., 1.);
+        [0.94, 0.80, 0.54, ring.max(core * 0.75)]
+    })
+}
+
+fn action_icon() -> Image {
+    rgba_image(24, 24, |u, v| {
+        let (x, y) = (u * 24., v * 24.);
+        let mut a = 0.0_f32;
+        for dy in [7.0, 12.0, 17.0] {
+            let dot = (1.65 - (x - 7.0).hypot(y - dy)).clamp(0., 1.);
+            let line_y = (1.05 - (y - dy).abs()).clamp(0., 1.);
+            let line_x = (10.2..=18.0).contains(&x) as u8 as f32;
+            a = a.max(dot).max(line_y * line_x);
+        }
+        [1.0, 0.96, 0.88, a]
+    })
+}
 
 /// Every piece of the overlay, so one query can drive them all.
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,6 +543,7 @@ enum Bit {
     Bottom,
     Panel,
     Speaker,
+    MoodPill,
     MoodTag,
     Chip(usize),
     ChipText(usize),
@@ -143,6 +560,7 @@ enum Bit {
     /// Where a player who does not want to live any more finds help.
     Help,
     Rule,
+    EntryBox,
     Entry,
     Typed,
     Caret,
@@ -156,8 +574,28 @@ enum Bit {
     PromptKeyText,
     PromptText,
     Touches,
-    TouchButton,
+    TouchButton(usize),
     TouchText(usize),
+    HostileBtn(usize),
+    HostileText(usize),
+    ActionCatHeader(usize),
+    TouchTargetButton,
+    TouchTargetText,
+    ActionCircle,
+    ActionCircleIcon,
+    ActionCircleHint,
+    RelSlot(usize),
+    RelArc(usize),
+    RelBadge(usize),
+    RelBarTrack(usize),
+    RelBarFill(usize),
+    RelBarTip(usize),
+    RelName(usize),
+    RelIcon(usize),
+    RelTagPill(usize),
+    RelTag(usize),
+    CrowdBar,
+    CrowdText,
     ReachButton,
     ReachText,
     KillButton,
@@ -253,6 +691,16 @@ fn full() -> Node {
 }
 
 fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    let art = UiArt {
+        arc_top: images.add(arc_ribbon(false)),
+        arc_bot: images.add(arc_ribbon(true)),
+        icon_rings: images.add(rings_icon()),
+        icon_heart: images.add(heart_icon()),
+        icon_star: images.add(star_icon()),
+        icon_hostile: images.add(hostile_icon()),
+        icon_neutral: images.add(neutral_icon()),
+        icon_action: images.add(action_icon()),
+    };
     let vignette = images.add(radial(256, |r| ease((r - 0.5) / 0.75).powf(1.4)));
     let ring = images.add(radial(256, |r| {
         let edge = 1. - ((r - 0.9) / 0.085).abs();
@@ -326,237 +774,672 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                     BackgroundColor(Color::NONE),
                 ));
             }
+            // Left-side curved fan of tactile slate participant cards (0..3 top-left, 3..6 bottom-left).
+            // Pure Flexbox layout inside each card guarantees zero text/bar overlap.
+            for slot in 0..MAX_ARC_SLOTS {
+                let is_top = slot < 3;
+                let arc_img = if is_top {
+                    art.arc_top.clone()
+                } else {
+                    art.arc_bot.clone()
+                };
+                let radius = if is_top {
+                    BorderRadius {
+                        top_left: Val::Px(22.),
+                        bottom_left: Val::Px(10.),
+                        top_right: Val::Px(12.),
+                        bottom_right: Val::Px(22.),
+                    }
+                } else {
+                    BorderRadius {
+                        top_left: Val::Px(10.),
+                        bottom_left: Val::Px(22.),
+                        top_right: Val::Px(22.),
+                        bottom_right: Val::Px(12.),
+                    }
+                };
+                root.spawn((
+                    Bit::RelSlot(slot),
+                    ParticipantPick(slot),
+                    Button,
+                    Node {
+                        width: Val::Px(212.),
+                        height: Val::Px(56.),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(10.),
+                        padding: UiRect::axes(Val::Px(10.), Val::Px(8.)),
+                        border: UiRect::all(Val::Px(1.5)),
+                        overflow: Overflow::clip(),
+                        display: Display::None,
+                        ..absolute()
+                    },
+                    BackgroundColor(Color::NONE),
+                    BorderColor(Color::NONE),
+                    radius,
+                    glow_shadow(6., 14., 12.),
+                    ZIndex(26),
+                ))
+                .with_children(|card| {
+                    // Subtle procedural ribbon sheen behind content (never obscures text).
+                    card.spawn((
+                        Bit::RelArc(slot),
+                        ImageNode::new(arc_img).with_color(Color::NONE),
+                        Node {
+                            width: Val::Percent(100.),
+                            height: Val::Percent(100.),
+                            left: Val::Px(0.),
+                            top: Val::Px(0.),
+                            ..absolute()
+                        },
+                    ));
+                    // Left circular glowing status badge.
+                    card.spawn((
+                        Bit::RelBadge(slot),
+                        Node {
+                            width: Val::Px(32.),
+                            height: Val::Px(32.),
+                            flex_shrink: 0.,
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border: UiRect::all(Val::Px(1.5)),
+                            ..default()
+                        },
+                        BackgroundColor(SLATE_RECESSED),
+                        BorderColor(Color::NONE),
+                        BorderRadius::all(Val::Px(16.)),
+                        glow_shadow(2., 6., 8.),
+                    ))
+                    .with_children(|badge| {
+                        badge.spawn((
+                            Bit::RelIcon(slot),
+                            ImageNode::new(art.icon_neutral.clone()).with_color(Color::NONE),
+                            Node {
+                                width: Val::Px(18.),
+                                height: Val::Px(18.),
+                                ..default()
+                            },
+                        ));
+                    });
+                    // Right flex column: name + status pill above stepper progress bar.
+                    card.spawn(Node {
+                        flex_grow: 1.,
+                        flex_shrink: 1.,
+                        min_width: Val::Px(0.),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(5.),
+                        ..default()
+                    })
+                    .with_children(|col| {
+                        col.spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            column_gap: Val::Px(6.),
+                            ..default()
+                        })
+                        .with_children(|top| {
+                            top.spawn((
+                                Bit::RelName(slot),
+                                Text::new(""),
+                                font(12.5),
+                                TextColor(Color::NONE),
+                                TextLayout::new_with_no_wrap(),
+                                Node {
+                                    flex_shrink: 1.,
+                                    min_width: Val::Px(0.),
+                                    overflow: Overflow::clip_x(),
+                                    ..default()
+                                },
+                            ));
+                            top.spawn((
+                                Bit::RelTagPill(slot),
+                                Node {
+                                    flex_shrink: 0.,
+                                    padding: UiRect::axes(Val::Px(6.), Val::Px(1.5)),
+                                    border: UiRect::all(Val::Px(1.)),
+                                    ..default()
+                                },
+                                BackgroundColor(SLATE_RECESSED),
+                                BorderColor(Color::NONE),
+                                BorderRadius::all(Val::Px(7.)),
+                            ))
+                            .with_children(|pill| {
+                                pill.spawn((
+                                    Bit::RelTag(slot),
+                                    Text::new(""),
+                                    font(9.5),
+                                    TextColor(Color::NONE),
+                                    TextLayout::new_with_no_wrap(),
+                                ));
+                            });
+                        });
+                        // Reference-style STEPPER/STEPS relation progress bar with glowing tip tick.
+                        col.spawn((
+                            Bit::RelBarTrack(slot),
+                            Node {
+                                width: Val::Percent(100.),
+                                height: Val::Px(6.),
+                                align_items: AlignItems::Center,
+                                border: UiRect::all(Val::Px(1.)),
+                                ..default()
+                            },
+                            BackgroundColor(SLATE_RECESSED),
+                            BorderColor(Color::NONE),
+                            BorderRadius::all(Val::Px(3.)),
+                        ))
+                        .with_children(|track| {
+                            track
+                                .spawn((
+                                    Bit::RelBarFill(slot),
+                                    Node {
+                                        width: Val::Percent(50.),
+                                        height: Val::Percent(100.),
+                                        justify_content: JustifyContent::FlexEnd,
+                                        align_items: AlignItems::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                    BorderRadius::all(Val::Px(3.)),
+                                    glow_shadow(0., 0., 8.),
+                                ))
+                                .with_children(|fill| {
+                                    fill.spawn((
+                                        Bit::RelBarTip(slot),
+                                        Node {
+                                            width: Val::Px(2.5),
+                                            height: Val::Px(10.),
+                                            ..default()
+                                        },
+                                        BackgroundColor(Color::NONE),
+                                        BorderRadius::all(Val::Px(1.5)),
+                                    ));
+                                });
+                        });
+                    });
+                });
+            }
+            // Unified compact participant bar when more than 6 NPCs join.
             root.spawn((
-                Bit::Panel,
+                Bit::CrowdBar,
+                TargetSwitch,
+                Button,
                 Node {
-                    left: Val::Percent(18.),
-                    width: Val::Percent(64.),
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::axes(Val::Px(22.), Val::Px(14.)),
-                    row_gap: Val::Px(6.),
+                    left: Val::Px(16.),
+                    width: Val::Percent(21.),
+                    padding: UiRect::axes(Val::Px(12.), Val::Px(8.)),
                     border: UiRect::all(Val::Px(1.)),
+                    display: Display::None,
                     ..absolute()
                 },
                 BackgroundColor(Color::NONE),
                 BorderColor(Color::NONE),
                 BorderRadius::all(Val::Px(12.)),
+                glow_shadow(6., 14., 10.),
+                ZIndex(26),
             ))
-            .with_children(|panel| {
-                panel
+            .with_children(|bar| {
+                bar.spawn((
+                    Bit::CrowdText,
+                    Text::new(""),
+                    font(11.),
+                    TextColor(Color::NONE),
+                ));
+            });
+            // Matte slate-teal glass dialogue card tinted with luminous active-tier accent.
+            root.spawn((
+                Bit::Panel,
+                Node {
+                    left: Val::Percent(24.),
+                    width: Val::Percent(52.),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(14.),
+                    padding: UiRect::axes(Val::Px(20.), Val::Px(16.)),
+                    border: UiRect::all(Val::Px(1.5)),
+                    ..absolute()
+                },
+                BackgroundColor(Color::NONE),
+                BorderColor(Color::NONE),
+                BorderRadius::all(Val::Px(18.)),
+                glow_shadow(10., 22., 16.),
+                ZIndex(26),
+            ))
+            .with_children(|capsule| {
+                capsule
                     .spawn(Node {
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: Val::Px(10.),
+                        flex_grow: 1.,
+                        flex_shrink: 1.,
+                        min_width: Val::Px(0.),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(6.),
                         ..default()
                     })
-                    .with_children(|row| {
-                        row.spawn((
-                            Bit::Speaker,
+                    .with_children(|panel| {
+                        panel
+                            .spawn(Node {
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: Val::Px(8.),
+                                ..default()
+                            })
+                            .with_children(|row| {
+                                row.spawn((
+                                    Bit::Speaker,
+                                    Text::new(""),
+                                    font(16.),
+                                    TextColor(Color::NONE),
+                                ));
+                                row.spawn((
+                                    Bit::MoodPill,
+                                    Node {
+                                        padding: UiRect::axes(Val::Px(8.), Val::Px(2.)),
+                                        border: UiRect::all(Val::Px(1.)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(SLATE_RECESSED),
+                                    BorderColor(SLATE_HAIRLINE),
+                                    BorderRadius::all(Val::Px(10.)),
+                                ))
+                                .with_children(|pill| {
+                                    pill.spawn((
+                                        Bit::MoodTag,
+                                        Text::new(""),
+                                        font(11.),
+                                        TextColor(Color::NONE),
+                                        TextLayout::new_with_no_wrap(),
+                                    ));
+                                });
+                                row.spawn(Node {
+                                    flex_grow: 1.,
+                                    ..default()
+                                });
+                                for k in 0..4 {
+                                    row.spawn((
+                                        Bit::Chip(k),
+                                        Node {
+                                            padding: UiRect::axes(Val::Px(8.), Val::Px(2.5)),
+                                            border: UiRect::all(Val::Px(1.)),
+                                            display: Display::None,
+                                            ..default()
+                                        },
+                                        BackgroundColor(Color::NONE),
+                                        BorderColor(Color::NONE),
+                                        BorderRadius::all(Val::Px(10.)),
+                                        glow_shadow(2., 6., 8.),
+                                    ))
+                                    .with_children(|chip| {
+                                        chip.spawn((
+                                            Bit::ChipText(k),
+                                            Text::new(""),
+                                            TextLayout::new_with_no_wrap(),
+                                            font(10.5),
+                                            TextColor(Color::NONE),
+                                        ));
+                                    });
+                                }
+                            });
+                        panel.spawn((
+                            Bit::Earlier,
                             Text::new(""),
-                            font(16.),
+                            font(12.),
                             TextColor(Color::NONE),
                         ));
-                        row.spawn((
-                            Bit::MoodTag,
-                            Text::new(""),
-                            font(13.),
-                            TextColor(Color::NONE),
-                        ));
-                        row.spawn(Node {
-                            flex_grow: 1.,
-                            ..default()
-                        });
-                        for k in 0..4 {
-                            row.spawn((
-                                Bit::Chip(k),
+                        panel
+                            .spawn((
+                                Bit::Page,
                                 Node {
-                                    padding: UiRect::axes(Val::Px(8.), Val::Px(2.)),
-                                    display: Display::None,
+                                    flex_direction: FlexDirection::Column,
+                                    max_height: Val::Px(ROWS * ROW),
+                                    padding: UiRect::right(Val::Px(12.)),
+                                    overflow: Overflow::clip_y(),
                                     ..default()
                                 },
-                                BackgroundColor(Color::NONE),
-                                BorderRadius::all(Val::Px(9.)),
                             ))
-                            .with_children(|chip| {
-                                chip.spawn((
-                                    Bit::ChipText(k),
+                            .with_children(|page| {
+                                page.spawn((
+                                    Bit::Said,
                                     Text::new(""),
-                                    TextLayout::new_with_no_wrap(),
-                                    font(12.),
+                                    font(18.),
                                     TextColor(Color::NONE),
+                                    Node {
+                                        flex_shrink: 0.,
+                                        ..default()
+                                    },
+                                ))
+                                .with_children(|said| {
+                                    for (bit, size) in
+                                        [(Bit::Gesture, 15.), (Bit::Reply, 18.), (Bit::Coming, 18.)]
+                                    {
+                                        said.spawn((
+                                            bit,
+                                            TextSpan::new(""),
+                                            font(size),
+                                            TextColor(Color::NONE),
+                                        ));
+                                    }
+                                });
+                                page.spawn((
+                                    Bit::Slide,
+                                    Node {
+                                        right: Val::Px(0.),
+                                        width: Val::Px(2.),
+                                        display: Display::None,
+                                        ..absolute()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                    BorderRadius::all(Val::Px(1.)),
                                 ));
                             });
-                        }
-                    });
-                panel.spawn((
-                    Bit::Earlier,
-                    Text::new(""),
-                    font(13.),
-                    TextColor(Color::NONE),
-                ));
-                panel
-                    .spawn((
-                        Bit::Page,
-                        Node {
-                            flex_direction: FlexDirection::Column,
-                            max_height: Val::Px(ROWS * ROW),
-                            padding: UiRect::right(Val::Px(12.)),
-                            overflow: Overflow::clip_y(),
-                            ..default()
-                        },
-                    ))
-                    .with_children(|page| {
-                        page.spawn((
-                            Bit::Said,
-                            Text::new(""),
-                            font(18.),
+                        panel.spawn((
+                            Bit::Help,
+                            Text::new(HELP),
+                            font(13.),
                             TextColor(Color::NONE),
                             Node {
-                                flex_shrink: 0.,
+                                margin: UiRect::top(Val::Px(4.)),
+                                display: Display::None,
                                 ..default()
                             },
-                        ))
-                        .with_children(|said| {
-                            for (bit, size) in
-                                [(Bit::Gesture, 15.), (Bit::Reply, 18.), (Bit::Coming, 18.)]
-                            {
-                                said.spawn((
-                                    bit,
-                                    TextSpan::new(""),
-                                    font(size),
-                                    TextColor(Color::NONE),
-                                ));
-                            }
-                        });
-                        page.spawn((
-                            Bit::Slide,
+                        ));
+                        panel.spawn((
+                            Bit::Rule,
                             Node {
-                                right: Val::Px(0.),
-                                width: Val::Px(2.),
-                                display: Display::None,
-                                ..absolute()
+                                height: Val::Px(1.),
+                                width: Val::Percent(100.),
+                                margin: UiRect::vertical(Val::Px(2.)),
+                                ..default()
                             },
                             BackgroundColor(Color::NONE),
-                            BorderRadius::all(Val::Px(1.)),
                         ));
-                    });
-                panel.spawn((
-                    Bit::Help,
-                    Text::new(HELP),
-                    font(13.),
-                    TextColor(Color::NONE),
-                    Node {
-                        margin: UiRect::top(Val::Px(4.)),
-                        display: Display::None,
-                        ..default()
-                    },
-                ));
-                panel.spawn((
-                    Bit::Rule,
-                    Node {
-                        height: Val::Px(1.),
-                        width: Val::Percent(100.),
-                        margin: UiRect::vertical(Val::Px(3.)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::NONE),
-                ));
-                panel
-                    .spawn((
-                        Bit::Entry,
-                        Text::new("> "),
-                        font(16.),
-                        TextColor(Color::NONE),
-                    ))
-                    .with_children(|entry| {
-                        entry.spawn((
-                            Bit::Typed,
-                            TextSpan::new(""),
-                            font(16.),
-                            TextColor(Color::NONE),
-                        ));
-                        entry.spawn((
-                            Bit::Caret,
-                            TextSpan::new("_"),
-                            font(16.),
-                            TextColor(Color::NONE),
-                        ));
-                    });
-                panel
-                    .spawn((
-                        Bit::Touches,
-                        Node {
-                            flex_direction: FlexDirection::Row,
-                            flex_wrap: FlexWrap::Wrap,
-                            column_gap: Val::Px(7.),
-                            row_gap: Val::Px(5.),
-                            display: Display::None,
-                            ..default()
-                        },
-                    ))
-                    .with_children(|row| {
-                        for n in 0..TOUCHES.len() {
-                            row.spawn((
-                                Bit::TouchButton,
-                                Reach(Some(n)),
-                                Button,
+                        // Reference-style recessed input well with glowing active border.
+                        panel
+                            .spawn((
+                                Bit::EntryBox,
                                 Node {
-                                    padding: UiRect::axes(Val::Px(9.), Val::Px(3.)),
+                                    width: Val::Percent(100.),
+                                    padding: UiRect::axes(Val::Px(11.), Val::Px(7.)),
                                     border: UiRect::all(Val::Px(1.)),
                                     ..default()
                                 },
-                                BackgroundColor(Color::NONE),
-                                BorderColor(Color::NONE),
-                                BorderRadius::all(Val::Px(9.)),
+                                BackgroundColor(SLATE_RECESSED),
+                                BorderColor(SLATE_HAIRLINE),
+                                BorderRadius::all(Val::Px(10.)),
+                                glow_shadow(2., 6., 9.),
                             ))
-                            .with_children(|b| {
-                                b.spawn((
-                                    Bit::TouchText(n),
+                            .with_children(|entry_box| {
+                                entry_box
+                                    .spawn((
+                                        Bit::Entry,
+                                        Text::new("> "),
+                                        font(14.5),
+                                        TextColor(Color::NONE),
+                                    ))
+                                    .with_children(|entry| {
+                                        entry.spawn((
+                                            Bit::Typed,
+                                            TextSpan::new(""),
+                                            font(14.5),
+                                            TextColor(Color::NONE),
+                                        ));
+                                        entry.spawn((
+                                            Bit::Caret,
+                                            TextSpan::new("_"),
+                                            font(14.5),
+                                            TextColor(Color::NONE),
+                                        ));
+                                    });
+                            });
+                        panel
+                            .spawn(Node {
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: Val::Px(14.),
+                                ..default()
+                            })
+                            .with_children(|foot| {
+                                foot.spawn((Bit::Keys, Text::new(""), font(11.), TextColor(Color::NONE)));
+                                foot.spawn((Bit::ReachButton, Reach(None), Button, Node::default()))
+                                    .with_children(|b| {
+                                        b.spawn((
+                                            Bit::ReachText,
+                                            Text::new(""),
+                                            font(11.),
+                                            TextColor(Color::NONE),
+                                        ));
+                                    });
+                                foot.spawn(Node {
+                                    flex_grow: 1.,
+                                    ..default()
+                                });
+                                foot.spawn((
+                                    Bit::VoiceNote,
                                     Text::new(""),
-                                    font(13.),
+                                    font(11.),
                                     TextColor(Color::NONE),
                                 ));
                             });
-                        }
                     });
-                panel
+                // Right-edge circular action toggle button inside the dialogue capsule.
+                capsule
                     .spawn(Node {
-                        flex_direction: FlexDirection::Row,
+                        flex_direction: FlexDirection::Column,
                         align_items: AlignItems::Center,
-                        column_gap: Val::Px(16.),
+                        row_gap: Val::Px(4.),
+                        flex_shrink: 0.,
                         ..default()
                     })
-                    .with_children(|foot| {
-                        foot.spawn((Bit::Keys, Text::new(""), font(11.), TextColor(Color::NONE)));
-                        foot.spawn((Bit::ReachButton, Reach(None), Button, Node::default()))
-                            .with_children(|b| {
-                                b.spawn((
-                                    Bit::ReachText,
-                                    Text::new(""),
-                                    font(11.),
-                                    TextColor(Color::NONE),
-                                ));
-                            });
-                        foot.spawn((Bit::KillButton, KillButton, Button, Node::default()))
-                            .with_children(|b| {
-                                b.spawn((
-                                    Bit::KillText,
-                                    Text::new(""),
-                                    font(11.),
-                                    TextColor(Color::NONE),
-                                ));
-                            });
-                        foot.spawn(Node {
-                            flex_grow: 1.,
-                            ..default()
+                    .with_children(|col| {
+                        col.spawn((
+                            Bit::ActionCircle,
+                            Reach(None),
+                            Button,
+                            Node {
+                                width: Val::Px(44.),
+                                height: Val::Px(44.),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                border: UiRect::all(Val::Px(1.5)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::NONE),
+                            BorderColor(Color::NONE),
+                            BorderRadius::all(Val::Px(22.)),
+                            glow_shadow(4., 10., 12.),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                Bit::ActionCircleIcon,
+                                ImageNode::new(art.icon_action.clone()).with_color(Color::NONE),
+                                Node {
+                                    width: Val::Px(20.),
+                                    height: Val::Px(20.),
+                                    ..default()
+                                },
+                            ));
                         });
-                        foot.spawn((
-                            Bit::VoiceNote,
-                            Text::new(""),
-                            font(11.),
+                        col.spawn((
+                            Bit::ActionCircleHint,
+                            Text::new("Tab"),
+                            font(10.),
                             TextColor(Color::NONE),
                         ));
                     });
+            });
+            // Floating categorized action menu on the right side of the dialogue card.
+            root.spawn((
+                Bit::Touches,
+                Node {
+                    right: Val::Px(20.),
+                    width: Val::Px(224.),
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(Val::Px(12.)),
+                    row_gap: Val::Px(5.),
+                    border: UiRect::all(Val::Px(1.5)),
+                    display: Display::None,
+                    ..absolute()
+                },
+                BackgroundColor(Color::NONE),
+                BorderColor(Color::NONE),
+                BorderRadius::all(Val::Px(16.)),
+                glow_shadow(10., 20., 14.),
+                ZIndex(28),
+            ))
+            .with_children(|menu| {
+                menu.spawn((
+                    Bit::TouchTargetButton,
+                    TargetSwitch,
+                    Button,
+                    Node {
+                        padding: UiRect::axes(Val::Px(10.), Val::Px(5.5)),
+                        margin: UiRect::bottom(Val::Px(4.)),
+                        border: UiRect::all(Val::Px(1.)),
+                        display: Display::None,
+                        ..default()
+                    },
+                    BackgroundColor(Color::NONE),
+                    BorderColor(Color::NONE),
+                    BorderRadius::all(Val::Px(9.)),
+                    glow_shadow(2., 6., 9.),
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        Bit::TouchTargetText,
+                        Text::new(""),
+                        font(12.),
+                        TextColor(Color::NONE),
+                    ));
+                });
+                // Friendly actions (Mint-Emerald).
+                menu.spawn((
+                    Bit::ActionCatHeader(0),
+                    Text::new("Ramah"),
+                    font(10.5),
+                    TextColor(Color::NONE),
+                    Node {
+                        margin: UiRect::top(Val::Px(2.)),
+                        ..default()
+                    },
+                ));
+                for n in [2_usize, 0, 1] {
+                    menu.spawn((
+                        Bit::TouchButton(n),
+                        Reach(Some(n)),
+                        Button,
+                        Node {
+                            padding: UiRect::axes(Val::Px(10.), Val::Px(5.5)),
+                            border: UiRect::all(Val::Px(1.)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::NONE),
+                        BorderColor(Color::NONE),
+                        BorderRadius::all(Val::Px(9.)),
+                        glow_shadow(2., 6., 9.),
+                    ))
+                    .with_children(|b| {
+                        b.spawn((
+                            Bit::TouchText(n),
+                            Text::new(""),
+                            font(12.),
+                            TextColor(Color::NONE),
+                        ));
+                    });
+                }
+                // Romantic actions (Rose-Pink).
+                menu.spawn((
+                    Bit::ActionCatHeader(1),
+                    Text::new("Romantis"),
+                    font(10.5),
+                    TextColor(Color::NONE),
+                    Node {
+                        margin: UiRect::top(Val::Px(6.)),
+                        ..default()
+                    },
+                ));
+                for n in [3_usize, 6, 5, 4] {
+                    menu.spawn((
+                        Bit::TouchButton(n),
+                        Reach(Some(n)),
+                        Button,
+                        Node {
+                            padding: UiRect::axes(Val::Px(10.), Val::Px(5.5)),
+                            border: UiRect::all(Val::Px(1.)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::NONE),
+                        BorderColor(Color::NONE),
+                        BorderRadius::all(Val::Px(9.)),
+                        glow_shadow(2., 6., 9.),
+                    ))
+                    .with_children(|b| {
+                        b.spawn((
+                            Bit::TouchText(n),
+                            Text::new(""),
+                            font(12.),
+                            TextColor(Color::NONE),
+                        ));
+                    });
+                }
+                // Enemy actions (Coral-Crimson).
+                menu.spawn((
+                    Bit::ActionCatHeader(2),
+                    Text::new("Musuh"),
+                    font(10.5),
+                    TextColor(Color::NONE),
+                    Node {
+                        margin: UiRect::top(Val::Px(6.)),
+                        ..default()
+                    },
+                ));
+                for (h_idx, action) in [HostileAction::Slap, HostileAction::Punch]
+                    .into_iter()
+                    .enumerate()
+                {
+                    menu.spawn((
+                        Bit::HostileBtn(h_idx),
+                        HostileButton(action),
+                        Button,
+                        Node {
+                            padding: UiRect::axes(Val::Px(10.), Val::Px(5.5)),
+                            border: UiRect::all(Val::Px(1.)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::NONE),
+                        BorderColor(Color::NONE),
+                        BorderRadius::all(Val::Px(9.)),
+                        glow_shadow(2., 6., 9.),
+                    ))
+                    .with_children(|b| {
+                        b.spawn((
+                            Bit::HostileText(h_idx),
+                            Text::new(""),
+                            font(12.),
+                            TextColor(Color::NONE),
+                        ));
+                    });
+                }
+                menu.spawn((
+                    Bit::KillButton,
+                    KillButton,
+                    Button,
+                    Node {
+                        padding: UiRect::axes(Val::Px(10.), Val::Px(5.5)),
+                        border: UiRect::all(Val::Px(1.)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::NONE),
+                    BorderColor(Color::NONE),
+                    BorderRadius::all(Val::Px(9.)),
+                    glow_shadow(2., 6., 9.),
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        Bit::KillText,
+                        Text::new(""),
+                        font(12.),
+                        TextColor(Color::NONE),
+                    ));
+                });
             });
             root.spawn((
                 Bit::Debug,
@@ -565,21 +1448,25 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                     right: Val::Px(12.),
                     width: Val::Px(500.),
                     padding: UiRect::all(Val::Px(12.)),
+                    border: UiRect::all(Val::Px(1.)),
                     display: Display::None,
                     ..absolute()
                 },
-                BackgroundColor(Color::srgba(0.008, 0.012, 0.016, 0.86)),
-                BorderRadius::all(Val::Px(8.)),
+                BackgroundColor(SLATE_RECESSED),
+                BorderColor(SLATE_HAIRLINE),
+                BorderRadius::all(Val::Px(12.)),
+                glow_shadow(6., 14., 10.),
             ))
             .with_children(|debug| {
                 debug.spawn((
                     Bit::DebugText,
                     Text::new(""),
                     font(11.),
-                    TextColor(Color::srgb(0.7, 0.9, 0.78)),
+                    TextColor(FRIENDLY_ACCENT.mix(&PAPER, 0.45)),
                 ));
             });
         });
+    commands.insert_resource(art);
     commands
         .spawn((
             Bit::Prompt,
@@ -599,32 +1486,49 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         flex_direction: FlexDirection::Row,
                         align_items: AlignItems::Center,
                         column_gap: Val::Px(8.),
-                        padding: UiRect::axes(Val::Px(10.), Val::Px(5.)),
+                        padding: UiRect::axes(Val::Px(11.), Val::Px(6.)),
+                        border: UiRect::all(Val::Px(1.)),
                         ..default()
                     },
                     BackgroundColor(INK),
-                    BorderRadius::all(Val::Px(14.)),
+                    BorderColor(GOLD.with_alpha(0.55)),
+                    BorderRadius::all(Val::Px(12.)),
+                    BoxShadow(vec![
+                        ShadowStyle {
+                            color: Color::srgba(0.01, 0.02, 0.025, 0.55),
+                            x_offset: Val::Px(0.),
+                            y_offset: Val::Px(6.),
+                            spread_radius: Val::Px(0.),
+                            blur_radius: Val::Px(14.),
+                        },
+                        ShadowStyle {
+                            color: GOLD.with_alpha(0.18),
+                            x_offset: Val::Px(0.),
+                            y_offset: Val::Px(0.),
+                            spread_radius: Val::Px(0.),
+                            blur_radius: Val::Px(10.),
+                        },
+                    ]),
                 ))
                 .with_children(|pill| {
                     pill.spawn((
                         Bit::PromptKey,
                         Node {
-                            padding: UiRect::axes(Val::Px(6.), Val::Px(1.)),
-                            border: UiRect::all(Val::Px(1.)),
+                            padding: UiRect::axes(Val::Px(7.), Val::Px(2.)),
                             ..default()
                         },
-                        BorderColor(GOLD),
-                        BorderRadius::all(Val::Px(4.)),
+                        BackgroundColor(GOLD),
+                        BorderRadius::all(Val::Px(6.)),
                     ))
                     .with_children(|key| {
                         key.spawn((
                             Bit::PromptKeyText,
                             Text::new("Enter"),
-                            font(11.),
-                            TextColor(GOLD),
+                            font(10.5),
+                            TextColor(Color::srgb(0.06, 0.09, 0.11)),
                         ));
                     });
-                    pill.spawn((Bit::PromptText, Text::new(""), font(13.), TextColor(PAPER)));
+                    pill.spawn((Bit::PromptText, Text::new(""), font(12.5), TextColor(PAPER)));
                 });
         });
     for k in 0..2 {
@@ -672,26 +1576,32 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
                     column_gap: Val::Px(8.),
-                    padding: UiRect::axes(Val::Px(12.), Val::Px(6.)),
+                    padding: UiRect::axes(Val::Px(13.), Val::Px(7.)),
+                    border: UiRect::all(Val::Px(1.)),
                     ..default()
                 },
                 BackgroundColor(INK),
-                BorderRadius::all(Val::Px(15.)),
+                BorderColor(GOLD.with_alpha(0.5)),
+                BorderRadius::all(Val::Px(12.)),
+                glow_shadow(6., 14., 10.),
             ))
             .with_children(|pill| {
                 pill.spawn((
                     Node {
-                        padding: UiRect::axes(Val::Px(6.), Val::Px(1.)),
-                        border: UiRect::all(Val::Px(1.)),
+                        padding: UiRect::axes(Val::Px(7.), Val::Px(2.)),
                         ..default()
                     },
-                    BorderColor(GOLD),
-                    BorderRadius::all(Val::Px(4.)),
+                    BackgroundColor(GOLD),
+                    BorderRadius::all(Val::Px(6.)),
                 ))
                 .with_children(|key| {
-                    key.spawn((Text::new("X"), font(11.), TextColor(GOLD)));
+                    key.spawn((
+                        Text::new("X"),
+                        font(10.5),
+                        TextColor(Color::srgb(0.06, 0.09, 0.11)),
+                    ));
                 });
-                pill.spawn((Bit::ReleaseText, Text::new(""), font(13.), TextColor(PAPER)));
+                pill.spawn((Bit::ReleaseText, Text::new(""), font(12.5), TextColor(PAPER)));
                 pill.spawn((Bit::ReleaseNote, Text::new(""), font(11.), TextColor(DIM)));
             });
         });
@@ -875,6 +1785,95 @@ pub(crate) fn hidden(control: &direct::Control, from: Vec3, to: Vec3) -> bool {
             })
 }
 
+/// Multi-party wide over-the-shoulder shot framing every NPC in `npcs` clearly
+/// above the bottom dialogue panel with smooth focal tracking across speakers.
+#[allow(clippy::too_many_arguments)]
+fn group_shot(
+    me: &Subject,
+    npcs: &[Subject],
+    active_idx: usize,
+    (side, hands): (f32, f32),
+    age: f32,
+    prev_focus: Option<Vec3>,
+    dt: f32,
+    aspect: f32,
+    floor: &dyn Fn(Vec3) -> f32,
+) -> ([Vec3; 3], f32, Vec3) {
+    let n = npcs.len().max(1);
+    let center_at = npcs.iter().fold(Vec3::ZERO, |acc, s| acc + s.at) / n as f32;
+    let center_face = npcs
+        .iter()
+        .fold(Vec3::ZERO, |acc, s| {
+            acc + s.at + Vec3::Y * 1.48 * s.scale + s.head[1] * 0.65
+        })
+        / n as f32;
+    let active = &npcs[active_idx.min(n - 1)];
+    let active_face = active.at + Vec3::Y * 1.48 * active.scale + active.head[1] * 0.65;
+    let target_face = center_face.lerp(active_face, 0.22);
+    let alpha = (1. - (-5.0 * dt.max(0.)).exp()).clamp(0., 1.);
+    let face = prev_focus.map_or(target_face, |prev| prev.lerp(target_face, alpha));
+
+    let across = (center_at - me.at).with_y(0.);
+    let forward = if across.length() > 0.05 {
+        across.normalize()
+    } else {
+        Vec3::Z
+    };
+    let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+    let (mut min_p, mut max_p) = (f32::INFINITY, f32::NEG_INFINITY);
+    for npc in npcs {
+        let proj = (npc.at - center_at).dot(right);
+        min_p = min_p.min(proj);
+        max_p = max_p.max(proj);
+    }
+    let span = (max_p - min_p).max(0.6);
+    let hands = ease(hands);
+    let back_dist = 1.55 + 0.42 * span;
+    let side_dist = 1.15 + 0.15 * span;
+    let mut eye = me.at - forward * back_dist
+        + right * side * side_dist
+        + Vec3::Y * 1.66 * me.scale
+        + me.head[0] * 0.35;
+    let wide_hands = center_at.with_y(me.at.y + 1.25 * me.scale)
+        + right * side * (2.25 + 0.35 * span)
+        - forward * 1.15
+        + Vec3::Y * 0.25;
+    eye = eye.lerp(wide_hands, hands);
+    eye += (face - eye).normalize_or_zero() * (age * 0.025).min(0.16);
+    let fov = (FOV + 0.12 + 0.04 * (npcs.len().saturating_sub(2) as f32)).clamp(FOV, 0.84);
+
+    let aim_from = |e: Vec3| {
+        let sight = face - e;
+        let beside = sight.cross(Vec3::Y).normalize_or_zero() * side;
+        let down = 0.075 * (1. - hands);
+        face - (beside * 0.055 * (1. - hands) + Vec3::Y * down) * sight.length()
+    };
+
+    let tan_v = (fov * 0.5).tan();
+    let tan_h = tan_v * aspect.max(0.5);
+    let fits = |e: Vec3| {
+        let look = aim_from(e);
+        let rot = Transform::from_translation(e).looking_at(look, Vec3::Y).rotation;
+        let inv = rot.inverse();
+        npcs.iter().all(|npc| {
+            let head = npc.at + Vec3::Y * 1.56 * npc.scale;
+            let local = inv * (head - e);
+            let depth = -local.z;
+            depth > 0.2
+                && (local.x.abs() / (depth * tan_h)) <= 0.72
+                && (local.y.abs() / (depth * tan_v)) <= 0.58
+        })
+    };
+    let mut step = 0;
+    while !fits(eye) && step < 8 {
+        eye -= forward * 0.15;
+        step += 1;
+    }
+    eye.y = eye.y.max(floor(eye) + 0.45);
+    let look = aim_from(eye);
+    ([eye, look, face], fov, face)
+}
+
 /// Choose the shot: over the player's shoulder onto the listener's
 /// face, reached by a swoop from the isometric camera that starts as a far
 /// telephoto lens matching the orthographic view, so the cut is seamless.
@@ -895,6 +1894,7 @@ fn frame(
         cut.from = None;
         cut.shot = None;
         cut.side = None;
+        cut.group_focus = None;
         cut.hands = 0.;
         return;
     };
@@ -938,17 +1938,47 @@ fn frame(
         .get_or_insert_with(|| choose_side(&me, &them, &|a, b| hidden(&control, a, b)));
     // It goes back for hands as they reach out, and in again after it.
     let dt = real.map_or(time.delta_secs(), |r| r.delta_secs()).min(0.1);
-    let meet = f32::from(together.hands_meet(player.index));
+    let meet = f32::from(together.hands_meet(player.index)).max(if together.resisted(player.index) {
+        0.75
+    } else {
+        0.
+    });
     cut.hands += (meet - cut.hands).clamp(-0.9 * dt, 1.3 * dt);
     // The shot at rest.
     let floor = |p: Vec3| control.floor(p.x, p.z, true);
-    let [eye, look, face] = shot(&me, &them, (side, cut.hands), s.age, &floor);
+    let aspect = windows
+        .single()
+        .map_or(16. / 9., |w| (w.width() / w.height().max(1.)).max(0.5));
+    let ([eye, look, face], lens) = if !talk.companions.is_empty() {
+        let npcs: Vec<Subject> = talk.participants().into_iter().filter_map(at).collect();
+        if npcs.len() >= 2 {
+            let (views, group_fov, smoothed) = group_shot(
+                &me,
+                &npcs,
+                0,
+                (side, cut.hands),
+                s.age,
+                cut.group_focus,
+                dt,
+                aspect,
+                &floor,
+            );
+            cut.group_focus = Some(smoothed);
+            (views, group_fov)
+        } else {
+            cut.group_focus = None;
+            (shot(&me, &them, (side, cut.hands), s.age, &floor), FOV)
+        }
+    } else {
+        cut.group_focus = None;
+        (shot(&me, &them, (side, cut.hands), s.age, &floor), FOV)
+    };
     // In an upright window there is no room beside a face: it comes to the
     // middle, and nearer.
     let tall = windows.single().map_or(0., |w| 1. - w.width() / w.height());
     let tall = (tall / 0.4375).clamp(0., 1.) * (1. - ease(cut.hands));
     let look = look.lerp(face.with_y(look.y), 0.85 * tall);
-    let lens = FOV * (1. - 0.30 * tall);
+    let lens = lens * (1. - 0.30 * tall);
     if let Ok(sun) = sun.single() {
         let back = sun.forward().dot((eye - face).normalize_or_zero());
         cut.shade = ease((0.35 + back).clamp(0., 1.));
@@ -1298,6 +2328,7 @@ fn show(
     roots: Query<(&ResidentVisual, &Transform, &figure::Pose)>,
     (together, player, ailing): (Res<Together>, Res<market::Player>, Res<ailing::Ailing>),
     (chats, editor, leaf, blade): (Res<chat::Chats>, Res<studio::Editor>, Res<Leaf>, Res<blade::Blade>),
+    (folk, art): (Option<Res<folk::Folk>>, Res<UiArt>),
     mut nodes: Query<Piece>,
     mut texts: Query<(&Bit, &mut Text, &mut TextColor)>,
     mut spans: Query<(&Bit, &mut TextSpan, &mut TextColor), Without<Text>>,
@@ -1335,6 +2366,26 @@ fn show(
         .filter(|i| s.is_none() && !together.with(player.index, *i))
         .and_then(head);
     let offer = together.offer(player.index).filter(|_| s.is_none());
+    let summaries: Vec<RelationSummary> = if let Some(sess) = s {
+        let mut ids = vec![sess.partner];
+        for c in &talk.companions {
+            if !ids.contains(&c.partner) {
+                ids.push(c.partner);
+            }
+        }
+        ids.into_iter()
+            .map(|id| relation_summary(folk.as_deref(), player.index, id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let active_tier = summaries
+        .first()
+        .map_or(RelationTier::Neutral, |r| r.tier);
+    let layout_mode = arc_layout_mode(summaries.len());
+    let panel_bottom = height * 0.085 + (1. - k) * 26.;
+    let panel_left = width * 0.24;
+    let accent = active_tier.accent();
     let captions = if s.is_none() && !editor.open {
         let at = |i: usize| {
             let (_, t, _) = roots.iter().find(|(r, _, _)| r.0 == direct::actor(i))?;
@@ -1349,7 +2400,8 @@ fn show(
     } else {
         Vec::new()
     };
-    for (bit, mut node, visibility, background, border, image, hover) in &mut nodes {
+    let input_ready = s.is_some_and(|sess| sess.thinking().is_none() && !sess.ended);
+    for (bit, mut node, visibility, background, border, image, shadow, hover) in &mut nodes {
         let over = hover.is_some_and(|i| *i != Interaction::None);
         let show = |v: Option<Mut<Visibility>>, on: bool| {
             if let Some(mut v) = v {
@@ -1402,17 +2454,215 @@ fn show(
                 }
             }
             Bit::Panel => {
-                node.bottom = Val::Px(height * 0.085 + (1. - k) * 26.);
+                node.bottom = Val::Px(panel_bottom);
                 if let Some(mut bg) = background {
-                    bg.0 = alpha(INK, k);
+                    bg.0 = alpha(active_tier.panel_bg(), k);
                 }
                 if let Some(mut b) = border {
-                    b.0 = alpha(GOLD.with_alpha(0.2), k);
+                    b.0 = alpha(accent.with_alpha(0.68), k);
+                }
+                if let Some(mut sh) = shadow {
+                    tint_shadow(&mut sh, 0.56 * k, accent.with_alpha(0.20 * k));
+                }
+            }
+            Bit::MoodPill => {
+                if let Some(mut bg) = background {
+                    bg.0 = alpha(SLATE_RECESSED, k);
+                }
+                if let Some(mut b) = border {
+                    b.0 = alpha(SLATE_HAIRLINE, k);
+                }
+            }
+            Bit::EntryBox => {
+                if let Some(mut bg) = background {
+                    bg.0 = alpha(SLATE_RECESSED, k);
+                }
+                if let Some(mut b) = border {
+                    b.0 = alpha(
+                        if input_ready {
+                            accent.with_alpha(0.62)
+                        } else {
+                            SLATE_HAIRLINE
+                        },
+                        k,
+                    );
+                }
+                if let Some(mut sh) = shadow {
+                    tint_shadow(
+                        &mut sh,
+                        0.32 * k,
+                        if input_ready {
+                            accent.with_alpha(0.18 * k)
+                        } else {
+                            Color::NONE
+                        },
+                    );
                 }
             }
             Bit::Rule => {
                 if let Some(mut bg) = background {
-                    bg.0 = alpha(GOLD.with_alpha(0.14), k);
+                    bg.0 = alpha(SLATE_HAIRLINE.with_alpha(0.26), k);
+                }
+            }
+            Bit::ActionCircle => {
+                let open = s.is_some_and(|s| s.reaching);
+                if let Some(mut bg) = background {
+                    bg.0 = alpha(
+                        if open {
+                            accent.with_alpha(0.28)
+                        } else if over {
+                            accent.with_alpha(0.20)
+                        } else {
+                            SLATE_RECESSED
+                        },
+                        k,
+                    );
+                }
+                if let Some(mut b) = border {
+                    b.0 = alpha(accent.with_alpha(if open || over { 0.95 } else { 0.62 }), k);
+                }
+                if let Some(mut sh) = shadow {
+                    tint_shadow(
+                        &mut sh,
+                        0.40 * k,
+                        accent.with_alpha(if open || over { 0.34 * k } else { 0.14 * k }),
+                    );
+                }
+            }
+            Bit::ActionCircleIcon => {
+                if let Some(mut image) = image {
+                    image.color = accent.with_alpha(k * 0.95);
+                }
+            }
+            Bit::RelSlot(slot) => {
+                let show_slot = match layout_mode {
+                    ArcLayoutMode::TopOnly(n) | ArcLayoutMode::TopAndBottom(n) => *slot < n,
+                    ArcLayoutMode::CrowdBar => false,
+                };
+                node.display = if show_slot && s.is_some() {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+                if show_slot {
+                    let (left_px, bottom_px, card_w, card_h) =
+                        slot_rect(*slot, summaries.len(), panel_left, panel_bottom);
+                    node.left = Val::Px(left_px);
+                    node.bottom = Val::Px(bottom_px);
+                    node.width = Val::Px(card_w);
+                    node.height = Val::Px(card_h);
+                    if let Some(sum) = summaries.get(*slot) {
+                        let active = sum.who == talk.touch_target || *slot == 0;
+                        let card_accent = sum.tier.accent();
+                        if let Some(mut bg) = background {
+                            let c = if over {
+                                sum.tier.arc_bg().mix(&card_accent, 0.12)
+                            } else {
+                                sum.tier.arc_bg()
+                            };
+                            bg.0 = alpha(c, k * if active || over { 0.98 } else { 0.88 });
+                        }
+                        if let Some(mut b) = border {
+                            b.0 = card_accent.with_alpha(
+                                k * if active || over { 0.82 } else { 0.38 },
+                            );
+                        }
+                        if let Some(mut sh) = shadow {
+                            tint_shadow(
+                                &mut sh,
+                                0.50 * k,
+                                card_accent.with_alpha(
+                                    k * if active || over { 0.26 } else { 0.08 },
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            Bit::RelArc(slot) => {
+                if let (Some(sum), Some(mut image)) = (summaries.get(*slot), image) {
+                    image.color = sum.tier.accent().with_alpha(k * 0.12);
+                }
+            }
+            Bit::RelBadge(slot) => {
+                if let Some(sum) = summaries.get(*slot) {
+                    let card_accent = sum.tier.accent();
+                    if let Some(mut bg) = background {
+                        bg.0 = alpha(SLATE_RECESSED, k);
+                    }
+                    if let Some(mut b) = border {
+                        b.0 = card_accent.with_alpha(k * 0.72);
+                    }
+                    if let Some(mut sh) = shadow {
+                        tint_shadow(&mut sh, 0.30 * k, card_accent.with_alpha(0.24 * k));
+                    }
+                }
+            }
+            Bit::RelTagPill(slot) => {
+                if let Some(sum) = summaries.get(*slot) {
+                    let card_accent = sum.tier.accent();
+                    if let Some(mut bg) = background {
+                        bg.0 = alpha(SLATE_RECESSED, k);
+                    }
+                    if let Some(mut b) = border {
+                        b.0 = card_accent.with_alpha(k * 0.42);
+                    }
+                }
+            }
+            Bit::RelBarTrack(slot) => {
+                if let Some(sum) = summaries.get(*slot) {
+                    if let Some(mut bg) = background {
+                        bg.0 = alpha(SLATE_RECESSED, k);
+                    }
+                    if let Some(mut b) = border {
+                        b.0 = sum.tier.accent().with_alpha(k * 0.32);
+                    }
+                }
+            }
+            Bit::RelBarFill(slot) => {
+                if let Some(sum) = summaries.get(*slot) {
+                    let fill_col = sum.tier.bar_fill();
+                    node.width = Val::Percent((sum.fill * 100.).clamp(5., 100.));
+                    if let Some(mut bg) = background {
+                        bg.0 = fill_col.with_alpha(k * 0.96);
+                    }
+                    if let Some(mut sh) = shadow {
+                        tint_shadow(&mut sh, 0., fill_col.with_alpha(0.45 * k));
+                    }
+                }
+            }
+            Bit::RelBarTip(slot) => {
+                if let (Some(sum), Some(mut bg)) = (summaries.get(*slot), background) {
+                    bg.0 = sum.tier.accent().mix(&PAPER, 0.65).with_alpha(k * 0.95);
+                }
+            }
+            Bit::RelIcon(slot) => {
+                if let (Some(sum), Some(mut image)) = (summaries.get(*slot), image) {
+                    image.image = match sum.tier {
+                        RelationTier::Married => art.icon_rings.clone(),
+                        RelationTier::Romantic => art.icon_heart.clone(),
+                        RelationTier::Friendly => art.icon_star.clone(),
+                        RelationTier::Hostile => art.icon_hostile.clone(),
+                        RelationTier::Neutral | RelationTier::Kin => art.icon_neutral.clone(),
+                    };
+                    image.color = Color::WHITE.with_alpha(k);
+                }
+            }
+            Bit::CrowdBar => {
+                node.display = if layout_mode == ArcLayoutMode::CrowdBar && s.is_some() {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+                node.bottom = Val::Px(panel_bottom + 8.);
+                if let Some(mut bg) = background {
+                    bg.0 = alpha(active_tier.panel_bg(), k);
+                }
+                if let Some(mut b) = border {
+                    b.0 = alpha(accent.with_alpha(0.55), k);
+                }
+                if let Some(mut sh) = shadow {
+                    tint_shadow(&mut sh, 0.45 * k, accent.with_alpha(0.16 * k));
                 }
             }
             Bit::Chip(i) => {
@@ -1422,14 +2672,22 @@ fn show(
                 } else {
                     Display::None
                 };
-                if let (Some(chip), Some(mut bg)) = (chip, background) {
+                if let Some(chip) = chip {
                     let fade = k * (CHIP - chip.age).clamp(0., 1.) * (chip.age / 0.25).min(1.);
-                    let tone = if kind(chip.label, chip.up) {
-                        Color::srgba(0.34, 0.25, 0.1, 0.9)
+                    let edge = if kind(chip.label, chip.up) {
+                        FRIENDLY_ACCENT
                     } else {
-                        Color::srgba(0.32, 0.08, 0.08, 0.9)
+                        ENEMY_ACCENT
                     };
-                    bg.0 = alpha(tone, fade);
+                    if let Some(mut bg) = background {
+                        bg.0 = alpha(SLATE_RECESSED, fade);
+                    }
+                    if let Some(mut b) = border {
+                        b.0 = alpha(edge.with_alpha(0.75), fade);
+                    }
+                    if let Some(mut sh) = shadow {
+                        tint_shadow(&mut sh, 0.28 * fade, edge.with_alpha(0.24 * fade));
+                    }
                 }
             }
             Bit::Debug => {
@@ -1437,6 +2695,9 @@ fn show(
                     Display::Flex
                 } else {
                     Display::None
+                };
+                if let Some(mut sh) = shadow {
+                    tint_shadow(&mut sh, 0.45 * k, SLATE_HAIRLINE.with_alpha(0.14 * k));
                 }
             }
             Bit::Prompt => {
@@ -1464,14 +2725,105 @@ fn show(
                     Display::Flex
                 } else {
                     Display::None
-                }
-            }
-            Bit::TouchButton => {
+                };
+                node.bottom = Val::Px(panel_bottom + 6.);
                 if let Some(mut bg) = background {
-                    bg.0 = GOLD.with_alpha(k * if over { 0.24 } else { 0.07 });
+                    bg.0 = alpha(INK, k);
                 }
                 if let Some(mut b) = border {
-                    b.0 = GOLD.with_alpha(k * if over { 0.7 } else { 0.25 });
+                    b.0 = alpha(accent.with_alpha(0.55), k);
+                }
+                if let Some(mut sh) = shadow {
+                    tint_shadow(&mut sh, 0.56 * k, accent.with_alpha(0.18 * k));
+                }
+            }
+            Bit::TouchButton(n) => {
+                let tint_cat = if matches!(n, 0..=2) {
+                    FRIENDLY_ACCENT
+                } else {
+                    ROMANTIC_ACCENT
+                };
+                if let Some(mut bg) = background {
+                    bg.0 = if over {
+                        tint_cat.with_alpha(k * 0.22)
+                    } else {
+                        alpha(SLATE_RECESSED, k)
+                    };
+                }
+                if let Some(mut b) = border {
+                    b.0 = tint_cat.with_alpha(k * if over { 0.92 } else { 0.34 });
+                }
+                if let Some(mut sh) = shadow {
+                    tint_shadow(
+                        &mut sh,
+                        0.28 * k,
+                        if over {
+                            tint_cat.with_alpha(0.32 * k)
+                        } else {
+                            Color::NONE
+                        },
+                    );
+                }
+            }
+            Bit::HostileBtn(_) | Bit::KillButton => {
+                let active_kill = *bit == Bit::KillButton && blade.menu.is_some();
+                let hide_kill = *bit == Bit::KillButton
+                    && s.is_none_or(|s| s.leaving || ailing.lies(s.partner));
+                if *bit == Bit::KillButton {
+                    node.display = if hide_kill {
+                        Display::None
+                    } else {
+                        Display::Flex
+                    };
+                }
+                if let Some(mut bg) = background {
+                    bg.0 = if active_kill || over {
+                        ENEMY_ACCENT.with_alpha(k * 0.26)
+                    } else {
+                        alpha(SLATE_RECESSED, k)
+                    };
+                }
+                if let Some(mut b) = border {
+                    b.0 = ENEMY_ACCENT.with_alpha(k * if active_kill || over { 0.96 } else { 0.40 });
+                }
+                if let Some(mut sh) = shadow {
+                    tint_shadow(
+                        &mut sh,
+                        0.28 * k,
+                        if active_kill || over {
+                            ENEMY_ACCENT.with_alpha(0.36 * k)
+                        } else {
+                            Color::NONE
+                        },
+                    );
+                }
+            }
+            Bit::TouchTargetButton => {
+                node.display = if s.is_some_and(|s| s.reaching) && !talk.companions.is_empty() {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+                if let Some(mut bg) = background {
+                    bg.0 = if over {
+                        GOLD.with_alpha(k * 0.26)
+                    } else {
+                        alpha(SLATE_RECESSED, k)
+                    };
+                }
+                if let Some(mut b) = border {
+                    b.0 = GOLD.with_alpha(k * if over { 0.95 } else { 0.60 });
+                }
+                if let Some(mut sh) = shadow {
+                    tint_shadow(
+                        &mut sh,
+                        0.25 * k,
+                        if over {
+                            GOLD.with_alpha(0.28 * k)
+                        } else {
+                            Color::NONE
+                        },
+                    );
                 }
             }
             Bit::Caption(n) => {
@@ -1480,17 +2832,24 @@ fn show(
                 if let (Some(c), Some(mut bg)) = (words, background) {
                     (node.left, node.top) = (Val::Px(c.at.x), Val::Px(c.at.y));
                     (node.width, node.height) = (Val::Px(c.size.x), Val::Px(c.size.y));
-                    bg.0 = INK.with_alpha(0.62 * c.fade);
+                    bg.0 = INK.with_alpha(0.76 * c.fade);
                 }
             }
             Bit::Release => show(visibility, offer.is_some()),
             Bit::ReleasePill => {
                 if let Some(mut bg) = background {
                     bg.0 = if over {
-                        Color::srgba(0.10, 0.085, 0.05, 0.92)
+                        SLATE_ELEVATED
                     } else {
                         INK
                     };
+                }
+                if let Some(mut sh) = shadow {
+                    tint_shadow(
+                        &mut sh,
+                        0.52,
+                        GOLD.with_alpha(if over { 0.30 } else { 0.16 }),
+                    );
                 }
             }
             _ => {}
@@ -1515,6 +2874,7 @@ fn show(
                 let line = match (bit, offer) {
                     (Bit::ReleaseText, Some(line)) => line,
                     (_, Some("Lepas tangan")) => "Enter bicara",
+                    (_, Some("Letakkan")) => "G Lempar",
                     _ => "",
                 };
                 if text.0 != line {
@@ -1524,6 +2884,9 @@ fn show(
             if *bit == Bit::PromptText {
                 let line = match (&talk.notice, talk.near, talk.caller) {
                     (Some((note, _)), _, _) => note.clone(),
+                    (None, Some(i), _) if ailing.down(i).is_some_and(|d| d.gone) => {
+                        format!("Angkat mayat {}", roster::name(i))
+                    }
                     (None, Some(i), _) if ailing.lies(i) => {
                         format!("Tolong {}", roster::name(i))
                     }
@@ -1531,7 +2894,11 @@ fn show(
                         format!("{} ingin bicara denganmu", roster::name(i))
                     }
                     (None, Some(i), _) => {
-                        format!("Bicara dengan {}", roster::name(i))
+                        if let Some((_, other)) = chats.side(i) {
+                            format!("Gabung obrolan {} & {}", roster::name(i), roster::name(other))
+                        } else {
+                            format!("Bicara dengan {}", roster::name(i))
+                        }
                     }
                     (None, None, Some(c)) => format!("{} menghampirimu", roster::name(c)),
                     _ => String::new(),
@@ -1551,13 +2918,15 @@ fn show(
             .iter()
             .rev()
             .nth(1)
+            .filter(|p| !p.npc && !p.text.is_empty())
             .map(|e| format!("Kamu:  {}", e.text)),
-        Some(e) => Some(format!("Kamu:  {}", e.text)),
+        Some(e) if !e.npc && !e.text.is_empty() => Some(format!("Kamu:  {}", e.text)),
         None => Some(s.intro.clone()),
+        _ => None,
     }
     .unwrap_or_default();
     // Two rows of what the player said are enough to know which line it was.
-    let room = 2 * ((width * 0.64 - 46.) / (13. * 0.6)).max(20.) as usize;
+    let room = 2 * ((width * 0.56 - 110.) / (12. * 0.6)).max(20.) as usize;
     let earlier = if earlier.chars().count() > room {
         let kept: String = earlier.chars().take(room - 3).collect();
         format!("{}...", kept.trim_end())
@@ -1565,17 +2934,56 @@ fn show(
         earlier
     };
     let thinking = s.thinking();
-    let placeholder = if thinking.is_some() {
+    let others = if talk.companions.is_empty() {
+        String::new()
+    } else {
+        talk.companions
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let placeholder = if let Some(bt) = talk.banter_target {
+        let _ = bt;
+        "Ketik kapan saja untuk menyela, lalu Enter".to_owned()
+    } else if thinking.is_some() {
         format!("{} sedang menjawab", s.name)
     } else if s.ended {
         "Percakapan selesai. Enter atau Esc untuk pergi.".to_owned()
+    } else if s.conversation.reluctant {
+        "Dia ingin pergi - bicara hati-hati agar tidak memaksa, atau Esc lepas".to_owned()
+    } else if !talk.companions.is_empty()
+        && talk.floor == super::GroupFloor::AwaitingPlayer
+        && talk.question_pending
+    {
+        "Giliranmu bicara - ketik jawabanmu, lalu Enter".to_owned()
     } else {
         format!("Ketik sesuatu untuk {}, lalu Enter", s.name)
     };
-    let mood_word = match s.mood() {
-        _ if s.pondering() => "berpikir".to_owned(),
-        Some(stance) => mood::label(stance).to_owned(),
-        None => "mendengarkan".to_owned(),
+    let mood_word = if let Some(bt) = talk.banter_target {
+        format!("berbicara pada {}  |  bersama {others}", roster::name(bt))
+    } else {
+        let base = if s.conversation.reluctant && !s.ended && thinking.is_none() {
+            "ingin pamit".to_owned()
+        } else if !talk.companions.is_empty()
+            && talk.floor == super::GroupFloor::AwaitingPlayer
+            && thinking.is_none()
+            && !s.ended
+            && talk.question_pending
+        {
+            "menunggu jawabanmu".to_owned()
+        } else {
+            match s.mood() {
+                _ if s.pondering() => "berpikir".to_owned(),
+                Some(stance) => mood::label(stance).to_owned(),
+                None => "mendengarkan".to_owned(),
+            }
+        };
+        if others.is_empty() {
+            base
+        } else {
+            format!("{base}  |  bersama {others}")
+        }
     };
     let keys = if blade.menu.is_some() {
         "1-7 pilih sasaran    Enter tusuk    Esc batal"
@@ -1594,21 +3002,41 @@ fn show(
     };
     for (bit, mut text, mut color) in &mut texts {
         let (line, tone) = match bit {
-            Bit::Speaker => (s.name.to_uppercase(), GOLD),
+            Bit::Speaker => (s.name.to_uppercase(), accent),
             Bit::MoodTag => (mood_word.clone(), DIM),
             Bit::Earlier => (earlier.clone(), DIM.with_alpha(0.85)),
             Bit::Said => (String::new(), PAPER),
             Bit::Help => (HELP.to_owned(), GOLD),
-            Bit::Entry => ("> ".to_owned(), GOLD),
+            Bit::Entry => ("> ".to_owned(), accent),
+            Bit::ActionCircleHint => ("Tab".to_owned(), accent.with_alpha(0.9)),
             Bit::Keys => (format!("{keys}{notice}"), DIM.with_alpha(0.8)),
             Bit::VoiceNote => (voice_note(&speech.state()).to_owned(), DIM.with_alpha(0.8)),
+            Bit::RelName(slot) => match summaries.get(*slot) {
+                Some(sum) => (sum.name.clone(), PAPER),
+                None => (String::new(), Color::NONE),
+            },
+            Bit::RelTag(slot) => match summaries.get(*slot) {
+                Some(sum) => (sum.label.clone(), sum.tier.accent()),
+                None => (String::new(), Color::NONE),
+            },
+            Bit::CrowdText => (
+                summaries
+                    .iter()
+                    .map(|sum| format!("{} ({})", sum.name, sum.label))
+                    .collect::<Vec<_>>()
+                    .join("  ·  "),
+                PAPER,
+            ),
+            Bit::ActionCatHeader(0) => ("RAMAH".to_owned(), FRIENDLY_ACCENT),
+            Bit::ActionCatHeader(1) => ("ROMANTIS".to_owned(), ROMANTIC_ACCENT),
+            Bit::ActionCatHeader(_) => ("MUSUH".to_owned(), ENEMY_ACCENT),
             Bit::ChipText(i) => match s.chips.get(*i) {
                 Some(chip) => {
                     let fade = (CHIP - chip.age).clamp(0., 1.) * (chip.age / 0.25).min(1.);
                     let tone = if kind(chip.label, chip.up) {
-                        GOLD
+                        FRIENDLY_ACCENT.mix(&PAPER, 0.35)
                     } else {
-                        Color::srgb(1., 0.72, 0.68)
+                        ENEMY_ACCENT.mix(&PAPER, 0.35)
                     };
                     (
                         format!("{} {}", if chip.up { "+" } else { "-" }, chip.label),
@@ -1618,23 +3046,37 @@ fn show(
                 None => (String::new(), Color::NONE),
             },
             Bit::PromptText => (String::new(), PAPER),
-            Bit::TouchText(n) => (format!("{}  {}", n + 1, TOUCHES[*n].0), PAPER),
+            Bit::TouchTargetText if !talk.companions.is_empty() => (
+                format!("Sasaran: {}  (<-/->)", roster::name(talk.touch_target)),
+                accent,
+            ),
+            Bit::TouchTargetText => (String::new(), Color::NONE),
+            Bit::TouchText(n) => {
+                let c = if matches!(n, 0..=2) {
+                    FRIENDLY_ACCENT
+                } else {
+                    ROMANTIC_ACCENT
+                };
+                (format!("{}  {}", n + 1, TOUCHES[*n].0), c.mix(&PAPER, 0.45))
+            }
+            Bit::HostileText(0) => ("8  Tampar".to_owned(), ENEMY_ACCENT.mix(&PAPER, 0.35)),
+            Bit::HostileText(_) => ("9  Pukul".to_owned(), ENEMY_ACCENT.mix(&PAPER, 0.35)),
             Bit::ReachText if s.waiting.is_none() && !s.ended => {
                 let tone = if s.reaching {
-                    GOLD
+                    accent
                 } else {
                     DIM.with_alpha(0.8)
                 };
-                ("Tab sentuhan".to_owned(), tone)
+                ("Tab aksi".to_owned(), tone)
             }
             Bit::ReachText => (String::new(), DIM),
             Bit::KillText if !s.leaving && !ailing.lies(s.partner) => {
                 let tone = if blade.menu.is_some() {
-                    Color::srgb(0.98, 0.34, 0.30)
+                    Color::srgb(1.0, 0.42, 0.38)
                 } else {
-                    Color::srgb(0.90, 0.44, 0.40)
+                    ENEMY_ACCENT.mix(&PAPER, 0.25)
                 };
-                ("Y bunuh".to_owned(), tone)
+                ("Y  Tusuk".to_owned(), tone)
             }
             Bit::KillText => (String::new(), DIM),
             _ => continue,
@@ -1662,7 +3104,7 @@ fn show(
             },
             Bit::Typed if s.input.is_empty() => (placeholder.clone(), DIM.with_alpha(0.7)),
             Bit::Typed => (s.input.clone(), PAPER),
-            Bit::Caret => ("_".to_owned(), if caret_on { GOLD } else { Color::NONE }),
+            Bit::Caret => ("_".to_owned(), if caret_on { accent } else { Color::NONE }),
             _ => continue,
         };
         if span.0 != line {
@@ -2142,5 +3584,190 @@ mod tests {
         let alpha = |x: usize, y: usize| data[(y * 16 + x) * 4 + 3];
         assert_eq!(alpha(8, 8), 0);
         assert!(alpha(0, 0) > 200);
+    }
+
+    #[test]
+    fn group_shot_frames_all_npcs_inside_viewport() {
+        let me = Subject {
+            at: Vec3::ZERO,
+            scale: 1.,
+            head: [Vec3::ZERO; 3],
+            hand: 0,
+        };
+        let npcs = [
+            Subject {
+                at: Vec3::new(-0.55, 0., -1.85),
+                scale: 1.,
+                head: [Vec3::ZERO; 3],
+                hand: 0,
+            },
+            Subject {
+                at: Vec3::new(0.55, 0., -1.85),
+                scale: 1.,
+                head: [Vec3::ZERO; 3],
+                hand: 1,
+            },
+        ];
+        let ([eye, look, _], fov, _) =
+            group_shot(&me, &npcs, 0, (1., 0.), 0., None, 0.016, 16. / 9., &|_| 0.);
+        let rot = Transform::from_translation(eye).looking_at(look, Vec3::Y).rotation;
+        let inv = rot.inverse();
+        let tan_v = (fov * 0.5).tan();
+        let tan_h = tan_v * (16. / 9.);
+        for (idx, npc) in npcs.iter().enumerate() {
+            let head = npc.at + Vec3::Y * 1.56 * npc.scale;
+            let local = inv * (head - eye);
+            let depth = -local.z;
+            let ndc_x = local.x / (depth * tan_h);
+            let ndc_y = local.y / (depth * tan_v);
+            assert!(depth > 0.5, "npc {idx} behind camera");
+            assert!(ndc_x.abs() < 0.78, "npc {idx} horizontally clipped: {ndc_x}");
+            assert!(ndc_y > -0.35 && ndc_y < 0.82, "npc {idx} vertically misplaced: {ndc_y}");
+        }
+    }
+
+    #[test]
+    fn relation_classification_and_responsive_arc_layout() {
+        use chronicles_mind::bond::{Bond, Romance};
+        let married = classify_bond(
+            "Luma",
+            0,
+            true,
+            true,
+            Some(&Bond {
+                romance: Romance::Married,
+                affection: 0.9,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(married.tier, RelationTier::Married);
+        assert_eq!(married.label, "Menikah");
+        assert!(married.fill > 0.9);
+        let hurt_married = classify_bond(
+            "Luma",
+            0,
+            true,
+            true,
+            Some(&Bond {
+                romance: Romance::Married,
+                affection: 0.9,
+                resentment: 0.65,
+                ..Default::default()
+            }),
+        );
+        assert!(
+            hurt_married.fill < married.fill - 0.15,
+            "married relation bar must drop visibly when resentment rises"
+        );
+
+        let romantic = classify_bond(
+            "Sena",
+            1,
+            true,
+            false,
+            Some(&Bond {
+                romance: Romance::Courting,
+                attraction: 0.7,
+                affection: 0.5,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(romantic.tier, RelationTier::Romantic);
+        assert_eq!(romantic.label, "Kekasih");
+
+        let friendly = classify_bond(
+            "VeryLongParticipantName",
+            2,
+            false,
+            false,
+            Some(&Bond {
+                affection: 0.45,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(friendly.tier, RelationTier::Friendly);
+        assert!(friendly.name.chars().count() <= MAX_NAME_CHARS);
+
+        let hostile = classify_bond(
+            "Raka",
+            3,
+            false,
+            false,
+            Some(&Bond {
+                resentment: 0.8,
+                affection: -0.7,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(hostile.tier, RelationTier::Hostile);
+        assert_eq!(hostile.label, "Musuh");
+
+        let neutral = classify_bond("Budi", 4, false, false, None);
+        assert_eq!(neutral.tier, RelationTier::Neutral);
+
+        assert_eq!(arc_layout_mode(1), ArcLayoutMode::TopOnly(1));
+        assert_eq!(arc_layout_mode(3), ArcLayoutMode::TopOnly(3));
+        assert_eq!(arc_layout_mode(4), ArcLayoutMode::TopAndBottom(4));
+        assert_eq!(arc_layout_mode(6), ArcLayoutMode::TopAndBottom(6));
+        assert_eq!(arc_layout_mode(7), ArcLayoutMode::CrowdBar);
+    }
+
+    #[test]
+    fn procedural_ui_textures_have_expected_dimensions_and_alpha() {
+        for img in [arc_ribbon(false), arc_ribbon(true)] {
+            let data = img.data.unwrap();
+            assert_eq!(data.len(), 180 * 96 * 4);
+            assert!(data.iter().skip(3).step_by(4).any(|&a| a > 200));
+            assert!(data.iter().skip(3).step_by(4).any(|&a| a == 0));
+        }
+        for img in [
+            rings_icon(),
+            heart_icon(),
+            star_icon(),
+            hostile_icon(),
+            neutral_icon(),
+            action_icon(),
+        ] {
+            let data = img.data.unwrap();
+            assert_eq!(data.len(), 24 * 24 * 4);
+            assert!(data.iter().skip(3).step_by(4).any(|&a| a > 180));
+        }
+    }
+
+    #[test]
+    fn participant_cards_never_overlap_each_other_or_panel() {
+        for (width, height) in [(1024., 720.), (1280., 720.), (1920., 1080.)] {
+            let panel_left = width * 0.24;
+            let panel_bottom = height * 0.085;
+            for count in 1..=MAX_ARC_SLOTS {
+                let rects: Vec<(f32, f32, f32, f32)> = (0..count)
+                    .map(|slot| slot_rect(slot, count, panel_left, panel_bottom))
+                    .collect();
+                for (i, &(l1, b1, w1, h1)) in rects.iter().enumerate() {
+                    assert!(
+                        l1 >= 8.,
+                        "card {i}/{count} clipped left at {width}x{height}: {l1}"
+                    );
+                    assert!(
+                        b1 >= 8.,
+                        "card {i}/{count} clipped bottom at {width}x{height}: {b1}"
+                    );
+                    assert!(
+                        l1 + w1 <= panel_left - 8.,
+                        "card {i}/{count} overlaps panel at {width}x{height}: {} > {}",
+                        l1 + w1,
+                        panel_left - 8.
+                    );
+                    for &(l2, b2, w2, h2) in rects.iter().skip(i + 1) {
+                        let gap_x = (l1 - (l2 + w2)).max(l2 - (l1 + w1));
+                        let gap_y = (b1 - (b2 + h2)).max(b2 - (b1 + h1));
+                        assert!(
+                            gap_y >= 6. || gap_x >= 6.,
+                            "cards overlap for count={count} at {width}x{height}: ({l1},{b1},{w1},{h1}) vs ({l2},{b2},{w2},{h2})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

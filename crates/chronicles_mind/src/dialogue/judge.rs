@@ -43,6 +43,21 @@ pub enum Effect {
     Doing(Activity),
     /// The listener remembers these words.
     Memorable,
+    /// Psychological or reparative shift applied to an open grievance.
+    GrievanceShift {
+        intensity: f32,
+        certainty: f32,
+        excuse: f32,
+    },
+    /// Poisoning the listener's bond against a named third party.
+    PoisonBond {
+        target: chronicles_ids::CharacterId,
+        amount: f32,
+    },
+    /// Emotional obligation / guilt leverage applied to the bond.
+    Obligation(f32),
+    /// An open grievance is resolved through forgiveness or repair.
+    Forgiven,
 }
 
 /// The player asked or told them to do something.
@@ -122,6 +137,19 @@ pub struct Judgement {
     /// Terrible news, or what follows on it.
     #[serde(default)]
     pub news: Option<Tidings>,
+    /// Outcome when the player presses on past a farewell (`pamit`).
+    #[serde(default)]
+    pub pressing: Option<super::PressOutcome>,
+    /// Emotional breakthrough / repair affection applied beyond the small-talk
+    /// daily cap for genuine varied progress or successful manipulation.
+    #[serde(default)]
+    pub breakthrough: f32,
+    /// Extra familiarity gained during deep or meaningful turns.
+    #[serde(default)]
+    pub familiarity: f32,
+    /// Evaluation of a psychological manipulation tactic, if used.
+    #[serde(default)]
+    pub manipulation: Option<super::manipulate::Manipulation>,
 }
 
 impl Judgement {
@@ -147,6 +175,16 @@ pub struct Scene<'a> {
     pub lines: &'a [super::Line],
     /// The terrible news of the line before.
     pub news: Option<&'a Tidings>,
+    /// True once the NPC wants to leave (`pamit`).
+    pub reluctant: bool,
+    /// Consecutive turns the player forced the NPC to stay past farewell.
+    pub pressed_turns: u8,
+    /// Recent manipulation tactics attempted in this conversation.
+    pub recent_tactics: &'a [super::manipulate::Tactic],
+    /// Conversational momentum built by varied constructive or persuasive turns.
+    pub momentum: f32,
+    /// Total breakthrough affection already granted in this conversation.
+    pub conv_breakthrough: f32,
 }
 
 /// Acts that butter someone up.
@@ -466,11 +504,16 @@ pub fn judge(
 
     let mood = 0.75 + npc.affect.valence() * 0.25;
     let mut aff = -face_threat * 0.5;
+    let mut breakthrough = 0.0f32;
+    let mut familiarity_gain = 0.0f32;
     let mut respect = -face_threat * 0.6;
     let mut trust = 0.0;
     let mut fear = 0.0;
     let mut resentment = face_threat * 0.2;
     let mut attract = 0.0;
+    let mut manipulation: Option<super::manipulate::Manipulation> = None;
+    let mut manip_cancels_reluctant = false;
+    let mut manip_aff_used = false;
     let mut patience_cost = 1.0;
     if a.tokens.len() > 60 {
         patience_cost += 0.5;
@@ -569,9 +612,22 @@ pub fn judge(
                 }
             }
             Act::Confide => {
-                if bond.trust() > 0.45 {
+                if !repeated && (bond.trust() > 0.25 || open_grievance.is_some()) {
                     aff += gain(0.025, act, &mut bond);
-                    trust += 0.4;
+                    trust += 0.45;
+                    if !flattery {
+                        familiarity_gain += 0.04;
+                        breakthrough += 0.045 * sincerity.max(0.5);
+                        if open_grievance.is_some() {
+                            resentment -= 0.09;
+                            effects.push(Effect::GrievanceShift {
+                                intensity: -0.15,
+                                certainty: 0.0,
+                                excuse: 0.10,
+                            });
+                            stance.get_or_insert(Stance::Softening);
+                        }
+                    }
                     stance.get_or_insert(Stance::Engaged);
                 } else {
                     stance.get_or_insert(Stance::Cold);
@@ -585,9 +641,21 @@ pub fn judge(
                 }
             }
             Act::Comfort => {
-                if distressed {
+                if distressed || open_grievance.is_some() || bond.resentment > 0.15 {
                     aff += gain(0.05, act, &mut bond) * sincerity.max(0.4);
                     trust += 0.6;
+                    if !repeated && !flattery {
+                        breakthrough += 0.06 * sincerity.max(0.5);
+                        resentment -= 0.09;
+                        familiarity_gain += 0.03;
+                        if open_grievance.is_some() {
+                            effects.push(Effect::GrievanceShift {
+                                intensity: -0.14,
+                                certainty: 0.0,
+                                excuse: 0.08,
+                            });
+                        }
+                    }
                     effects.push(Effect::Comforted);
                     stance = Some(Stance::Moved);
                     patience_cost -= 0.6;
@@ -708,6 +776,11 @@ pub fn judge(
                     - npc.values.tradition * 0.15;
                 if moved > 0.45 {
                     effects.push(Effect::Persuaded);
+                    if !repeated {
+                        resentment -= 0.04;
+                        trust += 0.25;
+                        breakthrough += 0.03;
+                    }
                     stance.get_or_insert(Stance::Agreeable);
                 } else {
                     stance.get_or_insert(Stance::Doubtful);
@@ -726,14 +799,61 @@ pub fn judge(
                 }
             }
             Act::Apologize => {
+                let substantive_repair = acts
+                    .iter()
+                    .any(|x| matches!(x, Act::Promise | Act::Offer | Act::Confide | Act::Comfort))
+                    || a.tender > 0.25;
+                let fresh_grave_harm = npc.memory.episodes.iter().any(|e| {
+                    e.actor == player.id
+                        && day - e.day <= 3
+                        && e.deed.spec().harm >= 0.6
+                        && e.source.firsthand()
+                });
                 if let Some(g) = &open_grievance {
                     effects.push(Effect::Apology { sincerity });
-                    let convinced = sincerity > 0.45 && g.apologies < 3;
-                    stance = Some(if convinced {
-                        Stance::Softening
+                    let mut worth = sincerity.max(0.35)
+                        * 0.72f32.powi(g.apologies.min(5) as i32)
+                        * if fresh_grave_harm { 0.55 } else { 1.0 };
+                    if substantive_repair && !repeated {
+                        worth += 0.22;
+                        effects.push(Effect::GrievanceShift {
+                            intensity: -0.22,
+                            certainty: 0.0,
+                            excuse: 0.12,
+                        });
+                    }
+                    if !repeated {
+                        let eff_worth = worth.max(0.50);
+                        resentment -= (0.14 + bond.resentment * 0.30) * eff_worth;
+                        breakthrough += 0.06 * eff_worth;
+                        trust += 0.40 * eff_worth;
+                    }
+                    let forgiveness = crate::culture::faith(npc.faith).tenets.forgiveness * 0.5
+                        + npc.traits.agreeableness * 0.5;
+                    let est_relief = (sincerity * 0.7f32.powi(g.apologies as i32) * 0.35)
+                        * (0.6 + forgiveness * 0.8)
+                        + if substantive_repair && !repeated {
+                            0.14
+                        } else {
+                            0.0
+                        };
+                    let will_resolve = g.intensity - est_relief <= 0.12;
+                    if will_resolve && !fresh_grave_harm {
+                        effects.push(Effect::Forgiven);
+                        stance = Some(Stance::Moved);
+                        notes.push(
+                            "their hurt finally gives way — they decide to forgive the player"
+                                .into(),
+                        );
+                    } else if worth > 0.26 || substantive_repair || (sincerity > 0.45 && g.apologies < 3) {
+                        stance = Some(Stance::Softening);
+                        notes.push(
+                            "the apology noticeably softens their hurt; they are closer to forgiving than before"
+                                .into(),
+                        );
                     } else {
-                        Stance::Unconvinced
-                    });
+                        stance = Some(Stance::Unconvinced);
+                    }
                     effects.push(Effect::Memorable);
                 } else if bond.resentment > 0.03 {
                     // No grudge to weigh, but some hurt to soothe; sorry wears thin when repeated.
@@ -741,6 +861,10 @@ pub fn judge(
                     bond.habituate(act, day, rules);
                     resentment -= bond.resentment * worth * 0.5;
                     aff += 0.02 * worth;
+                    if !repeated && substantive_repair {
+                        breakthrough += 0.03 * worth;
+                        resentment -= 0.04 * worth;
+                    }
                     stance = Some(if worth > 0.3 {
                         Stance::Softening
                     } else {
@@ -761,27 +885,35 @@ pub fn judge(
                     stance = Some(Stance::Uncomfortable);
                     continue;
                 }
-                let pull = attraction(society.seed, npc, player, today);
+                let pull = attraction(society.seed, npc, player, today).max(bond.attraction);
                 let taken = npc.spouse.as_ref().is_some_and(|s| s != &player.id);
                 let kin = npc
                     .kin_of(&player.id)
                     .is_some_and(|k| !matches!(k, crate::bond::Kin::Spouse));
+                let spurned_recovered =
+                    bond.romance == Romance::Spurned && bond.affection >= 0.35 && bond.resentment < 0.25;
                 let welcome = !taken
                     && !kin
                     && pull >= 0.35
                     && bond.familiarity > 0.15
                     && regard > 0.0
-                    && bond.romance != Romance::Spurned;
+                    && (bond.romance != Romance::Spurned || spurned_recovered);
                 if welcome {
                     let g = gain(0.03, act, &mut bond) * sincerity.max(0.4);
                     aff += g;
-                    attract += 0.03;
+                    attract += if !repeated && !flattery { 0.08 } else { 0.03 };
+                    if !repeated && !flattery {
+                        breakthrough += 0.055 * sincerity.max(0.5);
+                        familiarity_gain += 0.035;
+                    }
+                    let proj_aff = bond.affection + aff + breakthrough;
+                    let proj_attr = bond.attraction + attract;
                     if act == Act::Confess {
-                        let ready = bond.affection >= rules.proposal_affection * 0.7
+                        let ready = proj_aff >= rules.proposal_affection * 0.62
                             && pull >= rules.courtship_attraction;
                         let betrothal = a.marriage
                             && bond.romance == Romance::Courting
-                            && bond.affection >= rules.proposal_affection
+                            && proj_aff >= rules.proposal_affection
                             && npc.spouse.is_none();
                         let next = if betrothal {
                             Romance::Betrothed
@@ -790,6 +922,9 @@ pub fn judge(
                         } else {
                             Romance::Interested
                         };
+                        if next != bond.romance {
+                            notes.push(format!("romance progresses to {next:?}"));
+                        }
                         effects.push(Effect::Romance(next));
                         stance = Some(if betrothal {
                             Stance::Moved
@@ -799,8 +934,15 @@ pub fn judge(
                             Stance::Uncomfortable
                         });
                     } else {
-                        if bond.romance == Romance::None {
+                        if bond.romance == Romance::None || spurned_recovered {
                             effects.push(Effect::Romance(Romance::Interested));
+                            notes.push("romance progresses to Interested".into());
+                        } else if bond.romance == Romance::Interested
+                            && proj_attr >= 0.45
+                            && proj_aff >= 0.38
+                        {
+                            effects.push(Effect::Romance(Romance::Courting));
+                            notes.push("romance progresses to Courting".into());
                         }
                         stance = Some(Stance::Flustered);
                     }
@@ -898,6 +1040,10 @@ pub fn judge(
         aff += g;
         if g > 0.0 {
             trust += 0.4 * deep;
+            if !repeated {
+                breakthrough += 0.045 * deep;
+                familiarity_gain += 0.025;
+            }
             effects.push(Effect::Memorable);
             patience_cost -= 0.5;
             if stance.is_none_or(|s| matches!(s, Stance::Pleased | Stance::Engaged)) {
@@ -910,6 +1056,30 @@ pub fn judge(
                     Stance::Pleased
                 });
             }
+        }
+    } else if a.tender > 0.0
+        && !alarm
+        && !flattery
+        && !repeated
+        && let Some(g) = &open_grievance
+    {
+        let fresh_grave_harm = npc.memory.episodes.iter().any(|e| {
+            e.actor == player.id
+                && day - e.day <= 3
+                && e.deed.spec().harm >= 0.6
+                && e.source.firsthand()
+        });
+        if g.intensity < 0.70 && !fresh_grave_harm {
+            let ease = a.tender * 0.65;
+            resentment -= 0.06 * ease;
+            breakthrough += 0.04 * ease;
+            effects.push(Effect::GrievanceShift {
+                intensity: -0.09 * ease,
+                certainty: 0.0,
+                excuse: 0.05 * ease,
+            });
+            stance.get_or_insert(Stance::Softening);
+            notes.push("tender words ease some of the hurt".into());
         }
     }
     if a.wound > 0.0 && !alarm {
@@ -1107,6 +1277,97 @@ pub fn judge(
         patience_cost -= 0.3;
     }
 
+    // Psychological manipulation & social influence evaluation.
+    if let Some(tactic) = a.tactic
+        && touch.is_none()
+        && scene.news.is_none()
+    {
+        let fresh_firsthand_grave_harm = npc.memory.episodes.iter().any(|e| {
+            e.actor == player.id
+                && day - e.day <= 3
+                && e.deed.spec().harm >= 0.6
+                && e.source.firsthand()
+        });
+        let eval = super::manipulate::evaluate(super::manipulate::EvalInput {
+            society,
+            npc,
+            bond: &bond,
+            tactic,
+            mentions: &a.mentions,
+            sincerity,
+            argument,
+            credibility,
+            recent_tactics: scene.recent_tactics,
+            open_grievance: open_grievance.as_ref(),
+            fresh_firsthand_grave_harm,
+            conv_momentum: scene.momentum,
+        });
+        aff += eval.affection;
+        breakthrough += eval.breakthrough;
+        respect += eval.respect;
+        trust += eval.trust;
+        fear += eval.fear;
+        resentment += eval.resentment;
+        attract += eval.attraction;
+        familiarity_gain += eval.familiarity;
+        if eval.obligation.abs() > 0.001 {
+            effects.push(Effect::Obligation(eval.obligation));
+        }
+        if eval.grievance_intensity_delta.abs() > 0.001
+            || eval.grievance_certainty_delta.abs() > 0.001
+            || eval.grievance_excuse_delta.abs() > 0.001
+        {
+            effects.push(Effect::GrievanceShift {
+                intensity: eval.grievance_intensity_delta,
+                certainty: eval.grievance_certainty_delta,
+                excuse: eval.grievance_excuse_delta,
+            });
+        }
+        if let Some((tgt, amt)) = eval.third_party_poison {
+            effects.push(Effect::PoisonBond {
+                target: tgt,
+                amount: amt,
+            });
+        }
+        if tactic == super::manipulate::Tactic::LoveBomb
+            && eval.manipulation.outcome == super::manipulate::ManipulationOutcome::Worked
+        {
+            let today = society.date;
+            let adult = rules.adult_age;
+            let taken = npc.spouse.as_ref().is_some_and(|s| s != &player.id);
+            let kin = npc
+                .kin_of(&player.id)
+                .is_some_and(|k| !matches!(k, crate::bond::Kin::Spouse));
+            if npc.age(today) >= adult && player.age(today) >= adult && !taken && !kin {
+                let proj_aff = bond.affection + aff + breakthrough;
+                let proj_attr = bond.attraction + attract;
+                if bond.romance == Romance::None || bond.romance == Romance::Spurned {
+                    effects.push(Effect::Romance(Romance::Interested));
+                } else if bond.romance == Romance::Interested
+                    && proj_attr >= 0.42
+                    && proj_aff >= 0.35
+                {
+                    effects.push(Effect::Romance(Romance::Courting));
+                }
+            }
+        }
+        if tactic == super::manipulate::Tactic::Intimidate
+            && eval.manipulation.outcome == super::manipulate::ManipulationOutcome::Worked
+            && directive
+        {
+            effects.retain(|e| !matches!(e, Effect::Refused));
+            if !effects.contains(&Effect::Complied) {
+                effects.push(Effect::Complied);
+            }
+        }
+        manip_cancels_reluctant = eval.cancels_reluctant;
+        manip_aff_used = true;
+        stance = Some(eval.stance);
+        notes.push(eval.brief_note);
+        effects.push(Effect::Memorable);
+        manipulation = Some(eval.manipulation);
+    }
+
     patience_cost += irritation.get();
     if irritation.get() > 0.0 {
         notes.push("tired of hearing the same kind of thing".into());
@@ -1115,7 +1376,7 @@ pub fn judge(
         }));
     }
     let denies = a.denies || reading.is_some_and(|r| r.denies);
-    if denies && open_grievance.is_some() {
+    if denies && open_grievance.is_some() && manipulation.is_none() {
         effects.push(Effect::Denied);
         let saw_it = npc
             .memory
@@ -1183,6 +1444,78 @@ pub fn judge(
     }
     // Terrible news leaves no room for anything else.
     let news = news::takes(society, npc, player, a, scene.news);
+    let mut pressing = None;
+    if scene.reluctant && !acts.contains(&Act::Farewell) && news.is_none() {
+        let outcome = if manip_cancels_reluctant {
+            super::PressOutcome::Persuaded
+        } else if manipulation.as_ref().is_some_and(|m| {
+            m.outcome == super::manipulate::ManipulationOutcome::Shaken
+        }) {
+            super::PressOutcome::Attempted
+        } else {
+            evaluate_press_past_farewell(
+                society,
+                npc,
+                player,
+                a,
+                &acts,
+                hostility,
+                reading.is_some_and(|r| r.sarcasm),
+                reading.is_some_and(|r| r.denies),
+                sincerity,
+                argument,
+                regard,
+                &bond,
+            )
+        };
+        pressing = Some(outcome);
+        match outcome {
+            super::PressOutcome::Forced => {
+                let step = f32::from(scene.pressed_turns.min(4)) + 1.0;
+                aff -= 0.06 + 0.025 * step;
+                resentment += 0.05 + 0.025 * step;
+                trust -= 0.03;
+                stance = if scene.pressed_turns >= 2 {
+                    Stance::Angry
+                } else if !stance.is_hostile() {
+                    Stance::Irritated
+                } else {
+                    stance
+                };
+                ends = true;
+                notes.push(
+                    "the player is forcing them to stay past farewell with ordinary or careless words"
+                        .into(),
+                );
+            }
+            super::PressOutcome::Attempted => {
+                ends = true;
+                notes.push(
+                    "they still want to leave, though the player's sincere appeal makes them hesitate"
+                        .into(),
+                );
+            }
+            super::PressOutcome::Persuaded => {
+                if !manip_aff_used {
+                    aff += 0.06;
+                    trust += 0.04;
+                    resentment = (resentment - 0.05).max(-0.15);
+                }
+                patience_cost = 0.0;
+                ends = false;
+                if manipulation.is_none() {
+                    stance = if regard_after > 0.15 {
+                        Stance::Moved
+                    } else {
+                        Stance::Engaged
+                    };
+                }
+                notes.push(
+                    "the player's words genuinely convinced them to stay and keep talking".into(),
+                );
+            }
+        }
+    }
     if let Some(t) = &news {
         stance = news::stance(npc, t);
         ends = t.leaves();
@@ -1238,6 +1571,17 @@ pub fn judge(
     if let Some(h) = &asks {
         stance = super::among::attitude(npc, h);
     }
+    let headroom = (0.38 - scene.conv_breakthrough).max(0.0);
+    let breakthrough = if repeated || flattery || news.is_some() {
+        0.0
+    } else {
+        breakthrough.clamp(0.0, headroom)
+    };
+    let familiarity_gain = if repeated || news.is_some() {
+        0.0
+    } else {
+        familiarity_gain.clamp(0.0, 0.08)
+    };
     Judgement {
         acts,
         register,
@@ -1263,5 +1607,121 @@ pub fn judge(
         recalled,
         asks,
         news,
+        pressing,
+        breakthrough,
+        familiarity: familiarity_gain,
+        manipulation,
+    }
+}
+
+/// Weigh whether words spoken after the NPC wanted to leave (`pamit`) force
+/// them unwillingly (`Forced`), make them hesitate (`Attempted`), or genuinely
+/// persuade them to stay (`Persuaded`).
+#[allow(clippy::too_many_arguments)]
+fn evaluate_press_past_farewell(
+    society: &Society,
+    npc: &Person,
+    player: &Person,
+    a: &Analysis,
+    acts: &[Act],
+    hostility: f32,
+    sarcasm: bool,
+    denies: bool,
+    sincerity: f32,
+    argument: f32,
+    regard: f32,
+    bond: &crate::bond::Bond,
+) -> super::PressOutcome {
+    use super::PressOutcome;
+    const STAY_PHRASES: &[&str] = &[
+        "tunggu",
+        "jangan pergi",
+        "sebentar",
+        "dengarkan",
+        "dengar dulu",
+        "penting",
+        "tolong",
+        "maaf",
+        "ampun",
+        "menyesal",
+        "aku butuh",
+        "ada yang harus",
+        "jelaskan",
+        "jujur",
+        "kumohon",
+        "bicara dulu",
+        "wait",
+        "don't go",
+        "stay",
+        "listen",
+        "please",
+        "important",
+        "sorry",
+        "forgive",
+        "explain",
+        "honest",
+    ];
+    let lower = a.text.to_lowercase();
+    let phrase_hits = STAY_PHRASES.iter().filter(|p| lower.contains(**p)).count();
+    let bare_smalltalk = !acts.is_empty()
+        && acts
+            .iter()
+            .all(|x| matches!(x, Act::Greet | Act::SmallTalk));
+    if hostility >= 0.30
+        || sarcasm
+        || denies
+        || acts
+            .iter()
+            .any(|x| matches!(x, Act::Insult | Act::Threaten | Act::Mock | Act::Command))
+        || (bare_smalltalk && phrase_hits == 0 && argument < 0.25)
+    {
+        return PressOutcome::Forced;
+    }
+
+    let mut score = if phrase_hits >= 2 {
+        0.55
+    } else if phrase_hits == 1 {
+        0.35
+    } else {
+        0.0
+    };
+    let act_bonus = acts
+        .iter()
+        .map(|act| match act {
+            Act::Apologize | Act::Confide => 0.45,
+            Act::Comfort | Act::Confess => 0.40,
+            Act::Promise => 0.38,
+            Act::Offer => 0.35,
+            Act::Persuade | Act::Entreat => 0.35,
+            Act::Thank => 0.25,
+            Act::Request if hostility < 0.2 => 0.22,
+            Act::Compliment => 0.20,
+            Act::Ask if !bare_smalltalk => 0.15,
+            _ => 0.0,
+        })
+        .fold(0.0_f32, f32::max);
+    score += act_bonus;
+    score += 0.35 * sincerity
+        + 0.30 * argument
+        + 0.20 * npc.traits.agreeableness
+        + 0.20 * regard.clamp(-0.5, 0.5)
+        - 0.35 * bond.resentment;
+
+    let fresh_severe_harm = npc.memory.episodes.iter().any(|e| {
+        e.actor == player.id
+            && society.day - e.day <= 3
+            && e.deed.spec().harm >= 0.6
+            && e.certainty >= 0.7
+    });
+    if fresh_severe_harm && !acts.contains(&Act::Apologize) {
+        score -= 0.35;
+    }
+
+    if score >= 0.72 {
+        PressOutcome::Persuaded
+    } else if score >= 0.42 {
+        PressOutcome::Attempted
+    } else {
+        PressOutcome::Forced
     }
 }

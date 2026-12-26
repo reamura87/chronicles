@@ -96,12 +96,20 @@ pub enum Act {
     Tend,
     /// Gently crouching/leaning to stroke an animal.
     Pet,
+    /// Two-handed diagonal woodchopping swing against a standing tree.
+    ChopTree,
+    /// Crouched sweeping axe strokes clearing branches along a fallen trunk.
+    LimbTree,
+    /// Overhead vertical axe cleave splitting a log into planks.
+    SplitLog,
+    /// Forward-leaning heavy hauling posture while dragging a log.
+    DragLog,
     /// The hands that go with words. It ends when the words do.
     Tell,
 }
 
 impl Act {
-    pub const ALL: [Act; 59] = [
+    pub const ALL: [Act; 63] = [
         Act::Chuckle,
         Act::CoverMouth,
         Act::HoldBelly,
@@ -160,6 +168,10 @@ impl Act {
         Act::Cower,
         Act::Tend,
         Act::Pet,
+        Act::ChopTree,
+        Act::LimbTree,
+        Act::SplitLog,
+        Act::DragLog,
         Act::Tell,
     ];
 
@@ -1845,10 +1857,10 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
             }
             let pace = match s {
                 0 => Pace::of(0.80).hand(0, 0.02, 0.74).hand(1, 0.06, 0.76),
-                1 => Pace::of(0.60).hand(0, 0., 0.30).hand(1, 0., 0.32),
-                2 => Pace::of(0.50).hand(k, 0., 0.34).hand(o, 0., 0.36),
-                3 => Pace::of(0.50).hand(k, 0., 0.30).hand(o, 0., 0.40),
-                4 | 5 => Pace::of(0.45).hand(0, 0., 0.28).hand(1, 0., 0.28),
+                1 => Pace::of(0.60).hand(0, 0., 0.42).hand(1, 0., 0.42),
+                2 => Pace::of(0.50).hand(k, 0., 0.42).hand(o, 0., 0.42),
+                3 => Pace::of(0.50).hand(k, 0., 0.40).hand(o, 0., 0.44),
+                4 | 5 => Pace::of(0.45).hand(0, 0., 0.36).hand(1, 0., 0.36),
                 _ => Pace::of(0.85),
             };
             (s, pace)
@@ -3289,6 +3301,225 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
                 _ => Pace::of(0.85),
             };
             (s, pace)
+        }
+        Act::ChopTree => {
+            // Two-handed diagonal woodchopping swing (1.12 s single-swing curve,
+            // smooth C∞ wrap when repeated). Both hands stay aligned along the
+            // same axe haft; torso coils right (+Y twist) and uncoils forward-left.
+            let theta = t * TAU / 1.12;
+            // Raised windup around u=0, brisk cleave drive through u=1 around t≈0.54s.
+            let u = 0.5 - 0.5 * (theta - 0.24 * (2.0 * theta).sin()).cos();
+            over = false;
+            let right = Side { m: lead.m, k: 0, x: bone::sign(0) };
+            let left = Side { m: lead.m, k: 1, x: bone::sign(1) };
+            let twist = lerp(0.24, -0.22, u);
+            let pitch = lerp(-0.04, 0.22, u);
+            let drop = lerp(0.02, 0.10, u);
+            a.feet = [Vec2::new(-0.19, -0.09), Vec2::new(0.19, 0.13)];
+            a.turns = [-0.26, 0.18];
+            a.shift.y -= drop;
+            a.shift.z += 0.03 * pitch.max(0.);
+            a.knees = 0.08 + 0.08 * drop / 0.10;
+            a.pelvis.y += twist * 0.42;
+            a.pelvis.x += 0.06 + 0.09 * pitch;
+            a.waist.y += twist * 0.50;
+            a.waist.x += 0.07 + 0.11 * pitch;
+            a.chest.y += twist * 0.42;
+            a.chest.x += 0.05 + 0.09 * pitch;
+            a.head += Vec3::new(0.07 * pitch, -twist * 0.48, 0.);
+            a.weight = lerp(-0.15, 0.16, u);
+            a.shrug(0.05, 0.07);
+            a.look = 0.88;
+            // Hand axis tilts from raised-ready into crisp forward axe cleave.
+            let along = Vec3::new(0.0, lerp(0.65, 0.05, u), lerp(0.76, 0.99, u)).normalize();
+            let palm_r = Vec3::new(-0.94, 0.05, 0.34).normalize();
+            let palm_l = Vec3::new(-0.90, 0.10, 0.42).normalize();
+            a.hands[0] = Hold::On(
+                right
+                    .air(
+                        lerp(0.28, 0.04, u),
+                        lerp(1.36, 1.08, u),
+                        lerp(0.24, 0.42, u),
+                        along,
+                        palm_r,
+                    )
+                    .elbow(right.x * 0.68, -0.68, 0.24, 0.78),
+            );
+            // Left hand crosses slightly toward right side (-0.08 at windup) to
+            // grip the lower end of the very same hickory haft.
+            a.hands[1] = Hold::On(
+                left
+                    .air(
+                        lerp(-0.08, 0.10, u),
+                        lerp(1.24, 0.98, u),
+                        lerp(0.26, 0.38, u),
+                        along,
+                        palm_l,
+                    )
+                    .elbow(left.x * 0.60, -0.74, 0.22, 0.76),
+            );
+            a.digits[0] = Digits::fist();
+            a.digits[1] = Digits::fist();
+            (
+                0,
+                Pace {
+                    head: [0.05, 0.60],
+                    trunk: [0.05, 0.58],
+                    hips: [0.06, 0.64],
+                    hands: [[0.0, 0.46], [0.0, 0.48]],
+                },
+            )
+        }
+        Act::LimbTree => {
+            // Focused crouched diagonal trimming chop along a fallen trunk (1.04 s).
+            let theta = t * TAU / 1.04;
+            let u = 0.5 - 0.5 * (theta - 0.22 * (2.0 * theta).sin()).cos();
+            over = false;
+            let right = Side { m: lead.m, k: 0, x: bone::sign(0) };
+            let left = Side { m: lead.m, k: 1, x: bone::sign(1) };
+            let twist = lerp(0.18, -0.18, u);
+            a.feet = [Vec2::new(-0.18, -0.06), Vec2::new(0.18, 0.08)];
+            a.turns = [-0.22, 0.22];
+            a.shift.y -= 0.19 + 0.05 * u;
+            a.shift.z += 0.04;
+            a.knees = 0.19 + 0.05 * u;
+            a.pelvis.x += 0.16;
+            a.waist.x += 0.26 + 0.06 * u;
+            a.waist.y += twist * 0.5;
+            a.chest.x += 0.15 + 0.05 * u;
+            a.chest.y += twist * 0.4;
+            a.head += Vec3::new(0.20, -twist * 0.4, 0.0);
+            a.weight = lerp(-0.10, 0.12, u);
+            a.shrug(0.04, 0.06);
+            a.look = 0.90;
+            let along = Vec3::new(0.0, lerp(0.58, 0.08, u), lerp(0.81, 0.99, u)).normalize();
+            let palm = Vec3::new(-0.92, 0.05, 0.36).normalize();
+            a.hands[0] = Hold::On(
+                right
+                    .air(
+                        lerp(0.20, 0.04, u),
+                        lerp(1.20, 0.92, u),
+                        lerp(0.26, 0.42, u),
+                        along,
+                        palm,
+                    )
+                    .elbow(right.x * 0.64, -0.72, 0.22, 0.78),
+            );
+            a.hands[1] = Hold::On(
+                left
+                    .air(
+                        lerp(-0.04, 0.12, u),
+                        lerp(1.08, 0.86, u),
+                        lerp(0.24, 0.36, u),
+                        along,
+                        palm,
+                    )
+                    .elbow(left.x * 0.60, -0.74, 0.22, 0.76),
+            );
+            a.digits[0] = Digits::fist();
+            a.digits[1] = Digits::fist();
+            (
+                0,
+                Pace {
+                    head: [0.05, 0.60],
+                    trunk: [0.05, 0.58],
+                    hips: [0.06, 0.64],
+                    hands: [[0.0, 0.46], [0.0, 0.48]],
+                },
+            )
+        }
+        Act::SplitLog => {
+            // Overhead vertical two-handed log-splitting cleave (1.12 s period).
+            let theta = t * TAU / 1.12;
+            let strike = 0.5 - 0.5 * (theta - 0.24 * (2.0 * theta).sin()).cos();
+            over = false;
+            let right = Side { m: lead.m, k: 0, x: bone::sign(0) };
+            let left = Side { m: lead.m, k: 1, x: bone::sign(1) };
+            let pitch = lerp(-0.04, 0.28, strike);
+            let drop = lerp(0.01, 0.13, strike);
+            a.feet = [Vec2::new(-0.19, -0.04), Vec2::new(0.19, 0.04)];
+            a.turns = [-0.18, 0.18];
+            a.shift.y -= drop;
+            a.shift.z += 0.035 * pitch.max(0.);
+            a.knees = 0.06 + 0.11 * drop / 0.13;
+            a.pelvis.x += 0.09 * pitch;
+            a.waist.x += 0.18 * pitch + 0.05;
+            a.chest.x += 0.14 * pitch + 0.04;
+            a.head += Vec3::new(0.10 + 0.10 * pitch, 0., 0.);
+            a.shrug(0.04, 0.07);
+            a.look = 0.90;
+            let along = Vec3::new(0.0, lerp(0.78, 0.10, strike), lerp(0.62, 0.99, strike)).normalize();
+            let palm = Vec3::new(-0.94, 0.04, 0.34).normalize();
+            a.hands[0] = Hold::On(
+                right
+                    .air(
+                        0.05,
+                        lerp(1.40, 0.98, strike),
+                        lerp(0.24, 0.38, strike),
+                        along,
+                        palm,
+                    )
+                    .elbow(right.x * 0.56, -0.72, 0.24, 0.78),
+            );
+            a.hands[1] = Hold::On(
+                left
+                    .air(
+                        0.05,
+                        lerp(1.32, 0.92, strike),
+                        lerp(0.22, 0.34, strike),
+                        along,
+                        palm,
+                    )
+                    .elbow(left.x * 0.56, -0.72, 0.24, 0.78),
+            );
+            a.digits[0] = Digits::fist();
+            a.digits[1] = Digits::fist();
+            (
+                0,
+                Pace {
+                    head: [0.05, 0.60],
+                    trunk: [0.05, 0.58],
+                    hips: [0.06, 0.64],
+                    hands: [[0.0, 0.46], [0.0, 0.48]],
+                },
+            )
+        }
+        Act::DragLog => {
+            // Steady forward-leaning hauling stance compatible with walking.
+            over = false;
+            let bob = (t * 2.2).sin() * 0.012;
+            let right = Side { m: lead.m, k: 0, x: bone::sign(0) };
+            let left = Side { m: lead.m, k: 1, x: bone::sign(1) };
+            a.shift.y -= 0.08 + bob.abs() * 0.35;
+            a.pelvis.x += 0.12;
+            a.waist.x += 0.16 + bob;
+            a.chest.x += 0.10;
+            a.head += Vec3::new(-0.16, 0.0, 0.0);
+            a.shrug(0.05, -0.04);
+            a.look = 0.7;
+            let along = Vec3::new(0.0, -0.45, 0.89).normalize();
+            let palm = Vec3::new(-0.88, -0.15, 0.42).normalize();
+            a.hands[0] = Hold::On(
+                right
+                    .air(0.20, 0.98 + bob, 0.16, along, palm)
+                    .elbow(right.x * 0.58, -0.78, 0.18, 0.75),
+            );
+            a.hands[1] = Hold::On(
+                left
+                    .air(0.20, 0.98 - bob, 0.16, along, palm)
+                    .elbow(left.x * 0.58, -0.78, 0.18, 0.75),
+            );
+            a.digits[0] = Digits::fist();
+            a.digits[1] = Digits::fist();
+            (
+                0,
+                Pace {
+                    head: [0.05, 0.60],
+                    trunk: [0.05, 0.58],
+                    hips: [0.06, 0.64],
+                    hands: [[0.0, 0.48], [0.0, 0.48]],
+                },
+            )
         }
         Act::Tell => {
             over = false;
