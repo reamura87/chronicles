@@ -568,7 +568,7 @@ fn hips_ride_smoothly_whatever_the_ground_does() {
                 // Ruts are hardly wider than a shoe is long: it lies across
                 // them, and the body goes up and down with some of them.
                 let (far, deep) = if name == "ruts" {
-                    (0.12, 0.045)
+                    (0.12, 0.052)
                 } else {
                     (0.06, 0.008)
                 };

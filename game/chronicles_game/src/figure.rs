@@ -480,6 +480,8 @@ pub struct Pose {
     /// The expression shown now, eased toward the direction.
     pub(super) face:face::Expression,
     smile_velocity:f32,
+    /// Half way to that face: what the shown one goes after.
+    toward:face::Expression,
     idle:Idle,
     /// The frame of the stride the studio showed last.
     shown:Option<f32>,
@@ -487,6 +489,9 @@ pub struct Pose {
     /// Where they are drawn, and how fast that goes: behind the place the
     /// world has them at while they gather pace, and slowing down into it.
     trail:chronicles_motion::gait::Trail,
+    /// How they come round to another way, and which one that is.
+    swivel:chronicles_motion::swivel::Swivel,
+    bound:Option<f32>,
     /// How far they have stepped up to somebody, and how fast they go.
     aside:Vec3,
     pace:Vec3,
@@ -517,6 +522,19 @@ fn ease_smile(value:f32, velocity:&mut f32, goal:f32, dt:f32)->f32 {
     let drive=*velocity+rate*error;
     *velocity=(*velocity-rate*drive*dt)*decay;
     goal+(error+drive*dt)*decay
+}
+
+/// One step from the face `now`, by way of the one `between`, to `goal`: two
+/// eases in a row, so that no muscle starts or stops with a jerk. Blood takes
+/// longer to rise into the cheeks than they take to move.
+fn settle(between:face::Expression,now:face::Expression,goal:face::Expression,dt:f32)->(face::Expression,face::Expression) {
+    let by=|rate:f32| 1.-(-rate*dt).exp();
+    let step=|from:face::Expression,to:face::Expression| {
+        let on=from.pass(to,by(20.),by(15.),by(30.));
+        face::Expression {blush:from.blush+(to.blush-from.blush)*by(5.),..on}
+    };
+    let between=step(between,goal);
+    (between,step(now,between))
 }
 
 impl Pose{
@@ -601,6 +619,8 @@ impl Pose{
     /// The hand this resident gestures with: 0 the right, 1 the left.
     pub(super) fn handed(&self)->usize {self.body.person.handed()}
     pub(super) fn broad(&self)->bool {self.profile.broad}
+    /// How far they are out of breath, 0 to 1.
+    pub(super) fn winded(&self)->f32 {self.body.person.winded()}
     /// See [`stiffness`].
     pub(super) fn stiff(&self)->f32 {stiffness(self.profile)}
     /// What can be done with their hair as they wear it now.
@@ -748,7 +768,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
             commands.spawn((ResidentVisual(id),Visibility::default(),
                 Transform::from_translation(previous).with_scale(Vec3::splat(p.scale())),
                 Pose {study,idle:Idle::default(),facing:0.,landing:None,direction:Direction::default(),face:face::Expression::default(),
-                    smile_velocity:0.,shown:None,previous,trail:chronicles_motion::gait::Trail::new(previous),aside:Vec3::ZERO,pace:Vec3::ZERO,slip:Vec3::ZERO,stride:Stride::default(),body,dress:hair_motion::Dress::default(),
+                    smile_velocity:0.,toward:default(),shown:None,previous,trail:chronicles_motion::gait::Trail::new(previous),swivel:default(),bound:None,aside:Vec3::ZERO,pace:Vec3::ZERO,slip:Vec3::ZERO,stride:Stride::default(),body,dress:hair_motion::Dress::default(),
                     tears:tears::Tears::new(p.seed),sight:default(),profile:p,lod:0,lod_dt:0.})).id()
         };
         // The clothes are cut to all of the skin before any of it is hidden.
@@ -894,6 +914,8 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         let jumped=moved.length()>1.2;
         if jumped {pose.trail.carry(moved);}
         pose.previous=position;
+        // The player's body answers the keys at once.
+        pose.trail.brisk=me.as_ref()==Some(&resident.0);
         pose.stride=Stride {passed,position,moved,jumped,..default()};
         if role.is_none_or(|r|r==talk::Role::Free) && thrown.is_none() {pose.goes(running,dt,wall,&afloat,(who,&others));}
     }
@@ -948,11 +970,12 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         // Speech parts the lips over whatever the mood holds.
         goal.open=goal.open.max(direction.speech);
         let gaze=std::mem::take(&mut goal.gaze);
-        let mut eased=pose.face.lerp(goal,1.-(-9.*wall).exp());
+        // A face sets off softly and settles softly, the eyes before the mouth.
+        // A nod or a laugh moves the head quicker than a face settles.
+        let (toward,mut eased)=settle(pose.toward,pose.face,goal,wall);
+        pose.toward=toward;
         eased.smile=ease_smile(pose.face.smile,&mut pose.smile_velocity,goal.smile,wall);
         let fast=pose.face.lerp(goal,1.-(-28.*wall).exp());
-        // A nod or a laugh moves the head quicker than a face settles.
-        eased.head=pose.face.head.lerp(goal.head,1.-(-16.*wall).exp());
         if direction.voiced {
             // The synthesizer already blends phones and measures their energy.
             // A second time filter here would lag releases and miss closures.
@@ -977,6 +1000,7 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             still:bare || editor.open && !direction.awake,
             look:direction.look,
             nod:eased.nod(),
+            bound:pose.bound.filter(|_|!bare && !s.afloat),
             lies:direction.lies,
             ail:if bare {default()} else {direction.ail},
             cough:direction.cough.filter(|_|!bare),
@@ -1068,6 +1092,11 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
                 aim+=hold*Vec2::new(to.x.atan2(to.z)/0.43,to.y.atan2(to.xz().length())/0.27);
             }
         }
+        else if pose.lod==0 && !editor.open {
+            // Eyes rest on one thing and then on another, whoever watches.
+            let beat=(clock*0.55).floor() as f32+(pose.profile.seed%977) as f32;
+            aim.x+=0.26*(beat*4.63).sin();
+        }
         if let Some(rests)=direction.fixed {aim=rests;}
         let aim=aim.clamp(Vec2::NEG_ONE,Vec2::ONE);
         // An eye is thrown from one place to the next.
@@ -1101,22 +1130,26 @@ fn still()->chronicles_motion::person::Mood {
 }
 
 pub(super) fn joints(
-    mut frame: Local<u32>,
-    roots:Query<(&Pose,&ResidentVisual)>,
+    time:Res<Time>,
+    roots:Query<&Pose>,
     mut joints:Query<(&ChildOf,&body::Joint,&mut Transform)>,
 ) {
-    *frame=frame.wrapping_add(1);
+    // From afar a body takes a step every second or third frame. Its joints
+    // glide from one to the next, so that nobody is seen to stutter.
+    let glides=[26.,18.].map(|k|1.-(-k*time.delta_secs()).exp());
     for (parent,joint,mut t) in &mut joints {
-        if let Ok((pose,r))=roots.get(parent.parent()) {
-            let slot=roster::index_of(&r.0).unwrap_or(0) as u32;
-            let skip=match pose.lod {
-                0=>false,
-                1=>(*frame+slot)%2!=0,
-                2=>(*frame+slot)%4!=0,
-                _=>true,
+        if let Ok(pose)=roots.get(parent.parent()) {
+            let to=pose.body.joint(joint.0);
+            let by=match pose.lod {
+                0=>1.,
+                1=>glides[0],
+                2=>glides[1],
+                _=>continue,
             };
-            if skip {continue;}
-            *t=pose.body.joint(joint.0);
+            let to=if by<1. && t.translation.distance_squared(to.translation)<0.09 {
+                Transform {translation:t.translation.lerp(to.translation,by),rotation:t.rotation.slerp(to.rotation,by),scale:to.scale}
+            } else {to};
+            t.set_if_neq(to);
         }
     }
 }

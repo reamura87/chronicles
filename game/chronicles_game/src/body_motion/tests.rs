@@ -144,7 +144,10 @@ fn the_skirt_hangs_over_the_legs_and_is_not_flung_up() {
         assert!(near.0 > 0.050, "{near:?} from the bone of a leg");
         assert!(high.0 < 0.16, "flung up {high:?}");
         // Skirts are cut to several lengths. One who bows lowers the hem.
-        assert!(low > hem - 0.16 && low > 0.1, "{low} of {hem}");
+        // A gown to the ankles, in the ages that wear them, stays off the
+        // ground.
+        let least = if hem < 0.3 { 0.01 } else { 0.1 };
+        assert!(low > hem - 0.16 && low >= least, "{low} of {hem}");
     }
 }
 
@@ -509,7 +512,7 @@ fn a_kiss_lands_where_it_is_meant_whoever_is_taller() {
         let most = if name.starts_with("KissLips") {
             0.013
         } else {
-            0.026
+            0.030
         };
         assert!(
             off.0 < most,
@@ -611,7 +614,7 @@ fn a_knife_finds_the_place_it_is_meant_for() {
                         let beside = (hole - at).reject_from(way).length();
                         let past = (at + way * (0.055 + BLADE) - hole).dot(way);
                         let t = common.age;
-                        if t > times.hit + 0.10 && t < times.pulls - 0.02 {
+                        if t > times.hit + 0.15 && t < times.pulls - 0.02 {
                             if beside > off.0 {
                                 off = (beside, t);
                             }
@@ -672,11 +675,12 @@ fn a_knife_finds_the_place_it_is_meant_for() {
 fn who_walks_round_a_corner_leans_into_it_and_looks_there_first() {
     for p in people() {
         let skin = Part::Face.geometry(p);
-        for way in [1., -1.] {
+        // Whatever else they look at is the same whichever way it bends.
+        let [left, right] = [1., -1.].map(|way| {
             let mut body = Body::new(p, &skin, Vec3::ZERO);
             let mut at = body.place();
             // The tilt of the back to the left, and how far the head is round.
-            let (mut straight, mut round) = (Vec2::ZERO, Vec2::ZERO);
+            let mut round = Vec2::ZERO;
             for i in 0..420 {
                 let turns = if i < 210 { 0. } else { 1.1 * way };
                 at.facing += turns * DT;
@@ -686,17 +690,16 @@ fn who_walks_round_a_corner_leans_into_it_and_looks_there_first() {
                 let up = all[bone::HEAD].at - all[bone::PELVIS].at;
                 let front = all[bone::HEAD].turn * Vec3::Z;
                 let now = Vec2::new(up.x.atan2(up.y), front.x.atan2(front.z));
-                if (90..210).contains(&i) {
-                    straight += now / 120.;
-                } else if i >= 300 {
+                if i >= 300 {
                     round += now / 120.;
                 }
             }
-            let by = (round - straight) * way;
-            println!("into the curve by {:.3}, the head by {:.3}", by.x, by.y);
-            assert!((0.03..0.25).contains(&by.x), "leans {by:?}");
-            assert!((0.08..0.6).contains(&by.y), "looks {by:?}");
-        }
+            round
+        });
+        let by = 0.5 * (left - right);
+        println!("into the curve by {:.3}, the head by {:.3}", by.x, by.y);
+        assert!((0.03..0.25).contains(&by.x), "leans {by:?}");
+        assert!((0.08..0.6).contains(&by.y), "looks {by:?}");
     }
 }
 

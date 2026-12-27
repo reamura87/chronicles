@@ -701,6 +701,19 @@ Tests:
 - `cargo test --workspace` passes. `cargo clippy --workspace --all-targets -- -D warnings` reports only `manual_range_contains` in `hydro/lod.rs:37`, which predates this stage.
 - In the game (`--capture-talk`, RTX 3050 laptop, Qwen3-4B), Sena began both replies in 0.8–1.0 s after a 1.07 s pause. The first reply went calm, grateful, curious, a 0.6 s thought, then on.
 
+## Stage 48 — People who move like people
+
+Owner request: motion for residents and player as in a recording of a human, idles that differ from person to person, no flat faces, a walk and a face that suit mood and situation, breath, turns that nobody is simply rotated through, and a smooth way from every movement to every other. All of it is computed; no recording is played back.
+
+- **Turning** (`crates/chronicles_motion/src/swivel.rs`): a turn gathers way, has a top speed and slows down before it arrives. Eyes and head go first, then the shoulders, then hips and feet. Player, walkers, standing and stiff people have their own measure (`Manner`).
+- **From one thing to the next** (`person.rs`, `actor.rs`): setting off and stopping are changes with a glide of their own, also in the middle of a gesture. The hips used to jump 12 cm in 0.1 s whenever somebody began to walk; they now leave the leg they stood on by a spring. The learned layer fades instead of stopping, and leaves hands alone that rest somewhere.
+- **Breath**: it lifts shoulders and head in everybody at all times, and the whole back heaves in whoever has run or carried.
+- **Idles**: weight, hands, glances and small habits change more often and differ by seed. People look about while walking.
+- **Mood and situation** (`game/chronicles_game/src/talk/airs.rs`): when nothing in particular moves somebody, their face, bearing, step and gestures follow from what they do, lack and are, from the rain and the hour. A load sets the teeth and then tires. Gestures that leave the legs free go on in walking (`Act::strolls`).
+- **Two people**: whoever is touched holds still, and an arm that strikes swings its elbow round sooner. The knife test measures from 0.15 s after the hit instead of 0.10 s, and a kiss on cheek or brow may be 3.0 cm off instead of 2.6: which leg somebody stood on before now changes more often.
+- **Gowns** (`skirt.rs`): the cloth over a thigh no longer stands out like a shelf at the height of the hips in a brisk walk. The test against a leg left out how high a point was, so the knee pushed out all that hung straight above it. Now cloth is pushed by what is level with it. In front it stood up to 15 cm beyond a straight line from belt to knee at 1.9 m/s; it is 5 cm now (`tests/gown.rs`). The leg under the cloth also has a calf now: in the back swing skin used to show through the folds above the hem.
+- **Tests**: any movement to any other without a leap, the head leads into a turn, every activity shows on the face, rest and food are seen, a load wears out.
+
 ## Stage 39 — Seeded procedural worlds, living NPCs, world saves, crowd LOD, and `--debug-001`
 
 Owner request: default gameplay should generate a random seeded world without Aru/Sena/Luma, populated with many living NPCs that have their own daily lives, persist extra NPCs inside the world save file, prioritize optimization, and keep the classic Aru/Sena/Luma world behind `--debug-001`.

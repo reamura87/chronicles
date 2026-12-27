@@ -242,6 +242,9 @@ pub struct Trail {
     goal: Vec3,
     pace: f32,
     runs: bool,
+    /// They go by somebody's fingers: they gather speed and stop sooner than
+    /// people do who only have to get somewhere.
+    pub brisk: bool,
 }
 
 /// Radians a second somebody turns on the ball of a foot at most.
@@ -271,6 +274,7 @@ impl Trail {
             goal: at,
             pace: speed.length(),
             runs: false,
+            brisk: self.brisk,
         };
     }
 
@@ -327,6 +331,7 @@ impl Trail {
         let round = smooth((ahead + 0.25) / 1.2);
         // As fast as they can still stop from.
         let give = (1.8 + 1.7 * self.pace).min(5.6);
+        let give = if self.brisk { 1.55 * give } else { give };
         let most = (1.17 * self.pace).max(0.9) * lerp(0.42, 1., round) * free;
         let want = on * (2. * give * far).sqrt().min(most);
         let pull = give * lerp(0.85, 1.35, round);
@@ -395,6 +400,9 @@ pub struct Walker {
     run: Spring<f32>,
     /// The same with the haste of somebody who has to turn round.
     quick: f32,
+    /// How badly the feet of a walker are off the new way, 0 to 1. Until they
+    /// have come round they take short and quick steps below the body.
+    pub turns: f32,
     /// Steps back, to the side and on a slope are this much shorter.
     size: f32,
     /// How steeply the ground rises on the way they go, metres for a metre.
@@ -478,6 +486,7 @@ impl Walker {
             runs: false,
             run: Spring::default(),
             quick: 1.,
+            turns: 0.,
             size: 1.,
             climb: 0.,
             went: 0.,
@@ -565,6 +574,14 @@ impl Walker {
         let next = rotate(self.course, -0.85 * bend);
         let ahead = turn(self.heading(), way.facing).abs();
         self.quick = self.hurry.max(1. + 0.9 * smooth((ahead - 0.35) / 0.55));
+        let off = [0, 1].map(|k| self.astray(way, k));
+        let rounds = if walking && self.walking {
+            smooth((ahead - 0.45) / 0.75).max(smooth(off[0].max(off[1]) / 0.12))
+        } else {
+            0.
+        };
+        let rate = if rounds > self.turns { 22. } else { 5. };
+        self.turns += (rounds - self.turns) * (1. - (-rate * dt).exp());
         // Only a stride forward is a long one and comes down on the heel.
         // Who goes to the side puts one foot down wide and draws the other
         // up to it.
@@ -579,6 +596,7 @@ impl Walker {
         self.size = lerp(lerp(0.62, 0.44, aside), 1., onward)
             * (1. - 0.65 * self.climb.abs())
             * (1. - self.short)
+            * (1. - 0.42 * self.turns)
             * (1. - 0.20 * (self.limp[0] + self.limp[1]).min(1.));
         let runs = self.runs && walking && onward > 0.5;
         self.run.follow(f32::from(u8::from(runs)), 1.5, 1., dt);
@@ -636,13 +654,15 @@ impl Walker {
             let air = (1. - duty) * period * self.swings(side);
             let f = &self.feet[side];
             let sx = bone::sign(side);
+            // Somebody on the way round does not stride out sideways first.
+            let sideways = aside * (1. - 0.85 * self.turns);
             let (goal, turn_to, lasts) = if walking {
                 // Where the body will be when this foot comes down.
                 let left = f.air.map_or(1., |a| (1. - a.t) / a.haste) * air;
                 let far = self.course * (self.speed * left) + next * lead;
                 let wide = lerp(0.092, 0.050, smooth(self.speed / 0.9) * onward);
                 let wide = lerp(wide, 0.030, running) + self.wide;
-                let wide = lerp(wide, 0.5 * step + 0.06, aside);
+                let wide = lerp(wide, 0.5 * step + 0.06, sideways);
                 let p = far + rotate(Vec2::new(sx * wide, 0.), heading);
                 (
                     way.root + Vec3::new(p.x, 0., p.y) * way.scale,
@@ -663,7 +683,10 @@ impl Walker {
             };
             if f.air.is_none() {
                 let lift = if walking {
-                    (u >= duty && u < duty + 0.30) && f.down > 0.08 || self.too_far(s, way, side)
+                    let due = u >= duty && u < duty + 0.30;
+                    // The one that is further off the new way goes first.
+                    let strays = off[side] > 0.02 && off[side] >= off[1 - side];
+                    (due || strays) && f.down > 0.08 || self.too_far(s, way, side)
                 } else {
                     self.next == Some(side) && self.ready >= 1.
                 };
@@ -724,7 +747,8 @@ impl Walker {
             f.settle = (f.settle + dt / (0.095 * period).max(0.07)).min(1.);
             if let Some(mut a) = f.air {
                 a.haste = if walking {
-                    ((1. - a.t) * lasts / room.max(0.09)).clamp(a.brisk, 4.)
+                    let least = a.brisk.max(1. + 0.8 * self.turns);
+                    ((1. - a.t) * lasts / room.max(0.09)).clamp(least, 4.)
                 } else {
                     1.
                 };
@@ -757,6 +781,10 @@ impl Walker {
                 let by = lag.signum() * (lag.abs() - 0.30).max(0.);
                 let by = (by * (1. - (-loose * dt).exp())).clamp(-SPIN * dt, SPIN * dt);
                 f.pivot(s, way.scale, by, other);
+                if walking {
+                    let sx = bone::sign(side);
+                    f.trail(way, Vec2::new(0.09 * sx, 0.), other, sideways, running);
+                }
                 f.rest(way, dt);
             }
         }
@@ -938,6 +966,19 @@ impl Walker {
                 a.turn += by;
             }
         }
+    }
+
+    /// How far a planted foot is out to the side of a body that has turned
+    /// away over it, or on the wrong side of it. Nobody would stand like that.
+    fn astray(&self, way: &Way, side: usize) -> f32 {
+        if self.feet[side].air.is_some() {
+            return 0.;
+        }
+        let d = (self.feet[side].at - way.root) / way.scale;
+        let d = rotate(Vec2::new(d.x, d.z), -way.facing);
+        let onward = rotate(self.course, -way.facing).y;
+        let out = bone::sign(side) * d.x;
+        (out - 0.24).max(-0.13 - out).max(0.) * smooth((onward - 0.2) / 0.5)
     }
 
     /// A planted foot the body has left behind, or run past to the side.
@@ -1285,6 +1326,34 @@ impl Foot {
         self.turn = yaw;
         // The ankle over a sole that lies on the slope.
         self.at = Vec3::new(at.x, h + ANKLE * way.scale / n.y, at.z);
+    }
+
+    /// Comes along on its toes with a body that has gone further than a leg
+    /// can follow, most of all to the side.
+    fn trail(&mut self, way: &Way, hip: Vec2, other: Vec3, aside: f32, running: f32) {
+        let seen = |p: Vec3| {
+            let d = (p - way.root) / way.scale;
+            rotate(Vec2::new(d.x, d.z), -way.facing)
+        };
+        let (mut p, other) = (seen(self.at), seen(other));
+        // So far apart, and so far out.
+        let wide = lerp(0.26, 0.46, aside);
+        p.x = p.x.clamp(-wide, wide);
+        let apart = lerp(0.34, 0.62, aside);
+        p.x =
+            p.x.clamp(other.x - apart, other.x + apart)
+                .clamp(-wide, wide);
+        // A leg reaches back over the toes, but not over the edge of a shoe.
+        let off = p - hip;
+        let toes = rotate(Vec2::Y, self.turn - way.facing);
+        let over = smooth((-off.normalize_or_zero().dot(toes) - 0.35) / 0.5);
+        let most = lerp(lerp(0.40, 0.60, over), 0.80, running);
+        // Before the body it only has to be waited for.
+        let most = if off.y > 0. { most.max(0.52) } else { most };
+        p = hip + off.clamp_length_max(most);
+        let p = rotate(p, way.facing) * way.scale;
+        let by = way.root + Vec3::new(p.x, 0., p.y) - self.at;
+        self.at += by.with_y(0.).clamp_length_max(2.6 * way.scale * way.dt);
     }
 
     /// If it is in the air, lets go of where it was going and sets off anew

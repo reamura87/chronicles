@@ -164,6 +164,8 @@ The same run writes `lip-slim.png`, `lip-rounded.png`, `lip-heart.png`, `lip-nat
 
 ### Face and motion integration
 
+A resident's face is made anew only when the feeling, its strength or its showing changes (`Part::worn` in `talk/stage.rs`), so that everybody can wear one without costing a mesh every frame. Near by, eyes that nothing holds go from one thing to another about every two seconds.
+
 Keep the signed lip rings, lid indices and 57 × 9 corneal cap layout stable. The medial taper is applied in `Face::deform` before the shared closure arc so that the cornea, eyelids and lash roots agree. `caruncle` modifies the first cap in place after UV projection, without appending vertices. The alpha channel of the eye cap stores normalized distance from the moving lower lid. The meniscus follows that contour even while the iris moves. The film thickens with the rig's pout channel and vanishes at full closure. Keep this channel intact when adding separate tear drops. The three rest poses are smoothed once with the eyelid and inner lip boundaries pinned. Outer lip rings blend into the skin. The face vertex alpha carries inverse lip wetness through the subdivision pass. The shader reads this channel independently of the continuous skin UVs. The facial sliders do not rebind the body.
 
 ## Geometry and motion

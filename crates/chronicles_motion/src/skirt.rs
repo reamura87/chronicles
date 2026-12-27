@@ -14,6 +14,7 @@ use crate::{
     skin::Blend,
 };
 use glam::{Mat3, Quat, Vec2, Vec3};
+use std::cell::Cell;
 
 /// Points of the net round the body and from the belt to the hem.
 pub const ROUND: usize = 36;
@@ -23,13 +24,24 @@ const HELD: usize = 2;
 const COUNT: usize = ROUND * DOWN;
 /// How far the net stays off the skin: the cloth and the inside of a pleat.
 const OFF: f32 = 0.013;
+/// How far the calf stands out behind the straight line from knee to ankle, with
+/// room for the inside of the folds that lie on it.
+const CALF: f32 = 0.018;
+
+/// Two ends, how thick each is, and how much thicker it is between them.
+type Limb = (Vec3, Vec3, f32, f32, f32);
+
+/// How thick a limb is with cloth on it, `t` of the way along.
+fn girth((_, _, thick, thin, belly): Limb, t: f32) -> f32 {
+    lerp(thick, thin, t) + belly * 4. * t * (1. - t) + OFF
+}
 
 /// What the cloth can lie against, in the model space of the figure.
 #[derive(Clone, Copy, Debug)]
 struct Body {
     held: [Vec3; ROUND * HELD],
-    /// Thigh and shin of both legs: two ends and how thick each is.
-    limbs: [(Vec3, Vec3, f32, f32); 4],
+    /// Thigh and shin of both legs.
+    limbs: [Limb; 4],
     hips: (Vec3, Quat),
     /// Wrist and fingertips of both hands, then the lower half of both
     /// forearms, elbow end first.
@@ -53,6 +65,48 @@ pub struct Skirt {
 
 const fn id(c: usize, r: usize) -> usize {
     r * ROUND + c % ROUND
+}
+
+/// The ground round somebody's feet, asked for once at each corner of a small
+/// grid and only where cloth comes down to it. Every point of a long gown
+/// wants to know it some forty times in a step, and the ground is slow to
+/// answer.
+struct Near([Cell<f32>; SPOTS * SPOTS]);
+
+/// Corners on a side, and how far apart, in metres.
+const SPOTS: usize = 9;
+const APART: f32 = 0.2;
+
+impl Default for Near {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Cell::new(f32::NAN)))
+    }
+}
+
+impl Near {
+    fn at(&self, p: Vec3, floor: &dyn Fn(Vec3) -> f32) -> f32 {
+        let half = (SPOTS / 2) as f32;
+        let (x, z) = (p.x / APART + half, p.z / APART + half);
+        let most = (SPOTS - 1) as f32;
+        if !(0. ..most).contains(&x) || !(0. ..most).contains(&z) {
+            return floor(p);
+        }
+        let (i, j) = (x as usize, z as usize);
+        let corner = |i: usize, j: usize| {
+            let known = &self.0[j * SPOTS + i];
+            if known.get().is_nan() {
+                let at = Vec3::new((i as f32 - half) * APART, 0., (j as f32 - half) * APART);
+                known.set(floor(at));
+            }
+            known.get()
+        };
+        let (u, v) = (x.fract(), z.fract());
+        lerp(
+            lerp(corner(i, j), corner(i + 1, j), u),
+            lerp(corner(i, j + 1), corner(i + 1, j + 1), u),
+            v,
+        )
+    }
 }
 
 impl Skirt {
@@ -121,6 +175,7 @@ impl Skirt {
                     knee.at + front * 0.009,
                     0.092 * s.limbs[2],
                     0.066 * s.limbs[2].sqrt(),
+                    0.,
                 )
             } else {
                 let knee = part(side, bone::SHIN);
@@ -131,6 +186,7 @@ impl Skirt {
                     foot.at + back * 0.006,
                     0.066 * s.limbs[3],
                     0.044,
+                    CALF,
                 )
             }
         };
@@ -194,6 +250,8 @@ impl Skirt {
             let at = way.root + facing * p * way.scale;
             ((way.ground)(at.x, at.z) - way.root.y) / way.scale
         };
+        let near = Near::default();
+        let floor = |p: Vec3| near.at(p, &floor);
         let dt = way.dt.clamp(0., 0.1);
         // How the figure itself has moved since, along its own axes.
         let moved = self.root.map(|(root, was)| {
@@ -350,6 +408,13 @@ impl Skirt {
         let level = tilt.inverse();
         let rest = s.rest[PELVIS];
         let presses = body.hands.map(|h| Press::new(h, &body.limbs));
+        // A leg that stands has the cloth all round it.
+        let upright = body.limbs.map(|(a, b, ..)| {
+            let d = b - a;
+            d.y.abs() > 0.62 * d.length()
+        });
+        let front = tilt * Vec3::Z;
+        let yaw = Quat::from_rotation_y(front.x.atan2(front.z));
         for i in ROUND * HELD..COUNT {
             let mut x = self.at[i];
             let mut touched = false;
@@ -400,9 +465,22 @@ impl Skirt {
                     touched = true;
                 }
             }
-            for &(a, b, thick, thin) in &body.limbs {
+            let sewn = self.rest[i % ROUND + ROUND * (HELD - 1)];
+            let away = yaw * Vec3::new(sewn.x, 0., sewn.z - rest.z).normalize_or(Vec3::Z);
+            for (&limb, upright) in body.limbs.iter().zip(upright) {
+                let (a, b, ..) = limb;
+                if upright {
+                    // Out past it on its own side, also when it has slipped
+                    // through to the other.
+                    let by = past(limb, x, away);
+                    if by > 0. {
+                        x += away * by;
+                        touched = true;
+                    }
+                    continue;
+                }
                 let (p, t) = nearest(a, b, x);
-                let r = lerp(thick, thin, t) + OFF;
+                let r = girth(limb, t);
                 let off = x - p;
                 let far = off.length_squared();
                 if far < r * r && far > 1e-8 {
@@ -428,6 +506,14 @@ impl Skirt {
         }
     }
 
+    /// Puts it back the way it was sewn, for somebody too far off to watch it.
+    /// It settles by itself when it is moved again.
+    pub fn lay(&mut self) {
+        self.at.copy_from_slice(&self.rest);
+        self.speed.fill(Vec3::ZERO);
+        self.root = None;
+    }
+
     /// The net, row by row from the belt down.
     pub fn net(&self) -> &[Vec3] {
         &self.at
@@ -445,7 +531,7 @@ impl Body {
             held: std::array::from_fn(|i| self.held[i].lerp(o.held[i], t)),
             limbs: std::array::from_fn(|i| {
                 let (a, b) = (&self.limbs[i], &o.limbs[i]);
-                (a.0.lerp(b.0, t), a.1.lerp(b.1, t), b.2, b.3)
+                (a.0.lerp(b.0, t), a.1.lerp(b.1, t), b.2, b.3, b.4)
             }),
             hips: (
                 self.hips.0.lerp(o.hips.0, t),
@@ -476,7 +562,7 @@ struct Press {
 }
 
 impl Press {
-    fn new((wrist, tip): (Vec3, Vec3), limbs: &[(Vec3, Vec3, f32, f32); 4]) -> Self {
+    fn new((wrist, tip): (Vec3, Vec3), limbs: &[Limb; 4]) -> Self {
         let middle = (wrist + tip) * 0.5;
         // Between the legs it presses toward both.
         let (mut inner, mut total) = (Vec3::ZERO, 0.);
@@ -509,6 +595,33 @@ fn nearest(a: Vec3, b: Vec3, p: Vec3) -> (Vec3, f32) {
     let d = b - a;
     let t = ((p - a).dot(d) / d.length_squared().max(1e-9)).clamp(0., 1.);
     (a + d * t, t)
+}
+
+/// How far `p` has to go the way `out` points until it is clear of a limb. What passes over an end or
+/// under it is not in its way: the cloth over a thigh is not pushed out by the
+/// knee below it.
+fn past(limb: Limb, p: Vec3, out: Vec3) -> f32 {
+    let (a, b, ..) = limb;
+    let d = b - a;
+    let long = d.length_squared().max(1e-9);
+    let (_, t) = nearest(a, b, p);
+    let r = girth(limb, t);
+    // Out of a ball, or out of a rod once the way along it is left aside.
+    let leave = |off: Vec3, way: Vec3| {
+        let (k, along) = (way.length_squared().max(1e-6), off.dot(way));
+        let within = along * along - k * (off.length_squared() - r * r);
+        (within > 0.).then(|| (within.sqrt() - along) / k)
+    };
+    let flat = |v: Vec3| v - d * (v.dot(d) / long);
+    let Some(by) = leave(flat(p - a), flat(out)) else {
+        return 0.;
+    };
+    let t = (p + out * by - a).dot(d) / long;
+    if (0. ..=1.).contains(&t) {
+        return by;
+    }
+    let end = if t < 0. { a } else { b };
+    leave(p - end, out).unwrap_or(0.)
 }
 
 /// The visible cloth: every point of it, pleats and all, as it rides on the
@@ -626,5 +739,47 @@ impl Rider {
         let out = out.normalize_or(Vec3::Z);
         let around = (around - out * around.dot(out)).normalize_or(Vec3::X);
         (base, Mat3::from_cols(around, out.cross(around), out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_leg_pushes_only_the_cloth_that_lies_on_it() {
+        let (knee, foot) = (Vec3::new(0., 0.5, 0.2), Vec3::new(0., 0.1, 0.2));
+        let by = |p: Vec3| past((knee, foot, 0.067, 0.037, 0.), p, Vec3::Z);
+        // Straight above the knee, at the height of the hips.
+        assert_eq!(by(Vec3::new(0., 0.85, 0.1)), 0.);
+        // On the leg, behind it, and just over the end of it.
+        for p in [
+            Vec3::new(0.01, 0.3, 0.2),
+            Vec3::new(0., 0.4, 0.05),
+            Vec3::new(0., 0.55, 0.2),
+        ] {
+            let q = p + Vec3::Z * by(p);
+            let (on, _) = nearest(knee, foot, q);
+            assert!(q.z > 0.2 && q.distance(on) > 0.045, "{p} to {q}");
+        }
+        assert!(by(Vec3::new(0., 0.3, 0.4)) <= 0.);
+    }
+
+    #[test]
+    fn the_ground_is_asked_for_only_a_few_times() {
+        let asked = Cell::new(0);
+        let slope = |p: Vec3| {
+            asked.set(asked.get() + 1);
+            0.3 * p.x - 0.2 * p.z
+        };
+        let near = Near::default();
+        for k in 0..4000 {
+            let a = k as f32 * 0.37;
+            let p = Vec3::new(a.cos(), 0., a.sin()) * (0.6 * (k as f32 / 4000.));
+            assert!((near.at(p, &slope) - (0.3 * p.x - 0.2 * p.z)).abs() < 1e-4);
+        }
+        assert!(asked.get() <= SPOTS * SPOTS, "{}", asked.get());
+        // Farther out it is asked for itself.
+        assert!((near.at(Vec3::X * 3., &slope) - 0.9).abs() < 1e-5);
     }
 }

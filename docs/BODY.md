@@ -38,13 +38,19 @@ The game has had an analytic two-link solver for hip, knee and ankle since Stage
 
 Every frame the parts settle in the order they depend on each other: what the person means to do, the feet on the ground, the pelvis between them so that the weight stays over the soles, the spine, the head and what it looks at, the legs, and last the arms. A shoulder that goes up takes the other one along, a hand that is lifted is answered by the trunk, and a head that turns brings the chest after it.
 
+**Under the player's fingers.** `Trail::brisk` lets the player's body gather speed and stop half as quickly again as a resident does. While somebody comes round (`Walker::turns`) the steps are short and quick and stay below the hips; the foot that is furthest off the new way goes first, and one that is still down comes along on its toes rather than let the legs be pulled apart. The hips do not drop for it. `tests/player.rs` leads a body by all sorts of keys and holds it to that.
+
+**The axe** (`act::Swing`). Hands follow the haft: a blow is given as where the grip is and which way the haft points when it is ready, raised and in the wood, and both hands are worked out from that. The hips go first, then the chest, then the arms, and the blade lands 0.54 s after the click, when `timber.rs` lets the chips fly. Such acts (`Act::by_hand`) keep the learned motion off the arms. `tests/axe.rs` checks the blade, the edge and both hands. `Act::Mine` is such a blow with a pick, down on a boulder. `Act::Gather` reaches for what lies on the ground: the hand is on it at `GRABS`, it is in the bag at `STOWS`.
+
+**Loads** (`Act::Lift`, `Carry`, `Shoulder`, `PutDown`, `Browse`). `Ask::lies` says where a load stands, on the ground or on a table; the lower it is, the more the knees do. Both hands are under it at `HOLDS`, it is up at `LIFTED`, and they let go of it at `LEAVES`. `Act::afoot` names what goes on while somebody walks: the legs take shorter steps under a load. `tests/axe.rs` checks that both hands reach it and that nothing jumps.
+
 ## Breath, laughter and weeping
 
 Breath is under everything. Laughing and crying are ways of breathing: a laugh drives the air out in pushes until the lungs are empty, a sob takes it back in catches. Belly, chest, shoulders, head and jaw follow the same pushes, so they never disagree. A cough does it once more, with a hand that comes up in time.
 
 ## Gestures
 
-`act.rs` holds 58 of them, written as a few moments each: where the hips, the back, the head and each hand are meant to be, and how long it takes to get there. The body travels between them by itself, so any gesture can break off at any time and flow into any other. Contacts are places on that person's own skin (`marks.rs`), read off the finished mesh. A hand meets this person's mouth, whatever their build.
+`act.rs` holds 70 of them, written as a few moments each: where the hips, the back, the head and each hand are meant to be, and how long it takes to get there. The body travels between them by itself, so any gesture can break off at any time and flow into any other. Contacts are places on that person's own skin (`marks.rs`), read off the finished mesh. A hand meets this person's mouth, whatever their build.
 
 `talk/bearing.rs` gives each expression its rows of gestures. A resident's expression seed picks a signature among them, so one person covers their mouth when they laugh and another holds their belly. `follows` links feelings: whoever goes from joy to a fright, to anger and to tears passes through what connects them.
 
@@ -70,9 +76,21 @@ Two residents who love each other sometimes take hands after a talk. They walk t
 - The eyes of the dead go dull and do not follow anybody.
 - Nobody under eighteen exists in this version of the game.
 
+## Coming round
+
+Nobody is ever set to another heading. `swivel.rs` gives a turn weight: it gathers way, is held to a top speed and slows down before it gets there. The player answers the keys quickest, whoever walks is next, whoever stands takes their time, and stiff or heavy people take longer. `Ask::bound` tells the body where the turn will end, so the eyes and the head set out first, the shoulders follow, and the hips and feet come last, step by step. What lies less than about 22° to the side is only looked at, unless the hands have something to do there.
+
+## From one thing to the next
+
+Whatever is shown is where the next thing starts, with the speed it has. Setting off and stopping count as such a change too, also in the middle of a gesture. The hips leave the leg they stood on in their own time instead of jumping between the feet. The learned layer (`neural.rs`) fades in and out, and it only leads arms that hang: a hand on the hip, behind the back or at the chin stays where it is. `Act::strolls` marks what can go on while the legs walk, such as a hand at the chin, arms round oneself or a wiped eye.
+
+## What somebody goes about with
+
+`talk/airs.rs` sees to it that no face is empty. When nothing in particular moves somebody, what they wear follows from what they are doing (`Activity`), how rested and fed they are, their strain, their nature, the rain and the hour. It holds for 9 to 18 seconds and then gives way to something else that suits the same day. Face, bearing, gestures, length of step and sway of the hips all follow it. Whoever carries something sets their teeth at first and tires after five seconds; a load and a run both leave them out of breath, and the back heaves with it until they have got it back. Everybody also has a step, a swing of the arms and a sway of their own, by their seed.
+
 ## Standing about and curves
 
-Whoever has rested for a moment does one small thing every nine to thirteen seconds: a sigh, a shoulder rolled loose, a stiff neck, rocking on the soles, a look about. Low spirits sigh more, a tense body shrugs more. Whoever walks round a corner leans into it with the whole body, and the eyes are there first.
+Whoever has rested for a moment does one small thing every seven to ten seconds: a sigh, a shoulder rolled loose, a stiff neck, rocking on the soles, a look about. Low spirits sigh more, a tense body shrugs more. Whoever walks round a corner leans into it with the whole body, and the eyes are there first.
 
 ## Tears
 

@@ -62,6 +62,9 @@ pub(super) struct Part {
     begun: u32,
     /// Seconds they have lived on this stage.
     clock: f32,
+    /// The face they wore last, for what, how much of it and in which showing.
+    /// It is made anew only when one of these changes.
+    worn: Option<((Persona, Cue, f32, u64), figure::face::Expression)>,
     /// How near they have settled to the person they talk with.
     apart: Option<f32>,
     /// The room the player and the one they speak to have made for it.
@@ -628,13 +631,54 @@ pub(super) fn play(
             });
             let own = blade::killer(person, blade.armed(i), blade.haunted.filter(|_| i == me));
             let frets = own.map(|(cue, k)| (cue, k / 0.7)).or(flees).or(frets);
-            let felt = frets.or(ails.map(|(cue, k)| (cue, 1.2 * k))).or(felt);
+            // A load shows, and so does having run.
+            let strains = |a: Gesture| a.afoot() || matches!(a, Gesture::Lift | Gesture::PutDown);
+            let bears = if i == me {
+                timber
+                    .as_deref()
+                    .and_then(|t| t.active_act())
+                    .map(|a| (a.0, a.2))
+            } else {
+                None
+            };
+            let bears = bears
+                .filter(|(a, age)| strains(*a) && *age >= 0.)
+                .map(|b| b.1);
+            let strain = airs::strain(bears, pose.winded()).filter(|_| !lives);
+            // And whoever nothing moves still has something on their mind.
+            let phase = 40. * unit(who.seed, 1204, 0);
+            let spell = ((part.clock + phase) / airs::lasts(who)) as u64;
+            let wet = sky.as_ref().map_or(0., |w| w.rain().max(w.snow()));
+            let hour = day.as_ref().map_or(12., |d| d.hour);
+            let air = person.map(|p| {
+                // In steps, so that a cloud does not change what they think.
+                let wet = (4. * wet).round() / 4.;
+                airs::wears(who, &airs::Hours::of(p, wet, hour.floor()), spell)
+            });
+            let faint = felt.is_none_or(|f| f.1 < 0.45);
+            let aside =
+                air.filter(|_| faint && (felt.is_none() || unit(who.seed, 1205, spell) < 0.5));
+            let felt = aside.or(felt.map(|(cue, k)| (cue, k.max(0.45))));
+            let ails = ails.map(|(cue, k)| (cue, 1.2 * k));
+            let felt = frets.or(ails).or(strain).or(felt);
+            let alive = session.as_ref().is_none_or(|s| identity::alive(&s.0, &id));
+            let felt = felt.filter(|_| alive);
             let (cue, amount) = felt.unwrap_or((Cue::Calm, 0.));
             if felt.is_some() {
                 // Held still, so the face is built once and not every frame.
-                d.mood = style::face(who, cue, amount * 0.7, 0, (None, None), false);
+                let of = (who, cue, amount * 0.7, spell % 3);
+                let kept = part.worn.filter(|w| w.0 == of);
+                let (_, face) = kept.unwrap_or_else(|| {
+                    (of, style::face(who, of.1, of.2, of.3, (None, None), false))
+                });
+                part.worn = Some((of, face));
+                d.mood = face;
             }
-            let alive = session.as_ref().is_none_or(|s| identity::alive(&s.0, &id));
+            if bears.is_some() {
+                // Teeth set, eyes narrowed.
+                d.mood.press = d.mood.press.max(0.42);
+                d.mood.squint = d.mood.squint.max(0.30);
+            }
             if !alive {
                 part.gestures = Gestures::default();
             } else if let Some(s) = s.filter(|_| i == me) {
@@ -707,7 +751,7 @@ pub(super) fn play(
                         .map_or(0., |w| (0.8 * w.rain() + w.snow()).min(1.)),
                     hair,
                     taken,
-                    ..Showing::plain(cue, amount * 0.9, 0)
+                    ..Showing::plain(cue, amount * 0.9, spell % 3)
                 };
                 part.fuss -= dt;
                 let well = worst < 0.25 && !ailing.busy(i);
@@ -763,7 +807,9 @@ pub(super) fn play(
                         intent,
                         lookahead: 0.0,
                         expressiveness: 0.65,
-                        blend: if pose.walking() { 0.0 } else { 0.85 },
+                        // They stand and hold themselves their own way; this only
+                        // keeps it alive.
+                        blend: if pose.walking() { 0.0 } else { 0.5 },
                         talking: false,
                         seed: who.seed,
                     });
@@ -1025,31 +1071,7 @@ pub(super) fn play(
 /// Acts requiring exact procedural skin-to-skin or prop contact keep pure
 /// procedural authority so hands never miss cheeks, wounds, hair, or pets.
 fn skin_contact_act(act: Option<Gesture>) -> bool {
-    matches!(
-        act,
-        Some(
-            Gesture::Tend
-                | Gesture::Pet
-                | Gesture::ChopTree
-                | Gesture::LimbTree
-                | Gesture::SplitLog
-                | Gesture::DragLog
-                | Gesture::TieHair
-                | Gesture::LetDownHair
-                | Gesture::TuckHair
-                | Gesture::TwirlHair
-                | Gesture::AlmostSlap
-                | Gesture::HoldWound
-                | Gesture::CoverMouth
-                | Gesture::HideFace
-                | Gesture::HideEyes
-                | Gesture::WipeTears
-                | Gesture::CrouchCrying
-                | Gesture::CrouchShy
-                | Gesture::HoldCheeks
-                | Gesture::PeekThroughHands
-        )
-    )
+    act.is_some_and(Gesture::by_hand)
 }
 
 /// Where somebody looks, from their eyes, who has come to find somebody `way`

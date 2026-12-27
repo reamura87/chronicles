@@ -412,7 +412,9 @@ fn the_body_page_shows_somebody_who_lives_and_goes_where_they_are_told() {
     };
     choose(&mut app, 1);
     let still = sway(&mut app, 40);
-    assert!(still.iter().all(|far| *far < 0.004), "{still:?}");
+    // Still but for the breath, which lifts the shoulders and the arms.
+    assert!(still.iter().all(|far| *far < 0.009), "{still:?}");
+    assert!(still[1] < 0.001, "{still:?}");
     for (k, least) in [(2, 0.25), (3, 0.45)] {
         choose(&mut app, k);
         let [_, foot, _] = sway(&mut app, 50);

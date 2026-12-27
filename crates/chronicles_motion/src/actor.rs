@@ -265,6 +265,12 @@ pub struct Scene<'a> {
     /// How far the arms swing in a walk, and how far the trunk leans.
     pub swing: f32,
     pub stoop: f32,
+    /// How much their hips and shoulders go from side to side in a walk; 1 is
+    /// ordinary.
+    pub sway: f32,
+    /// How far round they are still to come, in radians to the left. The head
+    /// and the shoulders are there before the feet are.
+    pub ahead: f32,
     /// How deep a point of this figure's own space is in somebody who stands
     /// close by.
     pub beside: Option<&'a dyn Fn(Vec3) -> f32>,
@@ -311,6 +317,13 @@ pub struct Actor {
     /// how far its eyes are round it already.
     faced: f32,
     curve: Spring<Vec2>,
+    /// How far the shoulders have gone ahead into a turn, and how fast the
+    /// whole of them goes round.
+    leads: Spring<Vec2>,
+    /// How freely they breathe: whoever touches somebody else keeps still.
+    airy: f32,
+    /// How much quicker than usual each arm goes to where it is bound.
+    quick: [f32; 2],
     swing: [Spring<Vec3>; 2],
     /// How far the body has come down for a foot it could not reach.
     sink: Spring<f32>,
@@ -464,6 +477,9 @@ impl Actor {
             swung: way.facing,
             faced: way.facing,
             curve: Spring::default(),
+            leads: Spring::default(),
+            airy: 1.,
+            quick: [1.; 2],
             swing: [Spring::default(); 2],
             sink: Spring::default(),
             bound: [None; 2],
@@ -579,6 +595,11 @@ impl Actor {
                 },
             );
         }
+    }
+
+    /// How much of a curve they are walking, 0 to 1.
+    pub fn rounds(&self) -> f32 {
+        (self.curve.x.y.abs() / 0.20).min(1.)
     }
 
     /// How much of the body is held by something else than its own feet.
@@ -768,10 +789,15 @@ impl Actor {
         let settle = -0.009;
         let tiptoe = a.tiptoe.clamp(0., 0.9) * stand;
         let tiptoe = if tiptoe > 0.01 { tiptoe } else { 0. };
+        let free = if scene.beside.is_some() { 0. } else { 1. };
+        self.airy += (free - self.airy) * (1. - (-6. * dt).exp());
+        let airy = self.airy;
+        // Whoever steps up to somebody is over both feet when they get there.
+        let lean = lean * lerp(stand, 1., airy);
         let mut root = Vec3::new(
-            a.travel.x + lean.x * stand + ride.side * walk,
+            a.travel.x + lean.x + ride.side * walk,
             ground + settle * stand + ride.up * walk + lurch.y + Sole::on_toes(&s, tiptoe).ankle.y,
-            a.travel.y + lean.y * stand + ride.fore * walk,
+            a.travel.y + lean.y + ride.fore * walk,
         ) + a.shift
             + shake.shift;
 
@@ -796,12 +822,19 @@ impl Actor {
 
         // Nobody goes round a corner bolt upright: the whole body leans into
         // it, and the eyes are where it leads before anything else is.
-        let round = (turn(self.faced, facing) / dt).clamp(-3.2, 3.2) * walk;
+        let was_faced = self.faced;
+        let round = (turn(was_faced, facing) / dt).clamp(-3.2, 3.2) * walk;
         self.faced = facing;
         let leans = (0.8 * round * self.walker.speed / 9.81).clamp(-0.16, 0.16);
         let ahead_of = (0.30 * round).clamp(-0.45, 0.45);
         let curve = self.curve.follow(Vec2::new(leans, ahead_of), 1.1, 1., dt);
         root.x += 0.62 * curve.x;
+        // A turn begins with the head, goes down the back and comes to the
+        // feet last. Whoever stands throws the weight into it a little.
+        let whirl = (turn(was_faced, facing) / dt).clamp(-4., 4.);
+        let goal = Vec2::new(scene.ahead.clamp(-1.2, 1.2), whirl * stand);
+        let leads = self.leads.follow(goal, 1.7, 1., dt) * (1. - held) * airy;
+        root.x += 0.007 * leads.y;
 
         // Trunk.
         let stands = 1. - held;
@@ -814,15 +847,15 @@ impl Actor {
         let pelvis = Vec3::new(
             a.pelvis.x + 0.35 * lean + ride.tilt * walk,
             a.pelvis.y + hips + ride.yaw * walk,
-            a.pelvis.z + ride.list * walk - 0.55 * curve.x,
+            a.pelvis.z + ride.list * scene.sway * walk - 0.55 * curve.x,
         ) + shake.pelvis;
         // Shoulders turn against the hips, and the back gives sideways so
         // that the head does not have to.
         let beat = TAU * self.walker.beat;
         let most = lerp(1.35, 1.75, running);
         let size = scene.swing * (self.walker.speed / 1.3).clamp(0., most);
-        let counter = (-0.062 * size * (beat - 0.30).cos() - ride.yaw) * walk;
-        let sway = (0.020 * (beat - 0.20).sin() - ride.list) * walk;
+        let counter = (-0.062 * size * scene.sway * (beat - 0.30).cos() - ride.yaw) * walk;
+        let sway = (0.020 * scene.sway * (beat - 0.20).sin() - ride.list * scene.sway) * walk;
         let nudge = 0.016 * (2. * beat - 1.1).cos() * walk * size;
         let rest = facing_rest(lag, hips);
         // Nothing of all this moves a back that does not carry anything.
@@ -832,15 +865,15 @@ impl Actor {
             + shake.waist
             + Vec3::new(
                 0.40 * lean + 0.6 * lurch.z,
-                0.42 * (counter + rest),
-                0.55 * sway + 0.6 * lurch.x - 0.30 * curve.x * stands,
+                0.42 * (counter + rest) + 0.08 * leads.x,
+                0.55 * sway + 0.6 * lurch.x - 0.30 * curve.x * stands - 0.010 * leads.y,
             );
         let chest = a.chest
             + shake.chest
             + Vec3::new(
-                0.25 * lean - nudge - 0.030 * shake.breath + 0.4 * lurch.z,
-                0.58 * (counter + rest),
-                0.45 * sway + 0.4 * lurch.x,
+                0.25 * lean - nudge - lerp(0.030, 0.046, airy) * shake.breath + 0.4 * lurch.z,
+                0.58 * (counter + rest) + 0.13 * leads.x,
+                0.45 * sway + 0.4 * lurch.x - 0.008 * leads.y,
             );
         let lies = Laid::from_values(&laid);
         let pelvis_turn = spin(pelvis).slerp(lies.turn * spin(shake.pelvis), held);
@@ -861,7 +894,8 @@ impl Actor {
                 let d = inward(p) - eyes;
                 (d.x.atan2(d.z), -(d.y).atan2(Vec2::new(d.x, d.z).length()))
             }
-            None => (curve.y, 0.05),
+            // Their eyes are where they are going to face.
+            None => ((curve.y + 0.85 * scene.ahead).clamp(-1., 1.), 0.05),
         };
         let at = spin(Vec3::new(at_pitch, at_yaw, 0.)) * spin(nod);
         let aimed = own.slerp(at, a.look.clamp(0., 1.));
@@ -933,8 +967,16 @@ impl Actor {
         // when that foot leaves the ground. A walk plans its own rise and
         // fall and only needs a hint. What the body is late the heel gives.
         let late = lerp(0.014, lerp(0.002, 0.020, running), walk);
+        // Somebody who spins round on short steps keeps the hips level.
+        let turns = self.walker.turns * walk;
+        let late = lerp(late, 0.045, turns);
         let rate = if lower > self.sink.x { 9. } else { 2.6 };
-        self.sink.follow(lower, lerp(rate, 14., walk), 1., dt);
+        let walks = if lower > self.sink.x {
+            14.
+        } else {
+            lerp(14., 5., turns)
+        };
+        self.sink.follow(lower, lerp(rate, walks, walk), 1., dt);
         if self.age == 1 {
             self.sink = Spring::at(lower);
         } else if self.sink.x < lower - late {
@@ -983,7 +1025,9 @@ impl Actor {
             let [up, fore] = a.girdle[k];
             let other = a.girdle[o];
             pose.girdle[k] = [
-                up - 0.22 * (other[0] - up).max(0.) + shake.girdle[k][0] + 0.045 * shake.breath,
+                up - 0.22 * (other[0] - up).max(0.)
+                    + shake.girdle[k][0]
+                    + lerp(0.045, 0.070, airy) * shake.breath,
                 fore + shake.girdle[k][1],
             ];
         }
@@ -1129,6 +1173,8 @@ impl Actor {
                     };
                     let was = self.elbow[k].filter(|_| self.bound[k].is_some());
                     let was = was.map(|w| seen(w, chest.turn));
+                    // An arm that strikes swings its elbow round sooner.
+                    let dt = dt * (1. + 3. * (self.quick[k] - 1.));
                     let (arm, swing) = ik::arm(s, k, &chest, shoulder, &r, was, dt, &inside);
                     swinging = Some(seen(swing, chest.turn.inverse()));
                     arm
@@ -1174,12 +1220,19 @@ impl Actor {
         self.arms[k].tick(dt);
         let from = self.left_from[k];
         if self.bound[k].is_none() {
-            // However sudden: an arm is only so quick.
+            // However sudden: an arm is only so quick, and quickest when it
+            // is meant to strike or to grab somebody.
             let off = from.from(&goal);
             self.apart[k] = off;
-            let far = Vec3::new(off[0], off[1], off[2]).length() / 9.5;
-            let far = far.max(off[3].abs() / 11.).max(off[4].abs() / 12.);
             let long = self.arms[k].longest();
+            let quick = if scene.beside.is_some() {
+                lerp(1.6, 1., smooth((long - 0.34) / 0.08))
+            } else {
+                1.
+            };
+            self.quick[k] = quick;
+            let far = Vec3::new(off[0], off[1], off[2]).length() / 9.5;
+            let far = far.max(off[3].abs() / 11.).max(off[4].abs() / 12.) / quick;
             self.arms[k].stretch((1.875 * far / long).max(1.));
             // A hand that rises to the head comes up close to the chest: the
             // elbow has closed for the most part before the arm is lifted.
@@ -1243,8 +1296,9 @@ impl Actor {
         self.apart[k] = off;
         // Where it will be a moment from now, as things stand.
         let mut soon = glide.left_in(&off, SOON);
+        let back = lerp(1.5, 4., (self.quick[k] - 1.) / 0.6);
         for ((left, soon), l) in left.iter_mut().zip(&mut soon).zip(leapt) {
-            *left += l.follow(0., 1.5, 1., dt);
+            *left += l.follow(0., back, 1., dt);
             *soon += l.x;
         }
         let arch = self.arch[k];

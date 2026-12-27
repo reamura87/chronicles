@@ -247,7 +247,8 @@ fn a_hand_goes_to_what_hurts_and_stays_there() {
         let ask = |t: f32| Ask {
             ail: Ail {
                 place: (t >= 0.).then_some(place),
-                pain: 0.7,
+                // Below this they let go of it when they stand another way.
+                pain: 0.8,
                 weak: 0.2,
             },
             ..Ask::default()

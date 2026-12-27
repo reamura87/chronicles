@@ -25,4 +25,5 @@ pub mod rig;
 mod run;
 pub mod skin;
 pub mod skirt;
+pub mod swivel;
 pub mod together;

@@ -56,7 +56,7 @@ fn stance(cue: Cue) -> Mood {
         Cue::Proud => (-0.90, 0., 1.10, 0.05, 0., 14., 1.4, 0.),
         Cue::Grateful => (0.05, 0., 0.95, 0.40, 0.10, 14., 1.2, 0.),
         Cue::Relieved => (0.20, 0., 0.85, 0., 0., 12., 1.7, 0.),
-        Cue::Think => (0.05, 0., 0.85, 0., 0.05, 13., 0.95, 0.),
+        Cue::Think => (0.24, 0., 0.85, 0., 0.05, 13., 0.95, 0.),
         Cue::Doubt => (0., 0.10, 0.95, -0.25, 0.10, 14., 1., 0.),
         Cue::Confused => (0.05, 0.08, 0.95, 0.10, 0.05, 15., 1., 0.),
         Cue::Curious => (-0.12, 0., 1.10, 0.65, 0., 15., 1., 0.),
@@ -363,7 +363,8 @@ pub(super) struct Showing {
     pub variant: u64,
     /// Words are being said.
     pub talking: bool,
-    /// On their way somewhere: nothing begins before they stand.
+    /// On their way somewhere: only what goes on in walking begins before
+    /// they stand.
     pub walking: bool,
     /// Metres to the person they are with, if there is one.
     pub apart: Option<f32>,
@@ -542,6 +543,8 @@ pub(super) fn choose(
         LetDownHair => s.hair.tied.is_some_and(|tied| tied || s.fixed),
         _ => true,
     };
+    // On their way they only do what the legs need not stop for.
+    let able = |act: Gesture| able(act) && (!s.walking || s.fixed || act.strolls());
     let weigh = |(i, &(act, fit, from)): (usize, &Row)| {
         if s.strength < from || (faces_someone(act) && s.apart.is_none()) || !able(act) {
             return None;
@@ -695,7 +698,14 @@ pub(super) fn name(act: Gesture) -> &'static str {
         ChopTree => "Chops a tree",
         LimbTree => "Clears branches",
         SplitLog => "Splits a log",
+        Mine => "Breaks a rock",
+        Gather => "Picks something up",
         DragLog => "Drags a log",
+        Lift => "Lifts a load",
+        Carry => "Carries a load",
+        Shoulder => "Carries a sack",
+        PutDown => "Puts a load down",
+        Browse => "Looks at the wares",
         Tell => "Talks with the hands",
     }
 }
@@ -839,7 +849,7 @@ impl Gestures {
                 let queued = self.next.and_then(|(act, _)| {
                     let near = nearness(act).filter(|_| s.clear);
                     let far = near.zip(s.apart).is_some_and(|(n, apart)| apart > n + 0.16);
-                    (!s.walking && self.since >= 0.65 && !far).then_some(act)
+                    ((!s.walking || act.strolls()) && self.since >= 0.65 && !far).then_some(act)
                 });
                 if let Some(next_act) = queued {
                     self.begin(who, s, next_act);
@@ -872,7 +882,10 @@ impl Gestures {
             if clear {
                 out.apart = near;
             }
-            if clear && (near.is_some() && !far || !s.walking && (!far || waited > 3.)) {
+            if clear
+                && (near.is_some() && !far
+                    || (!s.walking || act.strolls()) && (!far || waited > 3.))
+            {
                 self.begin(who, s, act);
             } else if waited > 4. {
                 // Too late for it now.

@@ -53,6 +53,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub(crate) mod ailing;
 mod aim;
+mod airs;
 mod alarm;
 mod bearing;
 pub(crate) mod blade;
