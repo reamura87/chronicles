@@ -1,5 +1,5 @@
-//! All oscillators, envelopes and filters run at a fixed audio rate. No PCM
-//! buffers, file decoders or allocations are needed in the callback.
+//! All oscillators, envelopes and filters run at a fixed audio rate. Embedded calls
+//! require no file decoders or allocations are needed in the callback.
 use super::*;
 use std::f32::consts::TAU;
 pub(super) const RATE: u32 = 24000;
@@ -117,12 +117,14 @@ struct Step {
     impact: Filter,
     grit: Filter,
     pan: f32,
+    hard: f32,
 }
 impl Step {
     fn trigger(&mut self, kind: u32, r: &mut Noise) {
-        self.kind = kind;
+        self.kind = kind & 0xff;
+        self.hard = if kind >> 8 > 0 { 1.45 } else { 1. };
         self.age = 0.;
-        self.pitch = 1. + 0.094 * r.next();
+        self.pitch = self.hard.powf(0.2) * (1. + 0.094 * r.next());
         self.pan = if self.pan > 0. { -0.105 } else { 0.105 };
     }
     fn sample(&mut self, r: &mut Noise) -> f32 {
@@ -157,7 +159,86 @@ impl Step {
         } else if self.kind == Foot::Grass as u32 || self.kind == Foot::Snow as u32 {
             sound += (heel + brush) * texture * 0.16 * (104. * age).sin().powi(4);
         }
-        sound
+        sound * self.hard
+    }
+}
+
+/// A house on fire: a roar that breathes, and wood that cracks in it.
+#[derive(Default)]
+struct Blaze {
+    low: Filter,
+    deep: Filter,
+    snap: Filter,
+    crack: f32,
+    pan: f32,
+}
+impl Blaze {
+    fn sample(&mut self, r: &mut Noise, much: f32, t: f32) -> [f32; 2] {
+        if much < 0.002 {
+            return [0.; 2];
+        }
+        let x = r.next();
+        let body = self.low.low(x, 0.075);
+        let roar = body - self.deep.low(body, 0.008);
+        let breath = 0.75 + 0.17 * (t * 5.3).sin() + 0.13 * (t * 8.9 + 1.7 * (t * 2.1).sin()).sin();
+        if r.next() > 0.9992 - 0.0006 * much {
+            self.crack = 0.35 + 0.65 * r.next().abs();
+            self.pan = r.next();
+        }
+        self.crack *= 0.9955;
+        let snap = self.snap.low(r.next(), 0.62) * self.crack * self.crack;
+        let [roar, snap] = [0.62 * roar * breath * much, 0.42 * snap * much.sqrt()];
+        [
+            roar + snap * (0.7 - 0.5 * self.pan),
+            roar + snap * (0.7 + 0.5 * self.pan),
+        ]
+    }
+}
+
+/// Many people who shout and run: voices that rise and break off, none of
+/// them near enough to be understood.
+#[derive(Default)]
+struct Crowd {
+    voices: [Voice; 6],
+    air: Filter,
+}
+#[derive(Default)]
+struct Voice {
+    age: f32,
+    long: f32,
+    hz: f32,
+    phase: f32,
+    pan: f32,
+}
+impl Crowd {
+    fn sample(&mut self, r: &mut Noise, much: f32) -> [f32; 2] {
+        if much < 0.002 {
+            return [0.; 2];
+        }
+        let mut out = [0.; 2];
+        for (i, v) in self.voices.iter_mut().enumerate() {
+            v.age += DT;
+            if v.age > v.long {
+                // Pauses are longer the fewer there are.
+                v.age = -(0.2 + 1.4 * (1. - much)) * r.next().abs();
+                v.long = 0.35 + 0.55 * r.next().abs();
+                v.hz = [230., 410., 300., 520., 190., 460.][i] * (1. + 0.16 * r.next());
+                v.pan = r.next();
+            }
+            if v.age <= 0. {
+                continue;
+            }
+            let u = v.age / v.long;
+            let hz = v.hz * (1. + 0.30 * (u * 2.2).min(1.) - 0.26 * u * u);
+            v.phase = (v.phase + hz * DT).fract();
+            let a = TAU * v.phase;
+            let call = a.sin() + 0.7 * (2. * a).sin() + 0.45 * (3. * a).sin();
+            let g = 0.034 * call * smooth(u * 7.) * smooth((1. - u) * 3.) * much;
+            out[0] += g * (0.7 - 0.5 * v.pan);
+            out[1] += g * (0.7 + 0.5 * v.pan);
+        }
+        let murmur = 0.030 * self.air.low(r.next(), 0.10) * much;
+        [out[0] + murmur, out[1] + murmur]
     }
 }
 
@@ -171,8 +252,11 @@ pub(super) struct Mixer {
     dread: dread::Dread,
     fauna: fauna_audio::Bank,
     timber: timber_audio::Bank,
+    horses: horse_audio::Bank,
     rumble: Filter,
     sub: Filter,
+    blaze: Blaze,
+    crowd: Crowd,
     samples: u32,
 }
 impl Mixer {
@@ -187,8 +271,11 @@ impl Mixer {
             dread: default(),
             fauna: default(),
             timber: default(),
+            horses: default(),
             rumble: default(),
             sub: default(),
+            blaze: default(),
+            crowd: default(),
             samples: 0,
         }
     }
@@ -199,12 +286,14 @@ impl Mixer {
         happens: u32,
         fauna_calls: [u32; 4],
         timber_sfx: [u32; 4],
+        (horses, wheels): ([u32; 8], [f32; 2]),
     ) {
         self.targets = levels;
         if levels[MASTER] > 0. {
             self.dread.happen(happens);
             self.fauna.trigger_many(fauna_calls);
             self.timber.trigger_many(timber_sfx);
+            self.horses.trigger_many(horses, wheels);
         }
         if contact != 0 && levels[MASTER] > 0. {
             self.step.trigger(contact, &mut self.rand);
@@ -228,12 +317,15 @@ impl Mixer {
         let step = self.step.sample(&mut self.rand);
         let much = self.gains[DREAD];
         let [near, wide] = self.dread.sample(&mut self.rand, much);
-        let fauna_s = self.fauna.sample(&mut self.rand);
+        let fauna_s = self.fauna.sample();
         let timber_s = self.timber.sample(&mut self.rand);
+        let horses = self.horses.sample();
         // The world goes dull in ears that ring.
         let dull = 1. - 0.80 * much;
         let bass = self.rumble.low(self.rand.next(), 0.034);
         let thunder = (bass - self.sub.low(bass, 0.009)) * self.gains[THUNDER] * 1.04;
+        let blaze = self.blaze.sample(&mut self.rand, self.gains[FIRE], t);
+        let crowd = self.crowd.sample(&mut self.rand, self.gains[CROWD]);
         let mut audio = [0.; 2];
         for (i, sample) in audio.iter_mut().enumerate() {
             let side = 2. * i as f32 - 1.;
@@ -250,6 +342,9 @@ impl Mixer {
                 * self.gains[INSECTS];
             *sample = (((noise + birds + insects + thunder + fauna_s[i]) * dull
                 + timber_s[i]
+                + horses[i]
+                + blaze[i]
+                + crowd[i]
                 + step * (1. + side * self.step.pan)
                 + near
                 + side * wide)
@@ -266,7 +361,7 @@ mod tests {
     #[test]
     fn continuous_stereo_output_stays_bounded_and_fades_to_silence() {
         let mut mixer = Mixer::new();
-        mixer.set([1.; CHANNELS], 0, dread::STAB | dread::FALL, [0; 4], [0; 4]);
+        mixer.set([1.; CHANNELS], 0, dread::STAB | dread::FALL, [0; 4], [0; 4], ([0; 8], [0.; 2]));
         let mut difference = 0.;
         for _ in 0..5 * RATE {
             let [l, r] = mixer.frame();
@@ -274,7 +369,7 @@ mod tests {
             difference += (l - r).abs();
         }
         assert!(difference > 1.);
-        mixer.set([0.; CHANNELS], 0, 0, [0; 4], [0; 4]);
+        mixer.set([0.; CHANNELS], 0, 0, [0; 4], [0; 4], ([0; 8], [0.; 2]));
         for _ in 0..RATE / 2 {
             mixer.frame();
         }
@@ -287,7 +382,7 @@ mod tests {
         let mut energy = Vec::<f32>::new();
         for kind in 1..=6 {
             let mut mixer = Mixer::new();
-            mixer.set(levels, kind, 0, [0; 4], [0; 4]);
+            mixer.set(levels, kind, 0, [0; 4], [0; 4], ([0; 8], [0.; 2]));
             let power = (0..RATE / 3).map(|_| mixer.frame()[0].powi(2)).sum::<f32>();
             assert!(power > 0.1 && energy.iter().all(|e| (*e - power).abs() > 0.0001));
             assert_eq!(mixer.frame(), [0.; 2]);

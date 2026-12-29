@@ -104,6 +104,7 @@ const TOUGH: f32 = 0.62;
 pub(super) fn tend(
     mut cries: ResMut<Cries>,
     blade: Res<blade::Blade>,
+    mut duel: ResMut<duel::Duel>,
     folk: Res<folk::Folk>,
     voices: Res<Voices>,
     talk: Res<Talk>,
@@ -120,6 +121,9 @@ pub(super) fn tend(
             c.hush(bus);
         }
         (c.strike, c.hurt) = (None, None);
+        if !duel.lines.is_empty() {
+            duel.lines.clear();
+        }
         return;
     }
     // A voice does not slow down with the picture.
@@ -193,6 +197,27 @@ pub(super) fn tend(
             }
         }
         _ => {}
+    }
+
+    // What is shouted in a fight. There is one voice at a time, so a cry
+    // that would come too late is not made at all.
+    if !duel.lines.is_empty() {
+        for l in std::mem::take(&mut duel.lines) {
+            let cry = l.cry;
+            let spoken = c.due.iter().any(|d| d.cry.is_none());
+            let full = c.due.len() >= if cry == Some(Cry::War) { 1 } else { 2 };
+            if cry.is_some() && full && !(spoken && cry == Some(Cry::Scream)) {
+                continue;
+            }
+            if cry.is_some_and(|c| c != Cry::War) && c.due.iter().any(|d| d.cry == Some(Cry::War)) {
+                // Pain comes before courage.
+                c.hush(bus);
+            }
+            let key = 0x6475 ^ l.who as u64;
+            if let Some(d) = due(l.who, &l.text, l.cue, cry, l.wait, key) {
+                c.put(d);
+            }
+        }
     }
 
     if let Some(mut h) = c.hurt.take() {

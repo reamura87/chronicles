@@ -1,6 +1,7 @@
 //! One NPC speaks at a time. The game generates bounded 10 ms blocks. Only
 //! the stereo decoder can acknowledge a pose and advance the dialogue clock.
 use super::{Cue, Entry, Expression, Tongue};
+use bevy::prelude::Vec2;
 use chronicles_time::DeterministicRng;
 use crossbeam_queue::ArrayQueue;
 use std::sync::{
@@ -17,6 +18,7 @@ mod prosody;
 mod room;
 mod speech;
 mod strain;
+mod timbre;
 mod spell;
 mod cry;
 mod stream;
@@ -77,6 +79,8 @@ pub(super) struct Speaker {
     rough: f32,
     /// The clear, carrying edge that trained speakers have.
     ring: f32,
+    /// Years, which only the voices learned from people know of.
+    age: f32,
 }
 
 impl Speaker {
@@ -91,6 +95,11 @@ impl Speaker {
     pub fn numbered(n: u32, low: bool) -> Self {
         let key = DeterministicRng::from_key(u64::from(n), b"npc.voice.given").next_u64();
         Self::from_seed((key >> 1) | ((low as u64) << 63))
+    }
+
+    /// The same person at another age.
+    pub fn aged(self, years: f32) -> Self {
+        Self { age: years, ..self }
     }
 
     /// The short number that stands for a voice somebody was born with.
@@ -159,6 +168,7 @@ impl Speaker {
             creak: if low { 0.5 } else { 0.25 } * (1. + draw()),
             rough: 1. + 0.6 * draw(),
             ring: 1. + 0.4 * draw(),
+            age: 30.,
         }
     }
 }
@@ -198,21 +208,26 @@ impl Frame {
         face.lids += 0.075 * lift;
         match cue {
             Angry | Annoyed | Disgust | Determined | Jealous => {
+                face.flare += 0.19 * beat;
+                face.knit += 0.14 * beat;
                 face.brow -= 0.15 * beat;
                 face.squint += 0.10 * beat;
                 face.sneer += 0.045 * beat;
             }
             Smile | Laugh | Smirk | Love | Grateful | Relieved | Proud => {
+                face.dimple += 0.17 * beat;
                 face.smile += 0.09 * beat + 0.045 * lift;
                 face.squint += 0.085 * beat;
                 face.brow += 0.09 * lift;
             }
             Sad | Cry | Worried | Pleading | Afraid | Ashamed | Shy | Tired => {
+                face.chin += 0.21 * beat;
                 face.inner += 0.12 * beat + 0.07 * lift;
                 face.brow += 0.045 * lift;
                 face.lids -= 0.06 * beat;
             }
             _ => {
+                face.arch += Vec2::splat(0.14 * lift);
                 face.brow += 0.14 * lift + 0.055 * beat;
                 face.inner += 0.08 * beat;
             }

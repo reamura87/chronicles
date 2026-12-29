@@ -259,7 +259,7 @@ fn resident_voices_survive_save_load_and_speaker_order() {
     for i in (0..RESIDENT_COUNT).rev() {
         let speaker = open(read(), i);
         assert_eq!(voices[i], speaker);
-        assert_eq!(speaker, Speaker::from_seed(speaker.seed));
+        assert_eq!(speaker, Speaker::from_seed(speaker.seed).aged(speaker.age));
         assert!(voices[..i].iter().all(|other| other.seed != speaker.seed));
     }
 }

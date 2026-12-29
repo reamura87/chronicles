@@ -559,7 +559,11 @@ pub(in super::super) fn drape(
             || pose.direction.awake
             || wool.shown.is_empty()
             || own.as_ref() == Some(&resident.0);
-        let rests = if pose.lod >= 1 { 0.05 } else { 0.032 };
+        let rests = if pose.lod >= 1 || pose.small() {
+            0.05
+        } else {
+            0.032
+        };
         if !wool.turn && !wool.laid && wool.waits >= rests {
             turns.push((wool.waits, e));
         }
@@ -601,7 +605,7 @@ pub(in super::super) fn drape(
         let dt = std::mem::take(&mut wool.waits);
         let level = b.place.root.y;
         let ground = |x: f32, z: f32| match motor {
-            Some(c) if !portrait => c.ground_y(x, z),
+            Some(c) if !portrait => c.ground_near(x, z, level),
             _ => level,
         };
         let Person { body, .. } = &b.person;
@@ -622,7 +626,8 @@ pub(in super::super) fn drape(
         } else if far {
             0.006
         } else {
-            0.0025
+            // Nobody sees less than half a pixel.
+            (0.5 * pose.grain).clamp(0.0025, 0.006)
         };
         let moved = |(a, b): (&Vec3, &Vec3)| a.distance_squared(*b) > near * near;
         wool.stale = wool.shown.len() != wool.net.net().len()

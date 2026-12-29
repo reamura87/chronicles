@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
+    /// The two have taken a step together.
+    Tie(crate::tie::Tie),
     /// A wrong done with words; witnesses remember it as a deed.
     Wronged(Deed),
     /// The speaker denies the wrong this person holds against them.
@@ -150,6 +152,9 @@ pub struct Judgement {
     /// Evaluation of a psychological manipulation tactic, if used.
     #[serde(default)]
     pub manipulation: Option<super::manipulate::Manipulation>,
+    /// How the player spoke to somebody who is owed a form of address.
+    #[serde(default)]
+    pub court: Option<crate::courtesy::Courtesy>,
 }
 
 impl Judgement {
@@ -185,6 +190,7 @@ pub struct Scene<'a> {
     pub momentum: f32,
     /// Total breakthrough affection already granted in this conversation.
     pub conv_breakthrough: f32,
+    pub manners: crate::courtesy::Manners,
 }
 
 /// Acts that butter someone up.
@@ -321,6 +327,10 @@ pub fn judge(
     let mut touch = a
         .touch
         .map(|wish| touch::answer(society, npc, player, wish, scene.audience));
+    // A step is answered as such, not once more as a declaration.
+    if a.touch.is_some_and(|w| w.touch.leads_to().is_some()) {
+        acts.retain(|x| *x != Act::Confess);
+    }
     if touch.is_some() {
         acts.retain(|x| {
             !matches!(
@@ -404,10 +414,27 @@ pub fn judge(
             face_threat *= 0.3;
         }
     }
+    // What is owed to those who rule. Whoever bows or uses the right form has
+    // been formal enough, whatever else they say.
+    let court = society.weigh_manners(
+        npc,
+        player,
+        &a.text,
+        a.bows,
+        &acts,
+        scene.manners,
+        scene.turn,
+    );
+    let courteous = court
+        .as_ref()
+        .is_some_and(|c| c.slip.is_none() && (c.titled || c.bows));
+    if courteous {
+        face_threat = 0.0;
+    }
     let elder = npc.age(society.date) as i32 - player.age(society.date) as i32 >= 20;
     for taboo in c.taboos {
         let hit = match taboo.when {
-            TabooWhen::RudeToElder => elder && delta < -0.2,
+            TabooWhen::RudeToElder => elder && delta < -0.2 && !courteous,
             TabooWhen::JokingWithMourner => {
                 npc.affect.get(Emotion::Grief) > 0.3
                     && (acts.contains(&Act::Joke) || acts.contains(&Act::Tease))
@@ -435,7 +462,7 @@ pub fn judge(
         face_threat = 0.0;
         notes.push("an urgent warning in dangerous weather, taken as concern".into());
     }
-    if face_threat > 0.03 {
+    if face_threat > 0.03 && court.as_ref().is_none_or(|c| c.slip.is_none()) {
         notes.push(format!(
             "speech too familiar for this listener (expected {:.2}, heard {:.2})",
             expected, actual
@@ -803,6 +830,7 @@ pub fn judge(
                     .iter()
                     .any(|x| matches!(x, Act::Promise | Act::Offer | Act::Confide | Act::Comfort))
                     || a.tender > 0.25;
+                let sincere_repair = substantive_repair && sincerity > 0.30;
                 let fresh_grave_harm = npc.memory.episodes.iter().any(|e| {
                     e.actor == player.id
                         && day - e.day <= 3
@@ -814,7 +842,7 @@ pub fn judge(
                     let mut worth = sincerity.max(0.35)
                         * 0.72f32.powi(g.apologies.min(5) as i32)
                         * if fresh_grave_harm { 0.55 } else { 1.0 };
-                    if substantive_repair && !repeated {
+                    if sincere_repair && !repeated {
                         worth += 0.22;
                         effects.push(Effect::GrievanceShift {
                             intensity: -0.22,
@@ -823,16 +851,15 @@ pub fn judge(
                         });
                     }
                     if !repeated {
-                        let eff_worth = worth.max(0.50);
-                        resentment -= (0.14 + bond.resentment * 0.30) * eff_worth;
-                        breakthrough += 0.06 * eff_worth;
-                        trust += 0.40 * eff_worth;
+                        resentment -= (0.14 + bond.resentment * 0.30) * worth;
+                        breakthrough += 0.06 * worth;
+                        trust += 0.40 * worth;
                     }
                     let forgiveness = crate::culture::faith(npc.faith).tenets.forgiveness * 0.5
                         + npc.traits.agreeableness * 0.5;
                     let est_relief = (sincerity * 0.7f32.powi(g.apologies as i32) * 0.35)
                         * (0.6 + forgiveness * 0.8)
-                        + if substantive_repair && !repeated {
+                        + if sincere_repair && !repeated {
                             0.14
                         } else {
                             0.0
@@ -845,7 +872,10 @@ pub fn judge(
                             "their hurt finally gives way — they decide to forgive the player"
                                 .into(),
                         );
-                    } else if worth > 0.26 || substantive_repair || (sincerity > 0.45 && g.apologies < 3) {
+                    } else if (worth > 0.26 && sincerity > 0.30)
+                        || sincere_repair
+                        || (sincerity > 0.45 && g.apologies < 3)
+                    {
                         stance = Some(Stance::Softening);
                         notes.push(
                             "the apology noticeably softens their hurt; they are closer to forgiving than before"
@@ -1176,6 +1206,12 @@ pub fn judge(
                 effects.push(Effect::Comforted);
             }
             effects.push(Effect::Memorable);
+            if let Some(tie) = t.wish.touch.leads_to()
+                && crate::tie::Tie::of(Some(&bond)) < tie
+            {
+                effects.push(Effect::Tie(tie));
+                notes.push(format!("from today the two are: {}", tie.name().en));
+            }
             // Whoever kisses back has made up their mind.
             if t.wish.touch == touch::Touch::KissLips && bond.romance == Romance::Interested {
                 effects.push(Effect::Romance(Romance::Courting));
@@ -1499,7 +1535,9 @@ pub fn judge(
                 if !manip_aff_used {
                     aff += 0.06;
                     trust += 0.04;
-                    resentment = (resentment - 0.05).max(-0.15);
+                    if resentment > -0.15 {
+                        resentment = (resentment - 0.05).max(-0.15);
+                    }
                 }
                 patience_cost = 0.0;
                 ends = false;
@@ -1582,6 +1620,49 @@ pub fn judge(
     } else {
         familiarity_gain.clamp(0.0, 0.08)
     };
+    let court = if touch.is_some() || news.is_some() || alarm || asks.is_some() || matches!(stance, Stance::Confronting | Stance::Inquiring)
+    {
+        None
+    } else {
+        court
+    };
+    if let Some(c) = &court {
+        let form = society.form_of(npc).en;
+        if let Some(slip) = c.slip {
+            let much = f32::from(c.count);
+            respect -= 0.02 * much;
+            aff -= 0.008 * much;
+            patience_cost += 0.5 * much;
+            if !stance.is_hostile() {
+                stance = Stance::Cold;
+            }
+            // Nobody does what they are told in that tone.
+            proposal = None;
+            effects.retain(|e| !matches!(e, Effect::Complied | Effect::Doing(_)));
+            if c.ends() {
+                (stance, ends) = (Stance::Offended, true);
+                notes.push(format!(
+                    "bad court manners again ({slip:?}): they end the talk"
+                ));
+            } else {
+                notes.push(format!(
+                    "bad court manners ({slip:?}): they first demand to be called \"{form}\""
+                ));
+            }
+        } else {
+            if c.titled && scene.manners.titled == 0 {
+                respect += 0.015;
+            }
+            if c.bows && !scene.manners.bowed {
+                respect += 0.03;
+                aff += 0.01;
+                notes.push("the player bowed properly".into());
+            }
+            if c.humble && !repeated {
+                respect += 0.005;
+            }
+        }
+    }
     Judgement {
         acts,
         register,
@@ -1611,6 +1692,7 @@ pub fn judge(
         breakthrough,
         familiarity: familiarity_gain,
         manipulation,
+        court,
     }
 }
 

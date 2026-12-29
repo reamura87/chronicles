@@ -17,6 +17,20 @@ use chronicles_mind::dialogue::perform::Cue;
 use chronicles_mind::soul::Emotion;
 use chronicles_mind::wits;
 use water_view::mirror::MainCamera;
+mod coverage;
+mod trio;
+
+/// What the player does with somebody that has pictures of its own: which
+/// deed, since when, and whether they are the one who began.
+pub(super) fn staged(
+    together: &Together,
+    player: usize,
+) -> Option<(chronicles_motion::together::Deed, f32, bool)> {
+    let (p, part) = together.pair(player)?;
+    let c = &p.common;
+    let t = if p.begun() { c.age } else { 0. };
+    (coverage::shows(c.deed) && !c.resisted).then_some((c.deed, t, part == 0))
+}
 
 const INK: Color = Color::srgba(0.082, 0.132, 0.152, 0.93);
 const SLATE_ELEVATED: Color = Color::srgba(0.114, 0.178, 0.204, 0.95);
@@ -88,10 +102,14 @@ const TOP: f32 = 28.;
 /// the reflections and the rain see the same camera.
 #[derive(Resource, Default)]
 pub(crate) struct Cut {
+    director: coverage::Director,
+    group: trio::Camera,
     /// The isometric camera and its view height as the conversation opened.
     from: Option<(Transform, f32)>,
     /// The camera this frame and its vertical field of view.
     pub shot: Option<(Transform, f32)>,
+    /// In the group rehearsal the camera can be inside a speaker's reach.
+    pub near: Option<f32>,
     /// Distance from the camera to the listener's face.
     focus: f32,
     /// How far the shot is from the isometric camera, for the fog.
@@ -175,7 +193,12 @@ fn tint_shadow(shadow: &mut BoxShadow, drop_alpha: f32, glow: Color) {
 /// Returns `(left, bottom, width, height)` for participant card `slot` out of `count` (`1..=6`),
 /// arranged along a smooth curved arc on the left of the dialogue panel with guaranteed >= 6px
 /// vertical clearance and zero overlap with adjacent cards or the main panel.
-fn slot_rect(slot: usize, count: usize, panel_left: f32, panel_bottom: f32) -> (f32, f32, f32, f32) {
+fn slot_rect(
+    slot: usize,
+    count: usize,
+    panel_left: f32,
+    panel_bottom: f32,
+) -> (f32, f32, f32, f32) {
     if count <= 3 {
         let card_w = 212.0_f32.min((panel_left - 24.).max(160.));
         let card_h = 56.0;
@@ -194,10 +217,13 @@ fn slot_rect(slot: usize, count: usize, panel_left: f32, panel_bottom: f32) -> (
         let idx = if is_top { slot } else { slot - 3 };
         let inset = INSETS[idx.min(2)];
         let left = (panel_left - card_w - inset).max(10.);
+        let bottom_count = count.saturating_sub(3).min(3);
+        let base_bottom =
+            (panel_bottom + 70. - bottom_count.saturating_sub(1) as f32 * pitch).max(8.);
         let bottom = if is_top {
-            panel_bottom + 122. + idx as f32 * pitch
+            base_bottom + (bottom_count + idx) as f32 * pitch
         } else {
-            (panel_bottom + 70. - idx as f32 * pitch).max(8.)
+            base_bottom + (bottom_count - 1 - idx) as f32 * pitch
         };
         (left, bottom, card_w, card_h)
     }
@@ -348,7 +374,7 @@ fn classify_bond(
         let lbl = match b.romance {
             Romance::Betrothed => "Tunangan",
             Romance::Courting => "Kekasih",
-            _ => "Tertarik",
+            _ => "Saling suka",
         };
         (
             RelationTier::Romantic,
@@ -361,11 +387,11 @@ fn classify_bond(
             kin.name(female).get(Lang::Id).to_owned(),
             0.45 + 0.55 * b.affection.max(0.2).clamp(0., 1.),
         )
-    } else if b.affection >= 0.25 {
+    } else if b.affection >= 0.25 || b.friendship != chronicles_mind::bond::Friendship::None {
         (
             RelationTier::Friendly,
-            if b.affection >= 0.60 {
-                "Akrab".to_owned()
+            if b.affection >= 0.60 || b.friendship == chronicles_mind::bond::Friendship::Close {
+                "Sahabat".to_owned()
             } else {
                 "Teman".to_owned()
             },
@@ -502,8 +528,7 @@ fn hostile_icon() -> Image {
         let (x, y) = (u * 24., v * 24.);
         let diamond = (x - 12.).abs() + (y - 12.).abs();
         let rim = (1.2 - (diamond - 8.5).abs()).clamp(0., 1.);
-        let bar = ((1.3 - (x - 12.).abs()).clamp(0., 1.))
-            * (6.8..=13.8).contains(&y) as u8 as f32;
+        let bar = ((1.3 - (x - 12.).abs()).clamp(0., 1.)) * (6.8..=13.8).contains(&y) as u8 as f32;
         let dot = (1.6 - (x - 12.).hypot(y - 16.5)).clamp(0., 1.);
         [0.98, 0.36, 0.36, rim.max(bar).max(dot)]
     })
@@ -618,7 +643,18 @@ impl Plugin for Scene {
     fn build(&self, app: &mut App) {
         app.init_resource::<Cut>()
             .init_resource::<Leaf>()
-            .add_systems(Startup, (spawn, aim::spawn))
+            .add_systems(
+                Startup,
+                (
+                    spawn,
+                    aim::spawn,
+                    hire::spawn,
+                    duel::board::spawn,
+                    tie::spawn,
+                    lineage::spawn,
+                    gift::spawn,
+                ),
+            )
             .add_systems(
                 Update,
                 (
@@ -627,7 +663,20 @@ impl Plugin for Scene {
                         .before(viewpoint::isolate)
                         .after(super::converse),
                     grade.after(viewpoint::lighting).after(daylight::illuminate),
-                    (show, turn, inspect, throttle, aim::show).after(super::converse),
+                    (
+                        show,
+                        turn,
+                        inspect,
+                        throttle,
+                        aim::show,
+                        hire::show,
+                        tie::show,
+                        lineage::show,
+                    )
+                        .after(super::converse),
+                    gift::follow.after(figure::animate),
+                    duel::board::show.after(super::converse),
+                    duel::steel::carry.after(figure::blood::bleed),
                 ),
             );
     }
@@ -1198,16 +1247,26 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                                 ..default()
                             })
                             .with_children(|foot| {
-                                foot.spawn((Bit::Keys, Text::new(""), font(11.), TextColor(Color::NONE)));
-                                foot.spawn((Bit::ReachButton, Reach(None), Button, Node::default()))
-                                    .with_children(|b| {
-                                        b.spawn((
-                                            Bit::ReachText,
-                                            Text::new(""),
-                                            font(11.),
-                                            TextColor(Color::NONE),
-                                        ));
-                                    });
+                                foot.spawn((
+                                    Bit::Keys,
+                                    Text::new(""),
+                                    font(11.),
+                                    TextColor(Color::NONE),
+                                ));
+                                foot.spawn((
+                                    Bit::ReachButton,
+                                    Reach(None),
+                                    Button,
+                                    Node::default(),
+                                ))
+                                .with_children(|b| {
+                                    b.spawn((
+                                        Bit::ReachText,
+                                        Text::new(""),
+                                        font(11.),
+                                        TextColor(Color::NONE),
+                                    ));
+                                });
                                 foot.spawn(Node {
                                     flex_grow: 1.,
                                     ..default()
@@ -1356,7 +1415,7 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         ..default()
                     },
                 ));
-                for n in [3_usize, 6, 5, 4] {
+                for n in [4_usize, 3, 7, 8, 9, 6, 5] {
                     menu.spawn((
                         Bit::TouchButton(n),
                         Reach(Some(n)),
@@ -1391,9 +1450,13 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         ..default()
                     },
                 ));
-                for (h_idx, action) in [HostileAction::Slap, HostileAction::Punch]
-                    .into_iter()
-                    .enumerate()
+                for (h_idx, action) in [
+                    HostileAction::Slap,
+                    HostileAction::Punch,
+                    HostileAction::Part,
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     menu.spawn((
                         Bit::HostileBtn(h_idx),
@@ -1487,48 +1550,38 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         align_items: AlignItems::Center,
                         column_gap: Val::Px(8.),
                         padding: UiRect::axes(Val::Px(11.), Val::Px(6.)),
-                        border: UiRect::all(Val::Px(1.)),
                         ..default()
                     },
-                    BackgroundColor(INK),
-                    BorderColor(GOLD.with_alpha(0.55)),
-                    BorderRadius::all(Val::Px(12.)),
-                    BoxShadow(vec![
-                        ShadowStyle {
-                            color: Color::srgba(0.01, 0.02, 0.025, 0.55),
-                            x_offset: Val::Px(0.),
-                            y_offset: Val::Px(6.),
-                            spread_radius: Val::Px(0.),
-                            blur_radius: Val::Px(14.),
-                        },
-                        ShadowStyle {
-                            color: GOLD.with_alpha(0.18),
-                            x_offset: Val::Px(0.),
-                            y_offset: Val::Px(0.),
-                            spread_radius: Val::Px(0.),
-                            blur_radius: Val::Px(10.),
-                        },
-                    ]),
+                    BorderRadius::all(Val::Px(7.)),
+                    skin::Tone::Cap,
                 ))
                 .with_children(|pill| {
                     pill.spawn((
                         Bit::PromptKey,
                         Node {
-                            padding: UiRect::axes(Val::Px(7.), Val::Px(2.)),
+                            column_gap: Val::Px(6.),
+                            align_items: AlignItems::Center,
                             ..default()
                         },
-                        BackgroundColor(GOLD),
-                        BorderRadius::all(Val::Px(6.)),
                     ))
                     .with_children(|key| {
+                        key.spawn((
+                            hud::Near,
+                            skin::Drawn(skin::Sign::Talk, skin::Ink::Main),
+                            Node {
+                                width: Val::Px(26.),
+                                height: Val::Px(26.),
+                                ..default()
+                            },
+                        ));
                         key.spawn((
                             Bit::PromptKeyText,
                             Text::new("Enter"),
                             font(10.5),
-                            TextColor(Color::srgb(0.06, 0.09, 0.11)),
+                            skin::Ink::Accent,
                         ));
                     });
-                    pill.spawn((Bit::PromptText, Text::new(""), font(12.5), TextColor(PAPER)));
+                    pill.spawn((Bit::PromptText, Text::new(""), font(12.5), skin::Ink::Main));
                 });
         });
     for k in 0..2 {
@@ -1601,7 +1654,12 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                         TextColor(Color::srgb(0.06, 0.09, 0.11)),
                     ));
                 });
-                pill.spawn((Bit::ReleaseText, Text::new(""), font(12.5), TextColor(PAPER)));
+                pill.spawn((
+                    Bit::ReleaseText,
+                    Text::new(""),
+                    font(12.5),
+                    TextColor(PAPER),
+                ));
                 pill.spawn((Bit::ReleaseNote, Text::new(""), font(11.), TextColor(DIM)));
             });
         });
@@ -1664,11 +1722,13 @@ pub(super) fn face_named(name: &str) -> Option<Cue> {
 struct Subject {
     at: Vec3,
     scale: f32,
+    eyes: Vec3,
     /// How far the head is from where it rests: followed slowly, followed
     /// quickly and as it is this very moment.
     head: [Vec3; 3],
     /// The hand they gesture with, 0 the right one.
     hand: usize,
+    palms: [Vec3; 2],
 }
 
 /// Where the camera stands, what it looks at and the face it keeps sharp:
@@ -1801,12 +1861,9 @@ fn group_shot(
 ) -> ([Vec3; 3], f32, Vec3) {
     let n = npcs.len().max(1);
     let center_at = npcs.iter().fold(Vec3::ZERO, |acc, s| acc + s.at) / n as f32;
-    let center_face = npcs
-        .iter()
-        .fold(Vec3::ZERO, |acc, s| {
-            acc + s.at + Vec3::Y * 1.48 * s.scale + s.head[1] * 0.65
-        })
-        / n as f32;
+    let center_face = npcs.iter().fold(Vec3::ZERO, |acc, s| {
+        acc + s.at + Vec3::Y * 1.48 * s.scale + s.head[1] * 0.65
+    }) / n as f32;
     let active = &npcs[active_idx.min(n - 1)];
     let active_face = active.at + Vec3::Y * 1.48 * active.scale + active.head[1] * 0.65;
     let target_face = center_face.lerp(active_face, 0.22);
@@ -1853,7 +1910,9 @@ fn group_shot(
     let tan_h = tan_v * aspect.max(0.5);
     let fits = |e: Vec3| {
         let look = aim_from(e);
-        let rot = Transform::from_translation(e).looking_at(look, Vec3::Y).rotation;
+        let rot = Transform::from_translation(e)
+            .looking_at(look, Vec3::Y)
+            .rotation;
         let inv = rot.inverse();
         npcs.iter().all(|npc| {
             let head = npc.at + Vec3::Y * 1.56 * npc.scale;
@@ -1892,7 +1951,10 @@ fn frame(
 ) {
     let (Some(s), true) = (talk.session.as_ref(), talk.depth > 0.) else {
         cut.from = None;
+        cut.director = default();
+        cut.group = default();
         cut.shot = None;
+        cut.near = None;
         cut.side = None;
         cut.group_focus = None;
         cut.hands = 0.;
@@ -1905,8 +1967,10 @@ fn frame(
             .map(|(_, t, pose)| Subject {
                 at: t.translation,
                 scale: t.scale.y,
+                eyes: t.transform_point(pose.eye_center()),
                 head: [pose.lean(), pose.track(), pose.away()].map(|l| t.rotation * (l * t.scale)),
                 hand: pose.handed(),
+                palms: [pose.palm(0), pose.palm(1)],
             })
     };
     let (Some(me), Some(them)) = (at(player.index), at(s.partner)) else {
@@ -1928,6 +1992,11 @@ fn frame(
             _ => 10.,
         };
         cut.from = Some((*t, height));
+        if talk.cinematic
+            && let Projection::Perspective(p) = lens
+        {
+            cut.director.game_fov = Some(p.fov);
+        }
     }
     let Some((from, height)) = cut.from else {
         return;
@@ -1938,18 +2007,44 @@ fn frame(
         .get_or_insert_with(|| choose_side(&me, &them, &|a, b| hidden(&control, a, b)));
     // It goes back for hands as they reach out, and in again after it.
     let dt = real.map_or(time.delta_secs(), |r| r.delta_secs()).min(0.1);
-    let meet = f32::from(together.hands_meet(player.index)).max(if together.resisted(player.index) {
-        0.75
-    } else {
-        0.
-    });
+    let meet =
+        f32::from(together.hands_meet(player.index)).max(if together.resisted(player.index) {
+            0.75
+        } else {
+            0.
+        });
     cut.hands += (meet - cut.hands).clamp(-0.9 * dt, 1.3 * dt);
     // The shot at rest.
     let floor = |p: Vec3| control.floor(p.x, p.z, true);
     let aspect = windows
         .single()
         .map_or(16. / 9., |w| (w.width() / w.height().max(1.)).max(0.5));
-    let ([eye, look, face], lens) = if !talk.companions.is_empty() {
+    let group = if let (Some(trio), [companion]) = (&talk.trio, talk.companions.as_slice())
+        && !s.reaching
+        && !together.busy(player.index)
+        && !together.busy(s.partner)
+        && !together.busy(companion.partner)
+        && let Some(other) = at(companion.partner)
+    {
+        cut.group.frame(
+            trio,
+            [
+                (player.index, me),
+                (s.partner, them),
+                (companion.partner, other),
+            ],
+            aspect,
+            dt,
+            s.leaving,
+            &control,
+        )
+    } else {
+        cut.group = default();
+        None
+    };
+    let ([eye, look, face], lens) = if let Some(frame) = group {
+        frame
+    } else if !talk.companions.is_empty() {
         let npcs: Vec<Subject> = talk.participants().into_iter().filter_map(at).collect();
         if npcs.len() >= 2 {
             let (views, group_fov, smoothed) = group_shot(
@@ -1976,9 +2071,26 @@ fn frame(
     // In an upright window there is no room beside a face: it comes to the
     // middle, and nearer.
     let tall = windows.single().map_or(0., |w| 1. - w.width() / w.height());
-    let tall = (tall / 0.4375).clamp(0., 1.) * (1. - ease(cut.hands));
+    let tall = if group.is_some() {
+        0.
+    } else {
+        (tall / 0.4375).clamp(0., 1.) * (1. - ease(cut.hands))
+    };
     let look = look.lerp(face.with_y(look.y), 0.85 * tall);
     let lens = lens * (1. - 0.30 * tall);
+    let deed = staged(&together, player.index);
+    cut.director.bows = talk.bow.is_some();
+    let ([eye, look, face], lens) = if talk.cinematic
+        && talk.companions.is_empty()
+        && (deed.is_some() || !together.busy(player.index))
+        && !s.reaching
+    {
+        cut.director
+            .frame(s, [&me, &them], side, aspect, dt, &control, deed)
+            .unwrap_or(([eye, look, face], lens))
+    } else {
+        ([eye, look, face], lens)
+    };
     if let Ok(sun) = sun.single() {
         let back = sun.forward().dot((eye - face).normalize_or_zero());
         cut.shade = ease((0.35 + back).clamp(0., 1.));
@@ -1989,7 +2101,12 @@ fn frame(
     // The isometric camera, seen as a telephoto lens from far behind.
     let back = *from.forward();
     let depth_of_view = (look - from.translation).dot(back).max(1.);
-    let far = depth_of_view + 55.;
+    let (far, height): (f32, f32) = cut
+        .director
+        .game_fov
+        .map_or((depth_of_view + 55., height), |fov| {
+            (depth_of_view, 2. * depth_of_view * (0.5 * fov).tan())
+        });
     let start = from.translation + back * depth_of_view;
     let k = ease(talk.depth);
     let (yaw0, pitch0, _) = from.rotation.to_euler(EulerRot::YXZ);
@@ -2011,6 +2128,13 @@ fn frame(
         fov,
     ));
     cut.focus = eye.distance(face);
+    cut.near = talk.trio.as_ref().map(|_| {
+        if talk.depth >= SETTLED && group.is_some() {
+            cut.group.near()
+        } else {
+            0.035
+        }
+    });
     cut.distance = distance;
     cut.iso = depth_of_view;
     // Only the settled shot cuts the world short; the swoop keeps it all.
@@ -2044,8 +2168,8 @@ fn grade(
     mut cut: ResMut<Cut>,
     mut fog: Query<&mut DistanceFog, MainCamera>,
     mut cameras: Query<Lens, MainCamera>,
-    (fill, cinema): (
-        Query<Entity, With<viewpoint::PortraitFill>>,
+    (mut fill, cinema): (
+        Query<(Entity, &mut RenderLayers), With<viewpoint::PortraitFill>>,
         Option<Res<cinema::Cinema>>,
     ),
     mut lights: Query<
@@ -2058,6 +2182,8 @@ fn grade(
             &mut Transform,
             (
                 With<MeshMaterial3d<daylight::Sky>>,
+                Without<daylight::Offshore>,
+                Without<daylight::peaks::Mountains>,
                 Without<DirectionalLight>,
                 Without<Camera3d>,
             ),
@@ -2066,6 +2192,18 @@ fn grade(
     ),
 ) {
     let settled = talk.depth >= SETTLED && cut.shot.is_some();
+    // The gameplay camera sees layer zero. Keep the studio light on its
+    // own layer again as soon as the rehearsal returns the camera.
+    if talk.trio.is_some()
+        && let Ok((_, mut layers)) = fill.single_mut()
+    {
+        let portrait = RenderLayers::layer(1);
+        layers.set_if_neq(if cut.shot.is_some() {
+            portrait.with(0)
+        } else {
+            portrait
+        });
+    }
     // The sky dome follows the camera; it shrinks to sit just inside the
     // settled shot's far plane, behind the fog, so the sky still shows.
     if let Ok(mut dome) = sky.single_mut() {
@@ -2169,33 +2307,43 @@ fn grade(
         }
     }
     if let Some(mut grading) = grading {
-        grading.global.post_saturation = 1. - 0.24 * k;
+        grading.global.post_saturation = 1. - 0.10 * k;
         grading.global.exposure = -0.06 * k;
-        grading.global.temperature = -0.05 * k;
+        grading.global.temperature = if talk.cinematic { 0. } else { -0.01 * k };
         cut.graded = true;
     }
-    if let Ok(id) = fill.single()
+    if let Ok((id, _)) = fill.single()
         && let Ok((mut light, mut transform)) = lights.get_mut(id)
     {
         // Whoever has the sun behind them is not left in the dark.
-        light.illuminance = (2400. + 2100. * cut.shade) * k;
+        light.illuminance = (1000. + 2500. * cut.shade) * k;
+        if talk.cinematic {
+            light.illuminance += (900. + 7000. * cut.shade) * k;
+        }
+        // In the midday group the reverse is in shade. A softer frontal
+        // bounce keeps Arthur's eyes readable against the sunlit road.
+        let offset = if talk.trio.is_some() && !talk.companions.is_empty() {
+            light.illuminance = (1800. + 3700. * cut.shade) * k;
+            0.19
+        } else {
+            0.42
+        };
         transform.rotation =
-            view.rotation * Quat::from_rotation_y(0.42) * Quat::from_rotation_x(0.12);
+            view.rotation * Quat::from_rotation_y(offset) * Quat::from_rotation_x(0.12);
     }
 }
 
-/// While the voice thinks and writes, draw at 24 frames a second so the
-/// graphics card has room for the model. The world is still and the shot
-/// barely moves, so nothing is lost.
+/// While the voice thinks and writes, draw at 30 frames a second so the
+/// graphics card has room for the model, and faces still move like faces.
 fn throttle(talk: Res<Talk>, settings: Option<ResMut<WinitSettings>>) {
     let Some(mut settings) = settings else { return };
-    let thinking = talk.session.as_ref().is_some_and(|s| s.thinking().is_some());
+    let thinking = talk
+        .session
+        .as_ref()
+        .is_some_and(|s| s.thinking().is_some());
     let working = talk.session.as_ref().is_some_and(|s| s.working());
-    let (focused, unfocused) = if thinking {
-        let slow = UpdateMode::reactive_low_power(std::time::Duration::from_millis(83));
-        (slow, slow)
-    } else if working {
-        let slow = UpdateMode::reactive_low_power(std::time::Duration::from_millis(42));
+    let (focused, unfocused) = if thinking || working {
+        let slow = UpdateMode::reactive_low_power(std::time::Duration::from_millis(33));
         (slow, slow)
     } else {
         let game = WinitSettings::game();
@@ -2207,7 +2355,7 @@ fn throttle(talk: Res<Talk>, settings: Option<ResMut<WinitSettings>>) {
     }
 }
 
-fn dots(t: f32) -> &'static str {
+pub(super) fn dots(t: f32) -> &'static str {
     ["", ".", "..", "..."][((t * 2.6) as usize) % 4]
 }
 
@@ -2327,7 +2475,12 @@ fn show(
     camera: Query<(&Camera, &GlobalTransform), MainCamera>,
     roots: Query<(&ResidentVisual, &Transform, &figure::Pose)>,
     (together, player, ailing): (Res<Together>, Res<market::Player>, Res<ailing::Ailing>),
-    (chats, editor, leaf, blade): (Res<chat::Chats>, Res<studio::Editor>, Res<Leaf>, Res<blade::Blade>),
+    (chats, editor, leaf, blade): (
+        Res<chat::Chats>,
+        Res<studio::Editor>,
+        Res<Leaf>,
+        Res<blade::Blade>,
+    ),
     (folk, art): (Option<Res<folk::Folk>>, Res<UiArt>),
     mut nodes: Query<Piece>,
     mut texts: Query<(&Bit, &mut Text, &mut TextColor)>,
@@ -2337,7 +2490,8 @@ fn show(
     let (width, height) = windows
         .single()
         .map_or((1280., 720.), |w| (w.width(), w.height()));
-    let k = ease(talk.depth);
+    // The panel makes room for the words of a film.
+    let k = ease(talk.depth) * (1. - ease(talk.film));
     let s = talk.session.as_ref();
     let head = |i: usize| {
         let (c, g) = camera.single().ok()?;
@@ -2379,9 +2533,7 @@ fn show(
     } else {
         Vec::new()
     };
-    let active_tier = summaries
-        .first()
-        .map_or(RelationTier::Neutral, |r| r.tier);
+    let active_tier = summaries.first().map_or(RelationTier::Neutral, |r| r.tier);
     let layout_mode = arc_layout_mode(summaries.len());
     let panel_bottom = height * 0.085 + (1. - k) * 26.;
     let panel_left = width * 0.24;
@@ -2563,17 +2715,15 @@ fn show(
                             bg.0 = alpha(c, k * if active || over { 0.98 } else { 0.88 });
                         }
                         if let Some(mut b) = border {
-                            b.0 = card_accent.with_alpha(
-                                k * if active || over { 0.82 } else { 0.38 },
-                            );
+                            b.0 = card_accent
+                                .with_alpha(k * if active || over { 0.82 } else { 0.38 });
                         }
                         if let Some(mut sh) = shadow {
                             tint_shadow(
                                 &mut sh,
                                 0.50 * k,
-                                card_accent.with_alpha(
-                                    k * if active || over { 0.26 } else { 0.08 },
-                                ),
+                                card_accent
+                                    .with_alpha(k * if active || over { 0.26 } else { 0.08 }),
                             );
                         }
                     }
@@ -2767,6 +2917,12 @@ fn show(
             }
             Bit::HostileBtn(_) | Bit::KillButton => {
                 let active_kill = *bit == Bit::KillButton && blade.menu.is_some();
+                if *bit == Bit::HostileBtn(2) {
+                    // There has to be something to end.
+                    let bound =
+                        matches!(active_tier, RelationTier::Romantic | RelationTier::Married);
+                    node.display = if bound { Display::Flex } else { Display::None };
+                }
                 let hide_kill = *bit == Bit::KillButton
                     && s.is_none_or(|s| s.leaving || ailing.lies(s.partner));
                 if *bit == Bit::KillButton {
@@ -2784,7 +2940,8 @@ fn show(
                     };
                 }
                 if let Some(mut b) = border {
-                    b.0 = ENEMY_ACCENT.with_alpha(k * if active_kill || over { 0.96 } else { 0.40 });
+                    b.0 =
+                        ENEMY_ACCENT.with_alpha(k * if active_kill || over { 0.96 } else { 0.40 });
                 }
                 if let Some(mut sh) = shadow {
                     tint_shadow(
@@ -2838,11 +2995,7 @@ fn show(
             Bit::Release => show(visibility, offer.is_some()),
             Bit::ReleasePill => {
                 if let Some(mut bg) = background {
-                    bg.0 = if over {
-                        SLATE_ELEVATED
-                    } else {
-                        INK
-                    };
+                    bg.0 = if over { SLATE_ELEVATED } else { INK };
                 }
                 if let Some(mut sh) = shadow {
                     tint_shadow(
@@ -2895,9 +3048,9 @@ fn show(
                     }
                     (None, Some(i), _) => {
                         if let Some((_, other)) = chats.side(i) {
-                            format!("Gabung obrolan {} & {}", roster::name(i), roster::name(other))
+                            format!("{} & {}", roster::name(i), roster::name(other))
                         } else {
-                            format!("Bicara dengan {}", roster::name(i))
+                            roster::name(i).to_string()
                         }
                     }
                     (None, None, Some(c)) => format!("{} menghampirimu", roster::name(c)),
@@ -3057,10 +3210,17 @@ fn show(
                 } else {
                     ROMANTIC_ACCENT
                 };
-                (format!("{}  {}", n + 1, TOUCHES[*n].0), c.mix(&PAPER, 0.45))
+                let word = TOUCHES[*n].0;
+                let line = if *n < KEYED {
+                    format!("{}  {word}", n + 1)
+                } else {
+                    format!("    {word}")
+                };
+                (line, c.mix(&PAPER, 0.45))
             }
             Bit::HostileText(0) => ("8  Tampar".to_owned(), ENEMY_ACCENT.mix(&PAPER, 0.35)),
-            Bit::HostileText(_) => ("9  Pukul".to_owned(), ENEMY_ACCENT.mix(&PAPER, 0.35)),
+            Bit::HostileText(1) => ("9  Pukul".to_owned(), ENEMY_ACCENT.mix(&PAPER, 0.35)),
+            Bit::HostileText(_) => ("    Putus".to_owned(), ENEMY_ACCENT.mix(&PAPER, 0.35)),
             Bit::ReachText if s.waiting.is_none() && !s.ended => {
                 let tone = if s.reaching {
                     accent
@@ -3427,9 +3587,11 @@ mod tests {
     fn pair(gap: f32, head: Vec3, hand: usize) -> [Subject; 2] {
         [(Vec3::ZERO, Vec3::ZERO, 0), (Vec3::X * gap, head, hand)].map(|(at, head, hand)| Subject {
             at,
+            eyes: at + head + Vec3::Y * 1.616,
             scale: 1.,
             head: [head; 3],
             hand,
+            palms: [Vec3::ZERO; 2],
         })
     }
 
@@ -3590,27 +3752,35 @@ mod tests {
     fn group_shot_frames_all_npcs_inside_viewport() {
         let me = Subject {
             at: Vec3::ZERO,
+            eyes: Vec3::Y * 1.616,
             scale: 1.,
             head: [Vec3::ZERO; 3],
             hand: 0,
+            palms: [Vec3::ZERO; 2],
         };
         let npcs = [
             Subject {
                 at: Vec3::new(-0.55, 0., -1.85),
+                eyes: Vec3::new(-0.55, 1.616, -1.85),
                 scale: 1.,
                 head: [Vec3::ZERO; 3],
                 hand: 0,
+                palms: [Vec3::ZERO; 2],
             },
             Subject {
                 at: Vec3::new(0.55, 0., -1.85),
+                eyes: Vec3::new(0.55, 1.616, -1.85),
                 scale: 1.,
                 head: [Vec3::ZERO; 3],
                 hand: 1,
+                palms: [Vec3::ZERO; 2],
             },
         ];
         let ([eye, look, _], fov, _) =
             group_shot(&me, &npcs, 0, (1., 0.), 0., None, 0.016, 16. / 9., &|_| 0.);
-        let rot = Transform::from_translation(eye).looking_at(look, Vec3::Y).rotation;
+        let rot = Transform::from_translation(eye)
+            .looking_at(look, Vec3::Y)
+            .rotation;
         let inv = rot.inverse();
         let tan_v = (fov * 0.5).tan();
         let tan_h = tan_v * (16. / 9.);
@@ -3621,8 +3791,14 @@ mod tests {
             let ndc_x = local.x / (depth * tan_h);
             let ndc_y = local.y / (depth * tan_v);
             assert!(depth > 0.5, "npc {idx} behind camera");
-            assert!(ndc_x.abs() < 0.78, "npc {idx} horizontally clipped: {ndc_x}");
-            assert!(ndc_y > -0.35 && ndc_y < 0.82, "npc {idx} vertically misplaced: {ndc_y}");
+            assert!(
+                ndc_x.abs() < 0.78,
+                "npc {idx} horizontally clipped: {ndc_x}"
+            );
+            assert!(
+                ndc_y > -0.35 && ndc_y < 0.82,
+                "npc {idx} vertically misplaced: {ndc_y}"
+            );
         }
     }
 
@@ -3630,7 +3806,7 @@ mod tests {
     fn relation_classification_and_responsive_arc_layout() {
         use chronicles_mind::bond::{Bond, Romance};
         let married = classify_bond(
-            "Luma",
+            "Luna",
             0,
             true,
             true,
@@ -3644,7 +3820,7 @@ mod tests {
         assert_eq!(married.label, "Menikah");
         assert!(married.fill > 0.9);
         let hurt_married = classify_bond(
-            "Luma",
+            "Luna",
             0,
             true,
             true,
@@ -3661,7 +3837,7 @@ mod tests {
         );
 
         let romantic = classify_bond(
-            "Sena",
+            "Selena",
             1,
             true,
             false,
@@ -3736,9 +3912,12 @@ mod tests {
 
     #[test]
     fn participant_cards_never_overlap_each_other_or_panel() {
-        for (width, height) in [(1024., 720.), (1280., 720.), (1920., 1080.)] {
-            let panel_left = width * 0.24;
-            let panel_bottom = height * 0.085;
+        for (panel_left, panel_bottom) in [
+            (1024. * 0.24, 720. * 0.085),
+            (1280. * 0.24, 720. * 0.085),
+            (1920. * 0.24, 1080. * 0.085),
+            (260., 0.),
+        ] {
             for count in 1..=MAX_ARC_SLOTS {
                 let rects: Vec<(f32, f32, f32, f32)> = (0..count)
                     .map(|slot| slot_rect(slot, count, panel_left, panel_bottom))
@@ -3746,15 +3925,15 @@ mod tests {
                 for (i, &(l1, b1, w1, h1)) in rects.iter().enumerate() {
                     assert!(
                         l1 >= 8.,
-                        "card {i}/{count} clipped left at {width}x{height}: {l1}"
+                        "card {i}/{count} clipped left at ({panel_left},{panel_bottom}): {l1}"
                     );
                     assert!(
                         b1 >= 8.,
-                        "card {i}/{count} clipped bottom at {width}x{height}: {b1}"
+                        "card {i}/{count} clipped bottom at ({panel_left},{panel_bottom}): {b1}"
                     );
                     assert!(
                         l1 + w1 <= panel_left - 8.,
-                        "card {i}/{count} overlaps panel at {width}x{height}: {} > {}",
+                        "card {i}/{count} overlaps panel at ({panel_left},{panel_bottom}): {} > {}",
                         l1 + w1,
                         panel_left - 8.
                     );
@@ -3763,7 +3942,7 @@ mod tests {
                         let gap_y = (b1 - (b2 + h2)).max(b2 - (b1 + h1));
                         assert!(
                             gap_y >= 6. || gap_x >= 6.,
-                            "cards overlap for count={count} at {width}x{height}: ({l1},{b1},{w1},{h1}) vs ({l2},{b2},{w2},{h2})"
+                            "cards overlap for count={count} at ({panel_left},{panel_bottom}): ({l1},{b1},{w1},{h1}) vs ({l2},{b2},{w2},{h2})"
                         );
                     }
                 }

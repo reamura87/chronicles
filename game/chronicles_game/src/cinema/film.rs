@@ -118,7 +118,13 @@ pub(super) fn expose(
     };
     let plain = view.portrait() || editor.is_some_and(|e| e.open);
     let haunted = blade.haunted.filter(|_| !plain);
-    let much = if plain || !cinema.on { 0. } else { 1. };
+    // The studio has the same look, only quieter, so that a colour that is
+    // chosen there is still told from its neighbour.
+    let much = match (cinema.on, plain) {
+        (false, _) => 0.,
+        (true, true) => 0.55,
+        (true, false) => 1.,
+    };
     let flash = blade.struck.map_or(0., |t| (-t * 4.5).exp());
     let to = Exposure {
         look: Vec4::new(
@@ -187,7 +193,7 @@ impl FromWorld for Bath {
                         shader_defs: vec![],
                         entry_point: "fragment".into(),
                         targets: vec![Some(ColorTargetState {
-                            format: TextureFormat::bevy_default(),
+                            format: ViewTarget::TEXTURE_FORMAT_HDR,
                             blend: None,
                             write_mask: ColorWrites::ALL,
                         })],

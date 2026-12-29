@@ -2,7 +2,7 @@ use super::super::tests::village;
 use super::*;
 use crate::tests::{frame, keys};
 
-/// Puts Luma beside the player, who stays where they are.
+/// Puts Luna beside the player, who stays where they are.
 fn beside() -> App {
     let mut app = village();
     app.init_resource::<Assets<Image>>()
@@ -140,7 +140,7 @@ fn a_wound_gushes_when_the_blade_comes_out_and_then_ebbs() {
     }
 }
 
-/// Somebody tells Luma that her child went under in the river.
+/// Somebody tells Luna that her child went under in the river.
 fn alarmed(app: &mut App) {
     use chronicles_mind::dialogue::news::{Place, Tiding, What};
     let mut folk = app.world_mut().resource_mut::<folk::Folk>();
@@ -163,7 +163,7 @@ fn ground(app: &App, i: usize) -> GroundPoint {
     state.position()
 }
 
-/// Luma has run to the river, and the player comes up to her there from the
+/// Luna has run to the river, and the player comes up to her there from the
 /// side `way`.
 fn at_the_river(way: f32) -> Option<App> {
     let mut app = beside();
@@ -282,4 +282,78 @@ fn typing_word_starting_with_y_in_conversation_cancels_blade_menu_and_types_text
             .input,
         "ya"
     );
+}
+
+#[test]
+fn whoever_strikes_a_bandit_with_a_mandate_is_no_murderer() {
+    use chronicles_mind::hire::Calling;
+    let mut app = beside();
+    let mut folk = app.world_mut().resource_mut::<folk::Folk>();
+    let (me, boss, prey) = (
+        folk.mind(0).clone(),
+        folk.mind(1).clone(),
+        folk.mind(2).clone(),
+    );
+    folk.society.hire(&boss, &me, Calling::Hunter).unwrap();
+    folk.society.board.outlaws.insert(prey);
+    keys(&mut app, &[KeyCode::KeyY], 16);
+    keys(&mut app, &[KeyCode::Digit2], 16);
+    assert!(until(&mut app, 12, |a| !blade(a).cuts(2).is_empty()));
+    assert!(until(&mut app, 90, |a| !lives(a, 2)), "still alive");
+    let folk = app.world().resource::<folk::Folk>();
+    let open = folk.society.board.open.as_ref();
+    assert_eq!(open.map(|c| c.done), Some(1));
+    let murder = chronicles_mind::deed::Deed::Murder;
+    let hurts = chronicles_mind::deed::Deed::Assault;
+    for p in &folk.society.people {
+        let mut e = p.memory.episodes.iter();
+        let bad = e.find(|e| e.actor == me && (e.deed == murder || e.deed == hurts));
+        assert!(bad.is_none(), "{} holds it against them", p.name);
+    }
+}
+
+#[test]
+fn nothing_calls_a_bandit_back_from_the_chase() {
+    let mut app = beside();
+    let world = app.world_mut();
+    let area = &world.resource::<direct::Control>().area;
+    let area = chronicles_core::WalkArea {
+        bounds: area.bounds,
+        obstacles: area.obstacles.clone(),
+    };
+    let hunts = |world: &mut World, outlaw: bool| {
+        world.resource_scope(|world, mut session: Mut<SimulationSession>| {
+            let mut folk = world.resource_mut::<folk::Folk>();
+            let prey = folk.mind(2).clone();
+            folk.society.board.outlaws.clear();
+            if outlaw {
+                folk.society.board.outlaws.insert(prey);
+            }
+            let state = session.0.world().spatial_state(&direct::actor(2));
+            let from = state.unwrap().position();
+            let to = (1..40)
+                .flat_map(|r| [(r, 0), (-r, 0), (0, r), (0, -r)])
+                .map(|(x, z)| GroundPoint {
+                    x: from.x + x,
+                    z: from.z + z,
+                })
+                .rfind(|&p| area.route(from, p, 48).is_some());
+            folk.take(&mut session.0, 2);
+            assert!(folk.bolt(&mut session.0, &area, 2, to.unwrap()));
+        });
+    };
+    // Whoever has no reason to go is sent back to their day, they are not.
+    hunts(world, false);
+    frame(&mut app, 16);
+    assert!(!app.world().resource::<folk::Folk>().seeking(2));
+    hunts(app.world_mut(), true);
+    frame(&mut app, 16);
+    frame(&mut app, 16);
+    assert!(app.world().resource::<folk::Folk>().seeking(2));
+    app.world_mut()
+        .resource_mut::<folk::Folk>()
+        .society
+        .board
+        .outlaws
+        .clear();
 }

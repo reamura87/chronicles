@@ -3,7 +3,7 @@ use chronicles_build::{
     VillageLedger, WallKind, adapt_to_era_culture, apply_proposal, generate_house, style_for,
 };
 use chronicles_core::{GroundPoint, WalkArea, WalkRect};
-use chronicles_mind::culture::CULTURES;
+use chronicles_mind::culture::{CULTURES, CultureKey};
 use chronicles_mind::era::Era;
 
 #[test]
@@ -212,4 +212,70 @@ fn home_slots_expose_multiple_distinct_interior_cells_and_yard() {
     assert_eq!(slots[0].0, id);
     assert_eq!(slots[0].1.len(), inner.len());
     assert_eq!(slots[0].2, Some(yard));
+}
+
+#[test]
+fn a_staked_plan_is_built_from_what_is_brought() {
+    use chronicles_build::bill;
+    use chronicles_core::harvest::load::Load;
+    let of = |era| {
+        generate_house(
+            7,
+            era,
+            CultureKey::RiverCurrent,
+            GroundPoint { x: 40, z: 40 },
+            HousePreset::Cottage,
+        )
+    };
+    for era in Era::ALL {
+        let b = bill(&of(era));
+        assert!((12..90).contains(&b.total()), "{era:?}: {b:?}");
+        // No age builds without wood and stone.
+        assert!(b.wood > 0 && b.stone > 0, "{era:?}: {b:?}");
+    }
+    assert!(bill(&of(Era::Classical)).stone > bill(&of(Era::Medieval)).stone);
+    assert!(bill(&of(Era::Medieval)).wood > bill(&of(Era::Classical)).wood);
+
+    let mut village = VillageLedger::default();
+    let id = village.stake(of(Era::Medieval)).unwrap();
+    let whole = bill(&village.buildings[&id].blueprint);
+    // Without material nothing happens, and one walks between the stakes.
+    assert!(!village.advance(900.));
+    assert!(village.buildings[&id].is_plan() && village.walk_obstacles().is_empty());
+    let some = Load { wood: whole.wood, ..Load::default() };
+    village.buildings.get_mut(&id).unwrap().stock.as_mut().unwrap().brought = some;
+    assert!(village.advance(900.), "the site is fenced off now");
+    let r = &village.buildings[&id];
+    assert!((r.progress - some.share_of(whole)).abs() < 1e-6 && !r.is_complete());
+    assert_eq!(r.lacks(), whole.less(some));
+    assert_eq!(village.walk_obstacles().len(), 1);
+    let json = serde_json::to_string(&village).unwrap();
+    assert_eq!(serde_json::from_str::<VillageLedger>(&json).unwrap(), village);
+    // Drawn smaller, it gives back what it no longer takes.
+    let mut small = village.buildings[&id].blueprint.clone();
+    small.fixtures.clear();
+    let back = village.redraw(id, small.clone()).unwrap();
+    assert_eq!(back.brought.wood, whole.wood - bill(&small).wood);
+    village.buildings.get_mut(&id).unwrap().stock.as_mut().unwrap().brought = whole;
+    assert!(village.advance(900.));
+    assert!(village.buildings[&id].is_complete());
+}
+
+#[test]
+fn stairs_lead_down_and_rails_leave_them_open() {
+    for era in [Era::Classical, Era::Medieval, Era::Neolithic] {
+        for preset in [HousePreset::Cottage, HousePreset::FamilyHome] {
+            let bp = generate_house(
+                11,
+                era,
+                CultureKey::RiverCurrent,
+                GroundPoint { x: 0, z: 0 },
+                preset,
+            );
+            let stairs = bp.stairs();
+            assert!(!stairs.is_empty(), "{era:?} {preset:?}");
+            let rails = bp.rails();
+            assert!(stairs.iter().all(|s| !rails.contains(&s.0)));
+        }
+    }
 }

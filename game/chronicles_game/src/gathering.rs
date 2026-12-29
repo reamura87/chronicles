@@ -38,6 +38,17 @@ pub struct Action {
     released_required:bool,
 }
 
+impl Action {
+    /// What is being taken apart by hand just now.
+    pub fn target(&self)->Option<NodeId> {self.target.map(|(_,node)|node)}
+    /// How far that has come, from nothing to one.
+    pub fn share(&self,axes:u32)->f32 {
+        self.target.map_or(0.,|(_,node)|(self.elapsed/duration(node,axes)).min(1.))
+    }
+    /// It has come off, and the key is still down.
+    pub fn done(&self)->bool {self.released_required}
+}
+
 fn duration(node:NodeId, axes:u32)->f32 {
     if node.source == Source::Tree && axes > 0 {return 0.6;}
     match node.source {Source::Tree=>1.2,Source::Boulder=>0.9}
@@ -82,6 +93,7 @@ pub fn craft(engine: &mut SimulationEngine, index: usize, key: KeyCode) -> &'sta
         KeyCode::Digit5 => (Recipe::Handle, "Made handle"),
         KeyCode::Digit6 => (Recipe::StoneAxe, "Made stone axe"),
         KeyCode::Digit7 => (Recipe::WallFrame, "Made wall frame"),
+        KeyCode::Digit0 => (Recipe::Pick, "Made pick"),
         _ => return "Unknown recipe",
     };
     match engine.craft(&direct::actor(index), recipe) {
@@ -126,7 +138,8 @@ pub fn interact(control:&mut direct::Control,player:&mut market::Player,
     *action=Action{released_required:true,..default()};
     match engine.gather(&id,node,&control.sites) {
         Ok(receipt)=>{
-            control.removed=engine.world().harvest.removed().clone();
+            // Trees felled with the axe are not in the ledger and stay down.
+            control.removed.extend(engine.world().harvest.removed().iter().copied());
             control.area=direct::area_with_buildings(&control.removed,&control.earth,&control.water,&control.building_obstacles);
             player.feedback=match node.source {
                 Source::Tree=>format!("Tree felled   +{} wood",receipt.gained.wood),

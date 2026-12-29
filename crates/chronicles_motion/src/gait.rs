@@ -811,6 +811,11 @@ impl Walker {
         self.run.x.clamp(0., 1.)
     }
 
+    /// How much of a sprint it is.
+    pub fn sprinting(&self) -> f32 {
+        self.running() * run::fast(self.speed)
+    }
+
     /// Seconds for two steps, and how long one is, going by itself at the
     /// present speed.
     fn lasts(&self, broad: bool) -> f32 {

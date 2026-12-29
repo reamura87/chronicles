@@ -156,10 +156,19 @@ pub struct Society {
     /// What people asked the player, and what became of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favours: Vec<crate::favour::Favour>,
+    /// Work the player was given, and the outlaws of the land.
+    #[serde(default, skip_serializing_if = "crate::hire::Board::is_empty")]
+    pub board: crate::hire::Board,
+    /// Those who keep watch over the place, and its wars.
+    #[serde(default, skip_serializing_if = "crate::army::Army::is_empty")]
+    pub army: crate::army::Army,
     /// Current in-game time of day in minutes since midnight (`0..1440`),
     /// synced from the host simulation clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_minutes: Option<u16>,
+    /// How great the place is they live in, where that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<crate::standing::Standing>,
     /// What the host has reported of meals and sleep since the last dawn.
     #[serde(skip)]
     pub(crate) fed: BTreeMap<CharacterId, (f32, f32)>,
@@ -189,6 +198,15 @@ impl Society {
         population: usize,
         lang: Lang,
     ) -> Society {
+        Self::populate(seed, era, culture_key, population, lang, false)
+    }
+
+    /// One adult with no invented relatives, offices or prior relationships.
+    pub fn solitary(seed: u64, era: Era, culture_key: CultureKey, lang: Lang) -> Society {
+        Self::populate(seed, era, culture_key, 1, lang, true)
+    }
+
+    fn populate(seed: u64, era: Era, culture_key: CultureKey, population: usize, lang: Lang, solo: bool) -> Society {
         let c = culture(culture_key);
         let year = era.anchor_year();
         let houses_n = (population / 7).clamp(2, 40) as u32;
@@ -235,11 +253,23 @@ impl Society {
             next_person: 1,
             nature: Default::default(),
             favours: Vec::new(),
+            board: Default::default(),
+            army: Default::default(),
             clock_minutes: None,
+            seat: None,
             fed: BTreeMap::new(),
             index: BTreeMap::new(),
         };
         let faiths = faith_weights(c, era);
+        if solo {
+            let hh = s.new_household(&s.houses[0].name.clone());
+            let sex = if seed & 1 == 0 { Sex::Female } else { Sex::Male };
+            let i = s.spawn(culture_key, 0, hh, sex, year - 23,
+                weighted(seed, &[0xC1, 0], &faiths), vec![], None);
+            s.people[i].job = None;
+            s.reindex();
+            return s;
+        }
         // Elders, their adult children and grandchildren, house by house.
         let mut made = 0usize;
         let mut h = 0u32;
@@ -419,7 +449,7 @@ impl Society {
         self.people.iter().filter(|p| p.alive())
     }
 
-    fn new_household(&mut self, name: &str) -> u32 {
+    pub(crate) fn new_household(&mut self, name: &str) -> u32 {
         let id = self.households.len() as u32;
         self.households.push(Household {
             id,
@@ -658,6 +688,11 @@ impl Society {
         self.people[b].bonds.insert(ida.clone(), ba);
         let household = self.people[a].household;
         self.people[b].household = household;
+        self.join_families(a, b);
+    }
+
+    /// Parents of one of the two become parents-in-law of the other.
+    pub(crate) fn join_families(&mut self, a: usize, b: usize) {
         for (x, y) in [(a, b), (b, a)] {
             let yid = self.people[y].id.clone();
             for parent in self.people[x].parents.clone() {
@@ -726,6 +761,16 @@ impl Society {
             {
                 self.people[i].rank = self.people[i].rank.max(Rank::Noble);
             }
+        }
+    }
+
+    /// What a person is called for their rank. Who rules a hamlet is no king.
+    pub fn title_of(&self, p: &Person) -> crate::lang::Bi {
+        match self.seat {
+            Some(seat) if p.rank == Rank::Sovereign => {
+                seat.ruler(self.era, p.sex == crate::soul::Sex::Male)
+            }
+            _ => p.rank.title(self.era),
         }
     }
 

@@ -842,7 +842,8 @@ impl Actor {
         // Into a slope on the way up, hardly back from it on the way down.
         let climb = (0.62 * self.walker.climb).clamp(-0.06, 0.26) * walk;
         // Who runs falls forward all the way, and catches it with every step.
-        let ahead = 0.012 + 0.016 * self.walker.speed + 0.14 * running;
+        let ahead =
+            0.012 + 0.016 * self.walker.speed + 0.14 * running + 0.16 * self.walker.sprinting();
         let lean = scene.stoop + ahead * walk + gain + climb;
         let pelvis = Vec3::new(
             a.pelvis.x + 0.35 * lean + ride.tilt * walk,
@@ -1123,11 +1124,12 @@ impl Actor {
                     // Who runs carries the forearms, and drives the elbows
                     // back: hands go from the hip to the breast.
                     let runs = running * walk;
-                    let drive = scene.swing.clamp(0.75, 1.2);
+                    let fast = self.walker.sprinting();
+                    let drive = scene.swing.clamp(0.75, 1.2) * lerp(1., 1.62, fast);
                     let pump = Vec3::new(
                         drive * (0.52 * wave - 0.06),
                         0.13,
-                        1.60 - h.elbow + 0.26 * wave,
+                        1.60 - h.elbow + lerp(0.26, 0.38, fast) * wave,
                     );
                     // What moves the arm from outside reaches it as it
                     // reaches anything that hangs: late, and a little over.
@@ -1141,7 +1143,7 @@ impl Actor {
                     if self.age <= 1 {
                         self.swing[k] = Spring::at(thrown);
                     } else if round == 0 {
-                        let quick = lerp(2.4, 4.2, runs);
+                        let quick = lerp(2.4, 4.2, runs) + 1.2 * fast;
                         self.swing[k].follow(thrown, quick, lerp(0.62, 0.80, runs), dt);
                     }
                     let thrown = self.swing[k].x;

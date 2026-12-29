@@ -3,7 +3,7 @@ use super::*;
 use crate::tests::{frame, keys, where_is};
 use bevy::input::keyboard::Key;
 
-/// Aru, who is played, and his wife.
+/// Arthur, who is played, and his wife.
 const ME: usize = 0;
 const WIFE: usize = 2;
 
@@ -398,6 +398,7 @@ fn there_is_ground_for_a_knife_wherever_two_can_stand_by_the_river() {
             by: 0,
             of: Some(0),
             lasting: f32::INFINITY,
+            then: None,
             place: Some(Place::Belly),
             resisted: false,
             limp: false,

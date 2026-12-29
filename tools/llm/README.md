@@ -3,7 +3,9 @@
 NPCs can speak through a small language model that runs on the player's own
 machine. Nothing goes to the cloud, and no model ships in this repository. The
 NPC mind (`crates/chronicles_mind`) decides everything that happens; the model
-only puts it into words. Without a model, NPCs use the mind's own replies.
+only puts it into words. The model
+is a part of the game. On a computer that cannot run it, NPCs use the mind's
+own replies.
 
 ## Install (Windows)
 
@@ -33,9 +35,11 @@ None of these folders is committed (see `.gitignore`).
 
 ## How it starts
 
-`chronicles_voice` first looks for a model server that is already running
-(llama-server on port 9931 or 8080, Ollama, LM Studio, KoboldCpp). If there is
-none, it finds this folder and starts `llama-server` itself:
+The game starts `llama-server` from this folder with the world, whatever other
+servers run on the computer. If another window of the game has the same model
+loaded, both use it. If the server fails, the next line starts it again. Other
+servers (Ollama, LM Studio, KoboldCpp) are only looked for when this folder is
+empty or a setting below names them. The server runs:
 
 - on `127.0.0.1` only, with `--offline`, so it never reaches the network;
 - on the dedicated graphics card when there is one, not the integrated one,
@@ -45,7 +49,7 @@ none, it finds this folder and starts `llama-server` itself:
   --cache-type-k q8_0 --cache-type-v q8_0`). On an RTX 3050 this saves about
   0.6 GB of graphics memory at no cost in speed. A build that refuses these
   options is started again without them;
-- it stops the server again when the voice is dropped (the game or `talk` quits).
+- as long as the game does. Windows ends it even if the game crashes.
 
 Answers are streamed. The schema puts the gesture and the reply first, so the
 game shows the reply while the model is still writing the rest of the

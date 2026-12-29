@@ -10,6 +10,8 @@ pub struct Goods {
     pub handles: u32,
     pub axes: u32,
     pub frames: u32,
+    #[serde(default)]
+    pub picks: u32,
 }
 
 impl Goods {
@@ -17,7 +19,8 @@ impl Goods {
     pub(super) fn inputs(self) -> (u64, u64) {
         let axes = u64::from(self.axes);
         let frames = u64::from(self.frames);
-        (u64::from(self.handles) + axes + 2 * frames, axes + frames)
+        let tools = axes + u64::from(self.picks);
+        (u64::from(self.handles) + tools + 2 * frames, tools + frames)
     }
 }
 
@@ -32,6 +35,7 @@ pub enum Technique {
 pub enum Recipe {
     Handle,
     StoneAxe,
+    Pick,
     WallFrame,
 }
 
@@ -76,6 +80,10 @@ impl WorldState {
             Recipe::StoneAxe => {
                 goods.handles = goods.handles.checked_sub(1).ok_or(CraftError::Handle)?;
                 (&mut goods.axes, Materials { wood: 0, stone: 1 })
+            }
+            Recipe::Pick => {
+                goods.handles = goods.handles.checked_sub(1).ok_or(CraftError::Handle)?;
+                (&mut goods.picks, Materials { wood: 0, stone: 1 })
             }
             Recipe::WallFrame => {
                 if goods.axes == 0 {

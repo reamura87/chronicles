@@ -91,7 +91,7 @@ pub const LOCAL_SERVERS: &[(&str, Api)] = &[
 ///
 /// | Variable | Meaning |
 /// |---|---|
-/// | `CHRONICLES_LLM_URL` | Server address; unset tries [`LOCAL_SERVERS`] |
+/// | `CHRONICLES_LLM_URL` | Server address; unset uses the game's own model, or without it [`LOCAL_SERVERS`] |
 /// | `CHRONICLES_LLM_API` | `ollama` or `openai`; unset detects it |
 /// | `CHRONICLES_LLM_MODEL` | Model name; unset uses [`DEFAULT_MODEL`] on Ollama, or the model the server serves |
 /// | `CHRONICLES_LLM_TIMEOUT_SECS` | Longest wait for one reply |
@@ -237,7 +237,7 @@ impl std::fmt::Display for VoiceError {
         match self {
             VoiceError::NoServer(tried) => write!(
                 f,
-                "no local model server answered (tried {tried}) and none is installed in tools/llm; run tools/llm/setup.ps1, start Ollama or llama-server, or set CHRONICLES_LLM_URL"
+                "no local model server answered (tried {tried}) and the game's own model is missing from tools/llm; run setup.ps1"
             ),
             VoiceError::NoModel { model, installed } => {
                 write!(f, "the model {model} is not installed")?;
@@ -512,6 +512,30 @@ pub fn schema() -> Value {
     serde_json::from_str(schema_text()).unwrap_or(Value::Null)
 }
 
+/// The same answer as a grammar for llama.cpp, without any blanks between
+/// the parts and with the numbers of a beat in a row. A schema lets a model
+/// spread its answer over thirty lines, which took a third of the writing.
+pub fn grammar() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let acts: Vec<String> = Act::ALL
+            .iter()
+            .map(|a| format!(r#""\"{}\"""#, a.key()))
+            .collect();
+        format!(
+            r#"root ::= "{{\"reply\":\"" char{{1,220}} "\",\"gesture\":\"" char{{0,36}} "\",\"body\":[" beat? "],\"acts\":[" (act ("," act)?)? "],\"register\":" part ",\"sincerity\":" share ",\"hostility\":" share ",\"argument\":" share ",\"sarcasm\":" bool ",\"denies\":" bool "}}"
+beat ::= "[" [0-9] [0-9]? ",\"" char{{0,20}} "\"," share "," part "," share "," part "," share "," part "," part "]"
+share ::= "0" ("." [0-9])? | "1"
+part ::= "-"? share
+bool ::= "true" | "false"
+char ::= [^"\\\x00-\x1F\x7F] | "\\" ["\\/]
+act ::= {}
+"#,
+            acts.join(" | ")
+        )
+    })
+}
+
 /// Stands in a request body for the schema until [`encode`] writes it out.
 const SCHEMA_SLOT: &str = "@voice-turn-schema@";
 
@@ -595,6 +619,16 @@ fn json_object(text: &str) -> Option<&str> {
     None
 }
 
+/// A beat written as a bare row of its values, as [`grammar`] asks for it.
+fn beat_in_a_row(item: &Value) -> Option<Value> {
+    const NAMES: [&str; 9] = [
+        "w", "tone", "energy", "open", "reach", "lean", "tension", "height", "asym",
+    ];
+    let row = item.as_array().filter(|r| r.len() == NAMES.len())?;
+    let named = NAMES.iter().map(|n| (*n).to_owned());
+    Some(Value::Object(named.zip(row.iter().cloned()).collect()))
+}
+
 fn turn_from_value(v: &Value) -> VoiceTurn {
     // Some models nest the reading as the cloud schema did.
     let reading = v.get("reading").filter(|r| r.is_object()).unwrap_or(v);
@@ -639,7 +673,8 @@ fn turn_from_value(v: &Value) -> VoiceTurn {
             items
                 .iter()
                 .filter_map(|item| {
-                    let obj = item.as_object()?;
+                    let named = beat_in_a_row(item);
+                    let obj = named.as_ref().unwrap_or(item).as_object()?;
                     let f = |k: &str| {
                         obj.get(k)
                             .and_then(|x| x.as_f64().map(|n| n as f32).or_else(|| x.as_str()?.trim().parse().ok()))
@@ -1041,6 +1076,8 @@ pub struct Client {
     no_think: bool,
     /// How an OpenAI-compatible server is asked for JSON: 0 by schema, 1 any object, 2 not at all.
     format: u8,
+    /// The server is llama.cpp's own, which takes a [`grammar`].
+    strict: bool,
 }
 
 impl Client {
@@ -1051,6 +1088,7 @@ impl Client {
             settings,
             no_think: false,
             format: 0,
+            strict: false,
         }
     }
 
@@ -1059,7 +1097,15 @@ impl Client {
     }
 
     /// Load the model before the first line, so the player waits less.
-    pub fn warm_up(&self) {
+    pub fn warm_up(&mut self) {
+        if self.endpoint.api == Api::OpenAi {
+            // Nobody but llama-server tells its properties there.
+            let probe = agent(Duration::from_secs(3));
+            let answer = get(&probe, &format!("{}/props", self.endpoint.base));
+            self.strict = answer.is_ok_and(|(status, body)| {
+                status == 200 && body.contains("default_generation_settings")
+            });
+        }
         match self.endpoint.api {
             Api::Ollama => {
                 let url = format!("{}/api/generate", self.endpoint.base);
@@ -1124,6 +1170,10 @@ impl Client {
                     "max_tokens": s.max_tokens,
                 });
                 match self.format {
+                    0 if self.strict => {
+                        body["grammar"] = json!(grammar());
+                        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                    }
                     0 => {
                         body["response_format"] = json!({
                             "type": "json_schema",
@@ -1142,8 +1192,12 @@ impl Client {
     /// Read the instructions and a person's dossier into the server's prompt
     /// cache, so the first line of a conversation with them only has the
     /// moment left to read.
-    pub fn prime(&self, system: &str, dossier: &str) {
+    /// `ahead` is what the next moment is known to begin with, if anything.
+    pub fn prime(&self, system: &str, dossier: &str, ahead: &str) {
         let (url, mut body) = self.request(system, dossier, "...");
+        if !ahead.is_empty() {
+            body["messages"][1]["content"] = json!(ahead);
+        }
         match self.endpoint.api {
             Api::Ollama => body["options"]["num_predict"] = json!(1),
             Api::OpenAi => body["max_tokens"] = json!(1),
@@ -1166,7 +1220,7 @@ impl Client {
         moment: &str,
         heard: &mut dyn FnMut(&Partial) -> bool,
     ) -> Result<Spoken, VoiceError> {
-        for _ in 0..3 {
+        for _ in 0..4 {
             let (url, mut body) = self.request(system, dossier, moment);
             body["stream"] = json!(true);
             let (status, text) = match self.stream(&url, &body, heard)? {
@@ -1189,6 +1243,9 @@ impl Client {
                 }
                 Api::Ollama if !self.no_think && message.to_lowercase().contains("think") => {
                     self.no_think = true;
+                }
+                Api::OpenAi if self.strict && (400..500).contains(&status) => {
+                    self.strict = false;
                 }
                 Api::OpenAi if (400..500).contains(&status) && status != 404 && self.format < 2 => {
                     self.format += 1;
@@ -1296,7 +1353,11 @@ struct Job {
 
 enum Work {
     Line(Job),
-    Prime { system: String, dossier: String },
+    Prime {
+        system: String,
+        dossier: String,
+        ahead: String,
+    },
 }
 
 enum Note {
@@ -1328,41 +1389,88 @@ pub struct Voice {
     pub launched: Option<Install>,
 }
 
+/// The game's own model server, as the worker holds it.
+struct Own {
+    install: Install,
+    server: launch::Server,
+    /// Where to start it; `None` as long as another window's is used.
+    port: Option<u16>,
+}
+
+impl Own {
+    /// Starts the model again if it is gone: the graphics driver may have
+    /// failed, or the window that it belonged to was closed. True if it is
+    /// there again.
+    fn revive(&mut self, client: &mut Client) -> bool {
+        if launch::alive(&client.endpoint.base) {
+            return false;
+        }
+        let Ok(port) = launch::port() else {
+            return false;
+        };
+        self.server.reap();
+        if let Err(e) = self.server.run(&self.install, port, &client.settings) {
+            eprintln!("voice: the language model could not be started again: {e}");
+            return false;
+        }
+        self.port = Some(port);
+        client.endpoint = launch::endpoint(&self.install, port);
+        client.warm_up();
+        true
+    }
+}
+
 impl Voice {
-    /// Find a local server using [`Settings::from_env`] and start. With no
-    /// server running, start the one installed in `tools/llm`.
+    /// The game's own model, or what [`Settings::from_env`] asks for instead.
     pub fn from_env() -> Result<Voice, VoiceError> {
         Voice::find(Settings::from_env())
     }
 
+    /// The model in `tools/llm` is a part of the game: it is started with it
+    /// and ends with it, whatever other servers run on this computer. Those
+    /// are only looked for when it is not installed, or when the settings
+    /// name another address, interface or model.
     pub fn find(settings: Settings) -> Result<Voice, VoiceError> {
-        match discover(&settings) {
-            Ok(endpoint) => Ok(Voice::start(endpoint, settings)),
-            Err(VoiceError::NoServer(tried)) if settings.launch && settings.url.is_none() => {
-                match launch::find_install(&settings) {
-                    Some(install) => Voice::launch(install, settings),
-                    None => Err(VoiceError::NoServer(tried)),
-                }
-            }
-            Err(e) => Err(e),
+        let named = settings.url.is_some() || settings.api.is_some() || settings.model.is_some();
+        if settings.launch
+            && !named
+            && let Some(install) = launch::find_install(&settings)
+        {
+            // Another window of the game has it loaded. A second copy would
+            // take another 3 GB of the graphics memory.
+            return match launch::shared(&install) {
+                Some(port) => Ok(Voice::share(install, port, settings)),
+                None => Voice::launch(install, settings),
+            };
         }
+        discover(&settings).map(|endpoint| Voice::start(endpoint, settings))
+    }
+
+    /// Speak through the same model that another window of the game started.
+    /// Should that window be closed, this voice starts its own.
+    fn share(install: Install, port: u16, settings: Settings) -> Voice {
+        let server = launch::Server::default();
+        let own = Own {
+            install: install.clone(),
+            server: server.clone(),
+            port: None,
+        };
+        let mut voice = Voice::spawn(launch::endpoint(&install, port), settings, Some(own));
+        voice.server = Some(server);
+        voice
     }
 
     /// Start the llama.cpp server of `install` and a voice on it. Returns at
     /// once; the model loads on the worker and the first answer waits for it.
     pub fn launch(install: Install, settings: Settings) -> Result<Voice, VoiceError> {
         let port = launch::port()?;
-        let endpoint = Endpoint {
-            base: format!("http://127.0.0.1:{port}"),
-            api: Api::OpenAi,
-            model: install.alias(),
-        };
         let server = launch::Server::default();
-        let mut voice = Voice::spawn(
-            endpoint,
-            settings,
-            Some((install.clone(), port, server.clone())),
-        );
+        let own = Own {
+            install: install.clone(),
+            server: server.clone(),
+            port: Some(port),
+        };
+        let mut voice = Voice::spawn(launch::endpoint(&install, port), settings, Some(own));
         voice.server = Some(server);
         voice.launched = Some(install);
         Ok(voice)
@@ -1376,7 +1484,7 @@ impl Voice {
     fn spawn(
         endpoint: Endpoint,
         settings: Settings,
-        launching: Option<(Install, u16, launch::Server)>,
+        mut own: Option<Own>,
     ) -> Voice {
         let (jobs, inbox) = mpsc::channel::<Work>();
         let (outbox, done) = mpsc::channel::<Note>();
@@ -1388,8 +1496,8 @@ impl Voice {
         let worker = std::thread::Builder::new()
             .name("chronicles-voice".into())
             .spawn(move || {
-                if let Some((install, port, server)) = launching {
-                    if let Err(e) = server.run(&install, port, &client.settings) {
+                if let Some((own, port)) = own.as_ref().and_then(|o| Some((o, o.port?))) {
+                    if let Err(e) = own.server.run(&own.install, port, &client.settings) {
                         let _ = outbox.send(Note::Up(Err(e.clone())));
                         // Every line asked of a server that never came up gets the reason.
                         while let Ok(work) = inbox.recv() {
@@ -1416,8 +1524,12 @@ impl Voice {
                         {
                             continue;
                         }
-                        Work::Prime { system, dossier } => {
-                            client.prime(&system, &dossier);
+                        Work::Prime {
+                            system,
+                            dossier,
+                            ahead,
+                        } => {
+                            client.prime(&system, &dossier, &ahead);
                             continue;
                         }
                         Work::Line(job) => {
@@ -1426,8 +1538,11 @@ impl Voice {
                         }
                     };
                     let wanted = || job.id >= dropped.load(Ordering::SeqCst);
-                    let result = if wanted() {
-                        let mut last = Partial::default();
+                    let mut last = Partial::default();
+                    let mut ask = |client: &mut Client| {
+                        if !wanted() {
+                            return Err(VoiceError::Cancelled);
+                        }
                         client.ask_streaming(&job.system, &job.dossier, &job.moment, &mut |p| {
                             if *p != last {
                                 last = p.clone();
@@ -1435,9 +1550,14 @@ impl Voice {
                             }
                             wanted()
                         })
-                    } else {
-                        Err(VoiceError::Cancelled)
                     };
+                    let mut result = ask(&mut client);
+                    if matches!(result, Err(VoiceError::Failed(_) | VoiceError::NoServer(_)))
+                        && let Some(own) = &mut own
+                        && own.revive(&mut client)
+                    {
+                        result = ask(&mut client);
+                    }
                     if outbox.send(Note::Done(job.id, result)).is_err() {
                         break;
                     }
@@ -1486,10 +1606,17 @@ impl Voice {
     /// Read the instructions and a dossier into the model's prompt cache
     /// ahead of a conversation. Returns at once.
     pub fn prime(&mut self, system: &str, dossier: &str) {
+        self.prime_ahead(system, dossier, "");
+    }
+
+    /// Like [`Voice::prime`], and with it what the next moment is known to
+    /// begin with ([`chronicles_mind::dialogue::Conversation::ahead`]).
+    pub fn prime_ahead(&mut self, system: &str, dossier: &str, ahead: &str) {
         if let Some(tx) = &self.jobs {
             let _ = tx.send(Work::Prime {
                 system: system.to_owned(),
                 dossier: dossier.to_owned(),
+                ahead: ahead.to_owned(),
             });
         }
     }
@@ -1592,6 +1719,39 @@ impl Drop for Voice {
 mod tests {
     use super::*;
 
+    /// Needs the model in `tools/llm`. Runs on the processor, so that it does
+    /// not disturb a game that has the graphics card.
+    #[test]
+    #[ignore = "starts the installed language model"]
+    fn the_games_own_model_comes_back_after_a_crash_and_ends_with_the_voice() {
+        let settings = Settings {
+            gpu_layers: 0,
+            context: 2048,
+            ..Settings::default()
+        };
+        let install = launch::find_install(&settings).expect("installed");
+        let mut voice = Voice::launch(install, settings).unwrap();
+        let server = voice.server.clone().unwrap();
+        let answer = |voice: &mut Voice| {
+            let ticket = voice.ask("Answer in JSON.", "Selena is a baker.", "Player: Hi!");
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(done) = voice.try_take(ticket) {
+                    return done;
+                }
+                assert!(start.elapsed().as_secs() < 200);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        assert!(!answer(&mut voice).unwrap().reply.is_empty());
+        server.reap();
+        assert!(!answer(&mut voice).unwrap().reply.is_empty());
+        let base = format!("http://127.0.0.1:{}", server.port());
+        assert!(launch::alive(&base));
+        drop(voice);
+        assert!(!launch::alive(&base));
+    }
+
     #[test]
     fn answers_are_read_leniently() {
         let fenced = "<think>hm</think>\n```json\n{\"acts\":[\"ask\"],\"register\":0.2,\"sincerity\":\"0.8\",\"hostility\":0,\"argument\":0,\"sarcasm\":false,\"denies\":false,\"reply\":\"Saka: \\\"Anak-anak perlu makan {dulu}.\\\"\",\"gesture\":\"*menghela napas*\"}\n```";
@@ -1631,6 +1791,20 @@ mod tests {
             10
         );
         assert_eq!(schema()["type"], "object");
+    }
+
+    #[test]
+    fn a_short_answer_from_the_grammar_is_read_like_a_long_one() {
+        let row = parse_answer(r#"{"reply":"[smile] Mari.","gesture":"","body":[[1,"warm open palms",0.6,0.4,0.2,-0.1,0.1,0,-0.2]],"acts":["greet"],"register":0.2,"sincerity":0.9,"hostility":0,"argument":0,"sarcasm":false,"denies":false}"#).unwrap();
+        assert_eq!(row.body.len(), 1);
+        assert_eq!((row.body[0].w, row.body[0].asym), (1, -0.2));
+        assert_eq!(row.body[0].tone, "warm open palms");
+        // A row that is not whole is left out, and the reply is kept.
+        let torn = parse_answer(r#"{"reply":"Mari.","body":[[1,"warm"]]}"#).unwrap();
+        assert!(torn.body.is_empty());
+        for key in ANSWER_KEYS {
+            assert!(grammar().contains(&format!(r#"\"{key}\":"#)), "{key}");
+        }
     }
 
     #[test]

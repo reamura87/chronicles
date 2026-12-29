@@ -88,12 +88,14 @@ pub struct Manipulation {
 const GASLIGHT_CUES: &[&str] = &[
     "kamu salah lihat",
     "kau salah lihat",
-    "salah paham",
+    "kamu salah paham",
+    "kau salah paham",
     "cuma perasaanmu",
     "hanya perasaanmu",
     "kamu terlalu sensitif",
     "kau terlalu sensitif",
-    "berlebihan",
+    "kamu berlebihan",
+    "kau berlebihan",
     "lebay",
     "kamu halu",
     "mengada-ada",
@@ -116,7 +118,7 @@ const GASLIGHT_CUES: &[&str] = &[
     "never happened",
     "too sensitive",
     "overreacting",
-    "misunderstood",
+    "you misunderstood",
     "just joking",
     "in your head",
     "you're paranoid",
@@ -180,7 +182,8 @@ const BLAME_SHIFT_CUES: &[&str] = &[
     "aku terpaksa",
     "aku dijebak",
     "diprovokasi",
-    "karena dia",
+    "semua karena dia",
+    "itu karena dia",
     "yang mulai duluan",
     "it's your fault",
     "your own fault",
@@ -203,8 +206,11 @@ const LOVE_BOMB_CUES: &[&str] = &[
     "cuma kamu satu satunya",
     "hanya kamu satu satunya",
     "hanya kau satu satunya",
-    "tak ada yang lain",
-    "tidak ada yang lain",
+    "tak ada yang lain selain kamu",
+    "tak ada yang lain selain kau",
+    "tidak ada yang lain selain kamu",
+    "tidak ada yang lain selain kau",
+    "bagiku tak ada yang lain",
     "rela mati demi",
     "aku rela melakukan apa saja",
     "duniaku hanya kamu",
@@ -264,7 +270,9 @@ const SOW_DOUBT_CUES: &[&str] = &[
     "dia membencimu",
     "dia cuma memanfaatkanmu",
     "dia ngomongin kamu",
-    "di belakangmu",
+    "ngomongin di belakangmu",
+    "bicara di belakangmu",
+    "menusuk di belakangmu",
     "jangan percaya dia",
     "jangan percaya pada",
     "menusukmu dari belakang",
@@ -290,29 +298,43 @@ const SOW_DOUBT_NAMED_WORDS: &[&str] = &[
 ];
 
 #[inline]
+fn matches_phrase(haystack: &str, needle: &str) -> bool {
+    for (at, _) in haystack.match_indices(needle) {
+        let end = at + needle.len();
+        let before_ok = haystack[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
 fn has_cue(padded_lower: &str, cues: &[&str]) -> bool {
     cues.iter().any(|cue| {
-        if let Some(at) = padded_lower.find(cue) {
-            let before_ok = at == 0
-                || !padded_lower.as_bytes()[at - 1].is_ascii_alphanumeric();
-            let end = at + cue.len();
-            let after_ok = end >= padded_lower.len()
-                || !padded_lower.as_bytes()[end].is_ascii_alphanumeric();
-            if before_ok && after_ok {
-                return true;
-            }
-            // Fallback: check padded form `" cue "` in case earlier match sat inside a word.
+        if cue.contains('-') {
             let mut buf = [0u8; 96];
-            if cue.len() + 2 <= buf.len() {
-                buf[0] = b' ';
-                buf[1..1 + cue.len()].copy_from_slice(cue.as_bytes());
-                buf[1 + cue.len()] = b' ';
-                if let Ok(pat) = std::str::from_utf8(&buf[..cue.len() + 2]) {
-                    return padded_lower.contains(pat);
+            if cue.len() <= buf.len() {
+                buf[..cue.len()].copy_from_slice(cue.as_bytes());
+                for b in &mut buf[..cue.len()] {
+                    if *b == b'-' {
+                        *b = b' ';
+                    }
+                }
+                if let Ok(normalized) = std::str::from_utf8(&buf[..cue.len()]) {
+                    return matches_phrase(padded_lower, normalized);
                 }
             }
+            return false;
         }
-        false
+        matches_phrase(padded_lower, cue)
     })
 }
 
@@ -1055,6 +1077,44 @@ mod tests {
             Some(Tactic::SowDoubt)
         );
         assert_eq!(detect(" halo apa kabar hari ini ", &[]), None);
+    }
+
+    #[test]
+    fn cue_matching_handles_repeated_embedded_words_hyphens_and_ordinary_phrases() {
+        // Finding 5: earlier embedded match does not hide later standalone phrase with punctuation.
+        assert_eq!(
+            detect(" ikamu tega, kamu tega! ", &[]),
+            Some(Tactic::GuiltTrip)
+        );
+        // Finding 6: hyphenated cues match space-normalized text.
+        assert_eq!(detect(" he is two faced ", &[]), Some(Tactic::SowDoubt));
+        assert_eq!(
+            detect(" dia berpura pura baik ", &[]),
+            Some(Tactic::SowDoubt)
+        );
+        assert_eq!(detect(" kamu mengada ada ", &[]), Some(Tactic::Gaslight));
+        // Finding 7: ordinary "karena dia" is not BlameShift.
+        assert_eq!(detect(" aku telat karena dia sakit ", &[]), None);
+        assert_eq!(
+            detect(" semua karena dia ", &[]),
+            Some(Tactic::BlameShift)
+        );
+        // Finding 8: everyday phrases do not trigger tactics without accusatory context.
+        assert_eq!(detect(" i misunderstood the directions ", &[]), None);
+        assert_eq!(detect(" tidak ada yang lain di meja ", &[]), None);
+        assert_eq!(detect(" kucing itu di belakangmu ", &[]), None);
+        assert_eq!(
+            detect(" you misunderstood me on purpose ", &[]),
+            Some(Tactic::Gaslight)
+        );
+        assert_eq!(
+            detect(" tidak ada yang lain selain kamu ", &[]),
+            Some(Tactic::LoveBomb)
+        );
+        assert_eq!(
+            detect(" dia bicara di belakangmu ", &[]),
+            Some(Tactic::SowDoubt)
+        );
     }
 
     #[test]

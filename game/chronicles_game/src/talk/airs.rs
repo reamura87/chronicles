@@ -119,12 +119,14 @@ pub(super) fn wears(who: Persona, h: &Hours, turn: u64) -> (Cue, f32) {
 
 /// What a load does to a face that has borne it for `age` seconds: they set
 /// their teeth, and it wears them out. `winded` is how far they are out of
-/// breath. In steps, so that a face is not made anew all the time.
-pub(super) fn strain(bears: Option<f32>, winded: f32) -> Option<(Cue, f32)> {
+/// breath; it shows when they no longer run. In steps, so that a face is
+/// not made anew all the time.
+pub(super) fn strain(bears: Option<f32>, winded: f32, runs: bool) -> Option<(Cue, f32)> {
     let worn = (4. * winded).floor() / 4.;
     match bears {
         Some(age) if age < 5. => Some((Cue::Determined, 1.)),
         Some(age) => Some((Cue::Tired, 0.85 + 0.1 * (age / 6.).floor().min(3.))),
+        None if runs => Some((Cue::Determined, 0.7)),
         None if worn >= 0.5 => Some((Cue::Tired, 0.6 + 0.4 * worn)),
         None => None,
     }
@@ -196,13 +198,15 @@ mod tests {
 
     #[test]
     fn a_load_wears_them_out() {
-        assert_eq!(strain(None, 0.2), None);
-        assert_eq!(strain(Some(1.), 0.).unwrap().0, Cue::Determined);
+        assert_eq!(strain(None, 0.2, false), None);
+        assert_eq!(strain(Some(1.), 0., false).unwrap().0, Cue::Determined);
         let (early, late) = (
-            strain(Some(7.), 0.3).unwrap(),
-            strain(Some(30.), 0.3).unwrap(),
+            strain(Some(7.), 0.3, false).unwrap(),
+            strain(Some(30.), 0.3, false).unwrap(),
         );
         assert!(early.0 == Cue::Tired && late.1 > early.1);
-        assert!(strain(None, 0.9).is_some());
+        // Having run shows once they no longer do.
+        assert_eq!(strain(None, 0.9, false).unwrap().0, Cue::Tired);
+        assert_eq!(strain(None, 0.9, true).unwrap().0, Cue::Determined);
     }
 }

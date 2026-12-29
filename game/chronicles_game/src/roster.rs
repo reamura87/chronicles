@@ -3,10 +3,10 @@
 //! Default gameplay generates a random procedural world (`seed` from clock or
 //! `--seed`) populated with many distinct residents (`DEFAULT_PROCEDURAL_NPCS`)
 //! drawn from `chronicles_mind::Society`, each with their own home, role,
-//! schedule, and lineage — with NO Aru, Sena, or Luma.
+//! schedule, and lineage — with NO Arthur, Selena, or Luna.
 //!
-//! Passing `--debug-001` restores the classic three-resident fixture (`Aru`,
-//! `Sena`, `Luma`) used by existing previews and unit tests.
+//! Passing `--debug-001` restores the classic three-resident fixture (`Arthur`,
+//! `Selena`, `Luna`) used by existing previews and unit tests.
 //!
 //! A `thread_local!` mirror of the active Bevy `Roster` resource provides fast,
 //! race-free indexed lookup across parallel test threads and helper functions.
@@ -115,7 +115,7 @@ impl Default for Roster {
 }
 
 impl Roster {
-    /// Classic three-resident debug fixture (`Aru`, `Sena`, `Luma`).
+    /// Classic three-resident debug fixture (`Arthur`, `Selena`, `Luna`).
     pub fn classic() -> Self {
         let entries = RESIDENTS
             .iter()
@@ -202,7 +202,7 @@ fn global_active() -> &'static RwLock<Roster> {
     ACTIVE.get_or_init(|| RwLock::new(Roster::classic()))
 }
 
-fn with_active<R>(f: impl FnOnce(&Roster) -> R) -> R {
+pub(super) fn with_active<R>(f: impl FnOnce(&Roster) -> R) -> R {
     #[cfg(test)]
     {
         ACTIVE.with(|cell| f(&cell.borrow()))
@@ -217,6 +217,7 @@ fn with_active<R>(f: impl FnOnce(&Roster) -> R) -> R {
 }
 
 fn set_active(next: Roster) {
+    crate::country::enter(next.era, next.culture);
     #[cfg(test)]
     {
         ACTIVE.with(|cell| {
@@ -648,6 +649,8 @@ pub(super) struct WorldOptions {
     pub resident_count: usize,
     pub player_name: Option<String>,
     pub player_male: Option<bool>,
+    /// A whole town instead of a few houses.
+    pub city: bool,
 }
 
 /// Build an entire deterministic procedural world from `seed` (defaulting to
@@ -669,13 +672,14 @@ pub(super) fn build_procedural_world(
         resident_count: count,
         player_name: None,
         player_male: None,
+        city: false,
     })
 }
 
 /// Build a deterministic procedural world honoring explicit World Creation choices:
 /// - `opts.era` and `opts.culture` (auto-selected from `seed` when `None`),
 /// - Up to 7 completed era-authentic procedural houses across all valley quadrants,
-/// - `opts.resident_count` living adult residents drawn from `Society` (no Aru/Sena/Luma!),
+/// - `opts.resident_count` living adult residents drawn from `Society` (no Arthur/Selena/Luna!),
 /// - Optional custom player name & sex mapped onto resident `0`,
 /// - World starts at 07:00 clear morning with distinct homes, yards, schedules, and itineraries.
 pub(super) fn build_procedural_world_with_options(
@@ -688,7 +692,8 @@ pub(super) fn build_procedural_world_with_options(
     folk::Folk,
 ) {
     let seed = opts.seed;
-    let target = opts.resident_count.clamp(4, 24);
+    let solo = opts.resident_count == 1;
+    let target = if solo {1} else {opts.resident_count.clamp(4, 24)};
     let era = opts.era;
     let culture = opts
         .culture
@@ -710,7 +715,7 @@ pub(super) fn build_procedural_world_with_options(
     // Place up to 7 completed procedural houses organically clustered around the hearth.
     let mut homes: Vec<(u64, Vec<GroundPoint>, Option<GroundPoint>)> = Vec::new();
     for (idx, (origin, preset)) in village_candidate_origins(seed).into_iter().enumerate() {
-        if homes.len() >= 7 {
+        if solo || opts.city || homes.len() >= 7 {
             break;
         }
         let bp = generate_house(
@@ -720,7 +725,7 @@ pub(super) fn build_procedural_world_with_options(
             origin,
             preset,
         );
-        if build::site_clear(&bp, &control, &village).is_ok()
+        if build::clear_plot(&bp, &mut control, &village)
             && let Ok(bid) = village.ledger.start_construction(bp)
             && let Some(rec) = village.ledger.buildings.get_mut(&bid)
         {
@@ -731,6 +736,15 @@ pub(super) fn build_procedural_world_with_options(
             }
         }
     }
+    if opts.city {
+        build::town::found(&mut control, &mut village, seed, era, culture);
+        for (id, rec) in village.ledger.buildings.iter().take(target.max(8)) {
+            let inner = rec.blueprint.interior_walk_points();
+            if !inner.is_empty() {
+                homes.push((id.0, inner, rec.blueprint.porch_or_yard_point()));
+            }
+        }
+    }
     build::rebuild_walk_area(&mut control, &village);
     let yard_points: Vec<GroundPoint> = homes
         .iter()
@@ -738,8 +752,10 @@ pub(super) fn build_procedural_world_with_options(
         .collect();
 
     // Generate the full 40-person mind society and settle 5 days of history.
-    let mut society = Society::generate(seed, era, culture, 40, Lang::Id);
-    for _ in 0..5 {
+    let mut society = if solo { Society::solitary(seed, era, culture, Lang::Id) }
+        else { Society::generate(seed, era, culture, 40, Lang::Id) };
+    society.seat = crate::realm::read(seed).filter(|_| opts.city).map(|r| r.standing);
+    for _ in 0..if solo {0} else {5} {
         society.tick_day();
     }
 
@@ -753,6 +769,46 @@ pub(super) fn build_procedural_world_with_options(
     // Deterministically shuffle candidates so two seeds produce totally distinct rosters.
     candidates.sort_by_key(|&k| mix(seed, k as u64, 53));
     candidates.truncate(target);
+
+    // A town has those who rule it, and they live in its castle.
+    let ruled = opts.city && era > Era::Paleolithic;
+    let noble = |s: &chronicles_mind::society::Society, k: usize| -> u8 {
+        use chronicles_mind::soul::Rank;
+        let p = &s.people[k];
+        let wed = p.spouse.as_ref().and_then(|id| s.get(id)).map(|p| p.rank);
+        match p.rank {
+            Rank::Sovereign => 3,
+            _ if wed == Some(Rank::Sovereign) => 2,
+            Rank::Noble => 1,
+            _ => 0,
+        }
+    };
+    if ruled {
+        let mut court: Vec<usize> = (0..society.people.len())
+            .filter(|&k| {
+                let p = &society.people[k];
+                let grown = p.alive() && !p.is_player && p.age(today) >= 18;
+                grown && noble(&society, k) > 0
+            })
+            .collect();
+        court.sort_by_key(|&k| (3 - noble(&society, k), mix(seed, k as u64, 57)));
+        court.truncate(5);
+        candidates.retain(|k| !court.contains(k));
+        // After the player and the two everybody needs.
+        let at = candidates.len().min(3);
+        candidates.splice(at..at, court);
+        candidates.truncate(target);
+    }
+    let keep = village
+        .ledger
+        .buildings
+        .iter()
+        .find(|(_, r)| ruled && r.blueprint.purpose == chronicles_build::Purpose::Keep)
+        .map(|(id, r)| {
+            let bp = &r.blueprint;
+            (id.0, bp.interior_walk_points(), bp.porch_or_yard_point())
+        })
+        .filter(|k| !k.1.is_empty());
 
     // Ensure healthy starting body and clear lingering storm/illness activity on spawn.
     for &k in &candidates {
@@ -812,7 +868,8 @@ pub(super) fn build_procedural_world_with_options(
         .unwrap_or_else(|_| GameDate::new(2026, 1, 1).expect("valid fallback date"));
     // Start the procedural village at 07:00 clear morning instead of midnight (00:00).
     let mut engine = SimulationEngine::new(start_date, seed, 24);
-    for _ in 0..7 {
+    // A town is shown when the mist of the morning is gone.
+    for _ in 0..if opts.city { 11 } else { 7 } {
         let _ = engine.advance();
     }
     engine.rescale_day(DAY).expect("valid day rescale");
@@ -834,7 +891,8 @@ pub(super) fn build_procedural_world_with_options(
         };
         let shift_offset = shift_for_role(role, seed, idx);
         let (home_building, home_spot, yard_spot) = if !homes.is_empty() {
-            let (bid, inner, yard) = &homes[idx % homes.len()];
+            let court = keep.as_ref().filter(|_| idx > 0 && noble(&society, k) > 0);
+            let (bid, inner, yard) = court.unwrap_or(&homes[idx % homes.len()]);
             let home_tile = claim_home_tile(inner, &control.area, &mut taken_homes);
             let yard_tile = yard.map(|y| {
                 let offset = GroundPoint {
@@ -859,7 +917,9 @@ pub(super) fn build_procedural_world_with_options(
             spots_for_role(role, &control.area, &yard_points, seed, idx, &mut taken_spots);
 
         // Start player at plaza center; spread every NPC around their own morning spot.
-        let raw_spawn = if idx == 0 {
+        let raw_spawn = if solo {
+            crate::first_night::spawn(&mut control, seed)
+        } else if idx == 0 {
             GroundPoint { x: 0, z: 0 }
         } else if idx == 2 && role == LifeRole::Merchant {
             needs::WEST[0].position
@@ -874,7 +934,20 @@ pub(super) fn build_procedural_world_with_options(
         taken_spawns.insert((spawn.x, spawn.z));
 
         let birth_year = start_date.year - i64::from(p.age(today)).max(18);
-        let safe_name = sanitize_ascii(&p.name, idx);
+        let mut safe_name = sanitize_ascii(&p.name, idx);
+        if ruled && idx > 0 {
+            let male = p.sex == chronicles_mind::soul::Sex::Male;
+            let seat = society.seat.map(|s| s.ruler(era, male).id);
+            let title = match (noble(&society, k), era == Era::Classical) {
+                (2.., _) if seat.is_some() => [seat.unwrap_or_default(); 2],
+                (2.., false) => ["Ratu", "Raja"],
+                (2.., true) => ["Permaisuri", "Kaisar"],
+                (1, false) => ["Lady", "Lord"],
+                (1, true) => ["Domina", "Senator"],
+                _ => ["", ""],
+            }[usize::from(male)];
+            safe_name = format!("{title} {safe_name}").trim().to_owned();
+        }
 
         engine
             .execute(SimulationCommand::AddCharacter(Character {
@@ -920,7 +993,15 @@ pub(super) fn build_procedural_world_with_options(
     roster.activate();
 
     // Initialize wallets, vendor food stall, public supplies, and mild varied needs.
-    needs::start(&mut engine, true);
+    if solo {
+        engine.execute(SimulationCommand::SetBiologicalNeedLevel {
+            character: roster.entries[0].id.clone(),
+            kind: chronicles_core::BiologicalNeedKind::Food,
+            level: 68,
+        }).expect("first-night player");
+    } else {
+        needs::start(&mut engine, true);
+    }
     let folk = folk::Folk::from_procedural(society, minds);
     (roster, engine, control, village, folk)
 }
@@ -1065,6 +1146,80 @@ pub(super) fn add_new_npc(
     ))
 }
 
+/// Somebody from elsewhere, with a mind of their own already, comes to live
+/// at `at` by the fire at `fire`. They have no house and no coins.
+pub(super) fn join(
+    roster: &mut Roster,
+    engine: &mut SimulationEngine,
+    folk: &mut folk::Folk,
+    control: &direct::Control,
+    mind: chronicles_ids::CharacterId,
+    at: GroundPoint,
+    fire: GroundPoint,
+) -> Result<String, &'static str> {
+    let person = folk.society.get(&mind).ok_or("Tidak dikenal")?;
+    let idx = roster.entries.len();
+    let id = CharacterId::from(format!("npc_{:x}_{idx:02}", roster.world_seed));
+    let name = sanitize_ascii(&person.name, idx);
+    let birth_year = engine.date().year - i64::from(person.age(folk.society.date)).max(18);
+    let taken: BTreeSet<_> = roster
+        .entries
+        .iter()
+        .filter_map(|e| engine.world().spatial_state(&e.id))
+        .map(|s| (s.position().x, s.position().z))
+        .collect();
+    let spawn = nearest_open_min(&control.area, at, &taken, 10);
+    engine
+        .execute(SimulationCommand::AddCharacter(Character {
+            id: id.clone(),
+            name: name.clone(),
+            birth_date: GameDate::new(birth_year, 1, 1).expect("valid birth date"),
+            home_village: None,
+        }))
+        .map_err(|_| "Sudah ada")?;
+    engine
+        .execute(SimulationCommand::PlaceCharacter {
+            character: id.clone(),
+            position: spawn,
+        })
+        .map_err(|_| "Tidak ada tempat")?;
+    needs::order(engine, ResourceAction::OpenWallet { character: id.clone(), balance: 0 });
+    folk.add_mind(mind);
+    roster.entries.push(ResidentEntry {
+        id,
+        name: name.clone(),
+        birth_year,
+        role: LifeRole::Forager,
+        spawn,
+        home: spawn,
+        work_spot: spawn,
+        hangout_spot: fire,
+        waypoints: Vec::new(),
+        home_building: None,
+        yard_spot: None,
+        routine_spots: Vec::new(),
+        shift_offset: 0,
+    });
+    roster.activate();
+    Ok(name)
+}
+
+/// Whoever came last moves into one of the houses, and wakes and sleeps like
+/// everybody else.
+pub(super) fn settle(roster: &mut Roster, control: &direct::Control, village: &build::Village) {
+    let mut taken: BTreeSet<_> = roster.entries.iter().map(|e| (e.home.x, e.home.z)).collect();
+    let houses = village.ledger.completed_home_slots();
+    let n = roster.entries.len();
+    if houses.is_empty() || n == 0 {
+        return;
+    }
+    let (bid, inner, _) = &houses[(n * 7) % houses.len()];
+    let home = claim_home_tile(inner, &control.area, &mut taken);
+    let entry = &mut roster.entries[n - 1];
+    (entry.home, entry.home_building) = (home, Some(bid.0));
+    roster.activate();
+}
+
 /// Press `\` (Backslash) in a procedural world to spawn an extra living NPC from Society.
 /// Avoids colliding with `Insert` (which locks daylight preview to 12:00).
 pub(super) fn handle_add_npc(
@@ -1076,7 +1231,7 @@ pub(super) fn handle_add_npc(
     village: Option<Res<build::Village>>,
     mut player: ResMut<market::Player>,
 ) {
-    if !keys.just_pressed(KeyCode::Backslash) || !roster.procedural {
+    if terrain::solo() || !keys.just_pressed(KeyCode::Backslash) || !roster.procedural {
         return;
     }
     let Some(folk) = folk.as_deref_mut() else {
@@ -1185,6 +1340,60 @@ mod tests {
             roster_b.entries.iter().map(|e| &e.name).collect::<Vec<_>>()
         );
         Roster::classic().activate();
+    }
+
+    #[test]
+    fn a_town_is_ruled_by_somebody_who_lives_in_its_castle() {
+        for (era, titles) in [
+            (Era::Medieval, ["Raja ", "Ratu "]),
+            (Era::Classical, ["Kaisar ", "Permaisuri "]),
+        ] {
+            let (roster, _, _, village, folk) =
+                build_procedural_world_with_options(WorldOptions {
+                    seed: 11,
+                    era,
+                    culture: None,
+                    resident_count: DEFAULT_PROCEDURAL_NPCS,
+                    player_name: None,
+                    player_male: None,
+                    city: true,
+                });
+            assert_eq!(folk.minds_slice().len(), roster.entries.len());
+            let ruler = (1..roster.entries.len())
+                .find(|&i| folk.nobility(i) == 2)
+                .expect("nobody wears the crown");
+            let it = &roster.entries[ruler];
+            assert!(titles.iter().any(|t| it.name.starts_with(t)), "{}", it.name);
+            let keep = village
+                .ledger
+                .buildings
+                .values()
+                .find(|r| r.blueprint.purpose == chronicles_build::Purpose::Keep)
+                .expect("no castle");
+            let all = keep.blueprint.footprint_rect(0).unwrap();
+            assert!(all.contains(it.home), "{} lives elsewhere", it.name);
+            // Most people are no lords.
+            let lords = (0..roster.entries.len()).filter(|&i| folk.nobility(i) > 0);
+            assert!(lords.count() <= 6);
+        }
+    }
+
+    #[test]
+    fn whoever_rules_is_dressed_for_it_and_wears_gold() {
+        for era in [Era::Classical, Era::Medieval] {
+            for broad in [false, true] {
+                let plain = profile::Profile {
+                    broad,
+                    era,
+                    ..profile::Profile::from_origin_sex(7, &id(1), profile::Origin { lineage: 0, region: 0 }, Some(broad))
+                };
+                let crowned = profile::Profile { noble: 2, ..plain };
+                let (a, _, fine, ..) = figure::outfit_mesh_stats(plain);
+                let (b, _, finer, _, skirt) = figure::outfit_mesh_stats(crowned);
+                assert!(fine && finer && skirt);
+                assert_ne!(a, b, "{era:?}: dressed like anybody");
+            }
+        }
     }
 
     #[test]

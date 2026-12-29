@@ -7,13 +7,24 @@ pub const SIDE:i32=16;
 pub const LIMIT:i32=1280;
 pub const CHUNKS:i32=LIMIT/10/SIDE;
 pub const WATER:f32=-0.18;
+pub fn solo() -> bool {
+    static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SOLO.get_or_init(|| !cfg!(test) && std::env::args().any(|a| a == "--debug-004"))
+}
 pub fn is_debug_002()->bool {
     !cfg!(test) && std::env::args().skip(1).any(|arg| arg=="--debug-002")
 }
 pub fn is_debug_003()->bool {
     !cfg!(test) && std::env::args().skip(1).any(|arg| arg=="--debug-003")
 }
+/// `--world`: the ordinary game, also where a film or a measurement would
+/// otherwise take the fixed valley of `--debug-001`.
+pub fn ordinary()->bool {
+    static ORDINARY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ORDINARY.get_or_init(|| !cfg!(test) && std::env::args().any(|a| a == "--world"))
+}
 pub fn is_debug_001()->bool {
+    if solo() || ordinary() || crate::build::town::wanted() {return false;}
     if cfg!(test) {return true;}
     std::env::args().skip(1).any(|arg| {
         matches!(arg.as_str(),
@@ -68,9 +79,23 @@ fn init_seed() {
 
 /// Active runtime world terrain seed (`profile::SEED` in tests and `--debug-001`).
 pub fn land() -> Region {
+    #[cfg(test)]
+    if let Some(s) = HERE.get() {
+        return Region(s);
+    }
     init_seed();
     let s = ACTIVE_SEED.load(std::sync::atomic::Ordering::Relaxed);
     Region(if s == 0 { profile::SEED } else { s })
+}
+
+#[cfg(test)]
+thread_local! {
+    static HERE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+/// Another world for this thread alone, while other tests go on in theirs.
+#[cfg(test)]
+pub(crate) fn elsewhere(seed: Option<u64>) {
+    HERE.set(seed);
 }
 
 /// Switch the active terrain seed at runtime (used by World Creation).
@@ -123,34 +148,12 @@ pub fn chunk(x:f32,z:f32)->(i32,i32) {
     ((x.floor() as i32).div_euclid(SIDE),(z.floor() as i32).div_euclid(SIDE))
 }
 
-#[allow(dead_code)]
 #[derive(Clone,Copy,Debug)]
 pub struct Geo {
     pub river_base_x: f32,
-    pub river_slope: f32,
-    pub river_amp1: f32,
-    pub river_freq1: f32,
-    pub river_phase1: f32,
-    pub river_amp2: f32,
-    pub river_width: f32,
-    pub fall_z: f32,
-    pub lake_center: Vec2,
-    pub lake_radius: f32,
-    pub lake_aspect: f32,
-    pub lake_angle: f32,
     pub coast_dir: Vec2,
     pub coast_dist: f32,
-    pub coast_freq: f32,
-    pub coast_phase: f32,
     pub mtn1_center: Vec2,
-    pub mtn1_radius: f32,
-    pub mtn1_height: f32,
-    pub mtn1_ridge_dir: Vec2,
-    pub mtn2_center: Vec2,
-    pub mtn2_radius: f32,
-    pub mtn2_height: f32,
-    pub noise_off: Vec2,
-    pub hill_scale: f32,
     pub temp_bias: f32,
     pub moisture_bias: f32,
 }
@@ -208,74 +211,23 @@ impl Region {
         let h = |k: u64| self.hash(k as i32, (k >> 4) as i32, 0x6E00 + k * 13);
         let river_sign = if h(0) < 0.5 { -1.0 } else { 1.0 };
         let river_base_x = river_sign * (18.0 + 18.0 * h(1));
-        let river_slope = (h(2) - 0.5) * 0.44;
-        let river_amp1 = 2.2 + 5.5 * h(3);
-        let river_freq1 = 0.045 + 0.085 * h(4);
-        let river_phase1 = h(5) * TAU;
-        let river_amp2 = 1.5 + 3.5 * h(6);
-        let river_width = 1.45 + 1.55 * h(7);
-        let fall_z = -86.0 + 32.0 * h(8);
-
-        // Place lake on the opposite side of spawn from the river so water features frame the valley.
-        let lake_dist = 24.0 + 30.0 * h(9);
-        let lake_angle = (if river_sign > 0.0 { PI } else { 0.0 }) + (h(10) - 0.5) * 2.1;
-        let lake_center = Vec2::new(lake_angle.cos(), lake_angle.sin()) * lake_dist;
-        let lake_radius = 3.8 + 5.2 * h(11);
-        let lake_aspect = 0.68 + 0.56 * h(12);
-        let lake_rot = h(13) * TAU;
 
         let coast_angle = h(14) * TAU;
         let coast_dir = Vec2::new(coast_angle.cos(), coast_angle.sin());
         let coast_dist = 88.0 + 26.0 * h(15);
-        let coast_freq = 0.038 + 0.045 * h(16);
-        let coast_phase = h(17) * TAU;
 
         let mtn1_angle = coast_angle + PI + (h(18) - 0.5) * 1.4;
         let mtn1_dist = 48.0 + 36.0 * h(19);
         let mtn1_center = Vec2::new(mtn1_angle.cos(), mtn1_angle.sin()) * mtn1_dist;
-        let mtn1_radius = 34.0 + 20.0 * h(20);
-        let mtn1_height = 14.0 + 12.0 * h(21);
-        let mtn1_ridge_angle = h(22) * TAU;
-        let mtn1_ridge_dir = Vec2::new(mtn1_ridge_angle.cos(), mtn1_ridge_angle.sin());
 
-        let mtn2_sign = if h(23) < 0.5 { -1.0 } else { 1.0 };
-        let mtn2_angle = mtn1_angle + mtn2_sign * (1.2 + 1.0 * h(24));
-        let mtn2_dist = 44.0 + 38.0 * h(25);
-        let mtn2_center = Vec2::new(mtn2_angle.cos(), mtn2_angle.sin()) * mtn2_dist;
-        let mtn2_radius = 26.0 + 18.0 * h(26);
-        let mtn2_height = 9.0 + 10.0 * h(27);
-
-        let noise_off = Vec2::new((h(28) - 0.5) * 240.0, (h(29) - 0.5) * 240.0);
-        let hill_scale = 0.75 + 0.85 * h(30);
         let temp_bias = (h(31) - 0.45) * 16.0;
         let moisture_bias = (h(32) - 0.48) * 0.46;
 
         Geo {
             river_base_x,
-            river_slope,
-            river_amp1,
-            river_freq1,
-            river_phase1,
-            river_amp2,
-            river_width,
-            fall_z,
-            lake_center,
-            lake_radius,
-            lake_aspect,
-            lake_angle: lake_rot,
             coast_dir,
             coast_dist,
-            coast_freq,
-            coast_phase,
             mtn1_center,
-            mtn1_radius,
-            mtn1_height,
-            mtn1_ridge_dir,
-            mtn2_center,
-            mtn2_radius,
-            mtn2_height,
-            noise_off,
-            hill_scale,
             temp_bias,
             moisture_bias,
         }
@@ -291,7 +243,7 @@ impl Region {
 
     // Keyed fields never depend on chunk load order or nearby player actions.
     pub fn hash(self,x:i32,z:i32,salt:u64)->f32 {
-        let mut v=self.0^((x as u32 as u64)<<32)^u64::from(z as u32)
+        let mut v=realm::plain(self.0)^((x as u32 as u64)<<32)^u64::from(z as u32)
             ^salt.wrapping_mul(0x9e3779b97f4a7c15);
         v=(v^(v>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
         v=(v^(v>>27)).wrapping_mul(0x94d049bb133111eb);
@@ -476,7 +428,8 @@ impl Region {
                 let low=ys.into_iter().fold(f32::INFINITY,f32::min);
                 let high=ys.into_iter().fold(f32::NEG_INFINITY,f32::max);
                 let unsafe_ground=match water {
-                    Some(w)=>w.blocked(x,z) || high-low>0.87,
+                    // A bridge carries one over water and bank.
+                    Some(w)=>!w.decks.contains(&(x,z)) && (w.blocked(x,z) || high-low>0.87),
                     None=>self.ocean(x as f32,z as f32)< -1.5 || high-low>1.5,
                 };
                 if x<limit && unsafe_ground {
@@ -596,7 +549,8 @@ mod tests {
         let ga = a.geo();
         let gb = b.geo();
         assert_ne!(a.river(0.0), b.river(0.0));
-        assert_ne!(ga.lake_center, gb.lake_center);
+        let lake = |r: Region| geology::GeoWorld::for_seed(r.0).oxbow_center;
+        assert_ne!(lake(a), lake(b));
         assert_ne!(ga.mtn1_center, gb.mtn1_center);
         assert_ne!(ga.coast_dir, gb.coast_dir);
         assert!(a.path(0.0, 0.0) > 100.0);
@@ -720,8 +674,17 @@ fn base_cache() -> std::sync::Arc<BaseCache> {
     built
 }
 
+// The small classic valley is periodic. A procedural valley has two
+// distinct banks at -HALF and +HALF and joins the neighbouring continent.
+pub(super) fn basin_x(x:i32)->i32 {
+    if (-HALF..HALF).contains(&x) || !land().is_classic() { x } else { wrap(x) }
+}
+
 pub(super) fn base(x: i32, z: i32) -> f32 {
-    let x = wrap(x);
+    let x = basin_x(x);
+    if !(-HALF..HALF).contains(&x) {
+        return historic_base(x,z);
+    }
     if z.abs() <= HALF {
         base_cache().joined[((z + HALF) * 2 * HALF + x + HALF) as usize]
     } else {
@@ -785,7 +748,7 @@ impl Earth {
     }
 
     pub fn vertex(&self,x:i32,z:i32)->f32 {
-        let x=wrap(x);
+        let x=basin_x(x);
         base(x,z)+0.25*f32::from(self.steps(x,z))+0.001*f32::from(self.wear(x,z))
     }
 

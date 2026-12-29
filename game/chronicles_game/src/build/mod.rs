@@ -1,74 +1,99 @@
 //! Village Procedural Architectural Building System (Stage 37).
 //!
-//! Workflow:
-//! 1. Press `B` in direct play to open the Sims-like **Blue Paper** drafting mode
-//!    with a live 3D blueprint hologram on the terrain.
-//! 2. Sketch rooms, walls, doorways, windows, interior furniture, and exterior
-//!    details manually — or let the **AI Architect** compose/adapt the blueprint
-//!    automatically for any of the 10 real-world `Era`s and 6 `CultureKey`s
-//!    (with optional local LLM consultation).
-//! 3. Press `Enter` or click **Bangun Sekarang**: the building animates through
-//!    5 era-adapted construction phases (site stakes & foundation -> framing &
-//!    scaffolding -> walls & openings -> roof & chimney -> interior/exterior
-//!    finishing) before becoming complete.
-//! 4. Completed buildings open their doorways in `WalkArea` so both the player
-//!    and NPCs can walk inside; the roof automatically cuts away while inside.
+//! 1. `B` opens the plan of a house where it is to stand, seen from above by a
+//!    camera of its own. Rooms are drawn out with the mouse, walls, doors and
+//!    windows are set along their edges and furniture is put down (`draft`).
+//! 2. `Enter` stakes the plan out. Nothing is built yet.
+//! 3. People bring wood, stone, clay and fibre to it (`materials`), and it
+//!    grows as far as what was brought reaches.
+//! 4. A finished house can be walked into by everybody.
 //!
-//! Performance discipline:
-//! - One shared opaque `StandardMaterial` and one shared ghost material.
-//! - Zero per-frame mesh rebuilds once a building completes; active construction
-//!   quantizes mesh updates to 12 Hz.
-//! - `WalkArea` rebuilds only when a site starts or completes.
-//! - Distance-culled shadowless interior lights.
+//! Meshes are made on another thread, only when they change, and coarse ones
+//! are shown from afar (`stand`). `WalkArea` is rebuilt only when a site is
+//! fenced off or done.
 
 use super::*;
 use bevy::render::view::RenderLayers;
 use chronicles_build::{
-    Blueprint, BuildingId, BuildingRecord, ConstructionPhase, Facing, Fixture, FixtureKind,
-    HousePreset, RoomKind, VillageLedger, WallEdge, WallKind, adapt_to_era_culture,
-    apply_proposal, generate_house, style_for,
+    Blueprint, BuildingId, BuildingRecord, Facing, Fixture, FixtureKind, HousePreset, RoomKind,
+    VillageLedger, WallEdge, WallKind, adapt_to_era_culture, apply_proposal, bill, generate_house,
+    style_for,
 };
+use chronicles_build::{Stock, WallAxis};
+use chronicles_core::harvest::load::Load;
 use chronicles_mind::culture::{CULTURES, CultureKey};
 use chronicles_mind::era::Era;
+use draft::{Handle as Knob, Tool};
+pub(super) use materials::{Yard, loose_near};
+pub(super) use stand::GhostVisual;
+use stand::{GhostJob, VisualSlot};
 use std::collections::BTreeMap;
 
+mod abroad;
 mod ai;
+pub(crate) mod aloft;
+mod bazaar;
+pub(crate) mod carriage;
+pub(crate) mod chores;
+mod draft;
+mod frame;
+pub(crate) mod hired;
+mod home;
+mod hut;
+mod kit;
+mod materials;
 pub(super) mod mesh;
-mod ui;
+mod roof;
+mod sacred;
+mod sight;
+mod stand;
+pub(super) mod statue;
+mod surface;
+mod symbols;
 #[cfg(test)]
 mod tests;
+pub(crate) mod town;
+mod ui;
+mod walls;
+pub(crate) mod war;
 
-/// Shared materials reused by every procedural building (maximizes GPU batching).
-#[derive(Resource)]
-struct Materials {
-    solid: Handle<StandardMaterial>,
-    ghost_ok: Handle<StandardMaterial>,
-    ghost_bad: Handle<StandardMaterial>,
+/// How many signs the planner draws for its buttons.
+#[cfg(test)]
+pub(crate) fn signs() -> usize {
+    // Less and more stand on either side of each of the four dials.
+    Tool::every().count() + Knob::ALL.len() - 2 + 2 * 4
 }
 
 /// Persistent + runtime village building registry.
 #[derive(Resource, Default)]
 pub(super) struct Village {
     pub ledger: VillageLedger,
+    /// The streets, if it is a town.
+    pub town: Option<std::sync::Arc<chronicles_build::town::Town>>,
+    /// What carries them over the water.
+    pub bridges: Vec<town::Bridge>,
     /// Signals `direct::Control` to rebuild `WalkArea` on the next sync.
     pub area_dirty: bool,
     /// Runtime mesh entities per building ID (transient presentation only).
     visuals: BTreeMap<BuildingId, VisualSlot>,
     /// Forces all cached building entities to respawn (e.g. after world seed reset).
     pub visuals_dirty: bool,
+    /// A save can replace a settlement even when its seed stays the same.
+    reload_fire: bool,
     /// Building currently housing the player (triggers Sims-style roof cutaway).
     pub player_inside: Option<BuildingId>,
-}
-
-struct VisualSlot {
-    root: Entity,
-    roof: Entity,
-    light: Entity,
-    shell_mesh: Handle<Mesh>,
-    roof_mesh: Handle<Mesh>,
-    /// Last quantized progress (`0..=120`) rendered into `shell_mesh`/`roof_mesh`.
-    last_quant: u16,
-    base_y: f32,
+    /// These were drawn anew and need other meshes.
+    stale: Vec<BuildingId>,
+    /// What the camera must know of the rooms over the player's own.
+    above: Option<(BuildingId, Vec<sight::Sight>)>,
+    /// Houses that are ruins: `war` draws them, and nobody goes upstairs.
+    wrecks: std::collections::BTreeSet<BuildingId>,
+    /// Rubble in the way, and rubble that is walked over.
+    heaps: Heaps,
+    /// How the rubble lies since a moment ago, until walkers know of it.
+    new_heaps: Option<Heaps>,
+    /// Where something in the streets was knocked to pieces.
+    toppled: Vec<[f32; 2]>,
 }
 
 impl Village {
@@ -92,15 +117,43 @@ impl Village {
             if !rec.is_complete() || rec.blueprint.cells.is_empty() {
                 continue;
             }
+            let saved = rec.ruin();
+            if saved.as_ref().is_some_and(|r| r.share() == 0.) {
+                continue;
+            }
             let base = self.base_y_for(rec.blueprint.id, &rec.blueprint, control);
             let style = style_for(rec.blueprint.era, rec.blueprint.culture);
             let fy = base + style.floor_height;
             let ox = scene_units(rec.blueprint.origin.x);
             let oz = scene_units(rec.blueprint.origin.z);
+            let land = stand::land_of(&rec.blueprint, control, base);
+            // The sill before the first step is floor as well.
+            for (edge, facing) in rec.blueprint.stairs() {
+                let (dx, dz) = facing.step();
+                let out_to = style.wall_thickness * 0.5 + 0.06;
+                let a = Vec2::new(ox + f32::from(edge.x), oz + f32::from(edge.z));
+                let along = match edge.axis {
+                    WallAxis::Horizontal => Vec2::X,
+                    WallAxis::Vertical => Vec2::Y,
+                };
+                let b = a + along + Vec2::new(f32::from(dx), f32::from(dz)) * out_to;
+                let (low, high) = (a.min(b), a.max(b));
+                out.push(([low.x, low.y, high.x, high.y], fy));
+            }
+            for t in frame::treads(&rec.blueprint, &land) {
+                let (a, b) = (t.low, t.high);
+                out.push(([ox + a.x, oz + a.z, ox + b.x, oz + b.z], base + a.y));
+            }
 
             // Group painted cells by row `gz` and sort column indices `gx`.
             let mut rows: BTreeMap<i8, Vec<i8>> = BTreeMap::new();
             for &(gx, gz) in rec.blueprint.cells.keys() {
+                if saved
+                    .as_ref()
+                    .is_some_and(|r| r.part(gx, gz, 0).is_some_and(|p| !p.stands()))
+                {
+                    continue;
+                }
                 rows.entry(gz).or_default().push(gx);
             }
             // Merge contiguous horizontal runs per row, then merge identical spans vertically.
@@ -157,39 +210,69 @@ impl Village {
         out
     }
 
-    /// Interior vertical bounds `(floor_y, ceil_y)` in world metres while the
-    /// player is inside a completed building.
-    pub fn interior_bounds(&self, control: &direct::Control) -> Option<(f32, f32)> {
-        let id = self.player_inside?;
-        let rec = self.ledger.buildings.get(&id)?;
-        let base = self.base_y_for(id, &rec.blueprint, control);
-        let style = style_for(rec.blueprint.era, rec.blueprint.culture);
-        let floor_y = base + style.floor_height;
-        let ceil_y = floor_y + style.wall_height;
-        Some((floor_y, ceil_y))
+    /// The floor and the highest place for a lens over a point of the world,
+    /// if that is in a finished house. All heights are the world's own.
+    pub fn room(&self, control: &direct::Control, at: Vec3) -> Option<[f32; 2]> {
+        self.sights(control).find_map(|(sight, bp, base)| {
+            let o = control.local(bp.origin);
+            sight
+                .room(at.x - o.x, at.z - o.y)
+                .map(|h| h.map(|y| y + base))
+        })
     }
 
-    /// Wall collision boxes in world metres for `cinema.rs` camera collision.
-    pub fn camera_walls(&self) -> Vec<([f32; 2], f32, [f32; 3])> {
-        if self.ledger.is_empty() || self.visuals_dirty {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (&id, rec) in &self.ledger.buildings {
-            if !rec.is_complete() {
-                continue;
+    /// How much of the way between two places a lens as thick as `r` can go
+    /// before a wall, a lintel, a roof or something tall in a room stops it.
+    pub fn free(&self, control: &direct::Control, from: Vec3, to: Vec3, r: f32) -> f32 {
+        let walls = self.town.as_deref().map_or(1., |t| {
+            let o = control.local(GroundPoint { x: 0, z: 0 });
+            let [a, b] = [from, to].map(|p| p.xz() - o);
+            let share = town::unwalled(t, [a, b], r);
+            // Over the top of it there is nothing in the way.
+            let p = from.lerp(to, share);
+            let over = share < 1. && p.y > control.floor(p.x, p.z, true) + 8.5;
+            if over { 1. } else { share }
+        });
+        self.sights(control).fold(walls, |most, (sight, bp, base)| {
+            let o = control.local(bp.origin);
+            let from = from - Vec3::new(o.x, base, o.y);
+            most.min(sight.free(from, to - (from + Vec3::new(o.x, base, o.y)), r))
+        })
+    }
+
+    fn sights(
+        &self,
+        control: &direct::Control,
+    ) -> impl Iterator<Item = (&sight::Sight, &Blueprint, f32)> {
+        let fresh = !self.visuals_dirty;
+        let up = control.storey().filter(|s| s.1 > 0);
+        self.visuals.iter().filter_map(move |(id, slot)| {
+            let rec = self.ledger.buildings.get(id).filter(|_| fresh)?;
+            if let Some((_, k)) = up.filter(|u| u.0 == *id)
+                && let Some((_, above)) = self.above.as_ref().filter(|a| a.0 == *id)
+                && let Some(sight) = above.get(usize::from(k) - 1)
+            {
+                let lift = rec.blueprint.rise() * f32::from(k);
+                return Some((sight, &rec.blueprint, slot.base_y + lift));
             }
-            let base = self.visuals.get(&id).map_or(0.0, |v| v.base_y);
-            let style = style_for(rec.blueprint.era, rec.blueprint.culture);
-            for (xz, half) in rec.blueprint.wall_boxes_metres(style.wall_height) {
-                out.push((xz, base + style.floor_height, half));
-            }
-        }
-        out
+            Some((slot.sight.as_ref()?, &rec.blueprint, slot.base_y))
+        })
+    }
+
+    /// Another town, or none, with its bridges.
+    pub fn replace_town(
+        &mut self,
+        town: Option<std::sync::Arc<chronicles_build::town::Town>>,
+        bridges: Vec<town::Bridge>,
+    ) {
+        self.town = town;
+        self.bridges = bridges;
+        self.area_dirty = true;
     }
 
     /// Replace the ledger on save load and clear stale runtime visual entities.
     pub fn replace_ledger(&mut self, ledger: VillageLedger) {
+        self.reload_fire = true;
         self.ledger = ledger;
         self.area_dirty = true;
         self.visuals_dirty = true;
@@ -198,62 +281,49 @@ impl Village {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(super) enum BuildTool {
-    #[default]
-    Room,
-    Wall,
-    Interior,
-    Exterior,
-    Erase,
-}
-
-impl BuildTool {
-    pub fn label_id(self) -> &'static str {
-        match self {
-            BuildTool::Room => "Ruang",
-            BuildTool::Wall => "Pintu/Jendela",
-            BuildTool::Interior => "Interior",
-            BuildTool::Exterior => "Eksterior",
-            BuildTool::Erase => "Hapus",
-        }
-    }
+/// What of a plan is changed step by step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Dial {
+    Era,
+    Culture,
+    Roof,
+    Preset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BuildAction {
-    PrevEra,
-    NextEra,
-    PrevCulture,
-    NextCulture,
-    CycleRoof,
-    NextPreset,
-    AiAdapt,
-    AiGenerate,
-    AiLlm,
-    SelectTool(BuildTool),
-    PrevItem,
-    NextItem,
-    ClearAll,
-    StartBuild,
-    Close,
+    Take(Tool),
+    Turn(Dial, bool),
+    Do(Knob),
 }
 
-/// Interactive Blueprint ("Blue Paper") editor state.
+/// The plan that is being drawn.
 #[derive(Resource)]
 pub(super) struct Planner {
     pub open: bool,
     pub draft: Blueprint,
-    pub tool: BuildTool,
-    pub room_idx: usize,
-    pub interior_idx: usize,
-    pub exterior_idx: usize,
+    pub tool: Tool,
     pub preset: HousePreset,
     pub facing: Facing,
     pub status: String,
+    /// It could be staked out like this.
+    pub good: bool,
     pub ui_dirty: bool,
     pub ghost_dirty: bool,
     pub start_requested: bool,
+    /// Look into the rooms from above.
+    pub roofless: bool,
+    /// The staked plan that is drawn anew, if it is not a new one.
+    pub editing: Option<BuildingId>,
+    past: Vec<Blueprint>,
+    future: Vec<Blueprint>,
+    /// Where the pointer is, where it went down, and that in metres.
+    hover: Option<draft::Spot>,
+    from: Option<draft::Spot>,
+    took: Option<Vec2>,
+    /// How far the mouse went while the right button was down.
+    swung: f32,
+    gaze: draft::Gaze,
     pending_llm: Option<ai::PendingConsult>,
     seed_counter: u64,
 }
@@ -270,234 +340,117 @@ impl Default for Planner {
         Self {
             open: false,
             draft,
-            tool: BuildTool::Room,
-            room_idx: 0,
-            interior_idx: 0,
-            exterior_idx: 0,
+            tool: Tool::Room(RoomKind::Hall),
             preset: HousePreset::Cottage,
             facing: Facing::South,
-            status: "Siap dirancang atau disusun AI".into(),
+            status: String::new(),
+            good: false,
             ui_dirty: true,
             ghost_dirty: true,
             start_requested: false,
+            roofless: true,
+            editing: None,
+            past: Vec::new(),
+            future: Vec::new(),
+            hover: None,
+            from: None,
+            took: None,
+            swung: 0.,
+            gaze: draft::Gaze::default(),
             pending_llm: None,
             seed_counter: 1,
         }
     }
 }
 
-impl Planner {
-    pub fn active_item_label(&self) -> &'static str {
-        match self.tool {
-            BuildTool::Room => RoomKind::ALL[self.room_idx % RoomKind::ALL.len()].label_id(),
-            BuildTool::Wall => "Klik kotak: ubah dinding tepi",
-            BuildTool::Interior => {
-                FixtureKind::INTERIOR[self.interior_idx % FixtureKind::INTERIOR.len()].label_id()
-            }
-            BuildTool::Exterior => {
-                FixtureKind::EXTERIOR[self.exterior_idx % FixtureKind::EXTERIOR.len()].label_id()
-            }
-            BuildTool::Erase => "Hapus lantai / perabot",
-        }
-    }
+/// The next of a ring, or the one before.
+fn step<T: Copy + PartialEq>(all: &[T], now: T, on: bool) -> T {
+    let i = all.iter().position(|x| *x == now).unwrap_or(0);
+    all[(i + if on { 1 } else { all.len() - 1 }) % all.len()]
+}
 
+impl Planner {
     fn next_seed(&mut self) -> u64 {
         self.seed_counter = self.seed_counter.wrapping_add(1);
         profile::SEED ^ (self.seed_counter.wrapping_mul(0x9e37_79b9_7f4a_7c15))
     }
 
-    pub(super) fn apply_action(&mut self, action: BuildAction, _village: &mut Village) {
+    fn draw_new(&mut self) {
+        let seed = self.next_seed();
+        let d = &self.draft;
+        self.draft = generate_house(seed, d.era, d.culture, d.origin, self.preset);
+    }
+
+    pub(super) fn apply_action(
+        &mut self,
+        action: BuildAction,
+        village: &Village,
+        control: &direct::Control,
+    ) {
         match action {
-            BuildAction::PrevEra => {
-                let i = (usize::from(self.draft.era.index()) + Era::ALL.len() - 1) % Era::ALL.len();
-                self.draft.era = Era::ALL[i];
-                adapt_to_era_culture(&mut self.draft);
-                self.status = format!("Zaman diubah ke {}", self.draft.era.name().get(chronicles_mind::lang::Lang::Id));
-            }
-            BuildAction::NextEra => {
-                let i = (usize::from(self.draft.era.index()) + 1) % Era::ALL.len();
-                self.draft.era = Era::ALL[i];
-                adapt_to_era_culture(&mut self.draft);
-                self.status = format!("Zaman diubah ke {}", self.draft.era.name().get(chronicles_mind::lang::Lang::Id));
-            }
-            BuildAction::PrevCulture => {
-                let cur = CULTURES.iter().position(|c| c.key == self.draft.culture).unwrap_or(0);
-                let next = (cur + CULTURES.len() - 1) % CULTURES.len();
-                self.draft.culture = CULTURES[next].key;
-                adapt_to_era_culture(&mut self.draft);
-                self.status = format!("Budaya diubah ke {}", CULTURES[next].name.get(chronicles_mind::lang::Lang::Id));
-            }
-            BuildAction::NextCulture => {
-                let cur = CULTURES.iter().position(|c| c.key == self.draft.culture).unwrap_or(0);
-                let next = (cur + 1) % CULTURES.len();
-                self.draft.culture = CULTURES[next].key;
-                adapt_to_era_culture(&mut self.draft);
-                self.status = format!("Budaya diubah ke {}", CULTURES[next].name.get(chronicles_mind::lang::Lang::Id));
-            }
-            BuildAction::CycleRoof => {
-                self.draft.roof = self.draft.roof.next();
-                adapt_to_era_culture(&mut self.draft);
-                self.status = format!("Atap: {}", self.draft.roof.label_id());
-            }
-            BuildAction::NextPreset => {
-                self.preset = self.preset.next();
-                let seed = self.next_seed();
-                self.draft = generate_house(
-                    seed,
-                    self.draft.era,
-                    self.draft.culture,
-                    self.draft.origin,
-                    self.preset,
-                );
-                self.status = format!("Preset: {}", self.preset.label_id());
-            }
-            BuildAction::AiAdapt => {
-                adapt_to_era_culture(&mut self.draft);
-                self.status = "AI Arsitek menyusun pintu, jendela, atap & interior sesuai era!".into();
-            }
-            BuildAction::AiGenerate => {
-                let seed = self.next_seed();
-                self.draft = generate_house(
-                    seed,
-                    self.draft.era,
-                    self.draft.culture,
-                    self.draft.origin,
-                    self.preset,
-                );
-                self.status = format!("AI merancang denah baru: {}", self.draft.name);
-            }
-            BuildAction::AiLlm => {
-                let seed = self.next_seed();
-                self.pending_llm = Some(ai::PendingConsult::spawn(
-                    self.draft.era,
-                    self.draft.culture,
-                    seed,
-                ));
-                self.status = "Menghubungi LLM lokal untuk gagasan arsitektur...".into();
-            }
-            BuildAction::SelectTool(t) => {
-                self.tool = t;
-            }
-            BuildAction::PrevItem => match self.tool {
-                BuildTool::Room => {
-                    self.room_idx = (self.room_idx + RoomKind::ALL.len() - 1) % RoomKind::ALL.len();
+            BuildAction::Take(t) => self.tool = t,
+            BuildAction::Turn(dial, on) => {
+                self.remember();
+                match dial {
+                    Dial::Era => self.draft.era = step(&Era::ALL, self.draft.era, on),
+                    Dial::Culture => {
+                        let all: Vec<_> = CULTURES.iter().map(|c| c.key).collect();
+                        self.draft.culture = step(&all, self.draft.culture, on);
+                    }
+                    Dial::Roof => {
+                        self.draft.roof =
+                            step(&chronicles_build::RoofStyle::ALL, self.draft.roof, on);
+                    }
+                    Dial::Preset => {
+                        self.preset = step(&HousePreset::ALL, self.preset, on);
+                        self.draw_new();
+                    }
                 }
-                BuildTool::Interior => {
-                    self.interior_idx =
-                        (self.interior_idx + FixtureKind::INTERIOR.len() - 1) % FixtureKind::INTERIOR.len();
-                }
-                BuildTool::Exterior => {
-                    self.exterior_idx =
-                        (self.exterior_idx + FixtureKind::EXTERIOR.len() - 1) % FixtureKind::EXTERIOR.len();
-                }
-                _ => {}
-            },
-            BuildAction::NextItem => match self.tool {
-                BuildTool::Room => self.room_idx = (self.room_idx + 1) % RoomKind::ALL.len(),
-                BuildTool::Interior => {
-                    self.interior_idx = (self.interior_idx + 1) % FixtureKind::INTERIOR.len();
-                }
-                BuildTool::Exterior => {
-                    self.exterior_idx = (self.exterior_idx + 1) % FixtureKind::EXTERIOR.len();
-                }
-                _ => {}
-            },
-            BuildAction::ClearAll => {
-                self.draft.cells.clear();
-                self.draft.walls.clear();
-                self.draft.fixtures.clear();
-                self.draft.design_notes.clear();
-                self.status = "Denah dikosongkan. Gambar ruang atau klik Desain AI Baru.".into();
+                // What was drawn by hand stays as it is.
+                self.judge(village, control);
             }
-            BuildAction::StartBuild => {
-                self.start_requested = true;
-            }
-            BuildAction::Close => {
-                self.open = false;
+            BuildAction::Do(knob) => {
+                match knob {
+                    Knob::Undo => self.undo(),
+                    Knob::Redo => self.redo(),
+                    Knob::Roof => self.roofless = !self.roofless,
+                    Knob::Turn => self.facing = self.facing.turn(),
+                    Knob::New => {
+                        self.remember();
+                        self.draw_new();
+                    }
+                    Knob::Tidy => {
+                        self.remember();
+                        adapt_to_era_culture(&mut self.draft);
+                    }
+                    Knob::Clear => {
+                        self.remember();
+                        self.draft.cells.clear();
+                        self.draft.walls.clear();
+                        self.draft.fixtures.clear();
+                        self.draft.design_notes.clear();
+                    }
+                    Knob::Stake => {
+                        self.start_requested = true;
+                        return;
+                    }
+                    Knob::Close => self.open = false,
+                    Knob::Idea => {
+                        let seed = self.next_seed();
+                        let d = &self.draft;
+                        self.pending_llm = Some(ai::PendingConsult::spawn(d.era, d.culture, seed));
+                        self.status = "Bertanya pada arsitek...".into();
+                        self.touch();
+                        return;
+                    }
+                    Knob::Less | Knob::More => (),
+                }
+                self.judge(village, control);
             }
         }
-        self.ui_dirty = true;
-        self.ghost_dirty = true;
+        self.touch();
     }
 }
-
-pub(super) fn cell_click(planner: &mut Planner, x: i8, z: i8) {
-    match planner.tool {
-        BuildTool::Room => {
-            let room = RoomKind::ALL[planner.room_idx % RoomKind::ALL.len()];
-            planner.draft.paint_cell(x, z, room);
-            planner.status = format!("Lantai {} ditambah di ({x},{z})", room.label_id());
-        }
-        BuildTool::Interior => {
-            let kind = FixtureKind::INTERIOR[planner.interior_idx % FixtureKind::INTERIOR.len()];
-            if planner.draft.cells.get(&(x, z)).is_some_and(|r| r.is_indoor()) {
-                planner.draft.fixtures.retain(|f| f.cell != (x, z) || f.kind.is_exterior());
-                planner.draft.fixtures.push(Fixture {
-                    kind,
-                    cell: (x, z),
-                    facing: planner.facing,
-                });
-                planner.status = format!("{} ditaruh di ({x},{z})", kind.label_id());
-            } else {
-                planner.status = "Perabot interior harus ditaruh di atas ruang dalam!".into();
-            }
-        }
-        BuildTool::Exterior => {
-            let kind = FixtureKind::EXTERIOR[planner.exterior_idx % FixtureKind::EXTERIOR.len()];
-            planner.draft.fixtures.retain(|f| f.cell != (x, z) || !f.kind.is_exterior());
-            planner.draft.fixtures.push(Fixture {
-                kind,
-                cell: (x, z),
-                facing: planner.facing,
-            });
-            planner.status = format!("Eksterior {} ditaruh di ({x},{z})", kind.label_id());
-        }
-        BuildTool::Erase => {
-            let before = planner.draft.fixtures.len();
-            planner.draft.fixtures.retain(|f| f.cell != (x, z));
-            if planner.draft.fixtures.len() == before {
-                planner.draft.erase_cell(x, z);
-            }
-            planner.status = format!("Kotak ({x},{z}) dibersihkan");
-        }
-        BuildTool::Wall => {}
-    }
-    planner.ui_dirty = true;
-    planner.ghost_dirty = true;
-}
-
-pub(super) fn edge_click(planner: &mut Planner, x: i8, z: i8) {
-    // Cycle the first wall touching `(x, z)` (preferring South, then East, North, West).
-    let candidates = [
-        WallEdge::south(x, z),
-        WallEdge::east(x, z),
-        WallEdge::north(x, z),
-        WallEdge::west(x, z),
-    ];
-    let target = candidates
-        .into_iter()
-        .find(|e| planner.draft.walls.contains_key(e))
-        .unwrap_or(WallEdge::south(x, z));
-    let next = match planner.draft.walls.get(&target).copied() {
-        None => Some(WallKind::Solid),
-        Some(k) => k.cycle(),
-    };
-    match next {
-        Some(k) => {
-            planner.draft.walls.insert(target, k);
-            planner.status = format!("Dinding diubah menjadi {k:?}");
-        }
-        None => {
-            planner.draft.walls.remove(&target);
-            planner.status = "Bukaaan dinding dilepas".into();
-        }
-    }
-    planner.ui_dirty = true;
-    planner.ghost_dirty = true;
-}
-
-#[derive(Component)]
-pub(super) struct GhostVisual;
 
 /// Run condition mirroring `studio::closed`: ordinary movement pauses while Blueprint Mode is open.
 pub(super) fn closed(planner: Option<Res<Planner>>) -> bool {
@@ -510,80 +463,96 @@ impl Plugin for VillageBuild {
     fn build(&self, app: &mut App) {
         app.init_resource::<Village>()
             .init_resource::<Planner>()
+            .init_resource::<GhostJob>()
+            .init_resource::<Yard>()
+            .init_resource::<town::Streets>()
+            .init_resource::<abroad::Abroad>()
+            .init_resource::<chores::Chores>()
+            .init_resource::<war::War>()
+            .init_resource::<war::Din>()
             .add_systems(
-                Startup,
+                Update,
                 (
-                    setup_materials.run_if(
-                        resource_exists::<Assets<Mesh>>
-                            .and(resource_exists::<Assets<StandardMaterial>>),
-                    ),
-                    ui::spawn,
-                ),
+                    chores::tend
+                        .before(advance_simulation)
+                        .run_if(resource_exists::<SimulationSession>),
+                    chores::show
+                        .after(figure::animate)
+                        .run_if(resource_exists::<Assets<Mesh>>),
+                    (hired::input, bazaar::input)
+                        .chain()
+                        .before(direct::input)
+                        .before(chores::tend)
+                        .run_if(resource_exists::<SimulationSession>),
+                    (bazaar::tend, hired::rings)
+                        .after(chores::tend)
+                        .run_if(resource_exists::<SimulationSession>),
+                    (bazaar::show, hired::camp).run_if(resource_exists::<Assets<Mesh>>),
+                    hired::draw.after(materials::work),
+                    bazaar::draw,
+                )
+                    .run_if(resource_exists::<direct::Control>),
             )
+            .add_systems(Update, town::travel)
+            .add_systems(PostUpdate, town::clear_air)
+            .add_systems(
+                Update,
+                (town::show, abroad::show)
+                    .run_if(resource_exists::<Assets<Mesh>>)
+                    .run_if(resource_exists::<direct::Control>),
+            )
+            .init_resource::<bazaar::Bazaar>()
+            .add_systems(Startup, (ui::spawn, hired::spawn, bazaar::spawn))
             .add_systems(
                 Update,
                 (
                     toggle_and_input,
                     ui::interact,
+                    draft::hand,
                     poll_llm,
                     try_commit_build,
-                    sync_visuals.run_if(resource_exists::<Assets<Mesh>>),
+                    stand::sync_visuals.run_if(resource_exists::<Assets<Mesh>>),
                     advance_construction,
-                    sync_ghost.run_if(resource_exists::<Assets<Mesh>>),
-                    update_roof_cutaway,
+                    stand::sync_ghost.run_if(resource_exists::<Assets<Mesh>>),
+                    aloft::tend,
+                    stand::tend,
+                    aloft::rooms.run_if(resource_exists::<Assets<Mesh>>),
+                    stand::day_within,
+                    draft::mark.run_if(resource_exists::<Assets<Mesh>>),
+                    materials::lay,
+                    materials::work.after(direct::input),
                     ui::draw,
+                    ui::card,
                 )
                     .chain()
                     .run_if(resource_exists::<direct::Control>),
             );
+        // Tests without a screen have no materials.
+        if app.is_plugin_added::<bevy::pbr::PbrPlugin>() {
+            app.add_plugins((
+                MaterialPlugin::<surface::Masonry>::default(),
+                MaterialPlugin::<surface::Drawing> {
+                    prepass_enabled: false,
+                    shadows_enabled: false,
+                    ..default()
+                },
+            ))
+            .add_systems(
+                Startup,
+                (surface::setup, (stand::spawn_ghost, draft::spawn_marks)).chain(),
+            )
+            .add_systems(Update, surface::keep)
+            .add_plugins(war::Fumes)
+            .add_systems(
+                Update,
+                (war::command, war::fly, war::tumble, war::burn, war::settle)
+                    .chain()
+                    .after(stand::sync_visuals)
+                    .run_if(resource_exists::<direct::Control>)
+                    .run_if(resource_exists::<SimulationSession>),
+            );
+        }
     }
-}
-
-fn setup_materials(
-    mut commands: Commands,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-) {
-    let solid = materials.add(StandardMaterial {
-        perceptual_roughness: 0.86,
-        ..default()
-    });
-    let ghost_ok = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.32, 0.78, 1.0, 0.45),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        ..default()
-    });
-    let ghost_bad = materials.add(StandardMaterial {
-        base_color: Color::srgba(1.0, 0.28, 0.25, 0.48),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        ..default()
-    });
-    commands.spawn((
-        GhostVisual,
-        RenderLayers::layer(0),
-        // Always supply a mesh with valid vertex attributes (stride > 0) so
-        // Bevy's mesh allocator never divides by a zero vertex size.
-        Mesh3d(meshes.add(mesh::build_ghost(
-            &Blueprint::blank(
-                GroundPoint { x: 0, z: 0 },
-                Era::Medieval,
-                CultureKey::RiverCurrent,
-                0,
-            ),
-            true,
-        ))),
-        MeshMaterial3d(ghost_ok.clone()),
-        Transform::default(),
-        Visibility::Hidden,
-        bevy::pbr::NotShadowCaster,
-    ));
-    commands.insert_resource(Materials {
-        solid,
-        ghost_ok,
-        ghost_bad,
-    });
 }
 
 /// Find a clean, flat, dry, unobstructed build origin near the player.
@@ -596,28 +565,34 @@ fn suggest_origin(
 ) -> GroundPoint {
     let px = (player_pos.x / 10) * 10;
     let pz = (player_pos.z / 10) * 10;
-    // Search rings around the player within the local valley so the house sits cleanly on dry meadow.
-    for (dx, dz) in [
-        (30, -90),
-        (-90, -80),
-        (30, 30),
-        (-90, 30),
-        (50, -40),
-        (-100, -30),
-        (0, -110),
-    ] {
-        let cand = GroundPoint {
-            x: (px + dx).clamp(-340, 260),
-            z: (pz + dz).clamp(-340, 260),
+    // Nearest first, so that one sees the plot from where one stands.
+    let mut probe = generate_house(
+        profile::SEED,
+        era,
+        culture,
+        player_pos,
+        HousePreset::Cottage,
+    );
+    let mut ways: Vec<_> = (-15..=15_i32)
+        .flat_map(|x| (-15..=15_i32).map(move |z| (x * 20 - 50, z * 20 - 50)))
+        .collect();
+    ways.sort_by_key(|(x, z)| (x + 50).pow(2) + (z + 50).pow(2));
+    for (dx, dz) in ways {
+        let at = GroundPoint {
+            x: px + dx,
+            z: pz + dz,
         };
-        let probe = generate_house(profile::SEED, era, culture, cand, HousePreset::Cottage);
-        if site_clear(&probe, control, village).is_ok() {
-            return cand;
+        probe.origin = at;
+        let over = probe
+            .footprint_rect(4)
+            .is_some_and(|r| r.contains(player_pos));
+        if !over && site_clear(&probe, control, village).is_ok() {
+            return at;
         }
     }
     GroundPoint {
-        x: (px + 40).clamp(-340, 260),
-        z: (pz - 80).clamp(-340, 260),
+        x: px + 40,
+        z: pz - 80,
     }
 }
 
@@ -628,10 +603,47 @@ pub(super) fn site_clear(
     control: &direct::Control,
     village: &Village,
 ) -> Result<(), &'static str> {
+    site_free(bp, control, village, None)
+}
+
+/// What stands in the way when only trees and rocks do.
+const GROWN: &str = "Ada pohon atau batu besar di tapak: tebang atau tambang dulu";
+
+/// The people who founded a village cleared its plots long ago.
+pub(super) fn clear_plot(bp: &Blueprint, control: &mut direct::Control, village: &Village) -> bool {
+    match site_clear(bp, control, village) {
+        Ok(()) => true,
+        Err(GROWN) => {
+            let Some(rect) = bp.footprint_rect(4) else {
+                return false;
+            };
+            let gone: Vec<_> = control
+                .sites
+                .iter()
+                .filter(|id| rect.contains(id.position()))
+                .copied()
+                .collect();
+            for id in gone {
+                control.sites.remove(&id);
+                control.removed.insert(id);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The same for a staked plan that is drawn anew: it may lie on itself.
+fn site_free(
+    bp: &Blueprint,
+    control: &direct::Control,
+    village: &Village,
+    but: Option<BuildingId>,
+) -> Result<(), &'static str> {
     if bp.cells.is_empty() {
         return Err("Denah masih kosong");
     }
-    if village.ledger.overlaps(bp) {
+    if village.ledger.overlaps_but(bp, but) {
         return Err("Menumpuk bangunan lain");
     }
     let Some(rect) = bp.footprint_rect(4) else {
@@ -674,8 +686,18 @@ pub(super) fn site_clear(
         min_y = min_y.min(h);
         max_y = max_y.max(h);
     }
-    if max_y - min_y > 1.85 {
+    if max_y - min_y > 1.6 {
         return Err("Lereng terlalu curam");
+    }
+    // Whatever grows or lies there is cleared away first.
+    let stands = control.sites.iter().any(|id| {
+        let p = id.position();
+        !control.removed.contains(id)
+            && (rect.min.x..=rect.max.x).contains(&p.x)
+            && (rect.min.z..=rect.max.z).contains(&p.z)
+    });
+    if stands {
+        return Err(GROWN);
     }
     Ok(())
 }
@@ -709,90 +731,87 @@ fn toggle_and_input(
         return;
     }
 
+    if terrain::solo() {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyB) {
         planner.open = !planner.open;
         if planner.open {
             // Sync initial Era & Culture with the living village and find a clean nearby site!
-            let (era, cult) = folk
-                .as_deref()
-                .map_or((Era::Medieval, CultureKey::RiverCurrent), |f| {
-                    let c = f
-                        .society
-                        .people
-                        .first()
-                        .map_or(CultureKey::RiverCurrent, |p| p.culture);
-                    (f.society.era, c)
-                });
+            let (era, cult) =
+                folk.as_deref()
+                    .map_or((Era::Medieval, CultureKey::RiverCurrent), |f| {
+                        let c = f
+                            .society
+                            .people
+                            .first()
+                            .map_or(CultureKey::RiverCurrent, |p| p.culture);
+                        (f.society.era, c)
+                    });
             let at = session
                 .0
                 .world()
                 .spatial_state(&direct::actor(player.index))
                 .map_or(GroundPoint { x: 0, z: 0 }, |s| s.position());
-            let origin = suggest_origin(at, &control, &village, era, cult);
-            if planner.draft.cells.is_empty() {
-                let seed = planner.next_seed();
-                planner.draft = generate_house(seed, era, cult, origin, planner.preset);
+            // Beside a plan that is not built yet, that one is drawn on.
+            planner.editing = materials::plan_near(&village, at, 40);
+            if let Some(r) = planner
+                .editing
+                .and_then(|id| village.ledger.buildings.get(&id))
+            {
+                planner.draft = r.blueprint.clone();
             } else {
-                planner.draft.origin = origin;
+                let origin = suggest_origin(at, &control, &village, era, cult);
+                if planner.draft.cells.is_empty() || planner.draft.era != era {
+                    let seed = planner.next_seed();
+                    planner.draft = generate_house(seed, era, cult, origin, planner.preset);
+                } else {
+                    planner.draft.origin = origin;
+                }
             }
-            planner.status = match site_clear(&planner.draft, &control, &village) {
-                Ok(()) => "Tapak siap! Edit di kertas biru atau tekan Enter untuk membangun.".into(),
-                Err(why) => format!("Geser tapak (WASD/Panah): {why}"),
-            };
+            planner.past.clear();
+            planner.future.clear();
+            planner.gaze = draft::Gaze::default();
+            planner.judge(&village, &control);
         }
-        planner.ui_dirty = true;
-        planner.ghost_dirty = true;
+        planner.touch();
         return;
     }
 
     if !planner.open {
         return;
     }
-
-    if keys.just_pressed(KeyCode::Escape) {
-        planner.open = false;
-        planner.ui_dirty = true;
-        planner.ghost_dirty = true;
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let pressed = |k| keys.just_pressed(k);
+    let knob = if pressed(KeyCode::Escape) {
+        Knob::Close
+    } else if ctrl && pressed(KeyCode::KeyZ) {
+        Knob::Undo
+    } else if ctrl && pressed(KeyCode::KeyY) {
+        Knob::Redo
+    } else if pressed(KeyCode::KeyR) {
+        Knob::Turn
+    } else if pressed(KeyCode::KeyT) {
+        Knob::Roof
+    } else if pressed(KeyCode::Enter) {
+        Knob::Stake
+    } else {
+        // The plot moves by whole metres.
+        let way = |a, b| i32::from(pressed(a)) - i32::from(pressed(b));
+        let dx = way(KeyCode::ArrowRight, KeyCode::ArrowLeft);
+        let dz = way(KeyCode::ArrowDown, KeyCode::ArrowUp);
+        if dx != 0 || dz != 0 {
+            planner.remember();
+            draft::shift(&mut planner.draft, dx, dz);
+            planner.judge(&village, &control);
+            planner.touch();
+        }
         return;
-    }
-
-    if keys.just_pressed(KeyCode::KeyR) {
-        planner.facing = planner.facing.turn();
-        planner.ui_dirty = true;
-    }
-
-    if keys.just_pressed(KeyCode::Enter) {
-        planner.start_requested = true;
-    }
-
-    // Move the site on the terrain in 1-metre increments using WASD or Arrow keys.
-    let mut dx = 0_i32;
-    let mut dz = 0_i32;
-    if keys.just_pressed(KeyCode::KeyA) || keys.just_pressed(KeyCode::ArrowLeft) {
-        dx -= 10;
-    }
-    if keys.just_pressed(KeyCode::KeyD) || keys.just_pressed(KeyCode::ArrowRight) {
-        dx += 10;
-    }
-    if keys.just_pressed(KeyCode::KeyW) || keys.just_pressed(KeyCode::ArrowUp) {
-        dz -= 10;
-    }
-    if keys.just_pressed(KeyCode::KeyS) || keys.just_pressed(KeyCode::ArrowDown) {
-        dz += 10;
-    }
-    if dx != 0 || dz != 0 {
-        planner.draft.origin.x = (planner.draft.origin.x + dx).clamp(-terrain::LIMIT + 80, terrain::LIMIT - 80);
-        planner.draft.origin.z = (planner.draft.origin.z + dz).clamp(-terrain::LIMIT + 80, terrain::LIMIT - 80);
-        planner.status = match site_clear(&planner.draft, &control, &village) {
-            Ok(()) => "Tapak bersih dan siap dibangun.".into(),
-            Err(why) => format!("Tapak terhalang: {why}"),
-        };
-        planner.ui_dirty = true;
-        planner.ghost_dirty = true;
-    }
+    };
+    planner.apply_action(BuildAction::Do(knob), &village, &control);
 }
 
-fn poll_llm(mut planner: ResMut<Planner>) {
+fn poll_llm(mut planner: ResMut<Planner>, village: Res<Village>, control: Res<direct::Control>) {
     let Some(pending) = &planner.pending_llm else {
         return;
     };
@@ -800,80 +819,173 @@ fn poll_llm(mut planner: ResMut<Planner>) {
         return;
     };
     planner.pending_llm = None;
+    planner.remember();
     match result {
-        Ok(proposal) => {
-            apply_proposal(&mut planner.draft, &proposal);
-            planner.status = format!("Gagasan LLM diterapkan: {}", planner.draft.name);
-        }
-        Err(why) => {
-            adapt_to_era_culture(&mut planner.draft);
-            planner.status = why;
-        }
+        Ok(proposal) => apply_proposal(&mut planner.draft, &proposal),
+        Err(_) => planner.draw_new(),
     }
-    planner.ui_dirty = true;
-    planner.ghost_dirty = true;
+    planner.judge(&village, &control);
+    planner.touch();
 }
 
+/// Stake the plan out, or put the new one in the place of the old.
 fn try_commit_build(
     mut planner: ResMut<Planner>,
     mut village: ResMut<Village>,
     mut control: ResMut<direct::Control>,
     mut player: ResMut<market::Player>,
-    session: Res<SimulationSession>,
+    mut session: ResMut<SimulationSession>,
+    mut timber: Option<ResMut<timber::Timber>>,
 ) {
     if !planner.start_requested {
         return;
     }
     planner.start_requested = false;
-
-    // Auto-adapt via AI if the player forgot a doorway or left disconnected rooms.
-    if planner.draft.validate().is_err() {
-        adapt_to_era_culture(&mut planner.draft);
-    }
-
-    if let Err(why) = site_clear(&planner.draft, &control, &village) {
-        planner.status = format!("Tidak bisa membangun di sini: {why}");
-        planner.ui_dirty = true;
-        return;
-    }
-
-    // Refuse building directly on top of a standing resident.
-    if let Some(rect) = planner.draft.footprint_rect(4) {
-        for i in 0..roster::len() {
-            if let Some(st) = session.0.world().spatial_state(&direct::actor(i)) {
-                let p = st.position();
-                if p.x >= rect.min.x && p.x <= rect.max.x && p.z >= rect.min.z && p.z <= rect.max.z
-                {
-                    planner.status = "Ada warga berdiri di tapak bangunan!".into();
-                    planner.ui_dirty = true;
-                    return;
-                }
-            }
+    let id = direct::actor(player.index);
+    let old = planner.editing;
+    // An empty plan in the place of a staked one takes the stakes out.
+    let done = if let Some(old) = old.filter(|_| planner.draft.cells.is_empty()) {
+        let had = village.ledger.buildings.remove(&old);
+        Ok((None, had.and_then(|r| r.stock).unwrap_or_default()))
+    } else {
+        planner.judge(&village, &control);
+        if !planner.good {
+            return;
         }
-    }
-
-    let bp = planner.draft.clone();
-    match village.ledger.start_construction(bp) {
-        Ok(id) => {
-            let name = village.ledger.buildings[&id].blueprint.name.clone();
-            village.area_dirty = true;
+        let bp = planner.draft.clone();
+        match old {
+            Some(old) => village.ledger.redraw(old, bp).map(|s| (Some(old), s)),
+            None => village
+                .ledger
+                .stake(bp)
+                .map(|id| (Some(id), Stock::default())),
+        }
+    };
+    match done {
+        Ok((new, back)) => {
+            // What it no longer takes goes back into the bag.
+            let bag = Load {
+                wood: back.brought.wood - back.planks,
+                ..back.brought
+            };
+            session.0.hand_back(&id, bag);
+            if let Some(t) = timber.as_deref_mut() {
+                t.planks += back.planks;
+            }
+            if let Some(old) = old {
+                village.stale.push(old);
+            }
             rebuild_walk_area(&mut control, &village);
             planner.open = false;
-            planner.ui_dirty = true;
-            planner.ghost_dirty = true;
-            player.feedback = format!("Membangun {name}...");
+            planner.touch();
+            player.feedback = match new.and_then(|id| village.ledger.buildings.get(&id)) {
+                Some(r) => format!(
+                    "{} dipatok. Perlu {}",
+                    r.blueprint.name,
+                    materials::words(r.lacks())
+                ),
+                None => "Patok dicabut".into(),
+            };
         }
         Err(err) => {
-            planner.status = format!("Denah belum valid: {err}");
-            planner.ui_dirty = true;
+            planner.status = err.to_string();
+            planner.touch();
         }
     }
 }
 
+/// The nearest place to stand for somebody whose own is inside a wall.
+pub(super) fn way_out(
+    area: &chronicles_core::WalkArea,
+    walls: &[chronicles_core::WalkRect],
+    p: GroundPoint,
+) -> Option<GroundPoint> {
+    if area.open(p) || !walls.iter().any(|w| w.contains(p)) {
+        return None;
+    }
+    (1..=14_i32).find_map(|r| {
+        (-r..=r)
+            .flat_map(|x| (-r..=r).map(move |z| (x, z)))
+            .filter(|(x, z)| x.abs().max(z.abs()) == r)
+            .map(|(x, z)| GroundPoint {
+                x: p.x + x,
+                z: p.z + z,
+            })
+            .filter(|&q| area.open(q))
+            .min_by_key(|q| q.distance_squared(p))
+    })
+}
+
+/// After walls have changed nobody is left standing in one.
+fn step_out(session: &mut SimulationSession, control: &direct::Control) {
+    for i in 0..roster::len() {
+        let id = direct::actor(i);
+        let at = session.0.world().spatial_state(&id).map(|s| s.position());
+        // Whoever is upstairs has walls of their own.
+        if control.upstairs(i) {
+            continue;
+        }
+        if let Some(to) = at.and_then(|p| way_out(&control.area, &control.building_obstacles, p)) {
+            let _ = session.0.relocate_debug(&id, to, &control.area);
+        }
+    }
+}
+
+/// Rubble in the way, and rubble that is walked over with how high it lies.
+type Heaps = (Vec<chronicles_core::WalkRect>, Vec<([f32; 4], f32)>);
+
+/// Puts one run of things in the place of another. Not if that is not there.
+pub(super) fn exchange<T: PartialEq + Clone>(all: &mut Vec<T>, old: &[T], new: &[T]) -> bool {
+    if old.is_empty() {
+        all.extend_from_slice(new);
+        return true;
+    }
+    let Some(i) = all.windows(old.len()).position(|w| w == old) else {
+        return false;
+    };
+    all.splice(i..i + old.len(), new.iter().cloned());
+    true
+}
+
+/// Only the rubble lies differently. To look over the whole town again would
+/// take longer than a picture does.
+fn move_heaps(control: &mut direct::Control, village: &mut Village) {
+    let Some(new) = village.new_heaps.take() else {
+        return;
+    };
+    let old = std::mem::replace(&mut village.heaps, new);
+    let new = &village.heaps;
+    let done = exchange(&mut control.building_obstacles, &old.0, &new.0)
+        && exchange(&mut control.area.obstacles, &old.0, &new.0)
+        && exchange(&mut control.building_floors, &old.1, &new.1);
+    village.area_dirty |= !done;
+}
+
 /// Rebuild `direct::Control::area`, cached building colliders, and interior floor heights.
 pub(super) fn rebuild_walk_area(control: &mut direct::Control, village: &Village) {
+    control.roofs.rebuild(&village.ledger);
     control.building_obstacles = village.ledger.walk_obstacles();
+    if let Some(town) = &village.town {
+        control.building_obstacles.extend(town.obstacles());
+        if let Some(c) = country::now() {
+            control.building_obstacles.extend(c.near_home());
+        }
+    }
+    control
+        .building_obstacles
+        .extend(village.heaps.0.iter().copied());
+    control
+        .building_obstacles
+        .extend(control.parked.iter().copied());
     control.building_floors = village.floor_boxes(control);
+    control
+        .building_floors
+        .extend(village.heaps.1.iter().copied());
+    control.water.decks.clear();
+    for b in village.town.iter().flat_map(|_| &village.bridges) {
+        control.water.decks.extend(b.tiles());
+        control.building_floors.extend(b.floors());
+    }
     control.area = direct::area_with_buildings(
         &control.removed,
         &control.earth,
@@ -885,92 +997,98 @@ pub(super) fn rebuild_walk_area(control: &mut direct::Control, village: &Village
 fn advance_construction(
     time: Res<Time>,
     speed: Res<SimulationSpeed>,
-    session: Res<SimulationSession>,
+    mut session: ResMut<SimulationSession>,
     talk: Option<Res<talk::Talk>>,
     mut village: ResMut<Village>,
     mut control: ResMut<direct::Control>,
     mut player: ResMut<market::Player>,
 ) {
+    if village.new_heaps.is_some() {
+        move_heaps(&mut control, &mut village);
+        step_out(&mut session, &control);
+    }
     if village.area_dirty {
         rebuild_walk_area(&mut control, &village);
+        step_out(&mut session, &control);
         village.area_dirty = false;
     }
     if session.0.is_paused() || talk.is_some_and(|t| t.still()) {
         return;
     }
     // Fast early-out: zero per-frame cost when all buildings are complete.
-    if !village.ledger.buildings.values().any(|b| !b.is_complete()) {
+    let goes = |b: &BuildingRecord| !b.is_complete() && b.progress < b.reach();
+    if !village.ledger.buildings.values().any(goes) {
         return;
     }
 
     let dt = time.delta_secs() * f32::from(speed.0.max(1));
-    let completed = village.ledger.advance(dt);
-    if completed {
+    // Nobody is fenced in: the first post waits until the plot is clear.
+    let world = session.0.world();
+    let people: Vec<_> = (0..roster::len())
+        .filter_map(|i| Some(world.spatial_state(&direct::actor(i))?.position()))
+        .collect();
+    let taken = |b: &BuildingRecord| {
+        b.is_plan()
+            && b.blueprint
+                .footprint_rect(6)
+                .is_some_and(|r| people.iter().any(|&p| r.contains(p)))
+    };
+    let me = world
+        .spatial_state(&direct::actor(player.index))
+        .map(|s| s.position());
+    let waits = village.ledger.buildings.values().any(|b| {
+        goes(b)
+            && b.is_plan()
+            && me.is_some_and(|p| b.blueprint.footprint_rect(6).is_some_and(|r| r.contains(p)))
+    });
+    if waits && player.feedback.is_empty() {
+        player.feedback = "Keluar dari tapak supaya pembangunan mulai".into();
+    }
+    let open: Vec<_> = village
+        .ledger
+        .buildings
+        .iter()
+        .filter(|(_, b)| !b.is_complete())
+        .map(|(&id, _)| id)
+        .collect();
+    if village.ledger.advance_where(dt, |b| !taken(b)) {
         rebuild_walk_area(&mut control, &village);
-        if let Some(done) = village
-            .ledger
-            .buildings
-            .values()
-            .rev()
-            .find(|b| b.is_complete())
-        {
+        step_out(&mut session, &control);
+        let done = open
+            .iter()
+            .filter_map(|id| village.ledger.buildings.get(id))
+            .find(|b| b.is_complete());
+        if let Some(done) = done {
             player.feedback = format!("{} selesai dibangun! Silakan masuk.", done.blueprint.name);
         }
     }
 }
 
-fn sync_ghost(
-    mut planner: ResMut<Planner>,
-    village: Res<Village>,
-    control: Res<direct::Control>,
-    mats: Option<Res<Materials>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut ghost: Query<
-        (&Mesh3d, &mut MeshMaterial3d<StandardMaterial>, &mut Transform, &mut Visibility),
-        With<GhostVisual>,
-    >,
-) {
-    let Ok((mesh3d, mut mat3d, mut transform, mut vis)) = ghost.single_mut() else {
-        return;
-    };
-    if !planner.open {
-        vis.set_if_neq(Visibility::Hidden);
-        return;
-    }
-    vis.set_if_neq(Visibility::Visible);
-    if !planner.ghost_dirty {
-        return;
-    }
-    planner.ghost_dirty = false;
-
-    let valid = site_clear(&planner.draft, &control, &village).is_ok();
-    let ox = scene_units(planner.draft.origin.x);
-    let oz = scene_units(planner.draft.origin.z);
-    let base_y = anchor_ground_y(&planner.draft, &control);
-    let local_o = control.local(planner.draft.origin);
-    transform.translation = Vec3::new(local_o.x, base_y, local_o.y);
-    let _ = (ox, oz);
-
-    if let Some(m) = meshes.get_mut(&mesh3d.0) {
-        *m = mesh::build_ghost(&planner.draft, valid);
-    }
-    if let Some(mats) = mats {
-        mat3d.0 = if valid {
-            mats.ghost_ok.clone()
-        } else {
-            mats.ghost_bad.clone()
-        };
-    }
-}
-
 fn anchor_ground_y(bp: &Blueprint, control: &direct::Control) -> f32 {
+    let origin = IVec2::new(bp.origin.x.div_euclid(10), bp.origin.z.div_euclid(10));
+    if !planet::home(origin.x, origin.y) && !bp.cells.is_empty() {
+        return bp
+            .cells
+            .keys()
+            .map(|&(x, z)| {
+                let g = origin + IVec2::new(i32::from(x), i32::from(z));
+                control.surface(g).site.bed
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+    }
     let mut max_y = f32::NEG_INFINITY;
     let ox = scene_units(bp.origin.x);
     let oz = scene_units(bp.origin.z);
     for &(gx, gz) in bp.cells.keys() {
         let wx = ox + f32::from(gx);
         let wz = oz + f32::from(gz);
-        for (dx, dz) in [(0.0_f32, 0.0_f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)] {
+        for (dx, dz) in [
+            (0.0_f32, 0.0_f32),
+            (1.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (0.5, 0.5),
+        ] {
             max_y = max_y.max(control.earth.height(wx + dx, wz + dz));
         }
     }
@@ -981,274 +1099,87 @@ fn anchor_ground_y(bp: &Blueprint, control: &direct::Control) -> f32 {
     }
 }
 
-/// Spawn/update/despawn procedural building meshes.
-/// Completed buildings never rebuild their mesh; active construction updates
-/// at most 120 discrete steps (smooth ~6-12 Hz, zero wasted frame churn).
-fn sync_visuals(
-    mut commands: Commands,
-    mut village: ResMut<Village>,
-    control: Res<direct::Control>,
-    mats: Option<Res<Materials>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut transforms: Query<&mut Transform>,
-) {
-    let Some(mats) = mats else {
-        return;
-    };
-
-    if village.visuals_dirty {
-        for (_, slot) in std::mem::take(&mut village.visuals) {
-            commands.entity(slot.root).despawn();
-        }
-        village.visuals_dirty = false;
-    }
-
-    // Despawn entities for any building removed (e.g. after save load).
-    let stale: Vec<BuildingId> = village
-        .visuals
-        .keys()
-        .copied()
-        .filter(|id| !village.ledger.buildings.contains_key(id))
-        .collect();
-    for id in stale {
-        if let Some(slot) = village.visuals.remove(&id) {
-            commands.entity(slot.root).despawn();
-        }
-    }
-
-    let village = &mut *village;
-    let ids: Vec<BuildingId> = village.ledger.buildings.keys().copied().collect();
-    for id in ids {
-        let record = &village.ledger.buildings[&id];
-        let quant = if record.is_complete() {
-            120
-        } else {
-            (record.progress * 119.0).floor() as u16
-        };
-
-        if let Some(slot) = village.visuals.get_mut(&id) {
-            // Keep world position rebased if planet origin shifts.
-            let local_o = control.local(record.blueprint.origin);
-            if let Ok(mut t) = transforms.get_mut(slot.root) {
-                t.translation.x = local_o.x;
-                t.translation.z = local_o.y;
-            }
-            if slot.last_quant != quant {
-                slot.last_quant = quant;
-                let built = mesh::build_meshes(record);
-                if let Some(m) = meshes.get_mut(&slot.shell_mesh) {
-                    *m = built.shell;
-                }
-                if let Some(m) = meshes.get_mut(&slot.roof_mesh) {
-                    *m = built.roof;
-                }
-            }
-            continue;
-        }
-
-        // First spawn for this building!
-        let base_y = anchor_ground_y(&record.blueprint, &control);
-        let local_o = control.local(record.blueprint.origin);
-        let built = mesh::build_meshes(record);
-        let shell_mesh = meshes.add(built.shell);
-        let roof_mesh = meshes.add(built.roof);
-        let style = style_for(record.blueprint.era, record.blueprint.culture);
-        let light_pos = record
-            .blueprint
-            .primary_interior_point()
-            .map_or(Vec3::new(2.0, style.floor_height + 2.1, 2.0), |p| {
-                Vec3::new(
-                    scene_units(p.x - record.blueprint.origin.x),
-                    style.floor_height + style.wall_height - 0.45,
-                    scene_units(p.z - record.blueprint.origin.z),
-                )
-            });
-
-        let mut roof_ent = Entity::PLACEHOLDER;
-        let mut light_ent = Entity::PLACEHOLDER;
-        let root = commands
-            .spawn((
-                Transform::from_xyz(local_o.x, base_y, local_o.y),
-                Visibility::Visible,
-            ))
-            .with_children(|parent| {
-                parent.spawn((
-                    RenderLayers::layer(0),
-                    Mesh3d(shell_mesh.clone()),
-                    MeshMaterial3d(mats.solid.clone()),
-                ));
-                roof_ent = parent
-                    .spawn((
-                        RenderLayers::layer(0),
-                        Mesh3d(roof_mesh.clone()),
-                        MeshMaterial3d(mats.solid.clone()),
-                    ))
-                    .id();
-                light_ent = parent
-                    .spawn((
-                        PointLight {
-                            color: Color::srgb(1.0, 0.84, 0.56),
-                            intensity: 0.0,
-                            range: 9.5,
-                            shadows_enabled: false, // zero shadow-map cost!
-                            ..default()
-                        },
-                        Transform::from_translation(light_pos),
-                    ))
-                    .id();
-            })
-            .id();
-
-        village.visuals.insert(
-            id,
-            VisualSlot {
-                root,
-                roof: roof_ent,
-                light: light_ent,
-                shell_mesh,
-                roof_mesh,
-                last_quant: quant,
-                base_y,
-            },
-        );
-    }
-}
-
-/// Sims-style O(1) roof cutaway in top-down isometric mode (`K`) when the
-/// player walks inside a building (kept visible in third-person cinema view),
-/// plus distance-culled interior warm lighting (within 18 m only).
-#[allow(clippy::too_many_arguments)] // Bevy system parameters
-fn update_roof_cutaway(
-    mut village: ResMut<Village>,
-    session: Res<SimulationSession>,
-    player: Res<market::Player>,
-    cinema: Option<Res<cinema::Cinema>>,
-    settings: Option<Res<settings::Settings>>,
-    rig: Option<Res<CameraRig>>,
-    (view, editor): (Option<Res<viewpoint::View>>, Option<Res<studio::Editor>>),
-    camera: Query<(&Transform, &Projection), water_view::mirror::MainCamera>,
-    mut vis_q: Query<&mut Visibility>,
-    mut light_q: Query<&mut PointLight>,
-) {
-    if village.ledger.is_empty() {
-        village.player_inside = None;
-        return;
-    }
-    let at = session
-        .0
-        .world()
-        .spatial_state(&direct::actor(player.index))
-        .map(|s| s.position());
-
-    let inside_id = at.and_then(|p| {
-        village
-            .ledger
-            .buildings
-            .iter()
-            .find(|(_, b)| b.is_complete() && b.blueprint.inside_indoor(p))
-            .map(|(&id, _)| id)
-    });
-    village.player_inside = inside_id;
-    let cull_sq = settings.as_deref().map_or(f32::INFINITY, |s| {
-        let d = s.render_distance + 24.0;
-        d * d
-    });
-    let cam_cull = view.as_deref().and_then(|v| {
-        camera
-            .single()
-            .ok()
-            .and_then(|c| viewpoint::CameraCull::from_camera(c, v, editor.as_deref()))
-    });
-    let focus_m = at.map_or_else(
-        || rig.as_deref().map_or(Vec2::ZERO, |r| Vec2::new(r.target.x, r.target.z)),
-        |p| Vec2::new(scene_units(p.x), scene_units(p.z)),
-    );
-
-    for (&id, slot) in &village.visuals {
-        let Some(rec) = village.ledger.buildings.get(&id) else {
-            continue;
-        };
-        let b_pos = Vec2::new(
-            scene_units(rec.blueprint.origin.x),
-            scene_units(rec.blueprint.origin.z),
-        );
-        let in_range = b_pos.distance_squared(focus_m) <= cull_sq;
-        let behind = inside_id != Some(id) && cam_cull.is_some_and(|c| c.behind(b_pos, 16.0));
-        if let Ok(mut root_vis) = vis_q.get_mut(slot.root) {
-            root_vis.set_if_neq(if in_range && !behind {
-                Visibility::Visible
-            } else {
-                Visibility::Hidden
-            });
-        }
-        let hide_roof = inside_id == Some(id) && !cinema.as_deref().is_some_and(|c| c.on);
-        if let Ok(mut vis) = vis_q.get_mut(slot.roof) {
-            let target = if hide_roof {
-                Visibility::Hidden
-            } else {
-                Visibility::Visible
-            };
-            vis.set_if_neq(target);
-        }
-        // Activate warm interior light only when complete and within 18 m of player.
-        if let Ok(mut light) = light_q.get_mut(slot.light) {
-            let near = at.is_some_and(|p| {
-                let c = rec.blueprint.primary_interior_point().unwrap_or(rec.blueprint.origin);
-                p.distance_squared(c) <= 180 * 180
-            });
-            let want = if rec.is_complete() && near {
-                style_for(rec.blueprint.era, rec.blueprint.culture).warm_lamp_intensity * 22.0
-            } else {
-                0.0
-            };
-            if (light.intensity - want).abs() > 1.0 {
-                light.intensity = want;
-            }
-        }
-    }
-}
-
-/// Spawn a multi-era demonstration village for `--build-preview` showing:
-/// - A completed Medieval RiverCurrent home (ready to walk right inside!),
-/// - A Modern BlueWave home actively animating through its construction phases,
-/// - A Neolithic JungleRoots stilt home midway through framing/roofing.
-pub(super) fn seed_preview(village: &mut Village) {
-    let mut medieval = generate_house(
-        profile::SEED ^ 101,
+/// Debug fixture on an actual channel, away from the player on the bank.
+pub(super) fn lava_preview(village: &mut Village, at: IVec2) {
+    let mut bp = generate_house(
+        terrain::land().0,
         Era::Medieval,
         CultureKey::RiverCurrent,
-        GroundPoint { x: 40, z: -90 },
-        HousePreset::FamilyHome,
-    );
-    medieval.name = "Rumah Keluarga Arus Sungai".into();
-    if let Ok(id) = village.ledger.start_construction(medieval)
-        && let Some(r) = village.ledger.buildings.get_mut(&id)
-    {
-        r.progress = 1.0; // Ready to walk inside immediately!
-    }
-
-    let mut modern = generate_house(
-        profile::SEED ^ 202,
-        Era::Modern,
-        CultureKey::BlueWave,
-        GroundPoint { x: -100, z: -90 },
-        HousePreset::ScholarHome,
-    );
-    modern.name = "Wisma Modern Ombak Biru".into();
-    let _ = village.ledger.start_construction(modern); // Animates from 0% -> 100%!
-
-    let mut stilt = generate_house(
-        profile::SEED ^ 303,
-        Era::Neolithic,
-        CultureKey::JungleRoots,
-        GroundPoint { x: 40, z: 40 },
+        GroundPoint {
+            x: at.x * 10,
+            z: at.y * 10,
+        },
         HousePreset::Cottage,
     );
-    stilt.name = "Rumah Panggung Akar Rimba".into();
-    if let Ok(id) = village.ledger.start_construction(stilt)
-        && let Some(r) = village.ledger.buildings.get_mut(&id)
-    {
-        r.progress = 0.25; // Mid-framing animation!
+    let &(x, z) = bp
+        .cells
+        .keys()
+        .nth(bp.cells.len() / 2)
+        .expect("cottage has rooms");
+    bp.origin.x -= i32::from(x) * 10;
+    bp.origin.z -= i32::from(z) * 10;
+    village.ledger.settle(bp).expect("valid cottage");
+    village.area_dirty = true;
+}
+
+/// The houses of `--build-preview`: a hut of hunters, a house of columns and
+/// one of oak, all finished, and a fourth that is still going up.
+pub(super) fn seed_preview(village: &mut Village) {
+    for (salt, era, culture, x, z, preset, name, progress) in [
+        (
+            101,
+            Era::Medieval,
+            CultureKey::RiverCurrent,
+            40,
+            -90,
+            HousePreset::FamilyHome,
+            "Rumah Rangka Kayu",
+            1.,
+        ),
+        (
+            202,
+            Era::Classical,
+            CultureKey::RiverCurrent,
+            -110,
+            -90,
+            HousePreset::FamilyHome,
+            "Rumah Bertiang",
+            1.,
+        ),
+        (
+            303,
+            Era::Paleolithic,
+            CultureKey::WindPlains,
+            40,
+            40,
+            HousePreset::Cottage,
+            "Tenda Pemburu",
+            1.,
+        ),
+        (
+            404,
+            Era::Medieval,
+            CultureKey::RiverCurrent,
+            -110,
+            40,
+            HousePreset::Cottage,
+            "Rumah yang Dibangun",
+            0.55,
+        ),
+    ] {
+        let mut bp = generate_house(
+            profile::SEED ^ salt,
+            era,
+            culture,
+            GroundPoint { x, z },
+            preset,
+        );
+        bp.name = name.into();
+        if let Ok(id) = village.ledger.start_construction(bp)
+            && let Some(r) = village.ledger.buildings.get_mut(&id)
+        {
+            r.progress = progress;
+        }
     }
     village.area_dirty = true;
 }
@@ -1259,14 +1190,41 @@ pub(super) fn profile() {
     use std::time::Instant;
     println!("=== Chronicles Build Performance Profile ===");
     for (era, cult, preset) in [
-        (Era::Paleolithic, CultureKey::WindPlains, HousePreset::Cottage),
-        (Era::Neolithic, CultureKey::JungleRoots, HousePreset::Cottage),
-        (Era::Medieval, CultureKey::RiverCurrent, HousePreset::FamilyHome),
-        (Era::Industrial, CultureKey::FirePeak, HousePreset::ScholarHome),
+        (
+            Era::Paleolithic,
+            CultureKey::WindPlains,
+            HousePreset::Cottage,
+        ),
+        (
+            Era::Neolithic,
+            CultureKey::JungleRoots,
+            HousePreset::Cottage,
+        ),
+        (
+            Era::Classical,
+            CultureKey::RiverCurrent,
+            HousePreset::FamilyHome,
+        ),
+        (
+            Era::Medieval,
+            CultureKey::RiverCurrent,
+            HousePreset::FamilyHome,
+        ),
+        (
+            Era::Industrial,
+            CultureKey::FirePeak,
+            HousePreset::ScholarHome,
+        ),
         (Era::Modern, CultureKey::BlueWave, HousePreset::VillageHall),
     ] {
         let t0 = Instant::now();
-        let bp = generate_house(profile::SEED, era, cult, GroundPoint { x: 40, z: 40 }, preset);
+        let bp = generate_house(
+            profile::SEED,
+            era,
+            cult,
+            GroundPoint { x: 40, z: 40 },
+            preset,
+        );
         let gen_us = t0.elapsed().as_micros();
 
         let mut rec = BuildingRecord::new(bp);
@@ -1274,11 +1232,16 @@ pub(super) fn profile() {
         let t1 = Instant::now();
         let built = mesh::build_meshes(&rec);
         let mesh_us = t1.elapsed().as_micros();
-
-        let verts = built.shell.count_vertices() + built.roof.count_vertices();
+        let t2 = Instant::now();
+        let far = mesh::raise(&rec.blueprint, &frame::Land::flat(), 1., false, false);
+        let far_us = t2.elapsed().as_micros();
+        let bare = mesh::raise_far(&rec.blueprint, &frame::Land::flat());
+        let count = |m: &mesh::BuildingMeshes| m.shell.count_vertices() + m.roof.count_vertices();
         println!(
-            "{:12?} / {:12?} ({:11?}) -> blueprint {:4} us | mesh {:5} us | {:5} welded verts",
-            era, cult, preset, gen_us, mesh_us, verts
+            "{era:?} / {cult:?} ({preset:?}): plan {gen_us} us | near {mesh_us} us, {} verts | far {far_us} us, {} verts | bare {} verts",
+            count(&built),
+            count(&far),
+            count(&bare),
         );
     }
 }
@@ -1291,6 +1254,14 @@ pub(super) fn hud_line(village: &Village) -> String {
         return format!("\nDi dalam: {}   (B Bangun)", b.blueprint.name);
     }
     if let Some(active) = village.ledger.buildings.values().find(|b| !b.is_complete()) {
+        let lacks = active.lacks();
+        if !lacks.is_empty() && active.progress >= active.reach() {
+            return format!(
+                "\n{}: perlu {}   (B Ubah denah)",
+                active.blueprint.name,
+                materials::words(lacks)
+            );
+        }
         return format!(
             "\nMembangun {}: {:.0}% ({})   (B Bangun)",
             active.blueprint.name,
@@ -1300,15 +1271,9 @@ pub(super) fn hud_line(village: &Village) -> String {
     }
     if !village.ledger.is_empty() {
         return format!(
-            "\nDesa: {} bangunan selesai   (B Blue Paper)",
+            "\nDesa: {} bangunan selesai   (B Denah)",
             village.ledger.len()
         );
     }
-    "\nB  Blue Paper (Bangun Rumah)".into()
-}
-
-/// Phase label helper for tests and HUD.
-#[allow(dead_code)]
-pub(super) fn phase_of(village: &Village, id: BuildingId) -> Option<ConstructionPhase> {
-    village.ledger.buildings.get(&id).map(BuildingRecord::phase)
+    "\nB  Denah rumah".into()
 }

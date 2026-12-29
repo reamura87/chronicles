@@ -16,7 +16,7 @@ use crate::lang::{Bi, Lang};
 use crate::person::{Activity, Person};
 use crate::personality::Facet;
 use crate::rand::{around, clamp01, hash_str, roll};
-use crate::rules::BodyRules;
+use crate::rules::{BodyRules, NatureRules};
 use crate::society::{DayReport, Event, Society, Witnesses};
 use crate::soul::{Emotion, Need};
 use chronicles_ids::CharacterId;
@@ -209,6 +209,48 @@ pub struct Illness {
     pub turned: bool,
 }
 
+/// Local air controls condensation immediately. Only the accumulated
+/// heat deficit survives a journey to shelter or a save/load boundary.
+/// Both are unit intervals, not measurements of core body temperature.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cold {
+    pub load: f32,
+    pub air: f32,
+}
+
+impl Cold {
+    pub fn valid(self) -> bool {
+        (0.0..=1.0).contains(&self.load) && (0.0..=1.0).contains(&self.air)
+    }
+
+    /// One game hour of full exposure fills one unit. At milder
+    /// temperatures the deficit builds more slowly and has a lower ceiling.
+    pub fn advance(&mut self, air: f32, exposure: f32, hours: f32) {
+        if hours <= 0.0 || !hours.is_finite() || !air.is_finite() || !exposure.is_finite() {
+            return;
+        }
+        self.air = clamp01(air);
+        let target = clamp01(exposure);
+        self.load = if self.load < target {
+            (self.load + hours * exposure).min(target)
+        } else {
+            (self.load - hours).max(target)
+        };
+    }
+
+    pub fn hypothermia(self, rules: &NatureRules) -> f32 {
+        let onset = rules.disaster_severity;
+        clamp01((self.load - onset) / (1.0 - onset).max(f32::EPSILON))
+    }
+
+    pub fn shiver(self, rules: &NatureRules) -> f32 {
+        let onset = rules.shelter_danger.max(f32::EPSILON);
+        let chilled = clamp01(self.load / onset);
+        chilled.sqrt() * (1.0 - self.hypothermia(rules).powi(2))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Body {
@@ -220,6 +262,10 @@ pub struct Body {
     pub vigour: f32,
     pub wounds: Vec<Wound>,
     pub illness: Option<Illness>,
+    /// Transient irritation from breathing ash. It cannot start an epidemic.
+    pub ash: f32,
+    /// Environmental cooling is independent of contagious illnesses.
+    pub cold: Cold,
     /// Fright that is still in the body after harm, `[0, 1]`.
     pub shock: f32,
     /// The day they last got over an illness: for a while it does not return.
@@ -234,6 +280,8 @@ impl Default for Body {
             vigour: 1.0,
             wounds: Vec::new(),
             illness: None,
+            ash: 0.0,
+            cold: Cold::default(),
             shock: 0.0,
             mended: None,
         }
@@ -257,6 +305,12 @@ impl Body {
             build,
             ..Self::default()
         }
+    }
+
+    /// Reversible loss of strength. Warming cannot heal a wound.
+    pub fn strength(&self, rules: &crate::rules::SoulRules) -> f32 {
+        let cold = self.cold.hypothermia(&rules.nature);
+        self.vigour * (1.0 - cold * (1.0 - rules.body.spared))
     }
 
     /// How much everything together hurts, `[0, 1]`.
@@ -418,20 +472,64 @@ impl Society {
         let pain = b.pain();
         let ill = b.ill();
         let (cough, fever) = b.illness.as_ref().map_or((0.0, 0.0), |i| i.kind.signs());
-        let weak = clamp01((0.75 - b.vigour) / 0.6);
+        let cold = b.cold.hypothermia(&self.rules.nature);
+        let weak = clamp01((0.75 - b.vigour) / 0.6).max(cold);
         Condition {
             pain,
             site: b.worst().filter(|w| w.pain() > 0.04).map(|w| w.site),
-            cough: clamp01(1.5 * cough * ill),
+            cough: clamp01(1.5 * cough * ill).max(b.ash),
             fever: clamp01(1.2 * fever * ill),
             pale: clamp01(0.75 * pain + 0.65 * ill + 0.6 * weak + 0.35 * b.shock),
             worn: clamp01(0.95 * ill + 0.55 * pain + 0.7 * weak + 0.4 * b.shock),
-            weak,
+            weak: weak.max(b.ash),
             shock: b.shock,
             faint: b.faint(rules) && p.alive(),
             weight: b.weight,
             years: p.years(self.date),
         }
+    }
+
+    /// Continuous contact deepens the same burn. A single incident must not
+    /// evict unrelated wounds or create a new story at every clock step.
+    pub fn lava_contact(&mut self, who: &CharacterId, dose: f32) -> bool {
+        let Some(i) = self.idx(who) else { return false };
+        let p = &mut self.people[i];
+        if !p.alive() || p.body.vigour <= 0.0 || !dose.is_finite() || dose <= 0.0 {
+            return false;
+        }
+        let mut dose = dose.min(1.0);
+        for site in [Site::LeftLeg, Site::RightLeg, Site::Belly] {
+            let body = &mut self.people[i].body;
+            let existing = body.wounds.iter_mut().find(|w| {
+                w.site == site && w.cause == Cause::Fire && w.by.is_none() && w.day == self.day
+            });
+            if let Some(w) = existing {
+                let deep = (1.0 - w.depth * w.open).min(dose);
+                w.depth = w.depth * w.open + deep;
+                w.open = 1.0;
+                let rules = &self.rules.body;
+                body.vigour = clamp01(body.vigour - rules.blow * deep * site.vital());
+                body.shock = clamp01(body.shock + rules.shock * deep * (1.0 - body.shock));
+                dose -= deep;
+                if dose <= 0.0 {
+                    break;
+                }
+            } else {
+                self.wound(
+                    i,
+                    Wound {
+                        site,
+                        cause: Cause::Fire,
+                        depth: dose,
+                        open: 1.0,
+                        day: self.day,
+                        by: None,
+                    },
+                );
+                break;
+            }
+        }
+        true
     }
 
     /// Somebody is hurt. When another person did it, it is a deed that they
@@ -515,6 +613,7 @@ impl Society {
             }
             p.body.vigour = 1.0;
             p.body.shock = 0.0;
+            p.body.ash = 0.0;
         }
     }
 

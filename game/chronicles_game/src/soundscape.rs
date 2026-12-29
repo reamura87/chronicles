@@ -13,10 +13,19 @@ use std::{
 use terrain::smooth;
 
 mod dread;
+pub(crate) mod horse_audio;
 pub(crate) mod fauna_audio;
 pub(crate) mod timber_audio;
 mod synth;
 use synth::{Mixer, RATE};
+
+/// Isolated preview with only the fauna bus audible.
+pub(crate) fn gallery_audio(app: &mut App) {
+    app.add_audio_source::<Sound>().add_systems(Startup, start).add_systems(
+        PostStartup,
+        |sound: Res<Sound>| sound.0.targets[MASTER].store(0.72_f32.to_bits(), Relaxed),
+    );
+}
 
 pub struct Nature;
 impl Plugin for Nature {
@@ -66,7 +75,14 @@ fn foot(c: &direct::Control, p: Vec3) -> Foot {
         let s=c.surface(g).site;
         return match s.zone() {
             _ if s.water>0.014=>Foot::Water,
-            Polar|Alpine|Tundra=>Foot::Snow,
+            _ if s.summit.ice > 0.2=>Foot::Stone,
+            _ if s.snow()>0.5 && s.snow_at(highlands::snow::up(c,g))>0.5=>Foot::Snow,
+            _ if s.summit.lift > 0. => {
+                let h=highlands::habitat(c,g,s);
+                if h.scree>0.3 {Foot::Sand} else if h.rock>0.54 || h.grass<0.1 {Foot::Stone} else {Foot::Grass}
+            }
+            Polar|Tundra=>Foot::Snow,
+            Alpine=>Foot::Stone,
             Desert|Badlands=>Foot::Sand,
             _ if s.bed<1.=>Foot::Sand,
             _=>Foot::Grass,
@@ -77,6 +93,8 @@ fn foot(c: &direct::Control, p: Vec3) -> Foot {
     }
     let zone = biome::at(c.zone(), p.x, p.z);
     match landscape::underfoot(c, x, z) {
+        // In the oldest towns the streets are trodden, not laid.
+        Setts if roster::is_procedural() && roster::era() == chronicles_mind::era::Era::Paleolithic => Foot::Soil,
         Setts | Crag => Foot::Stone,
         _ if matches!(zone, Tundra | Polar)
             || (matches!(zone, Alpine | Taiga) && c.earth.height(p.x, p.z) > 2.7) =>
@@ -100,7 +118,10 @@ const ROAR: usize = 7;
 const THUNDER: usize = 8;
 /// How beside themselves the player is after a killing.
 const DREAD: usize = 9;
-const CHANNELS: usize = 10;
+/// Houses that burn near by, and a crowd that is beside itself.
+const FIRE: usize = 10;
+const CROWD: usize = 11;
+const CHANNELS: usize = 12;
 type Levels = [f32; CHANNELS];
 
 fn environment(c: &direct::Control, p: Vec2, d: daylight::Day, time: f32) -> Levels {
@@ -151,6 +172,8 @@ fn environment(c: &direct::Control, p: Vec2, d: daylight::Day, time: f32) -> Lev
         falls,
         0.,
         0.,
+        0.,
+        0.,
     ]
 }
 
@@ -160,12 +183,16 @@ struct Bus {
     contact: AtomicU32,
     /// Blows, one bit each, see `dread`.
     happens: AtomicU32,
-    /// Lock-free packed procedural fauna vocalizations.
+    /// Lock-free packed spatial fauna vocalizations.
     fauna: [AtomicU32; 4],
     fauna_cursor: AtomicU32,
     /// Lock-free packed procedural woodcutting & axe combat SFX.
     timber: [AtomicU32; 4],
     timber_cursor: AtomicU32,
+    /// Hooves and horses that call, and wheels on soft and on hard ground.
+    horses: [AtomicU32; 8],
+    horse_cursor: AtomicU32,
+    wheels: [AtomicU32; 2],
     speech: talk::voice::Channel,
     speech_gain: AtomicU32,
 }
@@ -208,6 +235,34 @@ impl Sound {
         self.0.timber[slot].store(packed, Relaxed);
     }
 }
+impl Sound {
+    pub(crate) fn trigger_horse(&self, sfx: horse_audio::Sfx, variant: u8, gain: f32, pan: f32, pitch: f32) {
+        if gain <= 0.012 {
+            return;
+        }
+        horse_audio::prepare();
+        let slot = (self.0.horse_cursor.fetch_add(1, Relaxed) as usize) % self.0.horses.len();
+        self.0.horses[slot].store(horse_audio::pack(sfx, variant, gain, pan, pitch), Relaxed);
+    }
+
+    pub(crate) fn rolls(&self, much: [f32; 2]) {
+        for (to, x) in self.0.wheels.iter().zip(much) {
+            to.store(x.min(1.).to_bits(), Relaxed);
+        }
+    }
+}
+
+/// What a hoof or a wheel comes down on here.
+pub(crate) fn hoofed(c: &direct::Control, p: Vec3) -> chronicles_horse::voice::Floor {
+    use chronicles_horse::voice::Floor;
+    match foot(c, p) {
+        Foot::Stone => Floor::Stone,
+        Foot::Soil => Floor::Earth,
+        Foot::Grass | Foot::Sand | Foot::Snow => Floor::Turf,
+        Foot::Water => Floor::Water,
+    }
+}
+
 /// What has just happened that can be heard, since the frame before.
 #[derive(Default)]
 struct Heard {
@@ -283,7 +338,11 @@ fn listen(
     sound: Res<Sound>,
     mut volume: ResMut<Volume>,
     talk: Option<Res<talk::Talk>>,
-    (blade, mut heard): (Option<Res<talk::blade::Blade>>, Local<Heard>),
+    (blade, mut heard, din): (
+        Option<Res<talk::blade::Blade>>,
+        Local<Heard>,
+        Option<Res<build::war::Din>>,
+    ),
 ) {
     if keys.just_pressed(KeyCode::KeyN) {
         volume.muted = !volume.muted;
@@ -305,7 +364,11 @@ fn listen(
     levels[THUNDER] = weather.thunder;
     let (happens, horror) = heard.now(blade.as_deref(), pos, &roots);
     levels[DREAD] = horror;
-    levels[WIND] *= 1. + 0.51 * weather.cloud()+weather::vortex(weather.storm,pos.xz()).length()*0.045;
+    if let Some(d) = din {
+        (levels[FIRE], levels[CROWD]) = (d.fire, d.crowd);
+        levels[BIRDS] *= 1. - 0.9 * d.crowd.max(d.fire);
+    }
+    levels[WIND] *= weather.wind_scale() * (1. + 0.51 * weather.cloud()+weather::vortex(weather.storm,pos.xz()).length()*0.045);
     levels[BIRDS] *= 1. - 0.91 * weather.rain().max(weather.snow());
     levels[INSECTS] *= 1. - weather.rain().max(weather.snow());
     let playing = !volume.muted && !view.portrait() && !session.0.is_paused();
@@ -328,7 +391,9 @@ fn listen(
     }
     if playing && landmark.is_none() && !keys.just_pressed(KeyCode::F9) {
         if let Some(p) = actor.and_then(|(_, _, pose)| pose.landing) {
-            sound.0.contact.store(foot(&control, p) as u32, Relaxed);
+            // Who runs comes down harder.
+            let hard = actor.is_some_and(|(_, _, pose)| pose.hurries());
+            sound.0.contact.store(foot(&control, p) as u32 | u32::from(hard) << 8, Relaxed);
         }
     }
 }
@@ -378,6 +443,10 @@ impl Iterator for Stream {
                 self.bus.happens.swap(0, Relaxed),
                 fauna_calls,
                 timber_sfx,
+                (
+                    std::array::from_fn(|i| self.bus.horses[i].swap(0, Relaxed)),
+                    std::array::from_fn(|i| f32::from_bits(self.bus.wheels[i].load(Relaxed))),
+                ),
             );
         }
         self.block = self.block.wrapping_add(1);

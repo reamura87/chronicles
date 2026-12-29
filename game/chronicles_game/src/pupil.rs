@@ -29,6 +29,7 @@ pub(super) struct Sight {
     pub(super) dim: f32,
     own: Option<Handle<Portrait>>,
     shown: [f32; 2],
+    tint: Vec4,
 }
 
 /// How wide the pupils mean to be in this light, 0 to 1, with that look and
@@ -123,7 +124,8 @@ pub(crate) fn pupils(
     for (mut pose, children) in &mut roots {
         let far = eye.map_or(0., |(at, lens)| view_height(at, lens, pose.eyes()));
         let has = pose.sight.own.is_some();
-        let near = far < if has { GONE } else { SEEN } && pose.lod < 3;
+        let dye = pose.profile.dyed(profile::Dye::Eyes).is_some();
+        let near = dye || far < if has { GONE } else { SEEN } && pose.lod < 3;
         if !near && !has && pose.sight.dim == 0. {
             continue;
         }
@@ -141,18 +143,25 @@ pub(crate) fn pupils(
                 pose.sight.size = goal;
             }
             let told = pose.sight.told();
+            // The colour goes to the shader as light, with the last of it set.
+            let tint = if dye {
+                colour(pose.profile, profile::Dye::Eyes).extend(1.)
+            } else {
+                Vec4::ZERO
+            };
             if !has {
                 let Some(mut mine) = skins.get(&cast.eyes).cloned() else {
                     continue;
                 };
-                mine.extension.sight(told[0], whose(seed), told[1]);
+                mine.extension.sight(told[0], whose(seed), told[1], tint);
                 pose.sight.own = Some(skins.add(mine));
-            } else if told != pose.sight.shown
+            } else if (told != pose.sight.shown || tint != pose.sight.tint)
                 && let Some(mine) = pose.sight.own.as_ref().and_then(|h| skins.get_mut(h))
             {
-                mine.extension.sight(told[0], whose(seed), told[1]);
+                mine.extension.sight(told[0], whose(seed), told[1], tint);
             }
             pose.sight.shown = told;
+            pose.sight.tint = tint;
         } else {
             pose.sight.own = None;
         }

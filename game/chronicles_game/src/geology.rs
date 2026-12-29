@@ -63,33 +63,24 @@ pub struct RiverNode {
     pub tangent: Vec2,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct RiverBranch {
-    pub order: u8,
     pub nodes: Vec<RiverNode>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct RiverSample {
-    pub dist: f32,
     pub edge_dist: f32,
-    pub width: f32,
-    pub depth: f32,
     pub stage: f32,
     pub flow_dir: Vec2,
-    pub branch: u8,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct SettlementSite {
     pub center: Vec2,
     pub radius: f32,
     pub river_branch: u8,
     pub river_point: Vec2,
-    pub river_dist: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -149,8 +140,6 @@ pub struct GeoWorld {
     pub strike_dir: Vec2,
     pub coast_base: f32,
     pub coast_harmonics: [(f32, f32, f32); 2],
-    #[allow(dead_code)]
-    pub mouth_pos: Vec2,
     pub mouth_perp: f32,
     pub bay_width: f32,
     pub bay_depth: f32,
@@ -162,14 +151,10 @@ pub struct GeoWorld {
     pub oxbow_aspect: f32,
     pub fall_z: f32,
     heights: Vec<f32>,
-    river_dist: Vec<f32>,
     river_edge: Vec<f32>,
-    river_width: Vec<f32>,
-    river_depth: Vec<f32>,
     river_stage: Vec<f32>,
     flow_x: Vec<f32>,
     flow_z: Vec<f32>,
-    branch_id: Vec<u8>,
     landforms: Vec<Landform>,
 }
 
@@ -178,9 +163,24 @@ fn cache_lock() -> &'static RwLock<Vec<Arc<GeoWorld>>> {
     CACHE.get_or_init(|| RwLock::new(Vec::with_capacity(4)))
 }
 
+/// Smaller coves and projecting spurs along the strike of the continental
+/// margin. Phase modulation avoids regular scallops. The estuary stays
+/// fixed, as do the river network and the inland uplift constraints.
+fn littoral_offset(along: f32, mouth: f32, phases: [(f32, f32, f32); 2]) -> f32 {
+    let [(_, _, a), (_, _, b)] = phases;
+    let d = along - mouth;
+    let bend = (0.093 * d + b).sin();
+    let t = d + 3.2 * bend + 1.4 * (0.213 * d + a).sin();
+    let headland = (0.157 * t + a).sin();
+    let pocket = (0.337 * t - b + 0.6 * headland).sin();
+    let ledge = (0.711 * t + b + 0.85 * bend).sin();
+    smooth(d.abs() / 13.) * (2.65 * headland + 1.07 * pocket + 0.38 * ledge)
+}
+
 impl GeoWorld {
     /// Retrieve or deterministically build the cached `GeoWorld` for `seed`.
     pub fn for_seed(seed: u64) -> Arc<Self> {
+        let seed = crate::realm::plain(seed);
         thread_local! {
             static LOCAL: std::cell::RefCell<Option<Arc<GeoWorld>>> = const { std::cell::RefCell::new(None) };
         }
@@ -225,7 +225,9 @@ impl GeoWorld {
         let harmonic = a1 * (perp * k1 + p1).sin() + a2 * (perp * k2 + p2).sin();
         let d_bay = (perp - self.mouth_perp) / self.bay_width;
         let embayment = self.bay_depth * (-d_bay * d_bay).exp();
-        self.coast_base + harmonic - embayment - proj
+        let d = self.coast_base + harmonic - embayment - proj;
+        if d.abs() > 24. { return d; }
+        d + littoral_offset(perp, self.mouth_perp, self.coast_harmonics) * smooth((24. - d.abs()) / 12.)
     }
 
     /// Analytic signed distance to the crescent-shaped oxbow lake (< 0 underwater).
@@ -278,22 +280,14 @@ impl GeoWorld {
 
     #[inline]
     pub fn river_sample(&self, x: f32, z: f32) -> RiverSample {
-        let idx = self.nearest_idx(x, z);
-        let dist = self.bilinear(&self.river_dist, x, z);
-        let width = self.bilinear(&self.river_width, x, z);
         let edge_dist = self.bilinear(&self.river_edge, x, z);
-        let depth = self.bilinear(&self.river_depth, x, z);
         let stage = self.bilinear(&self.river_stage, x, z);
         let flow = Vec2::new(self.bilinear(&self.flow_x, x, z), self.bilinear(&self.flow_z, x, z))
             .normalize_or_zero();
         RiverSample {
-            dist,
             edge_dist,
-            width,
-            depth,
             stage,
             flow_dir: flow,
-            branch: self.branch_id[idx],
         }
     }
 
@@ -399,7 +393,9 @@ impl GeoWorld {
             let harmonic = a1 * (perp * k1 + p1).sin() + a2 * (perp * k2 + p2).sin();
             let d_bay = (perp - mouth_perp) / bay_width;
             let embayment = bay_depth * (-d_bay * d_bay).exp();
-            coast_base + harmonic - embayment - proj
+            let d = coast_base + harmonic - embayment - proj;
+            if d.abs() > 24. { return d; }
+            d + littoral_offset(perp, mouth_perp, coast_harmonics) * smooth((24. - d.abs()) / 12.)
         };
 
         // Main trunk passes 13-19 m to one side of (0,0) so the starting village sits
@@ -413,7 +409,7 @@ impl GeoWorld {
             + coast_harmonics[0].0 * (mouth_perp * coast_harmonics[0].1 + coast_harmonics[0].2).sin()
             + coast_harmonics[1].0 * (mouth_perp * coast_harmonics[1].1 + coast_harmonics[1].2).sin()
             - bay_depth;
-        let mouth_pos = coast_dir * (mouth_edge_dist + 12.0) + strike_dir * mouth_perp;
+        let mouth = coast_dir * (mouth_edge_dist + 12.0) + strike_dir * mouth_perp;
 
         // Distant tectonic mountain arc framing the inland headwaters (keeps basin flat!).
         let mtn1_inland = rng.range(78.0, 108.0);
@@ -442,7 +438,7 @@ impl GeoWorld {
         let meander_freq = rng.range(0.036, 0.056);
         let meander_phase = rng.range(0.0, TAU);
         let main_pts = build_main_trunk(
-            mouth_pos,
+            mouth,
             spawn_river_pt,
             headwater_pos,
             meander_amp,
@@ -453,18 +449,17 @@ impl GeoWorld {
         let mut branches: Vec<RiverBranch> = Vec::with_capacity(4);
         let main_len = main_pts.len();
         branches.push(RiverBranch {
-            order: 3,
             nodes: make_nodes(&main_pts, 0.0),
         });
 
         // Add 3 dendritic tributaries joining the main trunk at 48°-66° angles.
-        let trib_specs: [(f32, f32, f32, u8); 3] = [
-            (rng.range(0.22, 0.30), -river_side, rng.range(54.0, 72.0), 2),
-            (rng.range(0.46, 0.56), river_side, rng.range(58.0, 82.0), 2),
-            (rng.range(0.68, 0.78), -river_side, rng.range(48.0, 68.0), 1),
+        let trib_specs: [(f32, f32, f32); 3] = [
+            (rng.range(0.22, 0.30), -river_side, rng.range(54.0, 72.0)),
+            (rng.range(0.46, 0.56), river_side, rng.range(58.0, 82.0)),
+            (rng.range(0.68, 0.78), -river_side, rng.range(48.0, 68.0)),
         ];
         let mut trib_join_indices: Vec<(usize, f32)> = Vec::with_capacity(3);
-        for (idx_t, (frac, side, length, order)) in trib_specs.into_iter().enumerate() {
+        for (idx_t, (frac, side, length)) in trib_specs.into_iter().enumerate() {
             let join_i = ((frac * (main_len - 1) as f32).round() as usize).clamp(4, main_len - 5);
             let join_node = branches[0].nodes[join_i];
             let upstream_tan = join_node.tangent; // downstream direction
@@ -479,7 +474,6 @@ impl GeoWorld {
             let area_boost = (length * 0.45).max(12.0);
             trib_join_indices.push((join_i, area_boost));
             branches.push(RiverBranch {
-                order,
                 nodes: make_nodes(&t_pts, 0.0),
             });
         }
@@ -582,13 +576,11 @@ impl GeoWorld {
         let mut settlements: Vec<SettlementSite> = Vec::with_capacity(4);
         // Hub 0: primary starting village terrace right near (0, 0).
         let hub0_river = closest_on_branch(&branches[0], Vec2::ZERO).0;
-        let hub0_dist = hub0_river.length();
         settlements.push(SettlementSite {
             center: Vec2::ZERO,
             radius: 17.5,
             river_branch: 0,
             river_point: hub0_river,
-            river_dist: hub0_dist,
         });
         // Hubs 1..=3: outer settlements anchored next to each tributary.
         for (b_idx, br) in branches.iter().enumerate().skip(1) {
@@ -615,15 +607,12 @@ impl GeoWorld {
                     radius: 13.5,
                     river_branch: b_idx as u8,
                     river_point: mid.pos,
-                    river_dist: center.distance(mid.pos),
                 });
             }
         }
 
         // --- Stage C: Rasterize river distance/hydraulic fields onto 179×179 grid ---
-        let mut river_dist = vec![999.0_f32; COUNT];
         let mut river_edge = vec![999.0_f32; COUNT];
-        let mut river_width = vec![1.5_f32; COUNT];
         let mut river_depth = vec![0.6_f32; COUNT];
         let mut river_stage = vec![WATER; COUNT];
         let mut flow_x = vec![0.0_f32; COUNT];
@@ -664,9 +653,7 @@ impl GeoWorld {
                             let rd = a.depth + (b.depth - a.depth) * t;
                             let rs = a.stage + (b.stage - a.stage) * t;
                             let tan = a.tangent.lerp(b.tangent, t).normalize_or_zero();
-                            river_dist[idx] = dist;
                             river_edge[idx] = edge;
-                            river_width[idx] = rw;
                             river_depth[idx] = rd;
                             river_stage[idx] = rs;
                             flow_x[idx] = tan.x;
@@ -976,8 +963,12 @@ impl GeoWorld {
                     };
                 } else if coast_d < 12.0 {
                     // Onshore sandy foreshore grading gently from WATER up to flat coastal plain.
-                    let beach_y = WATER + 0.105 * coast_d.powf(0.84);
-                    let blend = smooth(coast_d / 12.0);
+                    let along = p.dot(strike_dir);
+                    let exposure = (along * 0.126 + coast_harmonics[0].2).sin();
+                    let berm = smooth((coast_d - 0.7) / 3.6) * smooth((10. - coast_d) / 5.);
+                    let beach_y = WATER + (0.105 + 0.028 * exposure) * coast_d.powf(0.84)
+                        + berm * (0.107 + 0.073 * (along * 0.27 + 0.63 * coast_d).sin());
+                    let blend = smooth(coast_d / (10.5 - 1.5 * exposure));
                     let blended = beach_y + (h - beach_y) * blend;
                     if edge_d > 0.6 {
                         h = blended;
@@ -997,30 +988,9 @@ impl GeoWorld {
 
         let macro_geo = Geo {
             river_base_x: spawn_river_pt.x,
-            river_slope: 0.0,
-            river_amp1: meander_amp,
-            river_freq1: meander_freq,
-            river_phase1: meander_phase,
-            river_amp2: 0.0,
-            river_width: 2.0,
-            fall_z: final_fall_z,
-            lake_center: oxbow_center,
-            lake_radius: oxbow_radius,
-            lake_aspect: oxbow_aspect,
-            lake_angle: oxbow_angle,
             coast_dir,
             coast_dist: coast_base,
-            coast_freq: coast_harmonics[0].1,
-            coast_phase: coast_harmonics[0].2,
             mtn1_center,
-            mtn1_radius,
-            mtn1_height,
-            mtn1_ridge_dir,
-            mtn2_center,
-            mtn2_radius,
-            mtn2_height,
-            noise_off: Vec2::ZERO,
-            hill_scale: 0.0,
             temp_bias: (rng.f32() - 0.45) * 14.0,
             moisture_bias: (rng.f32() - 0.48) * 0.42,
         };
@@ -1031,7 +1001,6 @@ impl GeoWorld {
             strike_dir,
             coast_base,
             coast_harmonics,
-            mouth_pos,
             mouth_perp,
             bay_width,
             bay_depth,
@@ -1043,14 +1012,10 @@ impl GeoWorld {
             oxbow_aspect,
             fall_z: final_fall_z,
             heights: final_h,
-            river_dist,
             river_edge,
-            river_width,
-            river_depth,
             river_stage,
             flow_x,
             flow_z,
-            branch_id,
             landforms,
         }
     }
@@ -1180,7 +1145,7 @@ mod tests {
         let a = GeoWorld::for_seed(0x1234_5678_ABCD);
         let b = GeoWorld::for_seed(0xFEDC_BA98_4321);
         assert_ne!(a.coast_dir, b.coast_dir);
-        assert_ne!(a.mouth_pos, b.mouth_pos);
+        assert_ne!(a.mouth_perp, b.mouth_perp);
         assert!(a.height(0.0, 0.0) > WATER + 0.35);
         assert!(b.height(0.0, 0.0) > WATER + 0.35);
 
@@ -1214,9 +1179,9 @@ mod tests {
             assert!(w.settlements.len() >= 2, "expected multiple river settlements for seed {seed:#x}");
             for s in &w.settlements {
                 assert!(
-                    s.river_dist <= 22.0,
+                    s.center.distance(s.river_point) <= 22.0,
                     "settlement too far from river ({:.1} m) for seed {seed:#x}",
-                    s.river_dist
+                    s.center.distance(s.river_point)
                 );
                 let h = w.height(s.center.x, s.center.y);
                 assert!(h > WATER + 0.35, "settlement underwater ({h:.2})");
@@ -1248,6 +1213,21 @@ mod tests {
             head.stage,
             mouth.stage
         );
+    }
+
+    #[test]
+    fn fine_littoral_relief_keeps_estuary_and_is_continuous() {
+        let phases = [(1., 0.09, 0.65), (1., 0.24, 2.71)];
+        let offset = |v| littoral_offset(v, 4., phases);
+        assert_eq!(offset(4.), 0.);
+        let mut curvature = 0.;
+        for i in -96..96 {
+            let x = i as f32;
+            assert!(offset(x).abs() <= 4.11);
+            assert!((offset(x + 0.001) - offset(x)).abs() < 0.003);
+            curvature += (offset(x - 1.) - 2. * offset(x) + offset(x + 1.)).abs();
+        }
+        assert!(curvature > 5.);
     }
 
     #[test]

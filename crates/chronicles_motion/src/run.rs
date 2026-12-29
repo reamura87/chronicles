@@ -30,6 +30,16 @@ const CLEAR: [f32; 9] = [0., 11.3, 21.6, 21.7, 13.5, 6.8, 5.6, 4.6, 0.];
 /// How much of the way the ankle has gone.
 const WAY: [f32; 9] = [0., 0.050, 0.156, 0.295, 0.437, 0.594, 0.770, 0.914, 1.];
 
+/// The same three for somebody at five metres a second and more: the heel
+/// comes up to the seat, and the knee is thrown high to the front.
+const PITCH_FAST: [f32; 9] = [-66., -88., -106., -106., -86., -52., -18., 2., 6.];
+const CLEAR_FAST: [f32; 9] = [0., 13.5, 27.0, 31.0, 29.5, 23.5, 16.0, 8.5, 0.];
+
+/// How much of a sprint a run at this speed is, 0 to 1.
+pub fn fast(speed: f32) -> f32 {
+    smooth((speed - 3.7) / 1.4)
+}
+
 /// Seconds for two steps. Runners go faster by longer steps, and hardly by
 /// quicker ones.
 pub fn cycle(broad: bool, speed: f32) -> f32 {
@@ -38,7 +48,7 @@ pub fn cycle(broad: bool, speed: f32) -> f32 {
 
 /// The share of a cycle a foot is down.
 pub fn duty(speed: f32) -> f32 {
-    (0.385 - 0.045 * (speed - 2.2)).clamp(0.29, 0.40)
+    (0.385 - 0.045 * (speed - 2.2)).clamp(0.26, 0.40)
 }
 
 /// The least bend of a knee that stands, `x` of its time on the ground gone.
@@ -52,11 +62,13 @@ pub fn knee(x: f32) -> f32 {
 pub fn swing(speed: f32, t: f32) -> (f32, f32, f32, f32) {
     // Who only trots does not throw the heels up as high.
     let high = (0.62 + 0.38 * (speed - 2.2)).clamp(0.55, 1.20);
+    let fast = fast(speed);
+    let runs = curve(&CLEAR, t) * lerp(high, 1., smooth((t - 0.6) / 0.3));
     (
         curve(&WAY, t),
         0.5 * (WAY.len() - 1) as f32 * WAY[1],
-        curve(&PITCH, t).to_radians(),
-        curve(&CLEAR, t) * 0.01 * lerp(high, 1., smooth((t - 0.6) / 0.3)),
+        lerp(curve(&PITCH, t), curve(&PITCH_FAST, t), fast).to_radians(),
+        0.01 * lerp(runs, curve(&CLEAR_FAST, t), fast),
     )
 }
 
@@ -95,7 +107,7 @@ pub fn ride(s: &Skeleton, speed: f32, cycle: f32, beat: f32) -> Ride {
         up: hip(s, speed, cycle, beat) - (s.leg[0] + s.leg[1] + ANKLE),
         side: -0.011 * (a - late + 0.5 * PI).sin(),
         fore: 0.006 * (2. * (a - late)).sin(),
-        yaw: 0.060 * a.cos(),
+        yaw: lerp(0.060, 0.105, fast(speed)) * a.cos(),
         list: -0.075 * (a - late + 0.5 * PI).sin(),
         tilt: 0.018 * (2. * (a - late)).cos(),
     }

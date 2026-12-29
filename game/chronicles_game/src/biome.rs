@@ -65,6 +65,20 @@ impl Zone {
     pub fn bare(self) -> bool {
         matches!(self, Polar | Desert | Badlands)
     }
+    /// How much of a sloping, soil-bearing surface can support continuous
+    /// foliage. Sparse and cold habitats retain their open character.
+    pub(super) fn hillside(self, up: f32) -> f32 {
+        let canopy = match self {
+            Tropical | Rainforest | Temperate | WestEurope | Cherry | Taiga => 1.,
+            Plains | Wetland | Grassland => 0.78,
+            Mediterranean | Savanna => 0.48,
+            Alpine | Tundra => 0.22,
+            Desert | Polar | Badlands => return 0.,
+        };
+        canopy * crate::terrain::smooth((0.998 - up) / 0.092)
+            * crate::terrain::smooth((up - 0.52) / 0.23)
+    }
+
     // Linear ground pigment, herb density, blade length, flower tint.
     pub fn flora(self) -> (Vec3, f32, f32, Vec3) {
         let (soil, density, length, flower) = match self {
@@ -97,19 +111,18 @@ pub struct Climate {
 }
 
 pub fn climate(x: f32, z: f32) -> Climate {
+    let active=land();
+    if !active.is_classic() {
+        return super::planet::continents::current(active)
+            .sample(x.round() as i32,z.round() as i32).climate();
+    }
     let x=super::terrain::longitude(x);
     let lat=super::climate::latitude(z);
     let elevation = super::terrain::base(x.round() as i32, z.round() as i32);
     // Prevailing westerlies. Rising air condenses on the approach to a
     // ridge. On descent it warms and retains a decaying rain shadow.
     let (lift, lee) = exposure(x, z, elevation);
-    let active = land();
-    let (nx, nz, temp_bias, moisture_bias) = if active.is_classic() {
-        (x, z, 0.0, 0.0)
-    } else {
-        let g = active.geo();
-        (x + g.noise_off.x, z + g.noise_off.y, g.temp_bias, g.moisture_bias)
-    };
+    let (nx, nz, temp_bias, moisture_bias) = (x, z, 0.0, 0.0);
     let inland = active.noise(nx, nz, 36., 703);
     let weather = active.noise(nx, nz, 17., 704);
     let temp = (14. + z * 0.238).min(32.-lat.abs()*0.56) + temp_bias + (inland - 0.5) * 10. - 0.58 * elevation.max(0.)
@@ -166,6 +179,10 @@ pub fn wind_gain(p: Vec2) -> f32 {
 
 impl Climate {
     pub fn zone(self) -> Zone {
+        self.classify(false)
+    }
+
+    pub(crate) fn classify(self,legacy:bool)->Zone {
         let Self {
             temp: t,
             moisture: m,
@@ -179,12 +196,12 @@ impl Climate {
             Tundra
         } else if t < 4. {
             Taiga
-        } else if m > 0.81 && h < 1.7 {
+        } else if m > 0.81 && h < 1.7 && (legacy || t <= 22.) {
             Wetland
+        } else if m < 0.18 && t > (if legacy {22.} else {17.}) {
+            if h > (if legacy {4.8} else {2.4}) {Badlands} else {Desert}
         } else if t > 22. {
-            if m < 0.18 {
-                if h > 4.8 { Badlands } else { Desert }
-            } else if m < 0.45 {
+            if m < 0.45 {
                 Savanna
             } else if m < 0.73 {
                 Tropical
@@ -237,6 +254,17 @@ pub fn cycle(keys: Res<ButtonInput<KeyCode>>, mut c: ResMut<direct::Control>) {
 mod tests {
     use super::*;
     #[test]
+    fn hillside_keeps_rock_faces_and_dry_habitats_open() {
+        for zone in REGIONS {
+            assert_eq!(zone.hillside(1.), 0.);
+            assert_eq!(zone.hillside(0.48), 0.);
+            assert_eq!(zone.hillside(0.81) == 0., zone.bare());
+        }
+        assert!(Rainforest.hillside(0.9) > Savanna.hillside(0.9));
+        assert!(Temperate.hillside(0.85) > Alpine.hillside(0.85));
+    }
+
+    #[test]
     fn preview_wraps_without_mutating_hydrology() {
         let mut app = App::new();
         app.init_resource::<direct::Control>()
@@ -254,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn playable_square_contains_all_belts() {
+    fn classic_debug_basin_retains_all_climate_previews() {
         let mut counts = [0; 16];
         for z in -128..128 {
             for x in -128..128 {

@@ -182,14 +182,43 @@ impl WalkArea {
             x: start.x.max(end.x).saturating_add(pad).min(self.bounds.max.x),
             z: start.z.max(end.z).saturating_add(pad).min(self.bounds.max.z),
         };
-        self.flood_route(start, end, lo, hi)
+        self.flood_route(start, end, lo, hi, 262_144)
     }
 
-    fn flood_route(&self, start: Point, end: Point, lo: Point, hi: Point) -> Option<Vec<Point>> {
+    /// Like [`Self::route`], for a way that leads round whole blocks of a
+    /// town. It looks at much more ground, some milliseconds of it: not for
+    /// every frame.
+    pub fn route_far(&self, start: Point, end: Point) -> Option<Vec<Point>> {
+        self.route(start, end, 48).or_else(|| {
+            if !self.bounds.contains(start) || !self.open(end) {
+                return None;
+            }
+            [160, 480].into_iter().find_map(|pad| {
+                let lo = Point {
+                    x: start.x.min(end.x).saturating_sub(pad).max(self.bounds.min.x),
+                    z: start.z.min(end.z).saturating_sub(pad).max(self.bounds.min.z),
+                };
+                let hi = Point {
+                    x: start.x.max(end.x).saturating_add(pad).min(self.bounds.max.x),
+                    z: start.z.max(end.z).saturating_add(pad).min(self.bounds.max.z),
+                };
+                self.flood_route(start, end, lo, hi, 2_097_152)
+            })
+        })
+    }
+
+    fn flood_route(
+        &self,
+        start: Point,
+        end: Point,
+        lo: Point,
+        hi: Point,
+        most: usize,
+    ) -> Option<Vec<Point>> {
         let width = usize::try_from(hi.x.abs_diff(lo.x)).ok()?.checked_add(1)?;
         let height = usize::try_from(hi.z.abs_diff(lo.z)).ok()?.checked_add(1)?;
         let size = width.checked_mul(height)?;
-        if size > 262_144 {
+        if size > most {
             return None;
         }
         let index = |x: i32, z: i32| (z - lo.z) as usize * width + (x - lo.x) as usize;

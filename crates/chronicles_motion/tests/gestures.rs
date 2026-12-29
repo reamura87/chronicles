@@ -137,6 +137,8 @@ fn each<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 fn hard(act: Act) -> f32 {
     match act {
         Act::ChopTree | Act::LimbTree | Act::SplitLog | Act::Mine => 380.,
+        // Nor does a blade wait for anybody.
+        act if act.fences() => 380.,
         _ => 125.,
     }
 }
@@ -169,7 +171,7 @@ fn any_gesture_gives_way_to_any_other_without_a_jolt() {
     });
     // A blow and a fright are sudden by nature. Everything else goes over
     // from wherever the last thing left the body.
-    let calm = |a: Act| !matches!(a, Act::AlmostSlap | Act::Start | Act::Freeze);
+    let calm = |a: Act| !matches!(a, Act::AlmostSlap | Act::Start | Act::Freeze | Act::Reel);
     for ((i, a, b, cut), [pelvis, head], hands) in pairs {
         if calm(a) && calm(b) {
             let what = format!("{i}: {a:?} -> {b:?} after {cut:.2} s");
@@ -538,9 +540,22 @@ fn universal_arm_rigging_has_no_candy_wrapper_twist_or_behind_back_arms() {
         Deed::Handshake,
         Deed::Salim,
         Deed::HandInHand,
+        Deed::HighFive,
+        Deed::Pinky,
+        Deed::Flower,
+        Deed::Avow,
+        Deed::Ring,
+        Deed::Vows,
+        Deed::Dance,
+        Deed::Foreheads,
     ];
+    // An offer is never forced on anybody.
+    let forced = |deed: Deed| deeds[..6].contains(&deed);
     for deed in deeds {
         for resisted in [false, true] {
+            if resisted && !forced(deed) {
+                continue;
+            }
             let mut a = person(true, 11);
             let mut b = person(false, 22);
             let sa = a.body.skeleton.clone();
@@ -562,8 +577,17 @@ fn universal_arm_rigging_has_no_candy_wrapper_twist_or_behind_back_arms() {
                 place: None,
             };
             let plan = Plan::new(&init_common, &pa, &pb);
-            let total_frames = if deed == Deed::Carry { 180 } else { 120 };
-            let leave_at = if deed == Deed::Carry { 2.1 } else { 1.4 };
+            let whole = !forced(deed);
+            let total_frames = match deed {
+                Deed::Carry => 180,
+                _ if whole => ((init_common.holds() + 1.5) / DT) as i32,
+                _ => 120,
+            };
+            let leave_at = match deed {
+                Deed::Carry => 2.1,
+                _ if whole => f32::INFINITY,
+                _ => 1.4,
+            };
             let (b_root, b_facing) = if deed == Deed::Carry {
                 plan.carried(Vec3::ZERO, 0.0)
             } else {
@@ -910,5 +934,182 @@ fn the_head_leads_into_a_turn() {
         let [head, chest, hips] = came.map(|c| c.expect("comes round") as f32 * DT);
         println!("half way round: head {head:.2} s, chest {chest:.2} s, hips {hips:.2} s");
         assert!(head < chest && head + 0.15 < hips && chest < hips && hips < 1.2);
+    }
+}
+
+/// Up beside the head, a clap, and down again: quick, and yet no jerk.
+#[test]
+fn hands_go_up_for_a_high_five_without_a_jerk() {
+    use chronicles_motion::{
+        bone,
+        gait::Gait,
+        pose::Pose,
+        together::{Common, Deed, Partner, Plan, With},
+    };
+    use std::f32::consts::PI;
+    let mut two = [person(true, 11), person(false, 22)];
+    let s = two.each_ref().map(|p| p.body.skeleton.clone());
+    let seen = [0, 1].map(|k: usize| Partner {
+        marks: Marks::measure(&s[k], &Plain { broad: k == 0 }),
+        joints: Pose::rest(&s[k]).joints(&s[k]),
+        skeleton: s[k].clone(),
+        root: Vec3::Z * 0.6 * k as f32,
+        facing: PI * k as f32,
+        scale: 1.0,
+        gait: Gait::default(),
+    });
+    let mut common = Common {
+        deed: Deed::HighFive,
+        seed: 42,
+        age: 0.0,
+        leave: None,
+        warmth: 0.6,
+        comfort: 0.,
+        turn: 1,
+        hand: 0,
+        changed: f32::INFINITY,
+        limp: false,
+        resisted: false,
+        place: None,
+    };
+    let plan = Plan::new(&common, &seen[0], &seen[1]);
+    let (root, turn) = ([Vec3::ZERO, Vec3::Z * plan.apart], [0., PI]);
+    for k in [0, 1] {
+        for _ in 0..60 {
+            let way = Way {
+                root: root[k],
+                facing: turn[k],
+                ..way()
+            };
+            two[k].step_with(way, &Ask::default(), None);
+        }
+    }
+    let mut was: Vec<[Vec3; 3]> = Vec::new();
+    let (mut most, mut near) = ((0_f32, 0., 0), f32::MAX);
+    for i in 0..(2.4 / DT) as usize {
+        let now = [0, 1].map(|k| two[k].seen(root[k], turn[k], 1.0));
+        for k in 0..2 {
+            let way = Way {
+                root: root[k],
+                facing: turn[k],
+                ..way()
+            };
+            let with = With {
+                common,
+                part: k,
+                other: &now[1 - k],
+                plan: &plan,
+            };
+            two[k].step_with(way, &Ask::default(), Some(&with));
+        }
+        common.age += DT;
+        let at = |k: usize, b: usize| {
+            root[k] + Quat::from_rotation_y(turn[k]) * two[k].joints().all[b].at
+        };
+        let limbs = [bone::ELBOW, bone::HAND].map(|b| bone::of(0, b));
+        let now: Vec<Vec3> = (0..4).map(|n| at(n / 2, limbs[n % 2])).collect();
+        near = near.min(now[1].distance(now[3]));
+        if was.is_empty() {
+            was = now.iter().map(|p| [*p; 3]).collect();
+        }
+        for (n, (old, p)) in was.iter_mut().zip(now).enumerate() {
+            let push = ((p - old[2]) - (old[2] - old[1])) / (DT * DT);
+            if i > 2 && push.length() > most.0 {
+                most = (push.length(), common.age, n);
+            }
+            *old = [old[1], old[2], p];
+        }
+    }
+    println!("clap {most:.3?}, wrists {near} m apart");
+    assert!(near < 0.16, "the palms meet: {near} m");
+    assert!(most.0 < 62., "{most:?}");
+}
+
+/// The ring is between finger and thumb until it is on the finger, and what
+/// is given never leaps from one hand into the other.
+#[test]
+fn a_gift_goes_from_hand_to_hand_without_a_leap() {
+    use chronicles_motion::{
+        gait::Gait,
+        pose::Pose,
+        together::{Common, Deed, Partner, Plan, With, gift},
+    };
+    use std::f32::consts::PI;
+    for (deed, most) in [(Deed::Ring, 0.030), (Deed::Flower, 0.075)] {
+        for (one, other) in [(true, false), (false, true), (true, true)] {
+            let mut two = [person(one, 11), person(other, 22)];
+            let s = two.each_ref().map(|p| p.body.skeleton.clone());
+            let seen = [0, 1].map(|k: usize| Partner {
+                marks: Marks::measure(
+                    &s[k],
+                    &Plain {
+                        broad: [one, other][k],
+                    },
+                ),
+                joints: Pose::rest(&s[k]).joints(&s[k]),
+                skeleton: s[k].clone(),
+                root: Vec3::Z * 0.6 * k as f32,
+                facing: PI * k as f32,
+                scale: 1.0,
+                gait: Gait::default(),
+            });
+            let mut common = Common {
+                deed,
+                seed: 42,
+                age: 0.0,
+                leave: None,
+                warmth: 0.9,
+                comfort: 0.,
+                turn: 1,
+                hand: 0,
+                changed: f32::INFINITY,
+                limp: false,
+                resisted: false,
+                place: None,
+            };
+            let plan = Plan::new(&common, &seen[0], &seen[1]);
+            let root = [Vec3::ZERO, Vec3::Z * plan.apart];
+            let turn = [0., PI];
+            let mut was: Option<(usize, Vec3)> = None;
+            let mut changed = 0;
+            for _ in 0..(6.5 / DT) as usize {
+                let now = [0, 1].map(|k| two[k].seen(root[k], turn[k], 1.0));
+                for k in 0..2 {
+                    let way = Way {
+                        root: root[k],
+                        facing: turn[k],
+                        ..way()
+                    };
+                    let with = With {
+                        common,
+                        part: k,
+                        other: &now[1 - k],
+                        plan: &plan,
+                    };
+                    two[k].step_with(way, &Ask::default(), Some(&with));
+                }
+                common.age += DT;
+                let held: Vec<_> = (0..2)
+                    .filter_map(|k| {
+                        let g = gift(&common, k, &s[k], two[k].joints())?;
+                        Some((k, root[k] + Quat::from_rotation_y(turn[k]) * g.1))
+                    })
+                    .collect();
+                assert!(held.len() < 2, "only one has it");
+                let Some(&(by, at)) = held.first() else {
+                    continue;
+                };
+                if let Some((before, old)) = was
+                    && before != by
+                {
+                    changed += 1;
+                    let leap = at - old;
+                    println!("{deed:?} {one} {other}: {leap:?} {}", leap.length());
+                    assert!(leap.length() < most, "{deed:?} {one} {other}: {leap:?}");
+                }
+                was = Some((by, at));
+            }
+            assert_eq!(changed, 1, "it is given once");
+        }
     }
 }

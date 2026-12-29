@@ -183,6 +183,8 @@ pub struct Drip {
     speed: Vec3,
     size: f32,
     age: f32,
+    /// Above this it is in the air for sure, and nobody asks for the ground.
+    clear: f32,
 }
 
 /// The parts of a knife.
@@ -265,7 +267,7 @@ impl Bled {
 const RUNS: [f32; 3] = [45., 38., 66.];
 
 /// A splash seen from above: a ragged round with a few arms.
-fn splash(seed: u64) -> Mesh {
+pub(crate) fn splash(seed: u64) -> Mesh {
     let mut out = Sheet::default();
     const N: usize = 26;
     let tint = Vec3::new(0.110, 0.0045, 0.0042);
@@ -349,7 +351,15 @@ pub(crate) fn bleed(
     session: Res<SimulationSession>,
     time: Res<Time>,
     cast: Res<Cast>,
-    cameras: Query<&Transform, (With<Camera3d>, Without<Drip>, Without<Pose>, Without<Held3>)>,
+    cameras: Query<
+        &Transform,
+        (
+            water_view::mirror::MainCamera,
+            Without<Drip>,
+            Without<Pose>,
+            Without<Held3>,
+        ),
+    >,
     mut roots: Query<(&ResidentVisual, &mut Pose, &Children), Without<Drip>>,
     mut pieces: Query<Piece>,
     mut drops: Query<(Entity, &mut Transform, &mut Drip), Without<Camera3d>>,
@@ -670,7 +680,12 @@ pub(crate) fn bleed(
             commands.entity(e).despawn();
             continue;
         }
+        if p.y > d.clear {
+            spilt.drops += 1;
+            continue;
+        }
         let (floor, water) = ground(at);
+        d.clear = floor + water.max(0.) + 0.30;
         if p.y > floor + water.max(0.) {
             spilt.drops += 1;
             continue;
@@ -717,6 +732,7 @@ pub(crate) fn bleed(
                 speed,
                 size,
                 age: 0.,
+                clear: f32::INFINITY,
             },
             Mesh3d(art.drop.clone()),
             MeshMaterial3d(art.wet.clone()),

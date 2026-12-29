@@ -14,6 +14,8 @@ use bevy::{
 };
 
 pub struct Reflections;
+mod footprint;
+pub(crate) use footprint::Footprint;
 #[derive(Component)]
 pub(crate) struct Mirror;
 pub(crate) type MainCamera = (With<Camera3d>, Without<Mirror>);
@@ -25,9 +27,15 @@ const SHADER: Handle<Shader> = bevy::asset::weak_handle!("97cf904f-fee2-41bd-bbb
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 struct Silhouette {
     #[uniform(100)]
-    conditions:Vec4,
+    conditions: Vec4,
     #[uniform(101)]
     storm: Vec4,
+    #[uniform(102)]
+    sag: Vec4,
+    #[uniform(103)]
+    ground: Vec4,
+    #[uniform(106)]
+    foehn: f32,
 }
 type Scenery = ExtendedMaterial<StandardMaterial, Silhouette>;
 impl MaterialExtension for Silhouette {
@@ -46,12 +54,14 @@ impl Plugin for Reflections {
             shadows_enabled: false,
             ..default()
         })
+        .init_resource::<Footprint>()
         .add_systems(Startup, setup)
         .add_systems(
             Update,
             (
                 instances.after(vegetation::stream),
                 sync.after(viewpoint::lighting).after(super::draw),
+                footprint::cull.after(sync).after(instances),
             ),
         );
     }
@@ -116,10 +126,15 @@ type NewFoliage<'w, 's> = Query<
         Entity,
         &'static Mesh3d,
         &'static MeshMaterial3d<breeze::Foliage>,
+        Option<&'static landscape::Plants>,
+        Option<&'static bevy::render::primitives::Aabb>,
     ),
     (
         Added<MeshMaterial3d<breeze::Foliage>>,
         Without<landscape::FarChunk>,
+        Without<landscape::GrassInstance>,
+        Without<timber::TimberVisual>,
+        Without<landscape::Shade>,
     ),
 >;
 
@@ -132,10 +147,12 @@ fn instances(
     mut materials: ResMut<Assets<Scenery>>,
     mut cache: Local<std::collections::HashMap<AssetId<breeze::Foliage>, Handle<Scenery>>>,
 ) {
-    for (parent, mesh, material) in &sources {
+    for (parent, mesh, material, low, bounds) in &sources {
         let Some(source) = originals.get(&material.0) else {
             continue;
         };
+        // The dry galleries and their ore are enclosed beneath the surface.
+        if source.extension.stone {continue;}
         let reflected = cache.entry(material.0.id()).or_insert_with(|| {
             materials.add(Scenery {
                 base: StandardMaterial {
@@ -143,17 +160,27 @@ fn instances(
                     cull_mode: None,
                     ..default()
                 },
-                extension: Silhouette {storm:source.extension.storm,conditions:source.extension.weather},
+                extension: Silhouette {
+                    storm: source.extension.storm,
+                    conditions: source.extension.weather,
+                    sag: source.extension.sag,
+                    ground: source.extension.ground,
+                    foehn: source.extension.foehn,
+                },
             })
         });
-        commands.spawn((
+        let mut child = commands.spawn((
             ChildOf(parent),
-            mesh.clone(),
+            low.map_or_else(|| mesh.clone(), |l| Mesh3d(l.thin.clone())),
             MeshMaterial3d(reflected.clone()),
             RenderLayers::layer(LAYER),
             bevy::pbr::NotShadowCaster,
             Name::new("Reflected scenery"),
         ));
+        if let Some(b)=bounds {child.insert(*b);}
+        if low.is_some() {
+            child.insert(footprint::Low);
+        }
     }
 }
 
@@ -183,11 +210,17 @@ fn sync(
     (settings, editor): (Option<Res<settings::Settings>>, Option<Res<studio::Editor>>),
     mut parity: Local<(u32, Vec3, Vec3)>,
 ) {
-    let conditions=weather.surface_conditions();
-    if scenery.iter().any(|(_,s)|s.extension.storm!=weather.storm || s.extension.conditions!=conditions) {
-        for (_,s) in scenery.iter_mut() {
-            s.extension.storm=weather.storm;
-            s.extension.conditions=conditions;
+    let conditions = weather.surface_conditions();
+    let foehn = weather.foliage_gust();
+    if scenery.iter().any(|(_, s)| {
+        s.extension.storm != weather.storm
+            || s.extension.conditions != conditions
+            || s.extension.foehn != foehn
+    }) {
+        for (_, s) in scenery.iter_mut() {
+            s.extension.storm = weather.storm;
+            s.extension.conditions = conditions;
+            s.extension.foehn = foehn;
         }
     }
     let (eye, lens, layers) = *main;
@@ -198,7 +231,8 @@ fn sync(
     // A settled conversation shot holds still: its last reflection will do,
     // and the graphics card is left to the voice.
     let eligible = layers.intersects(&RenderLayers::layer(0))
-        && !control.dry_window(terrain::focus(&rig,Some(&view)))
+        && !control.cave.is_some_and(|v|v.buried(control.point(rig.target)))
+        && !control.dry_window(terrain::focus(&rig, Some(&view)))
         && !talk.is_some_and(|t| t.depth >= 0.99)
         && !editor.is_some_and(|e| e.open);
     if !eligible {
@@ -208,7 +242,10 @@ fn sync(
     parity.0 = parity.0.wrapping_add(1);
     let moved = eye.translation.distance_squared(parity.1) > 0.35 * 0.35
         || (*eye.forward()).dot(parity.2) < 0.998;
-    let half_rate = matches!(quality, settings::LodQuality::Low | settings::LodQuality::Medium);
+    let half_rate = matches!(
+        quality,
+        settings::LodQuality::Low | settings::LodQuality::Medium
+    );
     if half_rate && !moved && parity.0 % 2 != 0 {
         camera.is_active = false;
         return;
@@ -229,22 +266,30 @@ fn sync(
         images.get_mut(&target.0).unwrap().resize(size);
     }
     let center = view.landmark().unwrap_or(rig.target);
-    let z=center.z.round() as i32;
-    let x=terrain::land().river(center.z).round() as i32;
-    let plane=if !planet::home(center.x as i32,z) {
-        let g=control.global(center.x.round() as i32,z);
-        let mut plane=terrain::WATER;
-        let mut closest=i32::MAX;
-        for i in -4..=4 {for j in -4..=4 {
-            if i*i+j*j>=closest {continue;}
-            let sample=control.surface(g+IVec2::new(i,j)*2).site;
-            if sample.water>0.02 {plane=sample.surface();closest=i*i+j*j;}
-        }}
+    let z = center.z.round() as i32;
+    let x = terrain::land().river(center.z).round() as i32;
+    let plane = if !planet::home(center.x as i32, z) {
+        let g = control.global(center.x.round() as i32, z);
+        let mut plane = terrain::WATER;
+        let mut closest = i32::MAX;
+        for i in -4..=4 {
+            for j in -4..=4 {
+                if i * i + j * j >= closest {
+                    continue;
+                }
+                let sample = control.surface(g + IVec2::new(i, j) * 2).site;
+                if sample.water > 0.02 {
+                    plane = sample.surface();
+                    closest = i * i + j * j;
+                }
+            }
+        }
         plane
-    }
-    else if (center.x-x as f32).abs()<18. && control.water.depth(x,z)>0. {
-        control.earth.vertex(x,z)+control.water.depth(x,z)
-    } else {terrain::land().stage(center.z)};
+    } else if (center.x - x as f32).abs() < 18. && control.water.depth(x, z) > 0. {
+        control.earth.vertex(x, z) + control.water.depth(x, z)
+    } else {
+        terrain::land().stage(center.z)
+    };
     if let Ok(handle) = surface.single() {
         if materials
             .get(&handle.0)

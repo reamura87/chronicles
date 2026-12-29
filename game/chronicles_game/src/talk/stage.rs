@@ -58,6 +58,9 @@ const TURNS_TO: f32 = 2.2;
 #[derive(Default)]
 pub(super) struct Part {
     gestures: Gestures,
+    listener: performance::Listener,
+    /// The camera and the conversational floor may change independently of the feet.
+    place: Option<GroupPlace>,
     /// Which showing of a movement in the studio this is.
     begun: u32,
     /// Seconds they have lived on this stage.
@@ -88,8 +91,17 @@ pub(super) struct Part {
     moved: Option<(studio::Move, u32, f32)>,
 }
 
+#[derive(Default)]
+pub(super) struct Stage {
+    parts: Vec<Part>,
+    stands: Vec<Option<Stand>>,
+    // Only three performers need a history, even in a crowded village.
+    attention: [cinematic::Attention; 3],
+}
+
 /// Where somebody is, as they were drawn last.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Stand {
     home: Vec3,
     pub at: Vec3,
@@ -98,6 +110,38 @@ pub(super) struct Stand {
     chest: Vec3,
     hips: Vec3,
     shoulders: [Vec3; 2],
+}
+
+/// Keep the triangle that was already there when the player joined. Face
+/// halfway between the two partners, independent of the order of sessions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GroupPlace {
+    others: [usize; 2],
+    at: Vec3,
+    forward: Vec3,
+}
+
+impl GroupPlace {
+    fn take(i: usize, actors: [usize; 3], stands: &[Option<Stand>]) -> Option<Self> {
+        let j = actors.iter().position(|&id| id == i)?;
+        let mut others = [actors[(j + 1) % 3], actors[(j + 2) % 3]];
+        others.sort_unstable();
+        let at = stands[i]?.at;
+        let axis = |id: usize| (stands[id]?.at - at).with_y(0.).try_normalize();
+        let forward = (axis(others[0])? + axis(others[1])?).try_normalize()?;
+        Some(Self {
+            others,
+            at,
+            forward,
+        })
+    }
+
+    fn hold(self, d: &mut figure::Direction, here: Stand) {
+        d.yields = true;
+        d.planted = true;
+        d.aside = (self.at - here.home).with_y(0.);
+        d.toward = Some(here.at + self.forward);
+    }
 }
 
 impl Stand {
@@ -201,7 +245,7 @@ fn group_spots(
     let tweaks = [0., 0.2, -0.2, 0.42, -0.42, 0.7, -0.7];
     let mut placed: Vec<(usize, Vec3)> = Vec::with_capacity(n);
 
-    for (k, &(idx, _)) in sorted.iter().enumerate() {
+    for (k, &(idx, home)) in sorted.iter().enumerate() {
         let base_theta = (k as f32 - 0.5 * (n - 1) as f32) * step;
         let clearance = |pt: Vec3| {
             let mut min_d = (pt - me_home).with_y(0.).length();
@@ -217,8 +261,11 @@ fn group_spots(
                 let theta = base_theta + dt;
                 let dir = Quat::from_rotation_y(-theta) * forward;
                 let pt = me_home + dir * r;
+                if !open(pt) {
+                    continue;
+                }
                 let clr = clearance(pt);
-                if open(pt) && clr >= 0.85 {
+                if clr >= 0.85 {
                     chosen = Some(pt);
                     break 'search;
                 }
@@ -227,9 +274,7 @@ fn group_spots(
                 }
             }
         }
-        let spot = chosen
-            .or_else(|| best.map(|(_, p)| p))
-            .unwrap_or_else(|| me_home + forward * r0);
+        let spot = chosen.or_else(|| best.map(|(_, p)| p)).unwrap_or(home);
         placed.push((idx, spot));
     }
     placed
@@ -251,37 +296,54 @@ pub(super) fn play(
         Option<Res<daylight::Day>>,
         Option<Res<settings::Settings>>,
     ),
-    (session, fauna_pet, timber): (
+    (session, fauna_pet, timber, chores): (
         Option<Res<SimulationSession>>,
         Option<Res<fauna::Petting>>,
         Option<Res<crate::timber::Timber>>,
+        Option<Res<crate::build::chores::Chores>>,
     ),
-    (together, chats, ailing, alarm, blade, cries): (
+    (together, chats, ailing, alarm, blade, cries, duel): (
         Res<Together>,
         Res<chat::Chats>,
         Res<ailing::Ailing>,
         Res<alarm::Alarm>,
         Res<blade::Blade>,
         Res<cries::Cries>,
+        Res<duel::Duel>,
     ),
-    mut parts: Local<Vec<Part>>,
+    mut stage: Local<Stage>,
     mut roots: Query<(&ResidentVisual, &mut figure::Pose)>,
 ) {
+    let Stage {
+        parts,
+        stands,
+        attention,
+    } = &mut *stage;
     let count = roster::len();
     if parts.len() < count {
         parts.resize_with(count, Part::default);
     }
     let folk = folk.as_deref();
-    let mut stands = vec![None; count];
+    let me = player.index;
+    let s = talk.session.as_ref();
+    let rehearsal = s.filter(|s| s.job.is_some() && !editor.open);
+    stands.clear();
+    stands.resize(count, None);
     for (resident, pose) in &roots {
-        if let Some(i) = roster::index_of(&resident.0) && i < count {
+        if let Some(i) = roster::index_of(&resident.0)
+            && i < count
+        {
             stands[i] = Some(Stand::of(pose));
         }
     }
     let neural_on = game_settings.as_deref().is_none_or(|s| s.neural_animation);
-    let me = player.index;
-    let s = talk.session.as_ref();
     let in_group = s.is_some() && !talk.companions.is_empty();
+    // Track the person actually speaking, including a companion finishing
+    // their line after the player has moved focus to somebody else.
+    let speaker = s
+        .into_iter()
+        .chain(talk.companions.iter())
+        .find(|line| line.speaking_line().is_some() || line.resident_frame().is_some());
     // Two who open a talk in each other's arms make room first, and keep it
     // for as long as they talk. Multi-party talks use an arc around the player.
     let room = if in_group {
@@ -307,7 +369,19 @@ pub(super) fn play(
         })
     };
     parts[me].room = room;
+    let cast_ids = match (s, talk.companions.as_slice()) {
+        (Some(s), [other]) if talk.trio.is_some() && !editor.open => {
+            // Stable slots across a change of input focus.
+            let mut ids = [me, s.partner, other.partner];
+            ids.sort_unstable();
+            ids.iter()
+                .all(|&id| stands[id].is_some() && !together.busy(id) && !ailing.lies(id))
+                .then_some(ids)
+        }
+        _ => None,
+    };
     let group_slots: Vec<(usize, Vec3)> = if in_group
+        && cast_ids.is_none()
         && let Some(me_stand) = stands[me]
     {
         let group_ids = talk.participants();
@@ -321,16 +395,20 @@ pub(super) fn play(
             .collect();
         let open = |to: Vec3| {
             footing(control.as_deref(), to)
-                && bystanders.iter().all(|o| (*o - to).with_y(0.).length() > 0.55)
+                && bystanders
+                    .iter()
+                    .all(|o| (*o - to).with_y(0.).length() > 0.55)
         };
         group_spots(me_stand.home, &members, &open)
     } else {
         Vec::new()
     };
     // The listener first: the player's figure answers what they do.
-    let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by_key(|&i| s.is_none_or(|s| s.partner != i));
-    for i in order {
+    let first = s.map(|s| s.partner).filter(|&i| i < count);
+    for i in first
+        .into_iter()
+        .chain((0..count).filter(|&i| Some(i) != first))
+    {
         let id = direct::actor(i);
         let Some((_, mut pose)) = roots.iter_mut().find(|(r, _)| r.0 == id) else {
             continue;
@@ -344,6 +422,11 @@ pub(super) fn play(
         part.clock += dt;
         let done = |turn: u32| pose.done(turn);
         let mut d = figure::Direction::default();
+        let mut hearing = None;
+        let work = chores
+            .as_deref()
+            .zip(control.as_deref())
+            .and_then(|(chores, c)| chores.work(i, c));
         let share = together.share(i);
         let glance = unit(who.seed, 991, (part.clock / GLANCE) as u64);
         let taken = share.as_ref().is_some_and(|s| s.begun || s.stand.is_some());
@@ -488,11 +571,13 @@ pub(super) fn play(
             let chosen = selection.as_ref().is_some_and(|s| s.0 == i);
             if let Some((frame, cue)) = booth.frame().filter(|_| chosen) {
                 (d.voiced, d.tongue) = (true, frame.tongue);
+                d.mood.open = 0.;
                 (d.speech, d.mood.round) = (frame.open, frame.round);
                 frame.accent(&mut d.mood, cue, 1.);
             }
             if let Some(frame) = shot.as_ref().filter(|_| i == 1).and_then(|p| p.pose) {
                 (d.voiced, d.tongue) = (true, frame.tongue);
+                d.mood.open = 0.;
                 (d.speech, d.mood.round) = (frame.open, frame.round);
             }
         } else if let Some((s, with)) = spoken {
@@ -503,7 +588,7 @@ pub(super) fn play(
             d.toward = other.map(|o| o.at);
             d.look = other.map(|o| o.eyes);
             // What is heard leads the lips; without a sound the letters do.
-            let sound = s.narration.current();
+            let sound = s.resident_frame();
             let lips = sound.map_or_else(|| s.lips(), |f| Some((f.open, f.round)));
             let silent = sound.map_or(lips.is_none(), voice::Frame::silent);
             let act = s.worn();
@@ -512,6 +597,7 @@ pub(super) fn play(
             let show = Showing {
                 stiff,
                 talking: !silent,
+                clear_face: cast_ids.is_some_and(|ids| ids.contains(&i)),
                 suffers: pains(&ailing, i),
                 walking: pose.walking(),
                 apart: other.map(|o| (o.at - at).with_y(0.).length()),
@@ -557,7 +643,23 @@ pub(super) fn play(
                 d.mood.pout *= 0.5;
                 d.speech = open;
                 d.mood.round = round;
-                d.stress = s.stress();
+                d.articulating = true;
+                if let Some(line) = s.speaking_line().filter(|line| line.holding().is_none()) {
+                    performance::say(&mut d, who, line, line.shown);
+                }
+            } else if s.preview.is_none() {
+                let source = if real {
+                    speaker.filter(|line| line.partner != i && s.speaking <= 0.)
+                } else {
+                    chats
+                        .side(with)
+                        .map(|(line, _)| line)
+                        .filter(|line| line.speaking_line().is_some())
+                };
+                if let Some(line) = source {
+                    d.look = stands[line.partner].map(|o| o.eyes);
+                    hearing = Some((line, act.strength));
+                }
             }
             if neural_on && !skin_contact_act(d.act.map(|a| a.act)) {
                 d.neural = Some(s.speech_sync(
@@ -583,9 +685,7 @@ pub(super) fn play(
                     home + bearing::place(home, o.home, Some(0.5 * (gap + near)))
                 };
                 let most = if real { f32::INFINITY } else { LEANS };
-                if real
-                    && let Some(&(_, spot)) = group_slots.iter().find(|&&(idx, _)| idx == i)
-                {
+                if real && let Some(&(_, spot)) = group_slots.iter().find(|&&(idx, _)| idx == i) {
                     d.aside = (spot - home).with_y(0.);
                     d.yields = true;
                 } else if let Some(room) = room.filter(|_| real) {
@@ -638,13 +738,14 @@ pub(super) fn play(
                     .as_deref()
                     .and_then(|t| t.active_act())
                     .map(|a| (a.0, a.2))
+                    .or_else(|| work.as_ref().map(|w| (w.act, w.age)))
             } else {
-                None
+                work.as_ref().map(|w| (w.act, w.age))
             };
             let bears = bears
                 .filter(|(a, age)| strains(*a) && *age >= 0.)
                 .map(|b| b.1);
-            let strain = airs::strain(bears, pose.winded()).filter(|_| !lives);
+            let strain = airs::strain(bears, pose.winded(), pose.hurries()).filter(|_| !lives);
             // And whoever nothing moves still has something on their mind.
             let phase = 40. * unit(who.seed, 1204, 0);
             let spell = ((part.clock + phase) / airs::lasts(who)) as u64;
@@ -692,14 +793,24 @@ pub(super) fn play(
                     (d.aside, d.yields) = (room.back, true);
                 }
                 let speaks = s.speaking > 0.;
-                if speaks {
-                    (d.speech, d.mood.round) = s.typed_lips();
+                if speaks && let Some((line, at)) = s.typed_line() {
+                    d.articulating = true;
+                    (d.speech, d.mood.round) = line.articulation(at);
                     d.mood.open = 0.;
                     d.mood.press *= 0.35;
                     d.mood.pout *= 0.5;
-                    // They typed the words, so only their rhythm is known.
-                    d.stress =
-                        (s.age * 7.1).sin().max(0.) * unit(who.seed, 971, (s.age * 1.13) as u64);
+                    performance::say(&mut d, who, line, at);
+                    if s.asker.is_some()
+                        && let Some(frame) = s.narration.current()
+                    {
+                        d.voiced = true;
+                        d.tongue = frame.tongue;
+                        (d.speech, d.mood.round) = (frame.open, frame.round);
+                        frame.accent(&mut d.mood, Cue::Curious, 1.);
+                    }
+                } else if let Some(line) = speaker.or_else(|| s.preview.is_some().then_some(s)) {
+                    d.look = stands[line.partner].map(|o| o.eyes);
+                    hearing = Some((line, amount));
                 }
                 if std::mem::take(&mut part.struck) {
                     part.gestures.answer(who, Gesture::Start, 0.8);
@@ -707,23 +818,26 @@ pub(super) fn play(
                 let show = Showing {
                     stiff,
                     talking: speaks,
+                    clear_face: cast_ids.is_some(),
                     leisure: 4.,
                     taken,
-                    ..Showing::plain(Cue::Calm, 0., 0)
+                    ..Showing::plain(cue, amount * 0.7, spell % 3)
                 };
                 d.act = part.gestures.step(who, broad, &show, dt, done).act;
-                d.bearing = attend(&bearing::mood(who, cue, amount * 0.5), s);
+                let own = bearing::mood(who, cue, amount * 0.7);
+                d.bearing = if speaks {
+                    own
+                } else {
+                    attend(&own, speaker.unwrap_or(s))
+                };
                 if neural_on && !skin_contact_act(d.act.map(|a| a.act)) {
-                    let intent = d.act.map_or_else(
-                        chronicles_motion::neural::BodyIntent::neutral,
-                        |a| {
-                            chronicles_motion::neural::BodyIntent::from_act(
-                                a.act,
-                                &d.bearing,
-                                a.strength,
-                            )
-                        },
-                    );
+                    let intent =
+                        d.act
+                            .map_or_else(chronicles_motion::neural::BodyIntent::neutral, |a| {
+                                chronicles_motion::neural::BodyIntent::from_act(
+                                    a.act, &d.bearing, a.strength,
+                                )
+                            });
                     d.neural = Some(chronicles_motion::neural::NeuralDrive {
                         intent,
                         lookahead: if speaks { d.stress * 0.7 } else { 0.0 },
@@ -750,7 +864,7 @@ pub(super) fn play(
                         .as_ref()
                         .map_or(0., |w| (0.8 * w.rain() + w.snow()).min(1.)),
                     hair,
-                    taken,
+                    taken: taken || pose.hurries(),
                     ..Showing::plain(cue, amount * 0.9, spell % 3)
                 };
                 part.fuss -= dt;
@@ -797,9 +911,7 @@ pub(super) fn play(
                         },
                         |a| {
                             chronicles_motion::neural::BodyIntent::from_act(
-                                a.act,
-                                &d.bearing,
-                                a.strength,
+                                a.act, &d.bearing, a.strength,
                             )
                         },
                     );
@@ -888,6 +1000,15 @@ pub(super) fn play(
                 (d.toward, d.look) = (Some(o.chest), Some(o.eyes));
             }
         }
+        if let (Some(at), Some(s), Some(c)) = (blade.stares(i), stands[i], control.as_deref())
+            && i != me
+        {
+            // A noise, or something terrible before their eyes: they turn
+            // to it before they do anything else.
+            let at = at - Vec3::new(c.origin.x as f32, 0., c.origin.y as f32);
+            d.toward = Some(at.with_y(s.at.y));
+            d.look = Some(at);
+        }
         if let (Some((_, o)), Some(to)) = (cares, place) {
             if footing(control.as_deref(), to) {
                 d.aside = (to - pose.home()).with_y(0.);
@@ -895,6 +1016,44 @@ pub(super) fn play(
             d.toward = Some(o.chest);
             d.look = Some(o.eyes);
             d.lies = Some(o.shoulder(pose.at()) + Vec3::Y * 0.05);
+        }
+        if let (Some(trio), Some(ids), Some(here)) = (talk.trio.as_ref(), cast_ids, stands[i])
+            && !taken
+            && let Some(slot) = ids.iter().position(|&id| id == i)
+        {
+            if part
+                .place
+                .is_none_or(|p| !p.others.iter().all(|other| ids.contains(other)))
+            {
+                part.place = GroupPlace::take(i, ids, stands);
+                attention[slot] = cinematic::Attention::from_pose(&pose.direction);
+            }
+            if let Some(place) = part.place {
+                place.hold(&mut d, here);
+                if trio.age == 0. && trio.turn.is_some() {
+                    debug!(
+                        "Group mark {i} at {:.4}, {:.4}, yaw {:.4}",
+                        here.at.x, here.at.z, pose.facing
+                    );
+                }
+            }
+            attention[slot].direct(trio, &mut d, [i, me], who, stands, dt);
+            if (trio.age == 0. && trio.turn.is_some()) || d.act.is_some_and(|a| a.age == 0.) {
+                debug!(
+                    "Group performance {i}: gesture {:?}, neural {}, reach {:?}",
+                    d.act.map(|a| (a.act, a.age)),
+                    d.neural.is_some(),
+                    d.reach
+                );
+            }
+            part.listener = default();
+        } else if let Some((line, own)) = hearing.filter(|_| !taken && !ailing.lies(i)) {
+            part.place = None;
+            part.listener.hear(line.partner, line, dt);
+            part.listener.react(&mut d, who, line.worn(), own);
+        } else {
+            part.place = None;
+            part.listener = performance::Listener::default();
         }
         if !editor.open || whole || lives {
             let near = editor.open || d.awake || {
@@ -932,6 +1091,23 @@ pub(super) fn play(
                 strength: 0.9,
                 age,
                 turn: 0x7468_726f,
+            });
+        } else if let Some((act, age)) = blade
+            .jolted(i)
+            .map(|t| (Gesture::Buckle, t))
+            .or_else(|| blade.cowers(i).map(|t| (Gesture::Cower, t)))
+            && blade.agony(i).is_none()
+            && !editor.open
+        {
+            // Something has knocked against them, or they hide from it.
+            d.awake = true;
+            d.act = Some(chronicles_motion::person::Doing {
+                act,
+                own: who.seed,
+                seed: 0x7761_7200,
+                strength: 1.0,
+                age,
+                turn: 0x7761_7200 ^ act as u32,
             });
         } else if let Some(s) = blade.strike.filter(|s| s.with_axe)
             && !editor.open
@@ -1001,6 +1177,20 @@ pub(super) fn play(
                 });
             }
         }
+        if i == me && let Some(age) = talk.bow.filter(|_| !editor.open) {
+            d.act = Some(chronicles_motion::person::Doing {
+                act: chronicles_motion::act::Act::Bow,
+                own: who.seed,
+                seed: 0x626f_7773,
+                strength: 1.,
+                age,
+                turn: 0x626f_7773,
+            });
+        }
+        if !editor.open && !ailing.lies(i) && share.is_none() {
+            let foe = |k: usize| stands[k].filter(|_| k != i);
+            fences(&mut d, who, i, me, &duel, &foe);
+        }
         if let Some((frame, cue)) = cries.frame(i).filter(|_| !editor.open) {
             // What pain does to the mouth stays, under what it cries.
             (d.voiced, d.tongue) = (true, frame.tongue);
@@ -1050,6 +1240,9 @@ pub(super) fn play(
             if let Some(pos) = target {
                 d.toward = Some(pos);
                 d.look = Some(pos);
+                if matches!(act, Gesture::Pet | Gesture::Gather) {
+                    d.lies = Some(pos);
+                }
             }
             d.awake = true;
             d.act = Some(chronicles_motion::person::Doing {
@@ -1062,10 +1255,99 @@ pub(super) fn play(
             });
             d.bearing.tense = d.bearing.tense.max(0.45);
         }
+        let own = timber.as_deref().and_then(|t| t.active_act());
+        if (i != me || own.is_none())
+            && !editor.open
+            && !ailing.lies(i)
+            && share.is_none()
+            && let Some(w) = work
+        {
+            if w.turns {
+                (d.toward, d.look, d.lies) = (Some(w.at), Some(w.at), Some(w.at));
+            }
+            // Before zero they only turn to it.
+            if w.age >= 0. {
+                d.act = Some(chronicles_motion::person::Doing {
+                    act: w.act,
+                    own: who.seed,
+                    seed: u64::from(w.turn),
+                    strength: 1.0,
+                    age: w.age,
+                    turn: w.turn,
+                });
+            }
+        }
+        if let Some(scene) = rehearsal.filter(|_| !taken)
+            && (i == me || i == scene.partner)
+            && let (Some(player), Some(npc)) = (stands[me], stands[scene.partner])
+        {
+            let shoulder = player.shoulders[1 - pose.handed()];
+            cinematic::direct(scene, &mut d, i == me, player, npc, shoulder);
+        }
+        if !editor.open || whole || lives {
+            performance::exert(&mut d, pose.winded());
+        }
         if pose.direction != d {
             pose.direction = d;
         }
     }
+}
+
+/// Somebody with a sword, or on the point of drawing one: what they do with
+/// it, and whom they do not let out of their eyes.
+fn fences(
+    d: &mut figure::Direction,
+    who: Persona,
+    i: usize,
+    me: usize,
+    duel: &duel::Duel,
+    at: &dyn Fn(usize) -> Option<Stand>,
+) {
+    use super::duel::Stage;
+    let asks = match duel.stage {
+        Stage::Comes { who, .. } | Stage::Asks { who, .. } => Some(who),
+        _ => None,
+    };
+    let fencer = duel.fencer(i);
+    let foe = match (fencer, asks) {
+        (Some(f), _) => f.foe,
+        (None, Some(a)) if i == me => Some(a),
+        (None, Some(a)) if i == a => Some(me),
+        _ => None,
+    };
+    if let Some(o) = foe.and_then(at) {
+        (d.toward, d.look, d.aside) = (Some(o.chest), Some(o.eyes), Vec3::ZERO);
+    }
+    if fencer.is_some() {
+        d.awake = true;
+        d.fights = duel.fights() || fencer.is_some_and(|f| f.foe.is_some());
+        d.act = duel.doing(i, who.seed);
+        d.neural = None;
+        d.bearing.tense = d.bearing.tense.max(0.7);
+        // Brows down, the jaw set.
+        d.mood.squint = d.mood.squint.max(0.42);
+        d.mood.press = d.mood.press.max(0.45);
+        d.mood.smile = d.mood.smile.min(0.);
+        return;
+    }
+    // Before it comes to that they talk with their hands.
+    let (act, age) = match duel.stage {
+        Stage::Asks { who, age, .. } if who == i && age < 5. => (Gesture::Tell, age),
+        Stage::Asks { who, age, .. } if who == i => (Gesture::FoldArms, age - 5.),
+        _ => match duel.shouts {
+            Some(t) if i == me => (Gesture::FistUp, t),
+            _ => return,
+        },
+    };
+    d.awake = true;
+    d.act = Some(chronicles_motion::person::Doing {
+        act,
+        own: who.seed,
+        seed: 0x726f_6200,
+        strength: 0.9,
+        age,
+        turn: 0x726f_6200 ^ act as u32,
+    });
 }
 
 /// Acts requiring exact procedural skin-to-skin or prop contact keep pure
@@ -1240,6 +1522,9 @@ fn fond(share: &together::Share, glance: f32) -> Option<(Cue, f32)> {
     if share.resisted {
         return None;
     }
+    if let Some(moved) = moved(share) {
+        return Some(moved);
+    }
     let near = !matches!(share.deed, Deed::Handshake | Deed::Salim);
     let cue = if near && share.warmth > 0.6 {
         Cue::Love
@@ -1248,6 +1533,40 @@ fn fond(share: &together::Share, glance: f32) -> Option<(Cue, f32)> {
     };
     let looks = if glance > GLANCES { 0. } else { 0.15 };
     (share.warmth > 0.35).then_some((cue, 0.30 + 0.40 * share.warmth + looks))
+}
+
+/// What a step from one thing to the next does to a face while it is taken:
+/// whoever offers is shy about it, whoever is asked cannot believe it at
+/// first, and in the end both are happy.
+pub(super) fn moved(share: &together::Share) -> Option<(Cue, f32)> {
+    if !share.begun || share.resisted {
+        return None;
+    }
+    let (t, gives) = (share.age, share.part == 0);
+    Some(match share.deed {
+        Deed::HighFive => (Cue::Laugh, 0.75),
+        Deed::Pinky if t < 0.9 => (Cue::Curious, 0.6),
+        Deed::Pinky => (Cue::Smile, 0.95),
+        Deed::Flower if gives && t < 2.6 => (Cue::Shy, 0.9),
+        Deed::Flower if gives => (Cue::Relieved, 0.85),
+        Deed::Flower if t < 1.5 => (Cue::Surprised, 0.8),
+        Deed::Flower => (Cue::Love, 0.9),
+        Deed::Avow if gives && t < 1.6 => (Cue::Shy, 0.85),
+        Deed::Avow if !gives && t < 0.9 => (Cue::Surprised, 0.6),
+        Deed::Avow => (Cue::Love, 1.),
+        Deed::Ring if gives && t < 3.1 => (Cue::Pleading, 0.7),
+        Deed::Ring if gives => (Cue::Love, 1.),
+        Deed::Ring if t < 1.9 => (Cue::Surprised, 1.),
+        Deed::Ring if t < 4.6 => (Cue::Grateful, 1.),
+        Deed::Ring => (Cue::Laugh, 0.8),
+        Deed::Vows if t < 2.2 => (Cue::Proud, 0.7),
+        Deed::Vows => (Cue::Love, 1.),
+        // By turns, so that they do not laugh as one.
+        Deed::Dance if (t * 0.28 + 0.5 * share.part as f32).fract() < 0.4 => (Cue::Laugh, 0.75),
+        Deed::Dance => (Cue::Smile, 1.),
+        Deed::Foreheads => (Cue::Love, 0.95),
+        _ => return None,
+    })
 }
 
 /// What it changes that two do something together. `glance` is new every
@@ -1356,10 +1675,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn group_places_keep_both_feet_and_heading_between_all_speaker_cuts() {
+        let mut stands = [
+            Vec3::ZERO,
+            Vec3::new(-0.8, 0., -1.4),
+            Vec3::new(0.8, 0., -1.4),
+        ]
+        .map(|at| {
+            Some(Stand {
+                home: at,
+                at,
+                eyes: at + Vec3::Y * 1.55,
+                ..default()
+            })
+        });
+        for i in 0..3 {
+            let place = GroupPlace::take(i, [0, 1, 2], &stands).unwrap();
+            assert_eq!(Some(place), GroupPlace::take(i, [0, 2, 1], &stands));
+            let mut d = figure::Direction::default();
+            for target in [1, 2, 0, 2, 1, 0] {
+                stands[target].as_mut().unwrap().eyes.y += 0.03;
+                let look = stands[target].unwrap().eyes;
+                d.look = Some(look);
+                let here = stands[i].unwrap();
+                place.hold(&mut d, here);
+                assert_eq!(d.look, Some(look));
+                assert!(d.planted);
+                assert_eq!(d.aside, Vec3::ZERO);
+                assert_eq!(d.toward, Some(here.at + place.forward));
+            }
+        }
+    }
+
+    #[test]
     fn group_spots_separates_npcs_and_preserves_seat_order_across_speaker_swaps() {
         let me = Vec3::ZERO;
-        let pair_ab = [(1, Vec3::new(-0.8, 0., -1.4)), (2, Vec3::new(0.8, 0., -1.4))];
-        let pair_ba = [(2, Vec3::new(0.8, 0., -1.4)), (1, Vec3::new(-0.8, 0., -1.4))];
+        let pair_ab = [
+            (1, Vec3::new(-0.8, 0., -1.4)),
+            (2, Vec3::new(0.8, 0., -1.4)),
+        ];
+        let pair_ba = [
+            (2, Vec3::new(0.8, 0., -1.4)),
+            (1, Vec3::new(-0.8, 0., -1.4)),
+        ];
         let spots_ab = group_spots(me, &pair_ab, &|_| true);
         let spots_ba = group_spots(me, &pair_ba, &|_| true);
         assert_eq!(spots_ab.len(), 2);
@@ -1390,5 +1748,14 @@ mod tests {
                 assert!(d >= 0.85, "trio NPCs {i} and {j} too close: {d}");
             }
         }
+    }
+
+    #[test]
+    fn group_spots_never_falls_back_to_blocked_candidate() {
+        let me = Vec3::ZERO;
+        let home_a = Vec3::new(-0.9, 0., -1.2);
+        let home_b = Vec3::new(0.9, 0., -1.2);
+        let spots = group_spots(me, &[(1, home_a), (2, home_b)], &|_| false);
+        assert_eq!(spots, vec![(1, home_a), (2, home_b)]);
     }
 }

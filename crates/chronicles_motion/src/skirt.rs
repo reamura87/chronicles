@@ -27,6 +27,10 @@ const OFF: f32 = 0.013;
 /// How far the calf stands out behind the straight line from knee to ankle, with
 /// room for the inside of the folds that lie on it.
 const CALF: f32 = 0.018;
+/// The same for the muscle on the front of a thigh.
+const THIGH: f32 = 0.010;
+/// How far each point of the visible cloth stays off a leg at the least.
+const SKIN: f32 = 0.005;
 
 /// Two ends, how thick each is, and how much thicker it is between them.
 type Limb = (Vec3, Vec3, f32, f32, f32);
@@ -175,7 +179,7 @@ impl Skirt {
                     knee.at + front * 0.009,
                     0.092 * s.limbs[2],
                     0.066 * s.limbs[2].sqrt(),
-                    0.,
+                    THIGH,
                 )
             } else {
                 let knee = part(side, bone::SHIN);
@@ -512,6 +516,8 @@ impl Skirt {
         self.at.copy_from_slice(&self.rest);
         self.speed.fill(Vec3::ZERO);
         self.root = None;
+        // Legs it does not know about must not push it.
+        self.body = None;
     }
 
     /// The net, row by row from the belt down.
@@ -706,9 +712,26 @@ impl Cloth {
         Self { points }
     }
 
-    /// Where each point of the cloth is now and the way it faces.
+    /// Where each point of the cloth is now and the way it faces. The net
+    /// keeps clear of the legs, but folds reach in between its points: those
+    /// lie on the leg as well.
     pub fn over(&self, skirt: &Skirt, mut put: impl FnMut(usize, Vec3, Vec3)) {
-        self.over_net(&skirt.at, &mut put);
+        let Some(body) = &skirt.body else {
+            self.over_net(&skirt.at, &mut put);
+            return;
+        };
+        self.over_net(&skirt.at, &mut |i, mut p, n| {
+            for &limb in &body.limbs {
+                let (on, t) = nearest(limb.0, limb.1, p);
+                let r = girth(limb, t) - OFF + SKIN;
+                let off = p - on;
+                let far = off.length_squared();
+                if far < r * r && far > 1e-8 {
+                    p = on + off * (r / far.sqrt());
+                }
+            }
+            put(i, p, n);
+        });
     }
 
     /// The same over a net that was kept.

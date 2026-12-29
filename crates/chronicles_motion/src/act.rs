@@ -17,6 +17,7 @@ use crate::{
     math::{lerp, signed, smooth, swell, unit, wander},
     pose::Digits,
     rig::Skeleton,
+    sword,
 };
 use glam::{Vec2, Vec3};
 use std::f32::consts::PI;
@@ -122,6 +123,17 @@ pub enum Act {
     Browse,
     /// The hands that go with words. It ends when the words do.
     Tell,
+    // A sword in the right hand; see `sword`.
+    Guard,
+    Slash,
+    Backslash,
+    Thrust,
+    Parry,
+    Deflect,
+    Rebound,
+    Reel,
+    DrawSword,
+    Sheathe,
 }
 
 impl Act {
@@ -138,7 +150,28 @@ impl Act {
     pub const LEAVES: f32 = 0.85;
     pub const EMPTY: f32 = 1.55;
 
-    pub const ALL: [Act; 70] = [
+    /// Muscle tension leads contact, then releases while the arm recovers.
+    /// These are visual envelopes on the actual tool and blade timelines.
+    pub fn effort(self, age: f32) -> f32 {
+        if !age.is_finite() || age <= 0. {
+            return 0.;
+        }
+        let (hit, end) = match self {
+            Self::ChopTree | Self::LimbTree | Self::SplitLog | Self::Mine => {
+                (Swing::HITS, Swing::READY)
+            }
+            Self::Lift => (Self::HOLDS, Self::LIFTED),
+            Self::PutDown => (Self::LEAVES, Self::EMPTY),
+            Self::Parry | Self::Deflect => (sword::WARDS, 0.58),
+            _ => match sword::times(self) {
+                Some([hit, end]) => (hit, end),
+                None => return 0.,
+            },
+        };
+        swell(age, 0., hit * 0.8, hit, end - hit)
+    }
+
+    pub const ALL: [Act; 80] = [
         Act::Chuckle,
         Act::CoverMouth,
         Act::HoldBelly,
@@ -209,11 +242,39 @@ impl Act {
         Act::PutDown,
         Act::Browse,
         Act::Tell,
+        Act::Guard,
+        Act::Slash,
+        Act::Backslash,
+        Act::Thrust,
+        Act::Parry,
+        Act::Deflect,
+        Act::Rebound,
+        Act::Reel,
+        Act::DrawSword,
+        Act::Sheathe,
     ];
 
     /// Whether it goes on while they walk.
     pub fn afoot(self) -> bool {
         matches!(self, Act::DragLog | Act::Carry | Act::Shoulder)
+    }
+
+    /// Whether it is done with a sword in the hand. All of that goes on
+    /// while they walk, as well as they can.
+    pub fn fences(self) -> bool {
+        matches!(
+            self,
+            Act::Guard
+                | Act::Slash
+                | Act::Backslash
+                | Act::Thrust
+                | Act::Parry
+                | Act::Deflect
+                | Act::Rebound
+                | Act::Reel
+                | Act::DrawSword
+                | Act::Sheathe
+        )
     }
 
     /// Whether somebody can do it with the upper half alone while the legs go
@@ -274,16 +335,17 @@ impl Act {
     /// Whether it is a blow that lands at its own moment, whatever they did
     /// before and however old they are: the chips do not wait.
     pub fn strikes(self) -> bool {
-        matches!(
-            self,
-            Act::ChopTree | Act::LimbTree | Act::SplitLog | Act::Mine
-        )
+        self.fences()
+            || matches!(
+                self,
+                Act::ChopTree | Act::LimbTree | Act::SplitLog | Act::Mine
+            )
     }
 
     /// Whether the hands have to be exactly somewhere, on skin or on a tool.
     /// Nothing else may lead the arms then.
     pub fn by_hand(self) -> bool {
-        matches!(
+        self.fences() || matches!(
             self,
             Act::Tend
                 | Act::Pet
@@ -3738,6 +3800,10 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
                 _ => Pace::of(0.55).hand(0, 0., 0.34),
             };
             (s, pace)
+        }
+        Act::Guard | Act::Slash | Act::Backslash | Act::Thrust | Act::Parry | Act::Deflect | Act::Rebound | Act::Reel | Act::DrawSword | Act::Sheathe => {
+            over = false;
+            (0, sword::pose(act, t, seed, w.clock, lead.m, a))
         }
         Act::ChopTree | Act::LimbTree | Act::SplitLog | Act::Mine => {
             over = false;

@@ -103,13 +103,17 @@ fn inset(uv: &mut [[f32; 2]]) {
 impl Face {
     pub(super) fn brows(&self, m: &mut Paint, c: &Palette, forehead: &[u32]) {
         let shape = self.p.brow_shape();
-        let weight = 1. + 0.58 * self.p.value(profile::BROW_WEIGHT);
-        let ink = c.hair * 0.42 + tone(0x2f1710) * 0.75;
+        // The heaviest brow still ends above the fold of the lid.
+        let range = 0.33;
+        let weight = 1. + range * self.p.value(profile::BROW_WEIGHT);
+        let ink = c.hair * 0.36 + tone(0x2f1710) * if self.p.broad { 0.40 } else { 0.50 };
+        // The strip stands off the skin enough to clear the ridge.
+        let lift = 0.0017;
         for side in [-1., 1.] {
             const COUNT: usize = 24;
             // Every row of the strip lies on the skin: a brow drawn down bends
             // over the ridge, which would come through a flat one.
-            const ROWS: usize = 4;
+            const ROWS: usize = 6;
             let mut anchors = Vec::with_capacity((COUNT + 1) * (ROWS + 1));
             for k in 0..=COUNT {
                 let t = k as f32 / COUNT as f32;
@@ -121,7 +125,9 @@ impl Face {
                     4 => 6.6 * t + 1.1 * (PI * t).sin() - 2.8 * t.powi(8),
                     _ => 5.6 * (PI * t * 0.81).sin() - 3.9 * t.powi(4),
                 };
-                let y = (if self.p.broad { 14.1 } else { 12.9 })
+                let arch =
+                    arch + 2.6 * self.p.value(profile::BROW_CURVE) * ((PI * t * 0.92).sin() - 0.62);
+                let y = (if self.p.broad { 14.1 } else { 12.9 }) - 0.9
                     + arch
                     + self.p.value(2) * 3.
                     + self.p.value(profile::BROW_HEIGHT) * 4.
@@ -129,13 +135,25 @@ impl Face {
                     + self.e.brow * 5.8
                     + side * self.e.skew * 3.1
                     + self.e.inner * 6.4 * (1. - t).powi(2);
-                let w = (if self.p.broad { 3.7 } else { 2.95 })
+                // Full as far as the end of the eye, and only then does it thin.
+                let tail = if shape == 4 {
+                    1.2
+                } else {
+                    blend(1.8, 2.9, ramp((t - 0.35) / 0.40))
+                };
+                let w = (if self.p.broad { 6.2 } else { 5.9 })
                     * weight
                     * ramp((t + 0.05) * 8.)
-                    * (1. - t.powf(if shape == 4 { 0.91 } else { 1.8 }));
+                    * (1. - t.powf(tail));
+                // Over the eye it is drawn together before it reaches the fold.
+                let floor = blend(0., 10.0, ramp((t - 0.06) / 0.18));
+                let below = w.min((y - floor).max(0.35));
                 for j in 0..=ROWS {
-                    let h = w * (2. * j as f32 / ROWS as f32 - 1.);
-                    anchors.push(world(Vec3::new(side * x, y + h, 0.)));
+                    let h = 2. * j as f32 / ROWS as f32 - 1.;
+                    let h = h * if h < 0. { below } else { w };
+                    anchors.push(world(
+                        Vec3::new(side * x, y + h, 0.) + self.brow_detail(side, t),
+                    ));
                 }
             }
             project(m, forehead, &mut anchors);
@@ -149,7 +167,7 @@ impl Face {
                     anchors[i + j].lerp(anchors[i + j + 1], g - j as f32)
                 };
                 let mut p = sample(k).lerp(sample(k + 1), f - k as f32);
-                p.z += 0.00083 + 0.00045 * (v * PI).sin();
+                p.z += lift + 0.00045 * (v * PI).sin();
                 p
             };
 
@@ -221,7 +239,7 @@ impl Face {
             });
             let first = m.xyz.len();
             let eye = self.eyes[usize::from(side > 0.)];
-            let radius = self.size * (6.72 + 1.24 * self.p.value(profile::IRIS_SIZE));
+            let radius = self.size * (5.45 + 1.10 * self.p.value(profile::IRIS_SIZE));
             let at = |row: &[Vec3; 57], u: f32| {
                 let k = (u * 56.).min(56.);
                 let i = (k as usize).min(55);
@@ -255,7 +273,6 @@ impl Face {
                     let gap = (b.y - a.y).max(0.);
                     let wet = (gap / (5. * depth)).max(0.65);
                     let level = (stand * ramp(u * 4.6) * ramp((1. - u) * 4.)).min(0.11 * gap);
-                    let tint = tint * (1. - 0.31 * out * out);
                     (cornea(edge / self.size), arch, tint, wet, level)
                 });
                 let above = |i: usize, v: f32| {
@@ -277,7 +294,7 @@ impl Face {
                     p
                 };
                 let seen = |p: Vec3| {
-                    let offset = ((inverse * (p - eye.pivot)).xy() - Vec2::Y * 1.15) / radius;
+                    let offset = ((inverse * (p - eye.pivot)).xy() - Vec2::Y * 0.75) / radius;
                     surface.iris_uv(iris, offset)
                 };
                 m.xyz.reserve(57 * 9);
@@ -287,13 +304,9 @@ impl Face {
                 m.indices.reserve(56 * 8 * 6);
                 for j in 0..=8 {
                     let v = j as f32 / 8.;
-                    // A broad lash shadow, narrow contact shadow and warm
-                    // lower waterline move with both lids through a blink.
-                    let upper = ramp((v - 0.43) * 1.75);
+                    // The warm waterline moves with the lids through a blink.
                     let lower = ramp(1. - v * 3.8);
-                    let shade = (0.65 - 0.36 * upper - 0.17 * v.powi(6) - 0.17 * lower)
-                        * (1. - 0.33 * blink * blink);
-                    let wash = Vec3::new(1., 1. - 0.12 * lower, 1. - 0.10 * lower) * shade;
+                    let wash = Vec3::new(1., 1. - 0.12 * lower, 1. - 0.10 * lower);
                     for (i, &(_, _, tint, ..)) in columns.iter().enumerate() {
                         let p = globe(i, v);
                         let local = p - eye.pivot;
@@ -301,7 +314,19 @@ impl Face {
                         // globe normals misses overhead lights under the brow.
                         let n = Vec3::new(local.x * 1.63, local.y * 2.5, local.z);
                         m.xyz.push(world(p).to_array());
-                        m.colors.push((wash * tint).extend(above(i, v)).to_array());
+                        // The ball lies deep between the lids: it is dark under
+                        // the upper one with its lashes, a little above the
+                        // lower one, and where it turns into the corners.
+                        let roof = ramp((top[i].y - p.y) / (3.4 * self.size));
+                        let floor = ramp((p.y - bottom[i].y) / (1.5 * self.size));
+                        let aside = ramp((local.x.abs() / (13.5 * self.size) - 0.28) / 0.66);
+                        let shade = 0.36
+                            * (0.06 + 0.94 * roof)
+                            * (0.62 + 0.38 * floor)
+                            * (1. - 0.80 * aside);
+                        let warm = Vec3::new(1., 0.93, 0.82).lerp(Vec3::new(1., 0.66, 0.54), aside);
+                        let tint = wash * tint * warm * shade;
+                        m.colors.push(tint.extend(above(i, v)).to_array());
                         m.uv.push(seen(p));
                         m.normals.push(n.normalize_or_zero().to_array());
                         if i < 56 && j < 8 {
@@ -361,9 +386,9 @@ impl Face {
                     let p = at(row, u);
                     let arch = ramp(u * 4.5) * ramp((1. - u) * 10.);
                     let thickness = if upper {
-                        1.38 + 0.50 * density
+                        (1.28 + 0.50 * density) * if self.p.broad { 0.72 } else { 1. }
                     } else {
-                        0.68 + 0.20 * density
+                        0.74 + 0.12 * density
                     };
                     let width = thickness * (0.12 + 0.88 * arch) * (0.64 + 0.73 * u);
                     // The lower lid is as thick as a coin, and what is seen of
@@ -371,7 +396,7 @@ impl Face {
                     let width = if upper {
                         width
                     } else {
-                        (width + 0.46 * arch) * (0.22 + 0.78 * ramp((1. - u) * 3.4))
+                        (width + 0.14 * arch) * (0.22 + 0.78 * ramp((1. - u) * 3.4))
                     };
                     let roll = (PI * v).sin();
                     let feather = ramp((v - 0.54) / 0.46);
@@ -391,12 +416,13 @@ impl Face {
                     let water = c.skin * Vec3::new(0.78, 0.54 - 0.15 * sore, 0.53 - 0.13 * sore);
                     // Bare flesh under a film of water: pink, whatever the skin,
                     // and paler where it rounds over into the lashes.
-                    let flesh = Vec3::new(0.80, 0.44 - 0.12 * sore, 0.43 - 0.10 * sore)
-                        * (0.30 + 0.70 * c.skin.x);
+                    let flesh = (Vec3::new(0.80, 0.44 - 0.12 * sore, 0.43 - 0.10 * sore)
+                        * (0.30 + 0.70 * c.skin.x))
+                        .lerp(c.skin * Vec3::new(0.78, 0.33, 0.31), 0.72);
                     let water = if upper {
                         water
                     } else {
-                        flesh * (0.80 + 0.34 * roll)
+                        flesh * (0.50 + 0.20 * roll)
                     };
                     let mut tint = line.lerp(
                         water,
@@ -433,7 +459,7 @@ impl Face {
                     let root = at(row, u)
                         + Vec3::Z * (0.465 + if upper { 0. } else { 0.9 * shelf(u) })
                         + Vec3::Y * sign * if upper { 0.57 } else { 0.95 };
-                    let len = if upper { 5.3 } else { 2.7 } * if self.p.broad { 0.72 } else { 1. };
+                    let len = if upper { 7.0 } else { 2.9 } * if self.p.broad { 0.62 } else { 1. };
                     let len = len
                         * length
                         * (0.24 + 0.77 * ramp((u - 0.18) * 2.2))
@@ -446,12 +472,13 @@ impl Face {
                     // Keep a small ribbon at the tip for subpixel coverage.
                     patch(m, Surface::Glass, 1, 5, |s, t| {
                         let curl = if upper {
-                            0.14 + (0.52 + 0.10 * jitter) * t - 1.03 * blink
+                            0.02 + (1.10 + 0.14 * jitter) * t - 1.45 * blink
                         } else {
                             -0.92 + 0.21 * t
                         };
                         let sweep = spread * (0.56 + 0.52 * t) + 0.12 * variation * (1. - t);
-                        let offset = Vec3::new(side * sweep, curl, 1.05 - 0.32 * t) * len * t;
+                        let ahead = 1.05 - if upper { 0.50 } else { 0.32 } * t;
+                        let offset = Vec3::new(side * sweep, curl, ahead) * len * t;
                         let taper = (s - 0.5) * width * (1. + 0.30 * density) * (1. - 0.25 * t);
                         let tint =
                             ink.lerp(c.skin, if upper { 0.07 * t * t } else { 0.11 + 0.19 * t });
@@ -483,8 +510,8 @@ impl Face {
         let vault = tone(0x290e18);
         patch(m, Surface::Skin, 24, 6, |u, v| {
             let x = 2. * u - 1.;
-            let a = Vec3::new(x * 25., -54., 2. - x * x * 6.);
-            let b = self.jaw.apply(Vec3::new(x * 25., -75., 2. - x * x * 6.));
+            let a = Vec3::new(x * 29., -54., 2. - x * x * 7.);
+            let b = self.jaw.apply(Vec3::new(x * 29., -75., 2. - x * x * 7.));
             (world(a.lerp(b, v)), vault * (0.6 + 0.4 * v))
         });
         for lower in [false, true] {

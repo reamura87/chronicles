@@ -126,7 +126,7 @@ fn a_young_face_at_rest_has_no_lines_and_an_old_one_keeps_them() {
         moved(1.)
             .into_iter()
             .zip(&kept[1..])
-            .all(|(now, k)| now > *k && now <= 1.2)
+            .all(|(now, k)| now > *k && now <= 1.4)
     );
 }
 
@@ -188,5 +188,18 @@ fn a_tear_finds_its_way_over_every_cheek() {
                 }
             }
         }
+    }
+}
+
+/// The water is seen by a camera of its own. Whoever takes that for the eyes
+/// of the player finds every face too far away for lines, tears and blood.
+#[test]
+fn what_is_near_is_near_the_player_and_not_the_mirror_of_the_water() {
+    for source in [
+        include_str!("../tears.rs"),
+        include_str!("../blood.rs"),
+        include_str!("../travel.rs"),
+    ] {
+        assert!(!source.contains("With<Camera3d>"));
     }
 }

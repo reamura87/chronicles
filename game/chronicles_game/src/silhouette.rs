@@ -84,7 +84,7 @@ fn sync(
     mut commands: Commands,
     player: Res<market::Player>,
     views: Res<viewpoint::View>,
-    together: Option<Res<talk::Together>>,
+    (together, control): (Option<Res<talk::Together>>, Option<Res<direct::Control>>),
     roots: Query<&ResidentVisual, With<figure::Pose>>,
     parts: Query<(
         Entity,
@@ -108,8 +108,10 @@ fn sync(
     {
         m.base.base_color.set_alpha(least);
     }
+    // Whoever rides is where the horse or the carriage is.
+    let rides = control.is_some_and(|c| c.rides.is_some());
     let visible =
-        |parent: &ChildOf| !views.portrait() && roots.get(parent.parent()).is_ok_and(|r| r.0 == id);
+        |parent: &ChildOf| !rides && !views.portrait() && roots.get(parent.parent()).is_ok_and(|r| r.0 == id);
     // Only the skin, hair cap and outer garment contribute to the outline.
     // Avoid drawing the eyes, mouth and thousands of fine hair triangles twice.
     let mut seen = Vec::with_capacity(4);

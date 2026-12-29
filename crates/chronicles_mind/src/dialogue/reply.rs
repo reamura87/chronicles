@@ -53,10 +53,10 @@ pub fn address(society: &Society, npc: &Person, player: &Person, lang: Lang) -> 
             );
         }
         return match player.rank {
-            Rank::Sovereign => s("Your Majesty", "Paduka"),
+            Rank::Sovereign => s("Your Majesty", "Yang Mulia"),
             Rank::Noble | Rank::Elite => s(
                 if female { "my lady" } else { "my lord" },
-                if female { "Gusti Ayu" } else { "Tuanku" },
+                if female { "Lady" } else { "Lord" },
             ),
             _ => s(
                 if female { "madam" } else { "sir" },
@@ -554,6 +554,12 @@ pub fn fallback(
         }
     } else if let Some(told) = ails(society, npc, player, a, j, lang, (seed, avoid)) {
         text = told;
+    } else if let Some(told) = (calm && a.claims.is_empty())
+        .then(|| crate::lore::asked(&a.text, a.question))
+        .flatten()
+        .and_then(|ask| society.tells(npc, ask, lang))
+    {
+        text = told;
     } else if j.explains && calm {
         text = explain(society, npc, a, &addr, lang);
     } else if calm
@@ -585,6 +591,19 @@ pub fn fallback(
             if a.topics.contains(&super::lexicon::Topic::Ancestors) {
                 text = lang.pick(&l.en, &l.id).to_owned();
             }
+        }
+    }
+    if let Some(c) = &j.court {
+        if let Some(says) = society.corrects(npc, c, lang) {
+            text = says;
+        } else if c.bows && a.text.is_empty() {
+            let list: [Pair; 3] = [
+                ("Rise, {a}. Speak.", "Bangkitlah, {a}. Bicaralah."),
+                ("Good manners are rare these days. What is it, {a}?", "Jarang ada yang masih tahu sopan santun. Ada apa, {a}?"),
+                ("I see you, {a}. You may speak.", "Kuterima hormatmu, {a}. Silakan bicara."),
+            ];
+            let (en, id) = list[index(seed, &[0xF8, society.day as u64], list.len())];
+            text = lang.pick(en, id).replace("{a}", &addr);
         }
     }
     // Speaking up to a superior in Indonesian: "hamba" in the old eras, "saya"

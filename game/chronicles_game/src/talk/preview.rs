@@ -1,12 +1,12 @@
-//! `--talk-preview` puts Sena beside Aru and opens a conversation by itself,
+//! `--talk-preview` puts Selena beside Arthur and opens a conversation by itself,
 //! so the scene can be judged without walking there. With `--capture-talk`
 //! it also writes screenshots to `target/talk-preview` and closes the game.
 //!
-//! `--plea-preview` instead wears Luma out at work, with the children at
-//! home, and lets her come over to ask Aru for help; the player says yes.
+//! `--plea-preview` instead wears Luna out at work, with the children at
+//! home, and lets her come over to ask Arthur for help; the player says yes.
 //! `--capture-plea` writes its screenshots to `target/plea-preview`.
 //!
-//! `--expression-preview` shows the faces of talk on Sena, then on Luma:
+//! `--expression-preview` shows the faces of talk on Selena, then on Luna:
 //! each face in its plainest showing, then other showings of a few, so one
 //! person's smile can be set against another's. `--capture-expressions`
 //! writes them to `target/expression-preview`.
@@ -15,7 +15,7 @@ use bevy::input::ButtonState;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use chronicles_mind::dialogue::perform::Cue;
 
-const LINE: &str = "Selamat pagi, Sena. Bagaimana kabarmu hari ini?";
+const LINE: &str = "Selamat pagi, Selena. Bagaimana kabarmu hari ini?";
 /// A second line, answered with the voice already loaded.
 const AGAIN: &str = "Kalau hujan deras begini, apa yang kamu khawatirkan?";
 const FOLDER: &str = "target/talk-preview";
@@ -100,7 +100,7 @@ fn capture_tongue(
     }
 }
 
-/// Place Sena about a metre from the player, wherever the player stands.
+/// Place Selena about a metre from the player, wherever the player stands.
 fn stage(engine: &mut SimulationEngine, control: &direct::Control, player: usize) {
     let sena = if player == 1 { 0 } else { 1 };
     place(
@@ -113,7 +113,7 @@ fn stage(engine: &mut SimulationEngine, control: &direct::Control, player: usize
 }
 
 /// Place a resident at the first free spot of `offsets` around the player.
-fn place(
+pub(super) fn place(
     engine: &mut SimulationEngine,
     control: &direct::Control,
     player: usize,
@@ -208,7 +208,7 @@ fn shot_in(commands: &mut Commands, folder: &str, name: &str) {
 
 const PLEA_FOLDER: &str = "target/plea-preview";
 
-/// Luma comes over to ask Aru for help, and Aru says yes.
+/// Luna comes over to ask Arthur for help, and Arthur says yes.
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn plea(
     mut commands: Commands,
@@ -244,7 +244,7 @@ fn plea(
         }
     };
     match script.step {
-        // Once the voice is up, Luma is worn out at work, with the children
+        // Once the voice is up, Luna is worn out at work, with the children
         // at home, and the quiet minutes are skipped.
         0 if t > 9. && script.settled > 2. => {
             use chronicles_mind::person::Activity;
@@ -501,7 +501,7 @@ fn showings(first: bool) -> Vec<(Cue, u64)> {
     out
 }
 
-/// Talk with Sena, then with Luma, and show each face in turn.
+/// Talk with Selena, then with Luna, and show each face in turn.
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn faces(
     mut commands: Commands,
@@ -536,7 +536,7 @@ fn faces(
         // Let the world load, then bring the resident over and talk.
         0 if t > 9. || (!first && t > 1.5) => {
             if !first {
-                // Sena steps back so that Luma is the one spoken to.
+                // Selena steps back so that Luna is the one spoken to.
                 place(
                     &mut session.0,
                     &control,
@@ -567,6 +567,7 @@ fn faces(
         // Each face, once the shot has settled on the listener.
         3 if t > 2.5 => {
             if let Some(s) = talk.session.as_mut() {
+                s.preview_started = s.age;
                 s.preview = list.get(*shown).copied();
             }
             script.clock = 0.;

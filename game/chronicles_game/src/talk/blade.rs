@@ -23,6 +23,8 @@ use chronicles_motion::ail::Place;
 use chronicles_motion::together::{Common, Deed, Thrust};
 use std::f32::consts::TAU;
 
+pub(super) mod panic;
+
 /// How near somebody has to be for it, and how near they have to stay while
 /// the player still chooses, in metres.
 const REACHES: f32 = 2.2;
@@ -44,7 +46,7 @@ pub(super) const PLACES: [(Place, &str); 7] = [
     (Place::Leg(1), "Paha kiri"),
 ];
 
-fn site(place: Place) -> Site {
+pub(super) fn site(place: Place) -> Site {
     Place::ALL
         .iter()
         .position(|p| *p == place)
@@ -188,7 +190,11 @@ impl Temper {
 impl Blade {
     /// What `i` has to say to it, and the feeling it is said with.
     pub(super) fn words(&self, i: usize) -> Option<(&'static str, Cue)> {
-        self.tempers.get(i).copied().flatten().map(|t| (t.words(), t.first))
+        self.tempers
+            .get(i)
+            .copied()
+            .flatten()
+            .map(|t| (t.words(), t.first))
     }
 }
 
@@ -199,6 +205,18 @@ struct Flight {
     /// Seconds they stand there first, unable to move.
     frozen: f32,
     ran: f32,
+    /// Where the danger is, if it is not the player.
+    from: Option<Vec2>,
+    /// They go down where they are first.
+    cowers: bool,
+    /// Seconds until they look for a way again.
+    wait: f32,
+    /// How many ways turned out to be none.
+    tries: usize,
+    /// Where they were last, and for how many seconds they have been there.
+    at: (Vec2, f32),
+    /// What they turn to first, and how long it takes them to.
+    stares: Option<(Vec3, f32)>,
 }
 
 /// One time that a knife is used.
@@ -241,6 +259,7 @@ pub(crate) struct Blade {
     tempers: Vec<Option<Temper>>,
     said: Vec<bool>,
     flees: Vec<Flight>,
+    nerves: panic::Nerves,
     /// Seconds since the player has killed somebody.
     pub haunted: Option<f32>,
     /// Seconds since a blade of the player's went in.
@@ -266,6 +285,18 @@ impl Blade {
             self.tempers.resize(count, None);
             self.said.resize(count, false);
         }
+    }
+
+    /// A wound out of a fight. Nobody has anything to say to it.
+    pub(super) fn cut(&mut self, i: usize, cut: Cut) {
+        self.ensure(i + 1);
+        self.cuts[i].push(cut);
+    }
+
+    /// The hand that holds the camera feels it, 0 to 1.
+    pub(super) fn jars(&mut self, hard: f32) {
+        let since = -hard.clamp(0.05, 1.).ln() / 5.;
+        self.struck = Some(self.struck.map_or(since, |t| t.min(since)));
     }
 
     /// The wounds of `i`.
@@ -299,7 +330,7 @@ impl Blade {
     }
 
     /// Whether `i` has seen it and is afraid, and for how long.
-    pub(super) fn flees(&self, i: usize) -> Option<f32> {
+    pub(crate) fn flees(&self, i: usize) -> Option<f32> {
         let f = self.flees.iter().find(|f| f.who == i)?;
         Some(f.ran - f.frozen)
     }
@@ -329,6 +360,12 @@ impl Blade {
                 who,
                 frozen,
                 ran: 0.,
+                from: None,
+                cowers: false,
+                wait: 0.,
+                tries: 0,
+                at: (Vec2::ZERO, 0.),
+                stares: None,
             });
         }
     }
@@ -344,10 +381,22 @@ pub(super) fn scar(folk: &folk::Folk, i: usize) -> Option<Place> {
 
 /// Somebody dies by the hand of another.
 pub(super) fn dies(folk: &mut folk::Folk, engine: &mut SimulationEngine, by: usize, of: usize) {
+    if by == of {
+        // A stone has no name.
+        let _ = engine.execute(SimulationCommand::KillCharacter(direct::actor(of)));
+        return;
+    }
     let (a, b) = (folk.mind(by).clone(), folk.mind(of).clone());
-    let murder = chronicles_mind::deed::Deed::Murder;
-    folk.society
-        .deed(&a, murder, Some(&b), Witnesses::Nearby, "");
+    if folk.society.outlaw(&b) {
+        // The law does not cover them, and nobody calls it murder.
+        folk.society.slay(&a, &b);
+    } else if folk.society.foe(&a) {
+        folk.society.falls(&a, &b);
+    } else {
+        let murder = chronicles_mind::deed::Deed::Murder;
+        folk.society
+            .deed(&a, murder, Some(&b), Witnesses::Nearby, "");
+    }
     let _ = engine.execute(SimulationCommand::KillCharacter(direct::actor(of)));
 }
 
@@ -458,9 +507,13 @@ pub(super) fn tend(
     mut ailing: ResMut<Ailing>,
     chats: Res<chat::Chats>,
     cast: Res<figure::Cast>,
-    (timber, sound): (
+    (timber, sound, mut war, mut din, eyes, village): (
         Option<Res<crate::timber::Timber>>,
         Option<Res<soundscape::Sound>>,
+        Option<ResMut<build::war::War>>,
+        Option<ResMut<build::war::Din>>,
+        Option<Res<panic::Eyes>>,
+        Option<Res<build::Village>>,
     ),
     time: Res<Time>,
 ) {
@@ -484,9 +537,7 @@ pub(super) fn tend(
         both.map_or(f32::INFINITY, |(a, b)| a.distance(b))
     };
     let alive = |engine: &SimulationEngine, i: usize| identity::alive(engine, &direct::actor(i));
-    blade.with_axe = timber
-        .as_deref()
-        .is_some_and(|t| t.has_axe(engine, me));
+    blade.with_axe = timber.as_deref().is_some_and(|t| t.has_axe(engine, me));
 
     if let Some(of) = blade.menu
         && (far(engine, me, of) > STAYS || !alive(engine, of) || ailing.lies(of))
@@ -589,7 +640,9 @@ pub(super) fn tend(
                 );
             }
             wounds(blade, (folk.as_mut(), engine), &mut ailing, &cast, s, me);
-            for i in (0..roster::len()).filter(|&i| i != by && i != of) {
+            // Who falls upon a bandit frightens nobody.
+            let just = folk.society.outlaw(folk.mind(of));
+            for i in (0..roster::len()).filter(|&i| i != by && i != of && !just) {
                 if i == me || !alive(engine, i) || ailing.busy(i) || far(engine, i, of) > SEES {
                     continue;
                 }
@@ -607,6 +660,34 @@ pub(super) fn tend(
             // Whoever can still run does.
             blade.sees(of, 0.);
         }
+    }
+
+    let shaken = war.as_deref().is_some_and(|w| w.shakes())
+        || !blade.flees.is_empty()
+        || blade.nerves.watches();
+    if let Some(war) = war.as_deref_mut().filter(|_| shaken && dt > 0.) {
+        let both = (&mut *folk, &mut *engine);
+        let heard = din.as_deref_mut();
+        let sound = sound.as_deref();
+        let sees = panic::Senses {
+            eyes: eyes.as_deref(),
+            village: village.as_deref(),
+            control: &control,
+        };
+        panic::shake(
+            blade,
+            both,
+            &mut ailing,
+            &cast,
+            war,
+            sees,
+            heard,
+            sound,
+            me,
+            dt,
+        );
+    } else if let Some(d) = din.as_deref_mut().filter(|d| d.crowd != 0.) {
+        d.crowd = 0.;
     }
 
     let count = roster::len();
@@ -632,7 +713,8 @@ pub(super) fn tend(
         if killed {
             blade.tempers[i] = None;
             let mine = blade.strike.is_none_or(|s| s.who[0] == me);
-            if i != me && mine {
+            let just = folk.society.outlaw(folk.mind(i));
+            if i != me && mine && !just && !blade.nerves.stones.contains(&i) {
                 blade.haunted = Some(0.);
             }
         }
@@ -647,30 +729,89 @@ pub(super) fn tend(
     // Those who run.
     let danger = at(engine, me);
     let mut flees = std::mem::take(&mut blade.flees);
+    let mut ways = panic::WAYS;
     flees.retain_mut(|f| {
         let i = f.who;
-        if !alive(engine, i) || ailing.busy(i) || i == me {
+        let stands = folk.bound(i);
+        if !alive(engine, i) || ailing.busy(i) || i == me || stands {
             return false;
         }
         let was = f.ran;
         f.ran += dt;
+        if f.from.is_some() && was == 0. {
+            // Whatever they did, they stop and look.
+            together.part(i);
+            if !folk.along(i) {
+                folk.take(engine, i);
+            }
+        }
         if f.ran < f.frozen {
             return true;
         }
-        if was <= f.frozen {
+        if f.cowers {
+            f.cowers = f.ran < f.frozen + panic::COWERS;
+            if f.cowers {
+                return true;
+            }
+            f.ran = f.frozen;
+        }
+        if was <= f.frozen || f.ran == f.frozen {
             together.part(i);
             if folk.along(i) && !chats.holds(i) {
                 folk.release(engine, &control.area, i);
             }
         }
-        if !folk.seeking(i) {
-            let from = danger.unwrap_or_default();
+        // Whoever does not get on is walled in on that side.
+        if let (Some(here), Some(from)) = (at(engine, i), f.from) {
+            let rests = here == f.at.0 && here.distance(from) < panic::SAFE;
+            f.at = (here, if rests { f.at.1 + dt } else { 0. });
+        }
+        let stuck = f.at.1 > 0.9;
+        if stuck {
+            f.at.1 = 0.;
+            f.wait = 0.;
+            f.tries += 1;
+            debug!("war: {} does not get on ({})", roster::name(i), f.tries);
+            if f.tries >= 18 {
+                folk.release(engine, &control.area, i);
+                return false;
+            }
+            if f.tries % 6 == 0 {
+                // No way at all: they hide where they are.
+                (f.frozen, f.cowers) = (f.ran, true);
+                return true;
+            }
+        }
+        f.wait -= dt;
+        // There already, or stopped by something new.
+        let still = f.from.is_some()
+            && f.wait <= 0.
+            && engine
+                .world()
+                .spatial_state(&direct::actor(i))
+                .is_some_and(|s| s.destination().is_none());
+        if (!folk.seeking(i) || still || stuck) && f.wait <= 0. && ways > 0 {
             let Some(here) = at(engine, i) else {
                 return false;
             };
-            let goal = refuge(&control.area, i, here, from);
-            if folk.seek(engine, &control.area, i, goal) {
-                folk.hasten(i);
+            let goal = match f.from {
+                Some(from) => panic::away(&control.area, i, here, from, tick / 16, f.tries),
+                None => {
+                    let from = danger.unwrap_or_default();
+                    Some(refuge(&control.area, i, here, from))
+                }
+            };
+            f.wait = 0.8;
+            if let Some(goal) = goal {
+                ways -= 1;
+                if !folk.bolt(engine, &control.area, i, goal) {
+                    if f.from.is_some() {
+                        f.tries += 1;
+                        f.wait = 0.1;
+                    } else if folk.seek(engine, &control.area, i, goal) {
+                        folk.hasten(i);
+                    }
+                }
             }
         }
         if f.ran > f.frozen + RUNS {
@@ -716,7 +857,10 @@ fn wounds(
     let [by, of] = s.who;
     let names = [by, of].map(roster::name);
     if s.with_axe {
-        info!("talk: {} cleaves {} with axe ({:?})", names[0], names[1], s.place);
+        info!(
+            "talk: {} cleaves {} with axe ({:?})",
+            names[0], names[1], s.place
+        );
     } else {
         info!("talk: {} stabs {} ({:?})", names[0], names[1], s.place);
     }
@@ -741,7 +885,8 @@ fn wounds(
         site(s.place),
         deep,
         Cause::Blade,
-        Some(&a),
+        // It is no assault on somebody outside of the law.
+        (!folk.society.outlaw(&b)).then_some(&a),
         Witnesses::Nearby,
     );
     blade.cuts[of].push(Cut {
@@ -753,7 +898,9 @@ fn wounds(
     if by == me {
         blade.struck = Some(0.);
     }
-    if lost + costs >= 1. {
+    // Bandits are after coins, not after lives.
+    let spares = of == me && folk.society.outlaw(&a);
+    if lost + costs >= 1. && !spares {
         let draw = |k| unit(own, 0xdead, k);
         let quick = if s.place == Place::Chest { 0.75 } else { 1. };
         // The blade has to come out before they can go anywhere.

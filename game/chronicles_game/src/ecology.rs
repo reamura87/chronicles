@@ -38,7 +38,7 @@ impl Ecosystem {
             && self.growth.iter().all(|&(id, n)| {
                 n < MATURE
                     && id.source == Source::Tree
-                    && (sites.contains(&id) || self.established(id) || planet::natural(id))
+                    && (sites.contains(&id) || self.established(id) || planet::saved_tree(id))
             })
     }
     pub fn saplings(&self) -> usize {

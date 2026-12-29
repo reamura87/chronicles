@@ -13,6 +13,10 @@ Everything here is presentation. Nothing in it moves a committed position or ent
 
 ## The rig
 
+During a conversation, `person/inflection.rs` turns the ribs toward the focus of attention after the eyes and neck begin moving. An accented word lifts the leading shoulder and shifts support. When walking, the shoulders follow the actual gait phase. This layer runs before joint limits and foot placement. Contacts, tools, falls and assisted motions retain their own paths. The effort envelope in `Act::effort` uses the same impact times as the blade and haft so that the face can tense before a blow and release during recovery.
+
+Run `cargo run -p chronicles_game -- --debug-003 --fresh --capture-trailer=tools/trailer/acting-work.txt --wide` with FFmpeg to inspect the hands, shoulders and footwork through three swings and a change of direction. The camera pulls back during the last blow. See [the studio and conversation takes](FACE.md#reading-a-performance) for the facial controls.
+
 67 bones: seven up the middle (pelvis, loin, ribs, chest, neck, nape, head) and thirty on each side (collarbone, a half joint at the shoulder, two parts of the upper arm, elbow, two parts of the forearm, hand, fifteen finger bones, hip, two parts of the thigh, knee, shin, foot, toes). The half joints at shoulder, elbow, hip and knee turn half as far as the joint they belong to and keep the volume of a deep bend. The low parts of arm and forearm carry the twist, so a turned palm does not wring the wrist.
 
 Model space is in metres with the feet at zero, the front toward `+Z` and the figure's own left toward `+X`. Side 0 is the right one. At rest no bone is turned.
@@ -38,11 +42,11 @@ The game has had an analytic two-link solver for hip, knee and ankle since Stage
 
 Every frame the parts settle in the order they depend on each other: what the person means to do, the feet on the ground, the pelvis between them so that the weight stays over the soles, the spine, the head and what it looks at, the legs, and last the arms. A shoulder that goes up takes the other one along, a hand that is lifted is answered by the trunk, and a head that turns brings the chest after it.
 
-**Under the player's fingers.** `Trail::brisk` lets the player's body gather speed and stop half as quickly again as a resident does. While somebody comes round (`Walker::turns`) the steps are short and quick and stay below the hips; the foot that is furthest off the new way goes first, and one that is still down comes along on its toes rather than let the legs be pulled apart. The hips do not drop for it. `tests/player.rs` leads a body by all sorts of keys and holds it to that.
+**Under the player's fingers.** `Trail::brisk` lets the player's body gather speed and stop half as quickly again as a resident does. While somebody comes round (`Walker::turns`) the steps are short and quick and stay below the hips; the foot that is furthest off the new way goes first, and one that is still down comes along on its toes rather than let the legs be pulled apart. The hips do not drop for it. `cinema.rs` looks ahead of whoever walks by exactly what it lags behind, so they keep their place in the picture when they set off, turn and stop. `tests/player.rs` leads a body by all sorts of keys and holds it to that.
 
 **The axe** (`act::Swing`). Hands follow the haft: a blow is given as where the grip is and which way the haft points when it is ready, raised and in the wood, and both hands are worked out from that. The hips go first, then the chest, then the arms, and the blade lands 0.54 s after the click, when `timber.rs` lets the chips fly. Such acts (`Act::by_hand`) keep the learned motion off the arms. `tests/axe.rs` checks the blade, the edge and both hands. `Act::Mine` is such a blow with a pick, down on a boulder. `Act::Gather` reaches for what lies on the ground: the hand is on it at `GRABS`, it is in the bag at `STOWS`.
 
-**Loads** (`Act::Lift`, `Carry`, `Shoulder`, `PutDown`, `Browse`). `Ask::lies` says where a load stands, on the ground or on a table; the lower it is, the more the knees do. Both hands are under it at `HOLDS`, it is up at `LIFTED`, and they let go of it at `LEAVES`. `Act::afoot` names what goes on while somebody walks: the legs take shorter steps under a load. `tests/axe.rs` checks that both hands reach it and that nothing jumps.
+**Loads** (`Act::Lift`, `Carry`, `Shoulder`, `PutDown`, `Browse`). `Ask::lies` says where a load stands, on the ground or on a table; the lower it is, the more the knees do. Both hands are under it at `HOLDS`, it is up at `LIFTED`, and they let go of it at `LEAVES`. `Act::afoot` names what goes on while somebody walks: the legs take shorter steps under a load. `Pose::burden` in the game says where the load itself is, between the palms or on the right shoulder. `tests/axe.rs` checks that both hands reach it and that nothing jumps.
 
 ## Breath, laughter and weeping
 
@@ -112,6 +116,8 @@ One day of the world lasts an hour of play, so all of this is slow unless it is 
 
 Nobody's clothes are painted on. `wear.rs` cuts each garment out of the finished skin along its own hems, lets it out, draws it taut over what is hollow and turns its edge in. It keeps the bones of the skin below, so it moves with it. The skin that cloth hides is not drawn. Narrow things (collars, the band of a halter, belts, the sash, buttons) are sheets of their own.
 
+What is woven into a cloth or sewn on it is drawn by `cloth.rs` from the place of the threads: broken lines, rings with flowers, a key pattern, gold brocade, ermine, embroidered borders along every hem and studs on a belt. `Fabric::woven` packs the motif into the number a triangle already carries, so it adds no triangles and no textures. `Robe::adorned` settles by birth who wears what: whoever rules has gold and ermine, some of the others a border or a pattern, and about a fifth plain wool. Patterns finer than a pixel fade into their mean colour.
+
 There are three outfits for each build that residents are born to wear, chosen with one of five sets of colours by the resident's draw: a dress with a sash and a lace hem, a blouse with braces and a pleated skirt, a halter with a tiered skirt; an open shirt, a knitted vest, a patterned tunic. The studio's Outfit slider picks any of them and one more for each, which nobody is born to wear: a short top or an open waistcoat, with jeans and a belt on the hips. These two bare the belly. "Own choice" in the middle is what the resident was born to, and saved faces keep it.
 
 ## Muscles and collar bones
@@ -130,7 +136,11 @@ Sewing takes 17 to 23 ms for one person on the development machine. It is done o
 
 `body/build.rs` sculpts over the shape the sliders make. Weight runs from −100 to 100. Fat gathers where it does with people: on a man over the belly and the sides, on a woman round the hips, the seat and the thighs, on both under the chin and on the upper arms. A belly hangs over the belt, and wool falls straight from the widest place. Wasting takes the belly, the seat and the cheeks first.
 
-Years run from 18 to 100. Until forty nothing changes. After that cheeks and lids sink, folds deepen beside nose and mouth, lips grow thin, the back goes round and the legs thin. Creases and spots are drawn in the skin's shader. Hair turns grey somewhere between 30 and 45 to begin with, by each person's own draw. **Ages 0 to 17 are not modelled yet.** Nobody younger than eighteen is made by this code.
+Years run from 18 to 100. Until forty the shape stays the same. After that cheeks and lids sink, folds deepen beside nose and mouth, lips grow thin, the back goes round and the legs thin. The face runs ahead of the body.
+
+The skin itself begins a little after thirty (`Profile::marks`), sooner for some than for others. The shader of the skin (`portrait.rs`, `folds`) draws lines across the forehead, between the brows, beside and under the eyes, from nose to mouth and on to the chin, over the cheeks and round the neck, each in a soft shade of its own. Fine lines follow noise, so that they do not repeat. Spots come later. Old skin is also paler, with darker eye sockets and small red veins on cheeks and nose (`face/skin.rs`). Raised brows, a frown and a smile deepen the lines they belong to. Lines are only worked out close by, and never for a young face at rest. `CHRONICLES_SHOTS=age` with the studio's gallery photographs a man and a woman at 20, 40, 55, 70, 85 and 100.
+
+Hair turns grey somewhere between 27 and 42 to begin with, by each person's own draw. **Ages 0 to 17 are not modelled yet.** Nobody younger than eighteen is made by this code.
 
 Posture, stance and gait follow (`Skeleton::lived`): the old stoop, take shorter steps and spend longer on both feet; the heavy lean back against their belly, stand wide and swing their arms round it. Both squat less often when they weep or are ashamed.
 

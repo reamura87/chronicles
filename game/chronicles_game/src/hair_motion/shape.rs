@@ -156,8 +156,35 @@ pub(in super::super) fn scalp(p: Profile, fastened: u8) -> Paint {
         way,
         f32::from(fastened) / BANDS,
     );
+    flat(&mut m, p);
     face::shape(&mut m, p);
     m
+}
+
+/// Under a helmet it lies against the head.
+fn flat(m: &mut Paint, p: Profile) {
+    if p.arms == 0 {
+        return;
+    }
+    let mut cap = Paint::default();
+    face::scalp(&mut cap, p, &Palette::new(p), Way::of(p), 0.);
+    let most = |f: fn(&[f32; 3]) -> f32| cap.xyz.iter().map(f).fold(f32::MIN, f32::max);
+    let (wide, top) = (most(|v| v[0].abs()), most(|v| v[1]));
+    let (front, back) = (most(|v| v[2]), -most(|v| -v[2]));
+    let middle = Vec3::new(0., top - 0.095, (front + back) * 0.5);
+    let round = Vec3::new(wide, 0.095, (front - back) * 0.5) + Vec3::splat(0.007);
+    for v in &mut m.xyz {
+        let at = Vec3::from(*v);
+        // Only as far down as the iron goes.
+        let y = at.y.max(middle.y);
+        let out = (Vec3::new(at.x, y, at.z) - middle) / round;
+        let far = out.length();
+        let share = face::ramp((at.y - middle.y + 0.030) / 0.030);
+        if far > 1. && share > 0. {
+            let to = middle + (at - middle) / far;
+            *v = at.lerp(to, share).to_array();
+        }
+    }
 }
 
 /// As it is cut to be worn.
@@ -169,6 +196,7 @@ pub(in super::super) fn usual(p: Profile) -> u8 {
 pub(in super::super) fn locks(p: Profile, way: Way) -> Paint {
     let mut m = Paint::default();
     face::groom(&mut m, p, &Palette::new(p), way);
+    flat(&mut m, p);
     face::shape(&mut m, p);
     m
 }

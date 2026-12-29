@@ -32,6 +32,8 @@ pub struct SimulationEngine {
     contacts: crate::perception::Contacts,
     #[serde(default)]
     direct_steps: std::collections::BTreeSet<chronicles_ids::CharacterId>,
+    #[serde(default)]
+    pub(crate) wildlife: crate::wildlife::Wildlife,
 }
 
 #[derive(serde::Deserialize)]
@@ -44,13 +46,15 @@ struct EngineCheckpoint {
     contacts: crate::perception::Contacts,
     #[serde(default)]
     direct_steps: std::collections::BTreeSet<chronicles_ids::CharacterId>,
+    #[serde(default)]
+    pub(crate) wildlife: crate::wildlife::Wildlife,
 }
 
 impl TryFrom<EngineCheckpoint> for SimulationEngine {
     type Error = &'static str;
 
     fn try_from(data: EngineCheckpoint) -> Result<Self, Self::Error> {
-        let EngineCheckpoint { world, clock, rng, life_course, contacts, direct_steps } = data;
+        let EngineCheckpoint { world, clock, rng, life_course, contacts, direct_steps, wildlife } = data;
         let today = world.date.ok_or("missing world date")?;
         let valid_date = |d: GameDate| GameDate::new(d.year, d.month, d.day).is_ok();
         if !clock.is_consistent() || !valid_date(today) || today.year == i64::MAX {
@@ -85,7 +89,7 @@ impl TryFrom<EngineCheckpoint> for SimulationEngine {
             }
             scheduler.schedule(check.date, check.character, check.kind);
         }
-        Ok(Self { world, clock, rng, life_course: scheduler, events: VecDeque::new(), contacts, direct_steps })
+        Ok(Self { world, clock, rng, life_course: scheduler, events: VecDeque::new(), contacts, direct_steps, wildlife })
     }
 }
 
@@ -112,6 +116,7 @@ impl SimulationEngine {
             events: VecDeque::new(),
             contacts: crate::perception::Contacts::default(),
             direct_steps: Default::default(),
+            wildlife: Default::default(),
         }
     }
 
@@ -141,6 +146,16 @@ impl SimulationEngine {
         Ok(receipt)
     }
 
+    pub fn mine_deposit(
+        &mut self,
+        actor: &chronicles_ids::CharacterId,
+        node: chronicles_core::harvest::NodeId,
+        catalog: impl FnOnce(chronicles_core::harvest::NodeId) -> Option<chronicles_core::harvest::minerals::Mineral>,
+    ) -> Result<chronicles_core::harvest::minerals::Mineral, chronicles_core::harvest::HarvestError> {
+        if self.is_paused() {return Err(chronicles_core::harvest::HarvestError::Paused);}
+        self.world.mine_deposit(actor, node, catalog)
+    }
+
     pub fn renew_tree(&mut self,node:chronicles_core::harvest::NodeId)->bool {
         !self.is_paused() && self.world.renew_tree(node)
     }
@@ -152,6 +167,26 @@ impl SimulationEngine {
         let receipt=self.world.gather(actor,node,sites)?;
         self.events.push_back(WorldEvent::Gathered(receipt.clone()));
         Ok(receipt)
+    }
+
+    /// Take what a patch of clay or fibre has; it is back after `rest` ticks.
+    pub fn pick(&mut self, actor: &chronicles_ids::CharacterId,
+        patch: chronicles_core::harvest::load::Patch, rest: u64)
+        -> Option<chronicles_core::harvest::load::Load> {
+        if self.is_paused() { return None; }
+        let now = self.tick();
+        self.world.pick(actor, patch, now, now.saturating_add(rest))
+    }
+
+    /// Give what somebody carries to a building, as far as it is wanted.
+    pub fn hand_over(&mut self, actor: &chronicles_ids::CharacterId,
+        want: chronicles_core::harvest::load::Load) -> chronicles_core::harvest::load::Load {
+        self.world.hand_over(actor, want)
+    }
+
+    pub fn hand_back(&mut self, actor: &chronicles_ids::CharacterId,
+        load: chronicles_core::harvest::load::Load) -> chronicles_core::harvest::load::Load {
+        self.world.hand_back(actor, load)
     }
 
     pub fn world(&self) -> &WorldState {

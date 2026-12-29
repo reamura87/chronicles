@@ -2,7 +2,7 @@
 //! limbs share a skinned mesh. Rigid inserts follow the same pose.
 use super::*;
 use bevy::render::render_resource::PrimitiveTopology;
-use profile::Profile;
+use profile::{Dye, Profile};
 use surface::Surface;
 use std::f32::consts::{PI,TAU};
 
@@ -48,6 +48,12 @@ pub(super) fn portrait_cost() {
         black_box(hair_motion::Hair::bind(&mut m,p));
         black_box(m.finish()).count_vertices()
     },"hair setup");
+    let own=Profile {style:profile::OWN,..p};
+    measure(&mut |_|{
+        let mut m=Part::Locks.geometry(own);
+        black_box(hair_motion::Hair::bind(&mut m,own));
+        black_box(m.finish()).count_vertices()
+    },"own hair setup");
     // Once for each person, and again when their build changes.
     let skin=Part::Face.geometry(p);
     measure(&mut |_|black_box(wear::dress(p,&skin)).xyz.len(),"clothes");
@@ -128,7 +134,10 @@ impl Paint {
         if !self.plain.is_empty() {mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1,self.plain);}
         if !self.blend.is_empty() {body::attach(&mut mesh,self.blend);}
         if !self.indices.is_empty() {
-            mesh.insert_indices(bevy::render::mesh::Indices::U32(self.indices));
+            // Half the bytes, each time the mesh goes to the graphics card.
+            mesh.insert_indices(if mesh.count_vertices()<=usize::from(u16::MAX) {
+                bevy::render::mesh::Indices::U16(self.indices.into_iter().map(|i|i as u16).collect())
+            } else {bevy::render::mesh::Indices::U32(self.indices)});
         }
         mesh
     }
@@ -144,14 +153,62 @@ fn swatch(t:u8, palette:[u32;6])->Vec3 {
 }
 
 fn complexion(p:Profile)->Vec3 {
-    swatch(p.sliders[8],[0xffe0c9,0xf4c4a3,0xd49875,0xb77956,0x83533f,0x56322a])
+    let c=p.dyed(Dye::Skin).map_or_else(||swatch(p.sliders[8],SKINS),|mix|mixed(p,Dye::Skin,mix));
+    // Skin is less yellow than a colour chart has it.
+    let grey=c.dot(Vec3::new(0.30,0.59,0.11));
+    c.lerp(Vec3::splat(grey),0.10)*0.86
+}
+const SKINS:[u32;6]=[0xf0c4a2,0xe2ab84,0xc98d64,0xa96d49,0x7a4b36,0x50302a];
+
+/// The colour of a hue, a strength and a lightness, each 0 to 1, on what is
+/// to have it. What the wheel of the studio shows is what they get.
+pub(super) fn mixed(p:Profile,dye:Dye,[hue,strong,light]:[f32;3])->Vec3 {
+    let of=|s:f32,v:f32| {
+        let c=Color::hsv(hue*360.%360.,s,v).to_linear();
+        Vec3::new(c.red,c.green,c.blue)
+    };
+    let grey=|c:Vec3|c.dot(Vec3::new(0.30,0.59,0.11));
+    match dye {
+        // Skin keeps to what skin can be: light to dark, and under it a hue.
+        Dye::Skin=>{
+            let base=swatch((100.*(1.-light)).round() as u8,SKINS);
+            let under=of(0.55,1.);
+            let under=under/grey(under);
+            // No more of a cold hue than leaves the red of blood in it.
+            let least=0.80*base.z/base.x;
+            let cold=1.-under.x+least*(under.z-1.);
+            let most=if cold>0. {((1.-least)/cold).clamp(0.,0.62)} else {0.62};
+            let c=base*Vec3::ONE.lerp(under,most*strong);
+            c*(grey(base)/grey(c).max(1e-4))
+        }
+        Dye::Hair=>of(strong,0.10+0.90*light),
+        Dye::Eyes=>of(strong,0.24+0.76*light),
+        Dye::Lips=>{
+            let skin=complexion(p);
+            let natural=skin*Vec3::new(0.58,0.185,0.175)+tone(0x4a1c18);
+            of(strong,0.20+0.80*light)*(0.54+0.46*skin.x)*0.91+natural*0.09
+        }
+        Dye::Clothes=>of(strong,0.10+0.88*light),
+    }
+}
+
+/// The colour something has, however it came by it.
+pub(super) fn colour(p:Profile,dye:Dye)->Vec3 {
+    if let Some(mix)=p.dyed(dye) {return mixed(p,dye,mix);}
+    match dye {
+        Dye::Skin=>complexion(p),
+        Dye::Hair=>hair_colour(p),
+        Dye::Eyes=>tone(profile::IRIS_PALETTE[p.iris_tint()].1),
+        Dye::Lips=>lip_colour(p,p.sliders[profile::LIP_COLOUR]),
+        Dye::Clothes=>wear::cloth(p),
+    }
 }
 
 // The studio swatches and the head share this linear-light ramp. Keep the
 // original complexion-dependent colour exactly at the centre detent.
 pub(super) fn lip_colour(p:Profile, value:u8)->Vec3 {
     let skin=complexion(p);
-    let natural=skin*Vec3::new(0.61,0.245,0.315)+tone(0x521825);
+    let natural=skin*Vec3::new(0.58,0.185,0.175)+tone(0x4a1c18);
     if value==50 {return natural;}
     let stops=[0x925344,0xc57862,0xe59087,0,0xc54a56,0x992c4b,0x642447];
     let pigment=|i:usize| if i==3 {natural} else {
@@ -164,7 +221,15 @@ pub(super) fn lip_colour(p:Profile, value:u8)->Vec3 {
 
 /// What the hair has become: grey over whatever it was, and white at last.
 fn hair_colour(p:Profile)->Vec3 {
-    let own=swatch(p.sliders[7],[0x211d20,0x372727,0x52352c,0x905438,0xc59360,0xd9ceba]);
+    let own=p.dyed(Dye::Hair).map_or_else(||swatch(p.sliders[7],[0x1b1716,0x2e211c,0x4a3224,0x74462a,0xa37f52,0xcdb993]),|mix|mixed(p,Dye::Hair,mix));
+    // Ash takes the warmth out of it, and copper brings more.
+    let tone_of=if p.dyed(Dye::Hair).is_some() {0.} else {p.value(profile::TONE)};
+    let own=if tone_of<0. {
+        let light=own.dot(Vec3::new(0.30,0.59,0.11));
+        own.lerp(light*Vec3::new(0.98,1.0,1.06),-0.92*tone_of)
+    } else {own*Vec3::ONE.lerp(Vec3::new(1.45,0.84,0.56),tone_of)};
+    // The lightest leaves room for its shine.
+    let own=own*(1.-0.28*own.max_element());
     let grey=p.grey();
     own.lerp(tone(0x8d8985).lerp(tone(0xdedad3),grey),(1.25*grey).min(1.))
 }
@@ -174,7 +239,7 @@ impl Palette {
         Self {
             skin: complexion(p),
             hair: hair_colour(p),
-            coat: tone([0x406454,0x913e3a,0x68405a,0x385e83,0x8d6131][p.cloth as usize]),
+            coat: tone([0x406454,0x913e3a,0x68405a,0x385e83,0x8d6131][p.dye_lot()]),
             leather: if p.broad {tone(0x573e39)} else {tone(0x30272a)},
         }
     }
@@ -203,6 +268,8 @@ pub(super) use tears::weep;
 #[path="pupil.rs"]
 mod pupil;
 pub(super) use pupil::pupils;
+#[path="vapour.rs"]
+pub(super) mod vapour;
 #[path="blood.rs"]
 pub(super) mod blood;
 pub(super) use body_motion::drape;
@@ -241,7 +308,7 @@ fn waist(m:&mut Paint,p:Profile) {
     wear::girdle(m,p);
 }
 
-#[derive(Clone,Copy,Component)]
+#[derive(Clone,Copy,Debug,Component)]
 pub enum Part { Face, Wear, Mouth, Eyes, Hair, Locks, Waist }
 /// The skin comes first: what is worn is bound to its joints.
 const PARTS:[Part;7]=[Part::Face,Part::Wear,Part::Mouth,Part::Eyes,Part::Hair,Part::Locks,Part::Waist];
@@ -261,9 +328,10 @@ pub(super) fn outfit_mesh_stats(p: Profile) -> (usize, usize, bool, usize, bool)
 
 impl Part {
     fn affected(self,old:Profile,new:Profile)->bool {
-        if old.seed!=new.seed || old.broad!=new.broad || old.cloth!=new.cloth || old.era!=new.era
+        if old.seed!=new.seed || old.broad!=new.broad || old.cloth!=new.cloth || old.era!=new.era || old.noble!=new.noble || old.arms!=new.arms
             || old.sliders[profile::OUTFIT]!=new.sliders[profile::OUTFIT] {return true;}
         let changed=|i:usize|old.sliders[i]!=new.sliders[i];
+        let dyed=|dye:Dye|old.dyed(dye)!=new.dyed(dye);
         // What life changes: the shape of nearly everything, and with the
         // years the colour of the hair.
         let grey=old.grey()!=new.grey();
@@ -273,15 +341,18 @@ impl Part {
             Self::Waist|Self::Wear|Self::Face|Self::Eyes=>grey || body::build(old)!=body::build(new),
         } {return true;}
         match self {
-            Self::Hair|Self::Locks=>[4,5,6,7,profile::NECK,profile::VOLUME,profile::LENGTH].into_iter().any(changed),
-            Self::Waist=>changed(profile::WAIST)||changed(profile::HIPS),
+            Self::Hair|Self::Locks=>[4,5,6,7,profile::NECK,profile::VOLUME,profile::LENGTH].into_iter()
+                .chain(profile::MADE..=profile::TONE).chain(profile::TRIM)
+                .chain([8,profile::HAIRLINE,profile::FOREHEAD_WIDTH]).any(changed) || dyed(Dye::Hair) || dyed(Dye::Skin),
+            Self::Waist=>changed(profile::WAIST)||changed(profile::HIPS)||changed(profile::DYE_LOT)||dyed(Dye::Clothes),
             // Whatever changes the shape of the body under them.
             Self::Wear=>[profile::HIPS,profile::CHEST,profile::BREAST,profile::MUSCLE,profile::NECK,profile::SHOULDERS,
-                profile::WAIST,profile::LEGS,profile::ARMS,profile::NECK_WIDTH].into_iter().any(changed),
-            Self::Face=>[5,8,profile::HIPS,profile::CHEST,profile::BREAST,profile::MUSCLE,profile::NECK,
+                profile::WAIST,profile::LEGS,profile::ARMS,profile::NECK_WIDTH,profile::DYE_LOT,profile::HEADWEAR].into_iter().any(changed) || dyed(Dye::Clothes),
+            Self::Face=>dyed(Dye::Skin) || [5,8,profile::HIPS,profile::CHEST,profile::BREAST,profile::MUSCLE,profile::NECK,
                 profile::TEXTURE,profile::SHOULDERS,profile::WAIST,profile::LEGS,profile::ARMS,
-                profile::NECK_WIDTH].into_iter().any(changed),
-            Self::Eyes=>old.iris!=new.iris || [2,3,5,7,8,10,13,profile::NECK,
+                profile::NECK_WIDTH,profile::BEARD,profile::BEARD_LENGTH].into_iter().any(changed),
+            Self::Eyes=>old.iris!=new.iris || dyed(Dye::Eyes) || dyed(Dye::Skin) || dyed(Dye::Hair)
+                || (profile::EYE_WIDTH..=profile::EAR_TURN).any(changed) || [2,3,5,7,8,10,13,profile::NECK,
                 profile::EYE_SHAPE,profile::EYE_DEPTH,profile::INNER_CORNER,profile::IRIS,profile::IRIS_SIZE,profile::LASHES,profile::LASH_LENGTH].into_iter().any(changed),
             Self::Mouth=>[5,11,14,15,profile::NECK].into_iter().any(changed),
         }
@@ -311,6 +382,9 @@ struct Idle {
     time:f64,
     closed:u8,
 }
+
+/// The hair where it comes out of the skin.
+pub(super) fn roots(p:Profile)->Vec3 {Palette::new(p).hair*0.95+tone(0x100904)}
 
 /// How far the lids are down, `t` seconds after a blink began.
 pub(super) fn closure(t:f32)->f32 {
@@ -365,9 +439,12 @@ impl Built {
 
 pub(super) fn blink(roots:Query<(&Pose,&ResidentVisual)>,view:Res<viewpoint::View>,selection:Res<ResidentSelection>,
     mut pieces:Query<(&ChildOf,&Part,&Mesh3d,Option<&mut Lids>,&mut Built)>,
-    mut oral:Local<face::MouthBuffer>,
+    mut oral:Local<face::MouthBuffer>,mut turn:Local<usize>,
     mut meshes:ResMut<Assets<Mesh>>) {
-    for (parent,part,mesh,lids,mut built) in &mut pieces {
+    // Background heads take turns. A listener in close-up needs the same
+    // frame as their eyelids, cheeks and mouth, including during silence.
+    let (from,mut shaped,mut next_turn)=(*turn,0,None);
+    for (k,(parent,part,mesh,lids,mut built)) in pieces.iter_mut().enumerate() {
         let Ok((pose,resident))=roots.get(parent.parent()) else {continue};
         if pose.lod>=1 && !view.portrait() && !pose.direction.awake {continue;}
         if view.portrait() && resident.0!=direct::actor(selection.0) {
@@ -376,7 +453,8 @@ pub(super) fn blink(roots:Query<(&Pose,&ResidentVisual)>,view:Res<viewpoint::Vie
         }
         // A studio preview opening must not force the jaw apart on M/B/P.
         let mut next=Built::sample(*part,pose.face,pose.idle.closed,view.portrait() || pose.direction.awake);
-        if !pose.direction.voiced && matches!(part,Part::Face|Part::Mouth) {
+        let speaking=pose.direction.voiced || pose.direction.articulating;
+        if !speaking && matches!(part,Part::Face|Part::Mouth) {
             next.face.open=next.face.open.max(pose.profile.sliders[15] as f32*0.01);
         }
         if matches!(part,Part::Mouth) {
@@ -384,9 +462,19 @@ pub(super) fn blink(roots:Query<(&Pose,&ResidentVisual)>,view:Res<viewpoint::Vie
         }
         if let Some(mut lids)=lids {lids.0=next.closed;}
         if *built==next {continue;}
+        // All of the skin is copied to the card for one blink, some five
+        // megabytes: not for eyes that are a pixel high.
+        if pose.small() && !speaking && !view.portrait() && !pose.direction.awake {continue;}
+        if matches!(part,Part::Face) && !view.portrait() && !speaking && !pose.direction.awake {
+            if k<from || shaped>=2 {
+                if k>=from {next_turn.get_or_insert(k);}
+                continue;
+            }
+            shaped+=1;
+        }
         if let Some(target)=meshes.get_mut(&mesh.0) {
             let mut p=pose.profile;
-            if pose.direction.voiced {p.sliders[15]=0;}
+            if speaking {p.sliders[15]=0;}
             let rig=face::Face::new(p).with(next.face);
             if matches!(part,Part::Mouth) {
                 oral.update(target,&rig,next.tongue,built.face.open==next.face.open);
@@ -413,6 +501,7 @@ pub(super) fn blink(roots:Query<(&Pose,&ResidentVisual)>,view:Res<viewpoint::Vie
             *built=next;
         }
     }
+    *turn=next_turn.unwrap_or(0);
 }
 
 /// How a resident should look for a moment, set each frame by whoever
@@ -428,8 +517,12 @@ pub(super) struct Direction {
     pub tongue:face::Tongue,
     /// A filtered pose sampled at the sound decoder's playhead.
     pub voiced:bool,
+    /// A text viseme is active, including a completely closed consonant.
+    pub articulating:bool,
     /// A point to turn and face, as in a conversation.
     pub toward:Option<Vec3>,
+    /// Hold a settled conversation stance through hand gestures.
+    pub planted:bool,
     /// Keep breathing, blinking and turning on real time while the world is still.
     pub awake:bool,
     /// How the feeling sits in the rest of the body.
@@ -438,6 +531,9 @@ pub(super) struct Direction {
     pub act:Option<chronicles_motion::person::Doing>,
     /// What to look at: somebody's eyes, most often.
     pub look:Option<Vec3>,
+    /// A faster fixation during a conversation. The head follows `look`.
+    pub eye_target:Option<Vec3>,
+    pub reach:Option<chronicles_motion::person::Reach>,
     /// The weight of the word that is being said, 0 to 1.
     pub stress:f32,
     /// Tears that go on whatever the hands do.
@@ -451,6 +547,9 @@ pub(super) struct Direction {
     pub aids:Option<usize>,
     /// They stand too near somebody, and make room without delay.
     pub yields:bool,
+    /// They have somebody with a sword before them, and turn their back on
+    /// them for no way they go.
+    pub fights:bool,
     /// What hurts, and how little strength there is.
     pub ail:chronicles_motion::ail::Ail,
     /// A fit of coughing, and how long ago it began.
@@ -480,6 +579,7 @@ pub struct Pose {
     /// The expression shown now, eased toward the direction.
     pub(super) face:face::Expression,
     smile_velocity:f32,
+    eye_velocity:Vec2,
     /// Half way to that face: what the shown one goes after.
     toward:face::Expression,
     idle:Idle,
@@ -509,8 +609,28 @@ pub struct Pose {
     slip:Vec3,
     /// Crowd performance LOD: 0 = full detail, 1 = mid (staggered), 2 = far, 3 = culled.
     pub(super) lod: u8,
+    /// Local cold air at the resident, independent of the camera.
+    pub(super) frost_air: f32,
     /// Accumulated elapsed seconds skipped on staggered distant IK frames.
     lod_dt: f32,
+    /// Metres that one pixel of the picture covers where they stand.
+    grain: f32,
+}
+
+impl Pose {
+    /// Whether they are drawn so small that nobody sees them blink: the gap
+    /// between the lids is about a centimetre.
+    fn small(&self)->bool {self.grain>0.0065}
+}
+
+/// Metres to a pixel at `at`, for somebody seen through this lens.
+fn grain(at:Vec3,(eye,lens,camera):(&Transform,&Projection,&Camera))->f32 {
+    let lines=camera.physical_viewport_size().map_or(900.,|s|s.y.max(1) as f32);
+    match lens {
+        Projection::Orthographic(o)=>o.area.height()/lines,
+        Projection::Perspective(p)=>2.*eye.translation.distance(at)*(p.fov*0.5).tan()/lines,
+        _=>0.,
+    }
 }
 
 // Analytic critically damped response. Preserve velocity across expression
@@ -524,17 +644,39 @@ fn ease_smile(value:f32, velocity:&mut f32, goal:f32, dt:f32)->f32 {
     goal+(error+drive*dt)*decay
 }
 
+/// A fixation starts rapidly and brakes as it arrives. An interrupted
+/// glance keeps momentum without overshooting the edge of the socket.
+fn aim_eyes(value:Vec2, velocity:&mut Vec2, target:Vec2, dt:f32)->Vec2 {
+    let rate=48.;
+    let dt=dt.clamp(0.,0.1);
+    let decay=(-rate*dt).exp();
+    let error=value-target;
+    let drive=*velocity+error*rate;
+    *velocity=(*velocity-drive*(rate*dt))*decay;
+    let next=target+(error+drive*dt)*decay;
+    let bounded=next.clamp(Vec2::NEG_ONE,Vec2::ONE);
+    if next.x!=bounded.x {velocity.x=0.;}
+    if next.y!=bounded.y {velocity.y=0.;}
+    bounded
+}
+
 /// One step from the face `now`, by way of the one `between`, to `goal`: two
 /// eases in a row, so that no muscle starts or stops with a jerk. Blood takes
 /// longer to rise into the cheeks than they take to move.
 fn settle(between:face::Expression,now:face::Expression,goal:face::Expression,dt:f32)->(face::Expression,face::Expression) {
-    let by=|rate:f32| 1.-(-rate*dt).exp();
+    if dt<=0. {return (between,now);}
+    let by=|rate:f32| -(-rate*dt).exp_m1();
     let step=|from:face::Expression,to:face::Expression| {
         let on=from.pass(to,by(20.),by(15.),by(30.));
         face::Expression {blush:from.blush+(to.blush-from.blush)*by(5.),..on}
     };
-    let between=step(between,goal);
-    (between,step(now,between))
+    // Integrate the two cascaded stages exactly for a constant target.
+    // The first stage moves during this interval, so the second must use
+    // its starting value and the integrated contribution r*dt*exp(-r*dt).
+    let carry=|r:f32| (r*dt)/(r*dt).exp_m1();
+    let mut mean=goal.pass(between,carry(20.),carry(15.),carry(30.));
+    mean.blush=goal.blush+(between.blush-goal.blush)*carry(5.);
+    (step(between,goal),step(now,mean))
 }
 
 impl Pose{
@@ -545,6 +687,8 @@ impl Pose{
     pub(super) fn aside(&self)->Vec3 {self.aside}
     /// Where joint `b` is in the world.
     pub(super) fn joint(&self,b:usize)->Vec3 {self.body.at(b)}
+    /// How big they are next to the figure they are made from.
+    pub(super) fn size(&self)->f32 {self.profile.scale()}
     pub(super) fn slip(&self)->Vec3 {self.slip}
     /// Where a wound at `place` is and which way it faces, in the world, and
     /// where that is on the body at rest.
@@ -579,6 +723,14 @@ impl Pose{
         let here=self.body.place();
         Transform::from_translation(here.point(at)).with_rotation(Quat::from_rotation_y(here.facing)*turn).with_scale(Vec3::splat(here.scale))
     }
+    /// What this one of the two has in the hand to give, or has been given.
+    pub(super) fn gift(&self,c:&chronicles_motion::together::Common,part:usize)->Option<(chronicles_motion::together::Gift,Transform)> {
+        let person=&self.body.person;
+        let (what,at,up,along,size)=chronicles_motion::together::gift(c,part,&person.body.skeleton,person.joints())?;
+        if size<0.01 {return None;}
+        let place=self.lays(at,up,along);
+        Some((what,place.with_scale(place.scale*size)))
+    }
     /// The woodcutting axe held in the right hand: local +Y runs up the haft
     /// along the closed fist's thumb axis, and local +Z faces forward out of
     /// the knuckles along the sharpened cutting edge.
@@ -597,6 +749,52 @@ impl Pose{
         let here=self.body.place();
         Transform::from_translation(here.point(at)).with_rotation(Quat::from_rotation_y(here.facing)*turn).with_scale(Vec3::splat(here.scale))
     }
+    /// A sword in the right hand: +Y goes to the point and +Z to the edge.
+    pub(super) fn sword(&self)->Transform {
+        use chronicles_motion::{bone,sword::LIES};
+        let hand=&self.body.person.joints().all[bone::of(0,bone::HAND)];
+        let p=&self.body.person.body.skeleton.palm[0];
+        let at=hand.at+hand.turn*(p.along*0.068+p.face*0.018);
+        let up=(hand.turn*(p.along*LIES[0]+p.thumb*LIES[1])).normalize_or(Vec3::Y);
+        self.lays(at,up,hand.turn*p.along)
+    }
+    /// Its hilt in the scabbard at the left hip, wherever the hips are.
+    pub(super) fn belt(&self)->Transform {
+        use chronicles_motion::{bone::PELVIS,marks::Spot,sword::{HANGS,HILT}};
+        let body=&self.body.person.body;
+        let spot=Spot{bone:PELVIS,at:HILT,out:HANGS};
+        let (at,up)=spot.now(&body.skeleton,self.body.person.joints());
+        self.lays(at,up,Vec3::NEG_Y)
+    }
+    /// Something laid along `up` with its edge to `edge`, both as the body
+    /// has them.
+    fn lays(&self,at:Vec3,up:Vec3,edge:Vec3)->Transform {
+        let edge=edge.reject_from(up).normalize_or(Vec3::Z);
+        let turn=Quat::from_mat3(&Mat3::from_cols(up.cross(edge),up,edge));
+        let here=self.body.place();
+        Transform::from_translation(here.point(at)).with_rotation(Quat::from_rotation_y(here.facing)*turn).with_scale(Vec3::splat(here.scale))
+    }
+    /// Something as big as a fist, held in the right hand.
+    pub(super) fn fist(&self)->Transform {
+        use chronicles_motion::bone;
+        let hand=&self.body.person.joints().all[bone::of(0,bone::HAND)];
+        let p=&self.body.person.body.skeleton.palm[0];
+        let at=hand.at+hand.turn*(p.along*0.078+p.face*0.046);
+        let here=self.body.place();
+        Transform::from_translation(here.point(at)).with_rotation(Quat::from_rotation_y(here.facing)*hand.turn).with_scale(Vec3::splat(here.scale))
+    }
+    /// Something between both hands, or `high` on the right shoulder: 0 to 1.
+    pub(super) fn burden(&self,high:f32)->Transform {
+        use chronicles_motion::bone::{self,ARM};
+        let (up,turn)=(Vec3::Y,self.turned());
+        let low=self.palm(0).midpoint(self.palm(1));
+        if high<=0. {return Transform::from_translation(low).with_rotation(turn);}
+        let at=self.joint(bone::of(0,ARM))+up*0.115+turn*Vec3::new(0.01,0.,0.03);
+        let on=turn*Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+        // Up and round in a curve, not through the chest.
+        let arc=turn*Vec3::new(-0.10,0.04,0.16)*(4.*high*(1.-high));
+        Transform::from_translation(low.lerp(at,high)+arc).with_rotation(turn.slerp(on,high))
+    }
     /// Where the feet are, and the head.
     pub(super) fn length(&self)->[Vec3;2] {
         use chronicles_motion::bone::{self,FOOT,HEAD};
@@ -608,6 +806,8 @@ impl Pose{
     pub(super) fn buried(&self)->bool {self.direction.buried}
     /// Between their eyes, in the world.
     pub(super) fn eyes(&self)->Vec3 {self.body.place().point(self.eye_center())}
+    /// Which way the head looks, in the world.
+    pub(super) fn gaze(&self)->Vec3 {self.turned()*(self.body.head().rotation*Vec3::Z)}
     pub(super) fn walking(&self)->bool {self.body.person.body.walker.walking()}
     #[cfg(test)]
     pub(super) fn running(&self)->f32 {self.body.person.body.walker.running()}
@@ -657,7 +857,7 @@ pub(super) fn stiffness(p:Profile)->f32 {
 
 /// What can be done with hair of this cut, when it is worn as it was cut.
 pub(super) fn hairdo(p:Profile)->talk::Hairdo {
-    let long=!profile::cropped(p.style);
+    let long=!profile::cropped(p);
     talk::Hairdo {side:long,strand:long,tied:hair_motion::Dress::default().tied(p)}
 }
 
@@ -728,6 +928,25 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         }
     }
     cast.profiles=profile::build_with_sex_era(world,roster::world_seed(),&edits,&sexes,active_era);
+    if roster::is_procedural() && active_era>chronicles_mind::era::Era::Paleolithic && let Some(folk)=folk.as_deref() {
+        // Whoever rules is dressed for it. The player wears what they chose.
+        for i in 1..roster::len().min(folk.minds_slice().len()) {
+            if let Some(p)=cast.profiles.get_mut(&roster::id(i)) {
+                p.noble=folk.nobility(i);
+                p.arms=folk.arms(i);
+                if p.arms>0 {
+                    // Nothing hangs out from under a helmet.
+                    p.sliders[profile::LENGTH]=p.sliders[profile::LENGTH].min(12);
+                    p.sliders[profile::VOLUME]=p.sliders[profile::VOLUME].min(8);
+                }
+            }
+        }
+    }
+    // Under a helmet that they chose no more hangs out than under one they serve in.
+    for p in cast.profiles.values_mut().filter(|p|p.headwear()==4) {
+        p.sliders[profile::LENGTH]=p.sliders[profile::LENGTH].min(12);
+        p.sliders[profile::VOLUME]=p.sliders[profile::VOLUME].min(8);
+    }
     // Despawn stale resident visuals after a save load or roster switch.
     for (entity,r,_,_) in &roots {
         if !world.characters.contains_key(&r.0) {
@@ -765,11 +984,11 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         let previous=Vec3::new(scene_units(pos.x),0.,scene_units(pos.z));
         let root=if let Some((entity,_))=reuse {entity} else {
             let body=Body::new(p,skin.insert(Part::Face.geometry_mode(p,study)),previous);
-            commands.spawn((ResidentVisual(id),Visibility::default(),
+            commands.spawn((ResidentVisual(id),vapour::Exhale::default(),Visibility::default(),
                 Transform::from_translation(previous).with_scale(Vec3::splat(p.scale())),
                 Pose {study,idle:Idle::default(),facing:0.,landing:None,direction:Direction::default(),face:face::Expression::default(),
-                    smile_velocity:0.,toward:default(),shown:None,previous,trail:chronicles_motion::gait::Trail::new(previous),swivel:default(),bound:None,aside:Vec3::ZERO,pace:Vec3::ZERO,slip:Vec3::ZERO,stride:Stride::default(),body,dress:hair_motion::Dress::default(),
-                    tears:tears::Tears::new(p.seed),sight:default(),profile:p,lod:0,lod_dt:0.})).id()
+                    smile_velocity:0.,eye_velocity:Vec2::ZERO,toward:default(),shown:None,previous,trail:chronicles_motion::gait::Trail::new(previous),swivel:default(),bound:None,aside:Vec3::ZERO,pace:Vec3::ZERO,slip:Vec3::ZERO,stride:Stride::default(),body,dress:hair_motion::Dress::default(),
+                    tears:tears::Tears::new(p.seed),sight:default(),profile:p,lod:0,lod_dt:0.,grain:0.,frost_air:0.,})).id()
         };
         // The clothes are cut to all of the skin before any of it is hidden.
         let mut worn=None;
@@ -791,7 +1010,8 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
                         || [profile::EYE_SHAPE,profile::EYE_DEPTH,profile::INNER_CORNER,profile::PHILTRUM,profile::FOLD,profile::UNDER_EYE,profile::BROW,profile::BROW_WEIGHT,
                             profile::BROW_HEIGHT,profile::BRIDGE,profile::GLOSS,profile::LIP_VOLUME,
                             profile::LIP_SHAPE,profile::UPPER_LIP,profile::LOWER_LIP,profile::MOUTH_WIDTH,profile::CUPID_BOW,profile::LIP_COLOUR]
-                            .into_iter().any(|i|before.sliders[i]!=p.sliders[i])) {
+                            .into_iter().chain(profile::EYE_WIDTH..=profile::EAR_TURN).chain(profile::FINER).any(|i|before.sliders[i]!=p.sliders[i])
+                        || before.dyed(Dye::Lips)!=p.dyed(Dye::Lips) || before.dyed(Dye::Hair)!=p.dyed(Dye::Hair)) {
                         commands.entity(piece).insert(Built {closed:u8::MAX,..default()});
                     }
                     continue;
@@ -832,8 +1052,8 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
 #[allow(clippy::too_many_arguments,clippy::type_complexity)] // Bevy system parameters
 pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Editor>,view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
     real:Option<Res<Time<Real>>>,player:Option<Res<market::Player>>,selection:Res<ResidentSelection>,
-    (speed, settings, talk): (Option<Res<SimulationSpeed>>, Option<Res<settings::Settings>>, Option<Res<talk::Talk>>),
-    camera: Query<(&Transform, &Projection), water_view::mirror::MainCamera>,
+    (speed, settings, talk, cinema, folk): (Option<Res<SimulationSpeed>>, Option<Res<settings::Settings>>, Option<Res<talk::Talk>>, Option<Res<cinema::Cinema>>, Option<Res<folk::Folk>>),
+    camera: Query<(&Transform, &Projection, &Camera), water_view::mirror::MainCamera>,
     mut frame: Local<u32>,
     mut hairdos:ResMut<Hairdos>,mut together:ResMut<talk::Together>,
     mut roots:Query<(Entity,&mut Transform,&mut Pose,&ResidentVisual),(Without<Part>,Without<Camera3d>)>,
@@ -842,7 +1062,7 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
     let cam_cull = camera
         .single()
         .ok()
-        .and_then(|c| viewpoint::CameraCull::from_camera(c, &view, Some(&editor)));
+        .and_then(|(t, p, _)| viewpoint::CameraCull::from_camera((t, p), &view, Some(&editor)));
     // Faces answer on real time, so they still move while the world stands still.
     let wall=real.as_ref().map_or(time.delta_secs(),|r|r.delta_secs()).min(0.1);
     let dt=time.delta_secs();
@@ -853,6 +1073,8 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
     let goes=moves.and_then(studio::Move::pace);
     let afloat=|p:Vec3| motor.as_ref().is_some_and(|c|c.afloat(p.x,p.z));
     let height=|x:f32,z:f32| motor.as_ref().map(|c|c.ground_y(x,z));
+    // The player may be on another floor than whoever is in the same house.
+    let own=|mine:bool,x:f32,z:f32| if mine {motor.as_ref().map(|c|c.own_ground(x,z))} else {height(x,z)};
     let count=roster::len();
     let mut crowd=vec![None;count];
     let known=|id:&CharacterId| roster::index_of(id);
@@ -871,6 +1093,7 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         let t=s.lod_quality.npc_tiers();
         [t[0],t[1],s.npc_cull_distance()]
     });
+    let filmed=cinema.and_then(|c|c.fixed).map(|[eye,_]|eye);
     let talking_partner=talk.as_deref().and_then(|t|t.session.as_ref()).map(|s|s.partner);
     for (entity,t,mut pose,resident) in &mut roots {
         let who=known(&resident.0);
@@ -878,10 +1101,14 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         // Compute distance-based crowd LOD so distant NPCs skip expensive hair/cloth/IK.
         // During an active player conversation, cull bystanders so the GPU/CPU serves the LLM.
         let dist=t.translation.distance(focus_pos);
+        // A film may look at somebody the player is nowhere near.
+        let dist=filmed.map_or(dist,|eye|dist.min(t.translation.distance(eye)));
+        pose.grain=camera.single().map_or(0.,|c|grain(t.translation+Vec3::Y*1.5,c));
         let thrown=who.and_then(|i|together.thrown_state(i));
         let in_talk=talking_partner.is_some_and(|partner|
             me.as_ref()==Some(&resident.0) || who==Some(partner) || pose.direction.awake
                 || who.is_some_and(|i|together.busy(i)));
+        let mount=motor.as_ref().and_then(|c|c.rides).filter(|_|me.as_ref()==Some(&resident.0));
         let important=editor.open || view.portrait() || pose.direction.awake || thrown.is_some()
             || who.is_some_and(|i|together.busy(i))
             || me.as_ref()==Some(&resident.0) || who==Some(selection.0);
@@ -917,7 +1144,7 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         // The player's body answers the keys at once.
         pose.trail.brisk=me.as_ref()==Some(&resident.0);
         pose.stride=Stride {passed,position,moved,jumped,..default()};
-        if role.is_none_or(|r|r==talk::Role::Free) && thrown.is_none() {pose.goes(running,dt,wall,&afloat,(who,&others));}
+        if role.is_none_or(|r|r==talk::Role::Free) && thrown.is_none() && mount.is_none() {pose.goes(running,dt,wall,&afloat,(who,&others));}
     }
     // Two who hold each other go as one.
     for pair in &mut together.pairs {
@@ -929,7 +1156,20 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         let direction=pose.direction;
         let mut s=pose.stride;
         let borne=who.and_then(|i|together.role(i))==Some(talk::Role::Borne);
-        if let Some(th)=who.and_then(|i|together.thrown_state(i)) {
+        let mount=motor.as_ref().and_then(|c|c.rides).filter(|_|me.as_ref()==Some(&resident.0));
+        if let Some(r)=mount {
+            // Whatever carries them says where they are.
+            s.afloat=false;
+            s.flat=true;
+            s.level=r.root.y;
+            pose.trail.led(r.root,Vec3::ZERO);
+            pose.facing=r.facing;
+            pose.previous=r.root;
+            t.translation=r.root;
+            t.rotation=Quat::from_rotation_y(r.facing);
+            s.travel=Travel::Carried;
+            s.place=Place {root:t.translation,facing:r.facing,scale:pose.profile.scale()};
+        } else if let Some(th)=who.and_then(|i|together.thrown_state(i)) {
             s.afloat=afloat(th.pos);
             s.flat=s.afloat || view.portrait();
             s.level=height(th.pos.x,th.pos.z).unwrap_or(th.pos.y)+if s.afloat {0.09} else {0.};
@@ -943,7 +1183,7 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             let stand=pose.at();
             s.afloat=afloat(stand);
             s.flat=s.afloat || view.portrait();
-            s.level=height(stand.x,stand.z).unwrap_or(s.position.y)+if s.afloat {0.09} else {0.};
+            s.level=own(me.as_ref()==Some(&resident.0),stand.x,stand.z).unwrap_or(s.position.y)+if s.afloat {0.09} else {0.};
             t.translation=stand.with_y(s.level);
             t.rotation=Quat::from_rotation_y(pose.facing);
             s.place=Place {root:t.translation,facing:pose.facing,scale:pose.profile.scale()};
@@ -981,7 +1221,7 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             // A second time filter here would lag releases and miss closures.
             eased.open=goal.open;
             eased.round=goal.round;
-        } else if direction.awake || direction.speech>0. {
+        } else if direction.articulating || direction.speech>0. {
             // Let consonants close cleanly even when the text advances fast.
             eased.open=if goal.open<=0.001 {
                 pose.face.open*(-94.*wall).exp()
@@ -990,8 +1230,20 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         }
 
         let bare=pose.study;
+        let mut mood=if bare {still()} else {direction.bearing};
+        pose.frost_air=0.;
+        if !bare && !editor.open && !direction.buried && pose.lod<3
+            && let (Some(i),Some(folk))=(who,folk.as_deref()) {
+            let (shiver,air)=folk.frost(i);
+            pose.frost_air=air;
+            // The motion solver eases the posture and adds its own seeded
+            // tremor to shoulders, arms and head without moving the feet.
+            mood.shiver=mood.shiver.max(shiver);
+            mood.closed=mood.closed.max(shiver);
+            mood.tense=mood.tense.max(shiver);
+        }
         s.ask=chronicles_motion::person::Ask {
-            mood:if bare {still()} else {direction.bearing},
+            mood,
             act:direction.act.filter(|_|!bare && !s.afloat),
             speech:direction.speech,
             stress:direction.stress,
@@ -999,12 +1251,14 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             // Edits are made on somebody who stands and waits.
             still:bare || editor.open && !direction.awake,
             look:direction.look,
+            reach:direction.reach.filter(|_|!bare && !s.afloat),
             nod:eased.nod(),
             bound:pose.bound.filter(|_|!bare && !s.afloat),
             lies:direction.lies,
             ail:if bare {default()} else {direction.ail},
             cough:direction.cough.filter(|_|!bare),
             down:direction.down.filter(|_|!bare && !s.afloat),
+            seat:mount.map(|r|r.seat),
             neural:direction.neural.filter(|_|!bare && !s.afloat && pose.lod<=1),
         };
         (s.eased,s.gaze)=(eased,gaze);
@@ -1027,7 +1281,8 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             continue;
         }
         let step_dt = s.passed + std::mem::take(&mut pose.lod_dt);
-        let ground=|x:f32,z:f32| height(x,z).filter(|_|!s.flat).unwrap_or(s.level);
+        let mine=me.as_ref()==Some(&resident.0);
+        let ground=|x:f32,z:f32| own(mine,x,z).filter(|_|!s.flat).unwrap_or(s.level);
         pose.landing=pose.body.step(s.place,s.travel,step_dt,&s.ask,&ground).filter(|_|!editor.open && !s.afloat);
         let lies=s.ask.down.is_some();
         if let Some(by)=pose.body.rose.take() {
@@ -1082,14 +1337,22 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         // hold on to it whatever the head does.
         let mut aim=gaze;
         if !editor.open && (direction.awake || view.portrait() || direction.look.is_some()) {
-            let beat=(clock*1.38).floor() as f32+(pose.profile.seed%977) as f32;
-            aim+=Vec2::new(0.105*(beat*4.63).sin(),0.07*(beat*2.73).cos());
-            if let Some(target)=direction.look {
+            let seed=pose.profile.seed;
+            let tempo=0.94+0.78*chronicles_motion::math::unit(seed,782);
+            let beat=(clock*f64::from(tempo)+f64::from(chronicles_motion::math::unit(seed,783))).floor() as u64;
+            let point=|i:u64|chronicles_motion::math::signed(seed^i,beat);
+            let focus=1.-0.68*direction.bearing.tense.clamp(0.,1.);
+            if direction.eye_target.is_none() {
+                aim+=Vec2::new(0.105*point(784),0.07*point(785))*focus;
+            }
+            if let Some(target)=direction.eye_target.or(direction.look) {
                 // Who looks away on purpose does not hold on.
                 let hold=1.-0.85*face::ramp((gaze.length()-0.15)/0.35);
                 let eye=t.transform_point(pose.eye_center());
                 let to=(t.rotation*pose.body.head().rotation).inverse()*(target-eye);
-                aim+=hold*Vec2::new(to.x.atan2(to.z)/0.43,to.y.atan2(to.xz().length())/0.27);
+                let yaw=to.x.atan2(to.z);
+                let readable=1.-face::ramp((yaw.abs()-1.7)/1.1);
+                aim+=hold*readable*Vec2::new(yaw/0.43,to.y.atan2(to.xz().length())/0.27);
             }
         }
         else if pose.lod==0 && !editor.open {
@@ -1099,8 +1362,8 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         }
         if let Some(rests)=direction.fixed {aim=rests;}
         let aim=aim.clamp(Vec2::NEG_ONE,Vec2::ONE);
-        // An eye is thrown from one place to the next.
-        eased.gaze=pose.face.gaze+(aim-pose.face.gaze).clamp_length_max(18.*wall);
+        if direction.fixed.is_some() {pose.eye_velocity=Vec2::ZERO;}
+        eased.gaze=aim_eyes(pose.face.gaze,&mut pose.eye_velocity,aim,wall);
         pose.face=eased;
     }
     for (parent,part,mut t,mut visibility) in &mut pieces {
@@ -1239,6 +1502,7 @@ mod tests {
     fn extreme_expressions_keep_the_eyes_and_lips_finite_at_slider_limits() {
         let profiles=profile::generate(preview_engine(true).world(),profile::SEED);
         let wild=|v:f32| face::Expression{smile:v,open:v.abs(),round:v,brow:v,inner:-v,lids:v,squint:v.abs(),skew:v,gaze:Vec2::splat(v),
+            arch:Vec2::new(v,-v),knit:v.abs(),flare:v.abs(),chin:v.abs(),dimple:v.abs(),
             sneer:v.abs(),press:v.abs(),pout:v.abs(),stretch:v.abs(),blush:v.abs(),head:Vec3::splat(v),
             wet:v.abs(),sore:v.abs()};
         for limit in [0,100] {

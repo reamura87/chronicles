@@ -212,6 +212,7 @@ impl BodyIntent {
             Act::LimbTree => Self { valence: 0.05, arousal: 0.62, dominance: 0.35, openness: 0.35, toward: 0.55, reach: 0.66, height: -0.42, tempo: 1.18, symmetry: 0.60, tension: 0.68, ..Self::neutral() },
             Act::SplitLog => Self { valence: 0.05, arousal: 0.82, dominance: 0.70, openness: 0.40, toward: 0.48, reach: 0.82, height: 0.45, tempo: 1.42, symmetry: 0.88, tension: 0.84, ..Self::neutral() },
             Act::Mine => Self { valence: 0.05, arousal: 0.80, dominance: 0.66, openness: 0.40, toward: 0.50, reach: 0.80, height: 0.30, tempo: 1.40, symmetry: 0.80, tension: 0.84, ..Self::neutral() },
+            Act::Guard | Act::Slash | Act::Backslash | Act::Thrust | Act::Parry | Act::Deflect | Act::Rebound | Act::Reel | Act::DrawSword | Act::Sheathe => Self { valence: -0.10, arousal: 0.86, dominance: 0.60, openness: 0.20, toward: 0.40, reach: 0.70, height: 0.20, tempo: 1.45, symmetry: -0.40, tension: 0.80, ..Self::neutral() },
             Act::Gather => Self { valence: 0.12, arousal: 0.32, dominance: 0.05, openness: 0.10, toward: 0.55, reach: 0.60, height: -0.60, tempo: 0.90, symmetry: -0.40, tension: 0.22, ..Self::neutral() },
             Act::DragLog => Self { valence: -0.05, arousal: 0.52, dominance: 0.30, openness: -0.15, toward: 0.55, reach: 0.40, height: -0.22, tempo: 0.72, symmetry: 0.85, tension: 0.74, ..Self::neutral() },
             Act::Lift | Act::PutDown => Self { arousal: 0.50, dominance: 0.20, toward: 0.50, reach: 0.60, height: -0.55, tempo: 0.85, symmetry: 0.90, tension: 0.60, ..Self::neutral() },

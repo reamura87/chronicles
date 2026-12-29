@@ -1,0 +1,37 @@
+# Debug 001, 30 fps. Three equal takes for a side-by-side comparison.
+# Calm, curious, surprised, worried, angry, then relieved and smiling.
+0.0  scale 1
+0.0  keys F11 6
+0.7  key Insert
+0.8  select 1
+1.0  key F2
+1.3  wear 1
+1.5  key KeyH
+2.1  rec acting
+2.4  wear 23
+3.5  wear 11
+4.5  wear 10
+5.7  wear 7
+7.0  wear 19
+8.1  wear 2
+9.4  cut
+9.5  select 0
+9.6  wear 1
+10.2 rec acting-player
+# Doubt, determination, fear, sadness, then a smile.
+10.6 wear 21
+11.9 wear 27
+13.2 wear 9
+14.5 wear 5
+16.1 wear 2
+17.5 cut
+17.6 select 2
+17.7 wear 1
+18.1 key KeyH
+18.7 rec acting-body
+# Surprise, shyness, then laughter.
+19.0 wear 11
+20.8 wear 13
+23.0 wear 3
+26.0 cut
+26.2 end

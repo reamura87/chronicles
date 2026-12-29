@@ -234,6 +234,14 @@ fn two_who_embrace_or_kiss_meet_softly_and_do_not_sink_into_each_other() {
         (Deed::KissLips, 0.5, 0.),
         (Deed::KissBrow, 0.8, 0.),
         (Deed::KissCheek, 0.5, 0.),
+        (Deed::HighFive, 0.6, 0.),
+        (Deed::Pinky, 0.7, 0.),
+        (Deed::Flower, 0.8, 0.),
+        (Deed::Avow, 0.8, 0.),
+        (Deed::Ring, 0.9, 0.),
+        (Deed::Vows, 0.9, 0.),
+        (Deed::Dance, 0.8, 0.),
+        (Deed::Foreheads, 0.9, 0.),
     ];
     let mut told = Vec::new();
     std::thread::scope(|scope| {
@@ -509,8 +517,11 @@ fn a_kiss_lands_where_it_is_meant_whoever_is_taller() {
     });
     for (name, (off, deep)) in &told {
         // The lips are out before they are quite there.
+        // A long nose keeps them a little farther from a brow.
         let most = if name.starts_with("KissLips") {
             0.013
+        } else if name.starts_with("KissBrow") {
+            0.034
         } else {
             0.030
         };

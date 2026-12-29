@@ -306,6 +306,15 @@ impl Ailing {
         }
     }
 
+    /// Whoever has fainted comes round in so many seconds at the latest.
+    pub(super) fn rouse(&mut self, i: usize, within: f32) {
+        if let Some(c) = self.cases.get_mut(i)
+            && let Some(d) = c.down.filter(|_| c.mortal.is_none())
+        {
+            c.until = c.until.min(d.age + within);
+        }
+    }
+
     /// Whether `i` has fallen and is not on their feet yet, or is dead.
     pub fn lies(&self, i: usize) -> bool {
         self.case(i).is_some_and(|c| c.down.is_some())
@@ -472,7 +481,9 @@ pub(super) fn tend(
     ailing.ensure(count);
     let (mut stands, mut turned) = (vec![None; count], vec![Quat::IDENTITY; count]);
     for (resident, pose) in &poses {
-        if let Some(i) = roster::index_of(&resident.0) && i < count {
+        if let Some(i) = roster::index_of(&resident.0)
+            && i < count
+        {
             stands[i] = Some((pose.passed().min(0.1), stage::Stand::of(pose)));
             turned[i] = pose.turned();
         }
@@ -532,7 +543,9 @@ pub(super) fn tend(
             if let Some(s) = talk.session.as_mut().filter(|s| i == me || s.partner == i) {
                 s.leaving = true;
             }
-            if i != me && far(i, me) < NOTICED {
+            // Whoever falls in a fight falls without a word about it.
+            let fought = folk.bound(i);
+            if i != me && !fought && far(i, me) < NOTICED {
                 let what = if alive && bled {
                     "roboh bersimbah darah"
                 } else if alive {
@@ -694,7 +707,7 @@ fn helpers(
             folk.hasten(by);
             let name = roster::name;
             info!("body: {} goes to help {}", name(by), name(of));
-            if of == me {
+            if of == me && talk.notice.is_none() {
                 talk.notice = Some((format!("{} berlari ke arahmu", name(by)), -1.));
             }
             ailing.help.push(Help {

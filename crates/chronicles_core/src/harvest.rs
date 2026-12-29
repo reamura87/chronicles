@@ -1,6 +1,9 @@
 //! Finite material sources. The region supplies the catalog, while the world
 //! owns depletion and the balances of the individual gatherers.
 pub mod craft;
+pub mod load;
+pub mod minerals;
+pub mod stall;
 use crate::{GroundPoint, WorldState};
 use chronicles_ids::CharacterId;
 use serde::{Deserialize, Serialize};
@@ -29,6 +32,10 @@ impl NodeId {
 #[serde(deny_unknown_fields)]
 pub struct Materials {pub wood:u32,pub stone:u32}
 
+impl Materials {
+    pub fn is_empty(&self)->bool {*self==Self::default()}
+}
+
 impl Source {
     pub fn yield_amount(self)->Materials {
         match self {
@@ -41,6 +48,8 @@ impl Source {
 #[derive(Debug,Default,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarvestLedger {
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    deposits:Vec<minerals::Extraction>,
     #[serde(default)]
     pub technique: craft::Technique,
     #[serde(default)]
@@ -50,6 +59,19 @@ pub struct HarvestLedger {
     #[serde(default)]
     renewed:u64,
     pub(crate) carried:BTreeMap<CharacterId,Materials>,
+    /// Clay and fibre in people's bags.
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    loose:BTreeMap<CharacterId,load::Load>,
+    /// Patches that were picked, and when there is something again.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    picked:Vec<(load::Patch,u64)>,
+    /// Wood and stone that went into buildings.
+    #[serde(default,skip_serializing_if="Materials::is_empty")]
+    built:Materials,
+    /// Wood and stone that no counted tree or boulder gave: in the goods that
+    /// traders brought, and what was picked up loose from the ground.
+    #[serde(default,skip_serializing_if="Materials::is_empty")]
+    brought:Materials,
 }
 
 impl HarvestLedger {
@@ -57,7 +79,12 @@ impl HarvestLedger {
     pub fn carried(&self,owner:&CharacterId)->Materials {
         self.carried.get(owner).copied().unwrap_or_default()
     }
-    pub(crate) fn release(&mut self,owner:&CharacterId) {self.carried.remove(owner); self.products.remove(owner);}
+    pub(crate) fn release(&mut self,owner:&CharacterId) {
+        self.carried.remove(owner);
+        self.products.remove(owner);
+        self.loose.remove(owner);
+        self.release_minerals(owner);
+    }
 
     pub fn nearest(&self,at:GroundPoint,sites:&BTreeSet<NodeId>)->Option<NodeId> {
         sites.iter().filter(|id|!self.removed.contains(id))
@@ -84,15 +111,23 @@ impl WorldState {
     }
 
     pub fn harvest_valid(&self)->bool {
+        if !self.minerals_valid() {return false;}
         let Some(wood)=self.harvest.renewed.checked_mul(u64::from(Source::Tree.yield_amount().wood))
             else {return false;};
-        let mut available=(wood,0_u64);
+        let brought=self.harvest.brought;
+        let Some(wood)=wood.checked_add(u64::from(brought.wood)) else {return false;};
+        let mut available=(wood,u64::from(brought.stone));
         for id in &self.harvest.removed {
             let gain=id.source.yield_amount();
             let Some(total)=available.0.checked_add(u64::from(gain.wood)) else {return false;};
             available.0=total;
             available.1+=u64::from(gain.stone);
         }
+        let built=self.harvest.built;
+        if u64::from(built.wood)>available.0 || u64::from(built.stone)>available.1 {return false;}
+        available.0-=u64::from(built.wood);
+        available.1-=u64::from(built.stone);
+        if self.harvest.loose.iter().any(|(id,l)|!self.characters.contains_key(id) || l.wood+l.stone>0) {return false;}
         for (id, goods) in &self.harvest.products {
             let (wood, stone) = goods.inputs();
             if !self.characters.contains_key(id) || wood > available.0 || stone > available.1 {
@@ -137,6 +172,23 @@ mod tests {
     use super::*;
     use crate::Character;
     use chronicles_time::GameDate;
+
+    #[test]
+    fn mineral_depletion_outlives_the_owner_and_rejects_invalid_claims() {
+        let (mut world,id,mut node)=fixture();
+        let iron=minerals::Mineral::Iron;
+        assert_eq!(world.mine_deposit(&id,node,|_|Some(iron)),Err(HarvestError::Unknown));
+        node.source=Source::Boulder;
+        assert_eq!(world.mine_deposit(&id,node,|_|None),Err(HarvestError::Unknown));
+        assert_eq!(world.mine_deposit(&id,NodeId{x:18,..node},|_|Some(iron)),Err(HarvestError::TooFar));
+        assert_eq!(world.mine_deposit(&id,node,|_|Some(iron)),Ok(iron));
+        assert_eq!(world.mine_deposit(&id,node,|_|Some(iron)),Err(HarvestError::Depleted));
+        assert_eq!(world.harvest.mineral_count(&id,iron),1);
+        world.remove_character(&id).unwrap();
+        assert_eq!(world.harvest.mineral_count(&id,iron),0);
+        assert!(world.harvest.exhausted(node));
+        assert!(world.harvest_valid());
+    }
 
     fn fixture()->(WorldState,CharacterId,NodeId) {
         let mut world=WorldState::default();
@@ -187,7 +239,7 @@ mod tests {
         world.craft(&id, Recipe::Handle).unwrap();
         world.craft(&id, Recipe::StoneAxe).unwrap();
         world.craft(&id, Recipe::WallFrame).unwrap();
-        assert_eq!(world.harvest.goods(&id), Goods { handles: 0, axes: 1, frames: 1 });
+        assert_eq!(world.harvest.goods(&id), Goods { handles: 0, axes: 1, frames: 1, picks: 0 });
         assert_eq!(world.harvest.carried(&id), Materials::default());
         assert_eq!(world.craft(&id, Recipe::WallFrame), Err(CraftError::Wood));
         assert!(world.harvest_valid());
@@ -195,6 +247,23 @@ mod tests {
         assert!(!world.harvest_valid());
         world.remove_character(&id).unwrap();
         assert_eq!(world.harvest.goods(&id), Goods::default());
+    }
+
+    #[test]
+    fn a_pick_costs_a_handle_and_a_stone() {
+        let (mut world, id, tree) = fixture();
+        let rock = NodeId { source: Source::Boulder, ..tree };
+        let sites = BTreeSet::from([tree, rock]);
+        world.gather(&id, tree, &sites).unwrap();
+        world.gather(&id, rock, &sites).unwrap();
+        assert_eq!(world.craft(&id, Recipe::Pick), Err(CraftError::Handle));
+        world.craft(&id, Recipe::Handle).unwrap();
+        world.craft(&id, Recipe::Pick).unwrap();
+        assert_eq!(world.harvest.goods(&id).picks, 1);
+        assert_eq!(world.harvest.carried(&id), Materials { wood: 2, stone: 1 });
+        assert!(world.harvest_valid());
+        world.harvest.products.get_mut(&id).unwrap().picks += 4;
+        assert!(!world.harvest_valid());
     }
 
     #[test]

@@ -35,7 +35,10 @@ fn holding_control_frames_both_eyes_then_restores_the_portrait() {
     keys(&mut app, &[KeyCode::F2], 0);
     let initial = camera(&mut app);
     // All have the same four textures, one of them of cloth.
-    assert_eq!(app.world().resource::<Assets<Image>>().len(), 4);
+    assert_eq!(
+        app.world().resource::<Assets<Image>>().len(),
+        4 + build::signs()
+    );
     keys(&mut app, &[KeyCode::ControlLeft], 0);
     let close = camera(&mut app);
     assert!(initial.translation.distance(close.translation) > 0.15);
@@ -208,6 +211,17 @@ fn forty_field_faces_gain_neutral_sliders_and_new_values_round_trip() {
     assert!(edits == serde_json::from_slice::<Edits>(&payload).unwrap());
 }
 
+/// Leafs through the pages until this one is open.
+fn turn_to(app: &mut App, name: &str) {
+    for _ in panel::ORDER {
+        if panel::SECTIONS[app.world().resource::<Editor>().section].0 == name {
+            return;
+        }
+        keys(app, &[KeyCode::PageDown], 16);
+    }
+    panic!("no page {name}");
+}
+
 #[test]
 fn legacy_save_keeps_all_five_styles_and_neutral_proportions() {
     for n in 0..5 {
@@ -218,8 +232,8 @@ fn legacy_save_keeps_all_five_styles_and_neutral_proportions() {
         let v = edits.0[&direct::actor(0)];
         assert_eq!(profile::cut(v[6]), n as usize);
         assert_eq!(
-            &v[profile::LEGACY_COUNT..],
-            &[50; COUNT - profile::LEGACY_COUNT]
+            v[profile::LEGACY_COUNT..],
+            profile::neutral()[profile::LEGACY_COUNT..]
         );
         assert_eq!(v[8], 22);
         let bytes = serde_json::to_vec(&edits).unwrap();
@@ -243,7 +257,10 @@ fn body_format_preserves_all_previous_fields_and_new_choices_round_trip() {
     let mut saved: Edits = serde_json::from_slice(&payload).unwrap();
     let v = saved.0.get_mut(&id).unwrap();
     assert_eq!(&v[..profile::BODY_COUNT], old.as_slice());
-    assert!(v[profile::BODY_COUNT..].iter().all(|&x| x == 50));
+    assert_eq!(
+        v[profile::BODY_COUNT..],
+        profile::neutral()[profile::BODY_COUNT..]
+    );
     v[profile::IRIS] = profile::slot(11, profile::IRIS_STOPS);
     v[profile::BRIDGE] = 19;
     v[profile::LIP_VOLUME] = 82;
@@ -260,7 +277,10 @@ fn saved_faces_keep_their_original_lips_and_new_edits_round_trip() {
     let v = saved.0.get_mut(&id).unwrap();
     assert_eq!(&v[..profile::CORNER_COUNT], old.as_slice());
     let lips = profile::LIP_SHAPE..profile::LIP_SHAPE + 6;
-    assert!(v[profile::LIP_SHAPE..].iter().all(|&x| x == 50));
+    assert_eq!(
+        v[profile::LIP_SHAPE..],
+        profile::neutral()[profile::LIP_SHAPE..]
+    );
     let count = choice_count(profile::LIP_SHAPE).unwrap();
     assert_eq!(
         profile::LIP_SHAPES[profile::choice(v[profile::LIP_SHAPE], count)],
@@ -303,7 +323,17 @@ fn sections_cover_every_setting_once_and_choices_round_trip() {
         .flat_map(|s| s.1.iter().copied())
         .collect();
     ids.sort();
-    assert_eq!(ids, (0..=moves::FIELD).collect::<Vec<_>>());
+    // The colours that are mixed have the wheel.
+    let rows = (0..profile::DYES)
+        .chain(profile::DYED_COUNT..COUNT)
+        .chain(COUNT..=moves::FIELD);
+    assert_eq!(ids, rows.collect::<Vec<_>>());
+    let mut tabs = panel::ORDER;
+    tabs.sort();
+    assert_eq!(
+        tabs.to_vec(),
+        (0..panel::SECTIONS.len()).collect::<Vec<_>>()
+    );
     for n in [
         profile::SKINS.len(),
         profile::CUTS.len(),
@@ -311,6 +341,10 @@ fn sections_cover_every_setting_once_and_choices_round_trip() {
         profile::LIP_SHAPES.len(),
         profile::BROWS.len(),
         profile::IRIS_STOPS,
+        profile::NOSES.len(),
+        profile::SCARS.len(),
+        profile::DYE_LOTS.len(),
+        profile::HEADS.len(),
     ] {
         for j in 0..n {
             assert_eq!(j, profile::choice(profile::slot(j, n), n));
@@ -329,7 +363,7 @@ fn wheel_and_arrows_edit_the_visible_row_without_replacing_the_rig() {
         .add_systems(Startup, spawn);
     let mut win = Window::default();
     win.resolution.set(960., 540.);
-    win.set_cursor_position(Some(panel::ORIGIN + Vec2::new(70., 135.)));
+    win.set_cursor_position(Some(panel::ORIGIN + Vec2::new(70., panel::TOP + 9.)));
     app.world_mut().spawn(win);
     keys(&mut app, &[KeyCode::F2], 16);
     let rigs = |a: &mut App| {
@@ -345,7 +379,7 @@ fn wheel_and_arrows_edit_the_visible_row_without_replacing_the_rig() {
         9,
         "the skin, the clothes and the waist of three people"
     );
-    keys(&mut app, &[KeyCode::PageDown], 16);
+    turn_to(&mut app, "Body");
     app.world_mut()
         .resource_mut::<AccumulatedMouseScroll>()
         .delta
@@ -364,13 +398,27 @@ fn wheel_and_arrows_edit_the_visible_row_without_replacing_the_rig() {
         .resource_mut::<ButtonInput<MouseButton>>()
         .reset_all();
     let data = |a: &App| a.world().resource::<Edits>().0[&direct::actor(0)];
-    assert_eq!(data(&app)[profile::MUSCLE], 19);
+    assert_eq!(data(&app)[9], 19);
     keys(&mut app, &[KeyCode::ArrowRight], 16);
-    assert_eq!(data(&app)[profile::MUSCLE], 21);
-    keys(&mut app, &[KeyCode::PageDown], 16);
+    assert_eq!(data(&app)[9], 21);
+    turn_to(&mut app, "Hair");
+    let made = |a: &App| profile::style(&data(a));
+    assert_eq!(made(&app), profile::OWN);
+    keys(&mut app, &[KeyCode::ArrowDown], 16);
     let old = data(&app)[6];
     keys(&mut app, &[KeyCode::ArrowRight], 16);
     assert_ne!(data(&app)[6], old);
+    assert_ne!(made(&app), profile::OWN);
+    // Chance gives another design each time, and leaves the colour.
+    let mut last = data(&app);
+    for _ in 0..3 {
+        keys(&mut app, &[KeyCode::KeyR], 16);
+        let now = data(&app);
+        assert_eq!(made(&app), profile::OWN);
+        assert_ne!(now[profile::DESIGN], last[profile::DESIGN]);
+        assert_eq!(now[7], last[7]);
+        last = now;
+    }
     assert_eq!(original, rigs(&mut app));
 }
 
@@ -402,7 +450,7 @@ fn the_body_page_shows_somebody_who_lives_and_goes_where_they_are_told() {
         far
     };
     keys(&mut app, &[KeyCode::F2], 16);
-    keys(&mut app, &[KeyCode::PageDown], 16);
+    turn_to(&mut app, "Body");
     assert_eq!(app.world().resource::<Editor>().fields()[0], moves::FIELD);
     let [breath, _, hand] = sway(&mut app, 240);
     assert!(breath > 0.001 && hand > 0.10, "{breath} {hand}");
@@ -441,7 +489,8 @@ fn procedural_studio_hotkeys_work_for_all_residents() {
         sexes.insert(entry.id.clone(), is_male);
     }
     let mut cast = figure::Cast::default();
-    cast.profiles = profile::build_with_sex(engine.world(), roster.world_seed, &Edits::default(), &sexes);
+    cast.profiles =
+        profile::build_with_sex(engine.world(), roster.world_seed, &Edits::default(), &sexes);
 
     let mut app = App::new();
     app.insert_resource(Time::<()>::default())
@@ -455,7 +504,10 @@ fn procedural_studio_hotkeys_work_for_all_residents() {
         .insert_resource(Edits::default())
         .insert_resource(viewpoint::View::default())
         .add_systems(Startup, spawn)
-        .add_systems(Update, (roster::sync_active, input, viewpoint::look, draw).chain());
+        .add_systems(
+            Update,
+            (roster::sync_active, input, viewpoint::look, draw).chain(),
+        );
     app.edit_schedule(Update, |s| {
         s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
     });
@@ -536,4 +588,96 @@ fn procedural_studio_hotkeys_work_for_all_residents() {
     assert!(app.world().resource::<viewpoint::View>().blink_closure() > 0.5);
 
     roster::Roster::classic().activate();
+}
+
+#[test]
+fn older_faces_keep_their_cut_and_a_design_is_saved() {
+    let id = direct::actor(1);
+    let mut old = vec![50u8; profile::OUTFIT_COUNT];
+    old[6] = profile::cut_slot(12);
+    let bytes = serde_json::to_vec(&BTreeMap::from([(id.clone(), old)])).unwrap();
+    let mut saved: Edits = serde_json::from_slice(&bytes).unwrap();
+    let mut p = profile::generate(preview_engine(true).world(), profile::SEED)[&id];
+    assert_eq!(p.style, profile::OWN);
+    p.edit(saved.0[&id]);
+    assert_eq!(p.style, 12);
+    // The first measure that is moved makes it a design that starts there.
+    let mut looks = p.sliders;
+    looks[profile::WAVE] = 90;
+    dressing(&mut looks, &p);
+    assert_eq!(profile::style(&looks), profile::OWN);
+    assert_eq!(looks[profile::WAVE], 90);
+    assert_eq!(looks[profile::TIE], profile::like(12)[11]);
+    saved.0.insert(id.clone(), looks);
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    assert!(saved == serde_json::from_slice::<Edits>(&bytes).unwrap());
+    // And a ready cut takes its place again.
+    p.edit(looks);
+    let mut looks = p.sliders;
+    looks[6] = profile::cut_slot(2);
+    dressing(&mut looks, &p);
+    assert_eq!(profile::style(&looks), 2);
+}
+
+#[test]
+fn the_newer_measures_start_neutral_and_older_faces_keep_theirs() {
+    let id = direct::actor(1);
+    let world = preview_engine(true);
+    let born = profile::generate(world.world(), profile::SEED)[&id];
+    let old = born.sliders[..profile::TONE_COUNT].to_vec();
+    let bytes = serde_json::to_vec(&BTreeMap::from([(id.clone(), old)])).unwrap();
+    let saved: Edits = serde_json::from_slice(&bytes).unwrap();
+    let kept = saved.0[&id];
+    assert_eq!(
+        kept[profile::TONE_COUNT..],
+        profile::neutral()[profile::TONE_COUNT..]
+    );
+    let mut p = born;
+    p.edit(kept);
+    assert!(
+        profile::Dye::ALL
+            .into_iter()
+            .all(|dye| p.dyed(dye).is_none())
+    );
+    // Every ready cut is told by its place on the slider, the new ones too.
+    for (style, name) in profile::CUTS.iter().enumerate() {
+        let mut looks = p.sliders;
+        looks[profile::MADE] = 50;
+        looks[6] = profile::cut_slot(style);
+        assert_eq!(profile::style(&looks) as usize, style, "{name}");
+    }
+}
+
+#[test]
+fn a_page_of_the_face_can_be_drawn_by_chance() {
+    let mut app = direct_app();
+    app.init_resource::<Assets<Image>>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>();
+    keys(&mut app, &[KeyCode::F2], 16);
+    turn_to(&mut app, "Nose");
+    let page = app.world().resource::<Editor>().section;
+    let who = app.world().resource::<ResidentSelection>().0;
+    let id = direct::actor(who);
+    let before = app.world().resource::<figure::Cast>().profiles[&id].sliders;
+    keys(&mut app, &[KeyCode::KeyT], 16);
+    let after = app.world().resource::<Edits>().0[&id];
+    let moved: Vec<_> = (0..COUNT).filter(|&i| before[i] != after[i]).collect();
+    assert!(moved.len() > 5);
+    assert!(moved.iter().all(|i| panel::SECTIONS[page].1.contains(i)));
+}
+
+#[test]
+fn residents_do_not_share_their_hair() {
+    let world = preview_engine(true);
+    let all = profile::generate(world.world(), profile::SEED);
+    let mut hair: Vec<_> = all
+        .values()
+        .map(|p| p.sliders[profile::DESIGN].to_vec())
+        .collect();
+    let count = hair.len();
+    hair.sort();
+    hair.dedup();
+    assert_eq!(hair.len(), count);
+    assert!(all.values().all(|p| p.style == profile::OWN));
 }

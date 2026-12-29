@@ -69,7 +69,11 @@ impl Brush {
     }
     fn mesh(self) -> Mesh {
         let count = self.positions.len();
-        Mesh::new(PrimitiveTopology::TriangleList, default())
+        // Made anew in every picture: it moves to the renderer, uncopied.
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::RENDER_WORLD,
+        )
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 1., 0.]; count])
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
@@ -103,7 +107,7 @@ impl Field<'_> {
         let origin = (self.center / step).floor().as_ivec2();
         let right = *self.eye.right();
         let up = *self.eye.up();
-        let air = breeze::velocity(self.center, t)+vortex(self.weather.storm,self.center)*0.13;
+        let air = self.weather.air(self.center, t)+vortex(self.weather.storm,self.center)*0.13;
         let wind = air * (0.55 + self.weather.rain() * 0.97);
         let brightness = 0.50 + 0.5 * self.day;
         for j in origin.y - radius..=origin.y + radius {
@@ -128,6 +132,18 @@ impl Field<'_> {
                 }
                 let edge = smooth((extent - q.distance(self.center)) * 0.48);
                 if edge == 0. {
+                    continue;
+                }
+                // Whatever is off to the side is so at any height, and need
+                // not ask for the ground, which is most of the work.
+                let flat = (q - self.eye.translation.xz()).extend(0.).xzy();
+                let ahead = self.eye.forward().dot(flat) + self.eye.forward().y.abs() * 30.;
+                let widest = if self.portrait_lens {
+                    ahead * 0.81
+                } else {
+                    self.height
+                };
+                if ahead < 0.3 || flat.dot(right).abs() > widest * 1.36 {
                     continue;
                 }
                 let floor = self.control.floor(q.x,q.y,true);
@@ -260,7 +276,7 @@ pub(super) fn draw(
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let (mesh, visible) = &mut *emitter;
-    if view.portrait() || w.rain().max(w.snow()).max(w.flash) < 0.015 {
+    if control.cave.is_some() || view.portrait() || w.rain().max(w.snow()).max(w.flash) < 0.015 {
         **visible = Visibility::Hidden;
         return;
     }
@@ -287,9 +303,11 @@ pub(super) fn draw(
         return;
     }
     **visible = Visibility::Visible;
-    if let Some(existing) = meshes.get_mut(&mesh.0) {
-        *existing = m.mesh();
-    } else {
+    if mesh.0 == Handle::default() {
         mesh.0 = meshes.add(m.mesh());
+    } else {
+        meshes.insert(mesh.0.id(), m.mesh());
+        // Insert reports Added; Modified frees what the card had before.
+        let _ = meshes.get_mut(&mesh.0);
     }
 }

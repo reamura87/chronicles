@@ -5,6 +5,7 @@
 //! cell `(gx, gz)` covers `[origin.x + gx*10 ..= origin.x + (gx+1)*10]` along X
 //! and `[origin.z + gz*10 ..= origin.z + (gz+1)*10]` along Z.
 
+use crate::sacred::Purpose;
 use chronicles_core::{GroundPoint, WalkRect};
 use chronicles_mind::culture::CultureKey;
 use chronicles_mind::era::Era;
@@ -356,6 +357,13 @@ pub struct Blueprint {
     pub culture: CultureKey,
     pub seed: u64,
     pub roof: RoofStyle,
+    /// How many storeys it has. Only the lowest is drawn here, the others
+    /// follow from it (`storey`).
+    #[serde(default = "one")]
+    pub floors: u8,
+    /// What it is for. Older saves know only homes.
+    #[serde(default)]
+    pub purpose: Purpose,
     #[serde(with = "map_entries")]
     pub cells: BTreeMap<(i8, i8), RoomKind>,
     #[serde(with = "map_entries")]
@@ -363,6 +371,10 @@ pub struct Blueprint {
     pub fixtures: Vec<Fixture>,
     #[serde(default)]
     pub design_notes: Vec<String>,
+}
+
+fn one() -> u8 {
+    1
 }
 
 mod map_entries {
@@ -406,6 +418,8 @@ impl Blueprint {
             culture,
             seed,
             roof: RoofStyle::Auto,
+            floors: 1,
+            purpose: Purpose::Home,
             cells: BTreeMap::new(),
             walls: BTreeMap::new(),
             fixtures: Vec::new(),
@@ -633,12 +647,8 @@ impl Blueprint {
         // Pick the cell closest to the centroid that does not hold a bulky fixture.
         let cx = halls.iter().map(|c| f32::from(c.0)).sum::<f32>() / halls.len() as f32;
         let cz = halls.iter().map(|c| f32::from(c.1)).sum::<f32>() / halls.len() as f32;
-        let free = |cell: (i8, i8)| {
-            !self
-                .fixtures
-                .iter()
-                .any(|f| f.cell == cell && !matches!(f.kind, FixtureKind::Rug | FixtureKind::Lamp))
-        };
+        let full = self.full_cells();
+        let free = |cell: (i8, i8)| !full.contains(&cell);
         halls
             .iter()
             .copied()
@@ -652,15 +662,11 @@ impl Blueprint {
             .map(|(x, z)| self.cell_center(x, z))
     }
 
-    /// All distinct indoor walkable cell centers, sorted deterministically so
-    /// cells without bulky fixtures come first (preferring Bedroom, Hall,
-    /// Study, Kitchen, then Storage).
+    /// All distinct indoor walkable cell centers, without those that
+    /// furniture fills, sorted deterministically (Bedroom, Hall, Study,
+    /// Kitchen, then Storage).
     pub fn interior_walk_points(&self) -> Vec<GroundPoint> {
-        let has_bulky = |cell: (i8, i8)| {
-            self.fixtures
-                .iter()
-                .any(|f| f.cell == cell && !matches!(f.kind, FixtureKind::Rug | FixtureKind::Lamp))
-        };
+        let full = self.full_cells();
         let room_rank = |kind: RoomKind| -> u8 {
             match kind {
                 RoomKind::Bedroom => 0,
@@ -677,7 +683,11 @@ impl Blueprint {
             .filter(|(_, k)| k.is_indoor())
             .map(|(&c, &k)| (c, k))
             .collect();
-        cells.sort_by_key(|&(c, k)| (u8::from(has_bulky(c)), room_rank(k), c.0, c.1));
+        // Nobody stands in a bed or on a table.
+        if cells.iter().any(|(c, _)| !full.contains(c)) {
+            cells.retain(|(c, _)| !full.contains(c));
+        }
+        cells.sort_by_key(|&(c, k)| (room_rank(k), c.0, c.1));
         cells
             .into_iter()
             .map(|((x, z), _)| self.cell_center(x, z))
@@ -748,77 +758,6 @@ impl Blueprint {
             return Err(BlueprintError::UnreachableInterior);
         }
         Ok(())
-    }
-
-    /// Collision rectangles in world decimetres for a completed building.
-    /// Solid and Window walls block movement; Doorways and Arches leave a
-    /// wide walkable 0.7 m opening so both player WASD and NPC BFS pass freely.
-    pub fn walk_obstacles(&self) -> Vec<WalkRect> {
-        let mut out = Vec::new();
-        for (&edge, &kind) in &self.walls {
-            let x0 = self.origin.x + i32::from(edge.x) * 10;
-            let z0 = self.origin.z + i32::from(edge.z) * 10;
-            match (edge.axis, kind) {
-                (WallAxis::Horizontal, WallKind::Solid | WallKind::Window) => {
-                    out.push(WalkRect {
-                        min: GroundPoint { x: x0, z: z0 - 1 },
-                        max: GroundPoint {
-                            x: x0 + 10,
-                            z: z0 + 1,
-                        },
-                    });
-                }
-                (WallAxis::Vertical, WallKind::Solid | WallKind::Window) => {
-                    out.push(WalkRect {
-                        min: GroundPoint { x: x0 - 1, z: z0 },
-                        max: GroundPoint {
-                            x: x0 + 1,
-                            z: z0 + 10,
-                        },
-                    });
-                }
-                (WallAxis::Horizontal, WallKind::Doorway | WallKind::Arch) => {
-                    // Leave [x0+2 ..= x0+8] completely walkable; jamb posts only at corners.
-                    out.push(WalkRect {
-                        min: GroundPoint { x: x0, z: z0 - 1 },
-                        max: GroundPoint {
-                            x: x0 + 1,
-                            z: z0 + 1,
-                        },
-                    });
-                    out.push(WalkRect {
-                        min: GroundPoint {
-                            x: x0 + 9,
-                            z: z0 - 1,
-                        },
-                        max: GroundPoint {
-                            x: x0 + 10,
-                            z: z0 + 1,
-                        },
-                    });
-                }
-                (WallAxis::Vertical, WallKind::Doorway | WallKind::Arch) => {
-                    out.push(WalkRect {
-                        min: GroundPoint { x: x0 - 1, z: z0 },
-                        max: GroundPoint {
-                            x: x0 + 1,
-                            z: z0 + 1,
-                        },
-                    });
-                    out.push(WalkRect {
-                        min: GroundPoint {
-                            x: x0 - 1,
-                            z: z0 + 9,
-                        },
-                        max: GroundPoint {
-                            x: x0 + 1,
-                            z: z0 + 10,
-                        },
-                    });
-                }
-            }
-        }
-        out
     }
 
     /// World-space bounding boxes `(center_x, center_z, half_x, height, half_z)` of

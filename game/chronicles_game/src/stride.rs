@@ -77,6 +77,11 @@ impl Crowd<'_> {
 }
 
 impl Pose {
+    /// Whether they go faster than anybody walks.
+    pub(crate) fn hurries(&self) -> bool {
+        self.trail.runs()
+    }
+
     /// Goes on by itself: after the place in the world, a step or two toward
     /// somebody and back again, and round to what it goes to or faces.
     pub(super) fn goes(
@@ -103,7 +108,8 @@ impl Pose {
         // down, and takes the last steps as fast.
         let aids = direction.aids.is_some();
         let slows = direction.toward.is_some() && self.trail.speed.length() < 1.7;
-        let bound = bound.filter(|_| !(aids && slows));
+        let faces = direction.fights && direction.toward.is_some();
+        let bound = bound.filter(|_| !(aids && slows || faces && self.trail.speed.length() < 2.6));
 
         // Who has somebody at the back turns round before they go there.
         let back = direction.toward.map_or(0., |to| {
@@ -117,7 +123,7 @@ impl Pose {
         };
         // Whoever goes somewhere walks round those who are in the way. Who
         // stands at their own place is walked round. Skip O(N) checks for far LOD.
-        let own = direction.aside == Vec3::ZERO && !direction.awake;
+        let own = direction.aside == Vec3::ZERO && !direction.awake && !direction.fights;
         let moves = self.trail.speed.length() > 0.15 || self.aside != Vec3::ZERO;
         let near = self.lod <= 1;
         let dodge_move = if near && own && moves {
@@ -209,8 +215,10 @@ impl Pose {
                 self.bound = Some(yaw);
                 // Hands that are to get hold of something need all of the
                 // body before it. For anything else a look will do.
-                let hands = direction.act.is_some_and(|d| d.act.by_hand());
-                self.facing = if aids || hands || direction.lies.is_some() {
+                // A hand raised to the speaker's own face doesn't need the
+                // last few degrees of a full-body turn on a settled mark.
+                let hands = !direction.planted && direction.act.is_some_and(|d| d.act.by_hand());
+                self.facing = if aids || hands || faces || direction.lies.is_some() {
                     self.swivel.step(from, yaw, still, wall)
                 } else {
                     self.swivel.stands(from, yaw, still, wall)

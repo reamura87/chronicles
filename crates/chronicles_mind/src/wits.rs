@@ -19,9 +19,12 @@ pub const SLOW: f32 = 0.35;
 /// Above this a person is sharp.
 pub const SHARP: f32 = 0.65;
 /// The longest an ordinary or sharp person takes before answering, in seconds.
-pub const ORDINARY_PAUSE: f32 = 2.0;
+pub const ORDINARY_PAUSE: f32 = 0.9;
 /// The longest a slow person takes before answering, in seconds.
-pub const SLOW_PAUSE: f32 = 4.8;
+pub const SLOW_PAUSE: f32 = 1.6;
+
+/// Nobody answers sooner: in talk, people leave about a fifth of a second.
+pub const LEAST_PAUSE: f32 = 0.2;
 
 const BORN: u64 = 0x5717;
 const LINE: u64 = 0x5718;
@@ -87,20 +90,20 @@ pub fn quickness(p: &Person, today: GameDate) -> f32 {
 /// line.
 pub fn pause(p: &Person, today: GameDate, line: u64) -> f32 {
     let quick = quickness(p, today);
-    let mut t = 0.7 + 3.0 * (1.0 - quick).powi(2);
-    t += 0.4 * (facet_or(p, Facet::Prudence, p.traits.conscientiousness) - 0.5);
+    let mut t = 0.3 + 1.15 * (1.0 - quick).powi(2);
+    t += 0.15 * (facet_or(p, Facet::Prudence, p.traits.conscientiousness) - 0.5);
     match p.affect.dominant() {
-        Some((Emotion::Anger, v)) => t -= 0.4 * v,
-        Some((Emotion::Fear | Emotion::Shame, v)) => t += 0.5 * v,
+        Some((Emotion::Anger, v)) => t -= 0.15 * v,
+        Some((Emotion::Fear | Emotion::Shame, v)) => t += 0.25 * v,
         _ => {}
     }
-    t *= 0.88 + 0.24 * roll(key(p), &[LINE, line]);
+    t *= 0.82 + 0.36 * roll(key(p), &[LINE, line]);
     let longest = if Wit::of(quick) == Wit::Slow {
         SLOW_PAUSE
     } else {
         ORDINARY_PAUSE
     };
-    t.clamp(0.5, longest)
+    t.clamp(LEAST_PAUSE, longest)
 }
 
 /// Letters a second as the person speaks: the quick and lively faster, the
@@ -185,13 +188,13 @@ mod tests {
                 } else {
                     ORDINARY_PAUSE
                 };
-                assert!((0.5..=longest).contains(t), "{w:?} paused {t}");
+                assert!((LEAST_PAUSE..=longest).contains(t), "{w:?} paused {t}");
             }
             pauses.iter().sum::<f32>() / pauses.len() as f32
         };
         let (slow, ordinary, sharp) = (mean(Wit::Slow), mean(Wit::Ordinary), mean(Wit::Sharp));
         assert!(
-            slow > ordinary + 0.6 && ordinary > sharp,
+            slow > ordinary + 0.2 && ordinary > sharp,
             "{slow} {ordinary} {sharp}"
         );
         for p in &adults {

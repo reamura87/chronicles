@@ -634,7 +634,7 @@ It finds a server on the usual local ports, loads the model before the first lin
 
 | Variable | Purpose |
 |---|---|
-| `CHRONICLES_LLM_URL` | Server address; unset tries ports 11434, 9931, 8080, 1234 and 5001 on 127.0.0.1, then starts the server in `tools/llm` (Stage 33.5) |
+| `CHRONICLES_LLM_URL` | Server address; unset starts the game's own model in `tools/llm` (Stage 51), or without it tries ports 11434, 9931, 8080, 1234 and 5001 on 127.0.0.1 |
 | `CHRONICLES_LLM_API` | `ollama` or `openai`; unset detects it |
 | `CHRONICLES_LLM_MODEL` | Model name; unset uses the default on Ollama, or the model the server serves |
 | `CHRONICLES_LLM_TIMEOUT_SECS` | Longest wait for one reply |
@@ -644,7 +644,7 @@ It finds a server on the usual local ports, loads the model before the first lin
 
 The whole workspace keeps MSRV 1.85.
 
-**Harness.** Run `tools/llm/setup.ps1` once (Stage 33.5; Ollama with `qwen3:4b-instruct-2507-q4_K_M` also works), then try `cargo run -p chronicles_voice --bin talk -- --era medieval --lang id`. `/cuaca <cerah|hujan|badai|siklon|banjir|kemarau>` changes the weather. Add `--offline` to run without the voice, or `--debug` to show the judgement.
+**Harness.** Run `setup.ps1` once (Stage 33.5; Ollama with `qwen3:4b-instruct-2507-q4_K_M` also works), then try `cargo run -p chronicles_voice --bin talk -- --era medieval --lang id`. `/cuaca <cerah|hujan|badai|siklon|banjir|kemarau>` changes the weather. Add `--offline` to run without the voice, or `--debug` to show the judgement.
 
 **Performance.** With `chronicles_mind` at opt-level 3, one simulated day costs about 0.5 ms for 100 people and 15 ms for 1,000. Bond upkeep is spread across the week, so there is no weekly spike.
 
@@ -779,7 +779,41 @@ A live player day uses 7,200 fixed steps at 0.5 s each. The calendar, daylight, 
 
 `planet.rs` keeps signed decimetres in the simulation and save. It subtracts a moving integer origin before projecting to local Bevy positions. The 5 × 5 active tiles use 16 m sides. Longitude repeats after 40,075,264 m and latitude reaches ±90° at 10,001,920 m from the equator. This cylindrical projection preserves east–west game distance at every latitude. It uses fictional seeded geography and a common world clock. The equatorial scale approximates [Earth's circumference](https://pwg.gsfc.nasa.gov/stargaze/Srotfram1.htm).
 
-Inside the original basin, the detailed soil, flood, river and cyclone models retain their compressed climate zones. Outside, periodic fields generate continents, temperature, moisture, elevation and ocean. The weather presentation uses geographic latitude and a seasonal ocean anomaly. Ocean crossings automatically display a generated skiff. Stage 33.9 adds regional drainage. Sailing physics and long-distance NPC routes remain future work.
+Seeded worlds use the same continental shelf, island arcs, folded mountain belts, temperature and rainfall fields for the atlas and playable terrain. Latitude, maritime exposure and elevation shape large regions. The original river valley retains its editable soil and drainage, with its outlet facing the sea and uplands connecting to the continental interior. Only the classic test seed keeps a compressed tour of climate zones. The weather uses geographic latitude and a seasonal ocean anomaly. Ocean crossings display a generated skiff. Sailing physics and long-distance NPC routes remain future work.
+
+Since Stage 53 new worlds take their continents, climates and towns from `planet/plates.rs`; older seeds keep the fields above. `country.rs` lays out each town and its land when somebody comes near. These towns have no simulated residents yet.
+
+Press `/` to view the world atlas or run `chronicles_game --seed 4217 --export-atlas <path.png>` to export it outside the repository. The atlas samples regional relief and omits local edits. The terrain mesh continues into nested mountain grids out to 16,384 m. Entering a distant mountain's region replaces the coarse grid with detailed ground sampled at the same coordinates. The previous terrain formula is retained only to recognize harvested tree IDs in older saves. Distant geography can differ when loading those saves.
+
+Dry uplands support cave mouths. Press `.` to show the bearing and distance to a nearby entrance. Approach the low end of the ramp at normal walking speed. A second sheet of floor and ceiling triangles forms branches under the walkable hillside, using the same global decimetre position, local origin, daylight and game clock. The save records which level the player occupies. The regional generator supplies the locations and kinds of veins. Three left-click pick strikes extract one item. The harvest ledger stores one receipt per exhausted deposit and the owner of its iron, copper, gold, silver, coal or quartz. Inventory and depletion use these same receipts. In solo mode, craft a pick with `0` and open the inventory with `J`.
+
+Each vein renders as one pile of a single mineral or a cluster of quartz crystals. Landed blows remove successive layers. Partial damage follows the current quarry session and only exhaustion persists in the save. Dripstone follows the floor and ceiling triangles. Stalagmites and joined columns grow along passage edges, with shorter stalactites above the walking route. These calcite formations are scenery. To preview mining with a temporary pick, use `--debug-004 --seed 4217 --fresh --cave-004 --ore-004` or replace `--ore-004` with `--deep-004 --crystal-004` for deep quartz. The preview pick is excluded from saves.
+
+### Mountain terrain and climate
+
+The planet generator places composite cones, shield volcanoes, calderas and steep ridges before routing drainage. Erosion fans, subsidiary ridges, folds, scree and glacial troughs break up the silhouette. Folded beds and rocky shelves fade out at river banks. A switchback path is cut into each mountain flank. Its centreline controls the grade, exposed soil, stones and exclusion of vegetation. Altitude, exposure, moisture, slope and temperature govern the transition from trees through heath to snow and ice. The latitude-dependent upwind profile drives precipitation, runoff, drying, gusts and vegetation. Windward air is cooler and wetter. On descent, Föhn winds warm and dry the leeward slopes.
+
+The highlands use the saved water clock. Each vent has a deterministic phase within a 365-day game cycle. A vent emits for one sixth of a game day. The late cooling phase leaves basalt and a temporary burn scar. Three bounded downhill traces start at the rim and stop at closed basins. The same paths drive the visual flow, plant and harvest exclusions, and wildlife avoidance. Ash follows the regional prevailing wind and settles downwind. Active foreground tiles refresh at watershed steps. The GPU animates lava, the plume, ejecta and local ash on a cached mesh per visible eruption.
+
+Cold, moist cirques feed valley ice. A weighted sample of seasonal temperature and moisture over the last month controls accumulation and ablation six times per game day. Ice follows the valley axis, with faster motion in the middle than at the sides. Surface height, fractures, snow cover, soil and runoff respond to these samples. These are bounded game models. They reconstruct a site without a persistent per-vertex history or offline fluid solver. Meltwater enters the regional runoff model, never the resident water ledger directly. Wild goats use the goat rig and avoid people.
+
+Run `cargo run -p chronicles_game -- --debug-004 --seed 4217 --fresh --highlands-004` to start beside a highland cave with autosave disabled. Add `--mouth-004` to enter the ramp or `--cave-004 --deep-004 --crystal-004` to inspect the deep workings. To visit a generated mountain, add one of `--strato-004`, `--shield-004`, `--caldera-004`, `--peak-004`, `--trail-004` or `--snow-004`. These switches search the seeded terrain. An unsuccessful search falls back to a cave. Only `--capture-004` with this highland preview fixes the lighting at 11:00 and frames the landscape automatically.
+
+Use `--range-004` to start at a mountain pass. Combine it with `--trail-004` for the ground-level view during capture. Where two adjacent folded peaks meet, both regions sample the same winding divide with subsidiary summits, a lower saddle and side valleys. The pass path uses the same grading and habitat exclusions as the climbing paths. The divide stays clear of the original glacial basins, volcanic vents and coastal shelf.
+
+Use `--eruption-004` for an active composite cone, optionally combined with `--shield-004` or `--caldera-004`. Use `--lava-004` for a view beside a flowing channel. The selected vent starts partway through the eruption. Compare `--glacier-004` and `--thaw-004` on the same seed to see the same valley at the initial epoch and with a local summer offset. These debug switches require `--debug-004 --highlands-004`. Press `F6` outdoors for the landform, elevation, temperature, wind exposure, trail, ice and local eruption conditions.
+
+On dry highland ground, freeze-thaw debris collects below exposed cliffs. The terrain atlas has separate snow and scree swatches with matching albedo, normals, roughness and cavity maps. Settled snow raises the shared watershed and walking surface. Accumulation depends on climate, shelter and trail compaction. In solo survival deep powder slows travel and limits running. Steps use the material at the feet. The last twelve snow footprints are local visual data. Fresh snowfall gradually fills the oldest impressions first, even after the ground is fully covered. Leaving snow or rebasing clears them. Caves shelter the player from falling precipitation. F6 reports the local depth. No height map or track history is stored in saves.
+
+Use `--foothill-004` for the vegetated lower slope, `--scree-004` for the debris belt and `--snow-004` for a cold shelf on the same seeded peak. With `--capture-004` the camera stays near the character. Add `--aerial-004` for the whole mountain, or `--walk-004` with the snow capture to walk after the in-memory reload. `--snowfall-004` selects the snow shelf and explicitly previews falling snow. Natural weather continues to use the regional forecast in `--snow-004`.
+
+Distant continental rings retain the original height samples at their shared boundaries. Within the rings, projected bends on upland edges receive a shared cubic midpoint and an adjacent triangle fan. The extra vertices reuse sampled heights and colours on a ring rebuild. They have no effect on collision, runoff or the near walking surface.
+
+On each fixed world tick, every living resident accumulates a reversible cold load from local seasonal air, wind and wet exposure. Cold uses the taiga to polar temperature band and existing nature thresholds for shelter and hypothermia. It reduces available strength and travel speed and prevents sprinting during hypothermia. Cold alone cannot kill or transmit an illness. Warm ground, caves and completed intact indoor cells allow gradual recovery without healing wounds. The building collision rebuild also indexes these cells and shelter destinations. Older saves default to zero cold load. The rig blends in shivering, and at the two closest detail levels exhalation drives a shared, bounded pool of wind-blown condensation.
+
+For the same summit after half a game hour of exposure, use `--hypothermia-004` in place of `--snow-004`. F6 reports the accumulated cold load. This preview uses the site's actual climate. Add `--capture-004 --stability-004` from a working directory outside the repository to exercise reload and capture the breathing cycle.
+
+Use `--ash-004` to stand downwind of an active vent or `--hut-004` to place a completed test cottage in the lava channel. These use the same solo highland preview as `--lava-004`. Live heat damages residents and streamed animals, burns vegetation and weakens occupied foundation cells in completed ledger buildings. The fire solver handles spread and collapse. Saves carry the affected building parts and animal injuries. Airborne ash reduces visibility and builds reversible airway irritation. Ground deposits can outlast the breathable hazard. Older saves default to healthy airways and no fire damage.
 
 `ecology/dispersal.rs` samples established forest and natural woodland near travelling residents at six intervals a day. A seed can drift through up to 24 cells of the simulated watershed before landing. Cold, water depth, paving, crowded sites and drought limit establishment. At most three new sites establish per interval, with a 4,096-site save limit. Each site keeps its global resource identity through growth, harvest and regrowth. Old saves default to an empty colony list.
 
@@ -881,10 +915,16 @@ Owner request: make the replies come faster and give the model the memory and gr
 - `Voice::heard` gives what has arrived of a line. `Voice::cancel` stops a line nobody wants any more. `Voice::prime` has the model read a system prompt and dossier into its cache. The worker drops a read-ahead when anything else is waiting. `Voice::up` reports when the model is loaded and warm.
 - `launch.rs` starts llama-server with flash attention and an 8-bit key/value cache. A build that refuses them is started again without them.
 
+**Work and the law** (`chronicles_mind::hire`). `Society::board` holds the one open contract and who stands outside of the law. Only `Society::slay` and an attack on an outlaw go without a deed; every other death by somebody's hand is a `Deed::Murder`. Wages come from `JOBS` and leave a household or the treasury. Goods and coins move only by `ResourceAction::{Trade, Pay, Earn, Supply}`.
+
+**Outlaws are people** (`chronicles_mind::outlaw`). `Board::pasts` keeps for each of them the trade they had, their father, the year and the `Fall` that took it away. The same is in their life story (`psyche.moments`), so the dossier knows it. Never spawn an outlaw without a past.
+
+**A fight is no killing** (`talk/duel.rs`). Blows with a sword are decided by `meets` from what both do at that moment. The simulation sees only `Society::hurt`, `slay` and `ResourceAction::Pay`. A duel never uses `Blade::strike`, last words, the close camera or `haunted`; those belong to the killing of a neighbour.
+
 **Each person's wits** (`chronicles_mind::wits`):
 
 - `quickness` from 0 to 1 is mostly innate: three rolls keyed by the person, so it is the same in every world. The rest comes from inquisitiveness and creativity, a learned trade, skill, and childhood or old age. About one adult in ten is slow and one in ten is sharp.
-- `pause` is how long they think before a line: ordinary people at most 2 s, the slow up to 4.8 s. Prudence lengthens it, anger shortens it, and fear or shame lengthens it. Each line varies by up to 12 percent.
+- `pause` is how long they think before a line: ordinary people at most 0.9 s, the slow up to 1.6 s. Prudence lengthens it, anger shortens it, and fear or shame lengthens it. Each line varies by up to 18 percent.
 - `pace` is how fast they speak, 26 to 50 letters a second, from quickness and liveliness.
 - `manner` adds a `Mind:` line to the dossier. The slow answer in short, plain sentences and miss hints and irony. The sharp grasp a point at once and give a concrete, well-reasoned answer.
 
@@ -1076,6 +1116,10 @@ Owner request, in short: a fully rigged body animated as if by motion capture, w
 In six villages over six years: 49–55 people living, about one illness each a year (a tenth of them lung fever), ill for 2% of the days, too weak to stand for 0.04%, one to three deaths of it.
 
 **Not there yet.** Ages 0–17, which the owner has set aside for their own session. A sound for the cough, and a voice for residents who talk with each other. Lying in the beds of the hamlet, and lifting somebody who has fainted. Hands do not push hair aside in a hug.
+
+### Fauna and hunting
+
+[Fauna](FAUNA.md) uses eleven procedural rigs and one shared PBR atlas. Per-instance motion drives the limbs, coat, mane and feather vanes on cached meshes. Local habitat selection reads the same regional surfaces as the terrain. The simulation owns species relationships and the casualty ledger. A world save keys a fallen animal by its region, species and spawn slot through `AnimalId`. Saves made before the ledger load with an empty one. Living movement and pet reactions remain local to the active region.
 
 ## 6. Migration stage map
 

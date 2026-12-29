@@ -5,9 +5,12 @@
 //! (`SitePrep` → `Framing` → `WallsAndOpenings` → `Roofing` → `Finishing`)
 //! before entering `Complete` state with walkable interior collision.
 
+use crate::bill::bill;
 use crate::blueprint::Blueprint;
 use crate::style::style_for;
+use crate::walk;
 use chronicles_core::WalkRect;
+use chronicles_core::harvest::load::Load;
 use serde::{Deserialize, Serialize};
 
 /// Distinct visual & structural phases of building construction.
@@ -100,6 +103,15 @@ impl PhaseWeights {
     }
 }
 
+/// What was brought to a site.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Stock {
+    pub brought: Load,
+    /// How much of the wood came as sawn boards.
+    pub planks: u32,
+}
+
 /// Persistent world record of a placed building (under construction or complete).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +119,14 @@ pub struct BuildingRecord {
     pub blueprint: Blueprint,
     /// Normalized construction completion in `[0.0, 1.0]`.
     pub progress: f32,
+    /// What was brought for it so far. Houses without this need nothing: the
+    /// village's own, and those from before there was a bill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock: Option<Stock>,
+    /// Only lava-damaged buildings carry a saved state for each blueprint part.
+    /// Integrity, fuel remaining and heat. Runtime mesh IDs are never saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) scorch: Vec<[f32; 3]>,
 }
 
 impl BuildingRecord {
@@ -114,7 +134,61 @@ impl BuildingRecord {
         Self {
             blueprint,
             progress: 0.0,
+            stock: None,
+            scorch: Vec::new(),
         }
+    }
+
+    pub fn scorched(&self) -> bool {
+        !self.scorch.is_empty()
+    }
+
+    pub fn remember_fire(&mut self, ruin: &crate::ruin::Ruin) {
+        self.scorch.clear();
+        self.scorch
+            .extend(ruin.parts.iter().map(|p| [p.whole, p.left, p.heat]));
+    }
+
+    pub fn ruin(&self) -> Option<crate::ruin::Ruin> {
+        if !self.scorched() {
+            return None;
+        }
+        let mut ruin = crate::ruin::Ruin::new(&self.blueprint);
+        if ruin.parts.len() != self.scorch.len() {
+            return None;
+        }
+        for (part, &[whole, fuel, heat]) in ruin.parts.iter_mut().zip(&self.scorch) {
+            if !(0.0..=1.0).contains(&whole)
+                || !(0.0..=part.wood).contains(&fuel)
+                || !(0.0..=2.0).contains(&heat)
+            {
+                return None;
+            }
+            part.whole = whole;
+            part.left = fuel;
+            part.heat = heat;
+        }
+        ruin.changed = 1;
+        Some(ruin)
+    }
+
+    /// What must still be brought.
+    pub fn lacks(&self) -> Load {
+        match self.stock {
+            Some(s) if !self.is_complete() => bill(&self.blueprint).less(s.brought),
+            _ => Load::default(),
+        }
+    }
+
+    /// How far the work can go with what is there.
+    pub fn reach(&self) -> f32 {
+        self.stock
+            .map_or(1., |s| s.brought.share_of(bill(&self.blueprint)))
+    }
+
+    /// Only stakes and lines: nothing has been put up yet.
+    pub fn is_plan(&self) -> bool {
+        self.stock.is_some() && self.progress <= 0.
     }
 
     pub fn phase(&self) -> ConstructionPhase {
@@ -138,17 +212,27 @@ impl BuildingRecord {
         let duration = style_for(self.blueprint.era, self.blueprint.culture)
             .build_seconds
             .max(4.0);
-        self.progress = (self.progress + dt_secs / duration).min(1.0);
+        let most = self.reach().max(self.progress);
+        self.progress = (self.progress + dt_secs / duration).min(most);
         self.is_complete()
     }
 
     /// Collision obstacles: while under construction, cordon off the work site;
     /// once complete, open doorways and walkable interior rooms!
     pub fn walk_obstacles(&self) -> Vec<WalkRect> {
-        if self.is_complete() {
+        if let Some(r) = self.ruin() {
+            let mut standing = self.blueprint.clone();
+            standing.walls.retain(|&edge, _| r.stands_at(edge, 0));
+            standing.wall_obstacles()
+        } else if self.is_complete() {
             self.blueprint.walk_obstacles()
+        } else if self.is_plan() {
+            Vec::new()
         } else {
-            self.blueprint.footprint_rect(2).into_iter().collect()
+            self.blueprint
+                .footprint_rect(walk::BESIDE_WALL)
+                .into_iter()
+                .collect()
         }
     }
 
@@ -156,5 +240,6 @@ impl BuildingRecord {
         self.progress.is_finite()
             && (0.0..=1.0).contains(&self.progress)
             && self.blueprint.validate().is_ok()
+            && (!self.scorched() || (self.is_complete() && self.ruin().is_some()))
     }
 }

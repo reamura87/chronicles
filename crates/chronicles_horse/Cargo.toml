@@ -1,0 +1,11 @@
+[package]
+name = "chronicles_horse"
+description = "What a horse is made of, how it goes and how it sounds. Pure geometry: no engine, clock or simulation state."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# The version Bevy 0.16 uses, so vectors pass between them unchanged.
+glam = { version = "0.29.3", default-features = false, features = ["std"] }

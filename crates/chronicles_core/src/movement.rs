@@ -170,7 +170,7 @@ pub struct WalkRect {
 }
 
 impl WalkRect {
-    fn contains(self, p: GroundPoint) -> bool {
+    pub fn contains(self, p: GroundPoint) -> bool {
         (self.min.x..=self.max.x).contains(&p.x) && (self.min.z..=self.max.z).contains(&p.z)
     }
 }

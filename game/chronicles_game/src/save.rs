@@ -1,8 +1,10 @@
 //! Versioned local preview sessions. Only domain data and stable IDs cross
 //! the boundary. Rendering entities and already delivered events stay local.
 use super::*;
+use chronicles_core::harvest::NodeId;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -62,6 +64,8 @@ fn path(world: &World) -> PathBuf {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Session<E, V> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_night: Option<first_night::Saved>,
     market_day: bool,
     engine: E,
     vision: V,
@@ -93,12 +97,29 @@ struct Session<E, V> {
     /// Procedural village buildings & active construction sites (Stage 37).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     buildings: Option<chronicles_build::VillageLedger>,
+    /// The world has a town. Its streets, walls and bridges are drawn anew from
+    /// the seed. Older saves have a few houses only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    town: bool,
+    /// Trees and rocks that went where people built. Nothing grows there again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    cleared: BTreeSet<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wood: Option<timber::Kept>,
+    /// Horses and carriages, and which one the player sits on. Older saves
+    /// find new ones in the streets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rides: Option<ride::Kept>,
     /// Procedural world resident roster (omitted in classic `--debug-001` saves).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     roster: Option<roster::Roster>,
     motor: Option<(GroundPoint, f64)>,
     #[serde(default)]
     wading: bool,
+    #[serde(default)]
+    below_ground: bool,
+    #[serde(default)]
+    cave_level: u8,
     speed: u8,
     remainder: f32,
     target: [f32; 3],
@@ -134,7 +155,21 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
             RESIDENTS.get(i).map(|r| CharacterId::from(r.id)).ok_or("Unknown resident")
         }
     };
+    let direct = world.get_resource::<direct::Control>();
+    let night = world.get_resource::<timber::Timber>().is_some_and(|t| t.night.is_some());
+    let wood = world.get_resource::<timber::Timber>().filter(|_| direct.is_some())
+        .and_then(timber::Kept::capture);
     let data = Session {
+        town: direct.is_some() && active_roster.is_some()
+            && world.get_resource::<build::Village>().is_some_and(|v| v.town.is_some()),
+        cleared: direct.filter(|_| !night).map_or_else(BTreeSet::new, |c| {
+            c.removed.iter().copied()
+                .filter(|id| !c.sites.contains(id)
+                    && !engine.world().harvest.removed().contains(id)
+                    && !wood.as_ref().is_some_and(|w| w.wood.felled.contains(id)))
+                .collect()
+        }),
+        wood,
         market_day: market::enabled(engine),
         engine,
         vision: world.resource::<PreviewVision>(),
@@ -159,8 +194,12 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
             .and_then(|_| world.get_resource::<build::Village>())
             .filter(|v| !v.ledger.is_empty())
             .map(|v| v.ledger.clone()),
+        first_night: world.get_resource::<timber::Timber>().and_then(first_night::Saved::capture),
+        rides: world.get_resource::<ride::Stable>().and_then(ride::Kept::capture),
         roster: active_roster,
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
+        cave_level: world.get_resource::<direct::Control>().and_then(|c|c.cave).map_or(0,|v|v.level),
+        below_ground: world.get_resource::<direct::Control>().is_some_and(|c|c.cave.is_some()),
         wading: world.get_resource::<direct::Control>().is_some_and(|c|
             engine.world().spatial_state(&direct::actor(world.resource::<market::Player>().index))
                 .is_some_and(|s|s.position().x.abs().max(s.position().z.abs())<=terrain::LIMIT && !c.area.open(s.position()) && !c.on_sea(s.position()))),
@@ -208,7 +247,7 @@ fn read_slot(world: &World) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
+pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "Invalid save")?;
     let direct_mode = matches!(envelope.format.as_str(), DIRECT | V2 | DIRECT_V1);
     if !direct_mode && envelope.format != FORMAT && envelope.format != LEGACY { return Err("Unsupported version"); }
@@ -234,13 +273,19 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         Some(_) => return Err("Invalid roster"),
         None => roster::Roster::classic(),
     };
+    if terrain::solo() != data.first_night.is_some() { return Err("Wrong scenario"); }
+    if let Some(n) = &data.first_night {
+        if !n.valid() || active_roster.entries.len()!=1 || active_roster.world_seed!=terrain::land().0 {
+            return Err("Invalid first night");
+        }
+    }
     let saved_vendor = active_roster
         .entries
         .iter()
         .find(|e| e.role == roster::LifeRole::Merchant)
         .or_else(|| {
             (!active_roster.procedural && active_roster.entries.len() > 2)
-                .then_some(&active_roster.entries[2])
+                .then(|| &active_roster.entries[2])
         })
         .map(|e| &e.id);
     let saved_market = saved_vendor.is_some_and(|s| data.engine.world().resources.stall(s).is_some());
@@ -302,7 +347,8 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     let trip = match (envelope.format.as_str(), data.trip) {
         (LEGACY, None) => travel::Trip::Auto,
         (FORMAT | DIRECT | V2 | DIRECT_V1, Some(trip))
-            if trip.valid_in(&data.engine, player, saved_market, &data.player) =>
+            if (data.first_night.is_some() && trip == travel::Trip::Hold)
+                || trip.valid_in(&data.engine, player, saved_market, &data.player) =>
         {
             trip
         }
@@ -314,7 +360,7 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     if data.buildings.is_some() && envelope.format!=DIRECT {return Err("Wrong building scenario");}
     let buildings_ledger = data.buildings.unwrap_or_default();
     if !buildings_ledger.valid() {return Err("Invalid buildings");}
-    let building_obstacles = buildings_ledger.walk_obstacles();
+    let mut building_obstacles = buildings_ledger.walk_obstacles();
     let village = match data.folk {
         Some(village) => Some(village.restored(active_roster.entries.len())?),
         None if world.contains_resource::<folk::Folk>() && !active_roster.procedural => {
@@ -327,13 +373,51 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     if !water.valid() {return Err("Invalid water balance");}
     let earth=data.earth.unwrap_or_default();
     if !earth.valid() {return Err("Invalid earthworks");}
-    let removed=state.harvest.removed();
+    let mut all_removed=state.harvest.removed().clone();
+    if let Some(n)=&data.first_night {all_removed.extend(n.wood.felled.iter().chain(&n.mined).copied());}
+    if (data.town || data.wood.is_some() || !data.cleared.is_empty())
+        && (envelope.format!=DIRECT || data.first_night.is_some()) {return Err("Wrong town scenario");}
+    if data.town && (!active_roster.procedural || active_roster.world_seed!=terrain::land().0) {
+        return Err("Wrong town");
+    }
+    if let Some(w)=&data.wood {
+        if !w.wood.valid() {return Err("Invalid wood");}
+        all_removed.extend(w.wood.felled.iter().copied());
+    }
+    all_removed.extend(data.cleared.iter().copied());
+    let removed=&all_removed;
+    // The same town still stands, or it is drawn again.
+    let town = data.town.then(|| {
+        let now = world.get_resource::<roster::Roster>();
+        let same = now.is_some_and(|r| r.procedural
+            && (r.world_seed, r.era, r.culture)
+                == (active_roster.world_seed, active_roster.era, active_roster.culture));
+        world.get_resource::<build::Village>().filter(|_| same)
+            .and_then(|v| Some((v.town.clone()?, v.bridges.clone())))
+            .unwrap_or_else(|| {
+                active_roster.activate();
+                let new = build::town::again(
+                    active_roster.world_seed, active_roster.era, active_roster.culture);
+                if let Some(r) = now { r.activate(); }
+                new
+            })
+    });
+    if let Some((town, bridges)) = &town {
+        building_obstacles.extend(town.obstacles());
+        for b in bridges { water.decks.extend(b.tiles()); }
+    }
     if !direct_mode && !removed.is_empty() {return Err("Wrong harvest scenario");}
+    if !state.harvest.mined_sites().all(|(id,m)|cave::valid_deposit(id,m)) {return Err("Invalid mineral site");}
+    if !data.below_ground && data.cave_level!=0 {return Err("Invalid cave level");}
+    let underground = if data.below_ground {
+        let pos=state.spatial_state(&data.player).ok_or("Missing miner")?.position();
+        Some(cave::Cave::restore(pos,data.cave_level).filter(|_|direct_mode).ok_or("Invalid cave position")?)
+    } else {None};
     let mut rebuilt=None;
     if let Some(control) = world.get_resource::<direct::Control>() {
         let catalog=gathering::catalog();
         if !removed.difference(&catalog).all(|&id| {
-            if water.ecology.established(id) || planet::natural(id){return true;}
+            if water.ecology.established(id) || planet::saved_tree(id){return true;}
             let key=terrain::chunk(scene_units(id.x),scene_units(id.z));
             (-terrain::CHUNKS..terrain::CHUNKS).contains(&key.0)
                 && (-terrain::CHUNKS..terrain::CHUNKS).contains(&key.1)
@@ -348,8 +432,8 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
             true
         }else if data.wading {
             !area.open(p) && water.clock>0 && direct::navigation_with_buildings(removed,&earth,None,&building_obstacles).open(p)
-        }else {area.open(p)};
-        if !data.market_day || trip != travel::Trip::Hold || !allowed
+        }else {area.open(p) || build::way_out(&area,&building_obstacles,p).is_some()};
+        if (!data.market_day && data.first_night.is_none()) || trip != travel::Trip::Hold || !allowed
             || direction.x.unsigned_abs() > 1 || direction.z.unsigned_abs() > 1
             || !(0.0..1.0).contains(&fraction)
         {
@@ -364,12 +448,17 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
         control.area=rebuilt.expect("validated direct movement");
         control.building_obstacles=building_obstacles;
         control.building_floors.clear();
+        control.roofs.rebuild(&buildings_ledger);
+        control.wind=default();
+        control.aloft=None;
+        control.cave=underground;
         control.origin=planet::origin(state.spatial_state(&data.player).expect("validated player").position());
         control.fast=0;
         control.removed=removed.clone();
         control.sites=gathering::catalog();
         control.sites.extend(water.ecology.mature());
         control.sites.extend(removed.iter().copied().filter(|id|water.ecology.established(*id)));
+        control.sites.retain(|id|!data.cleared.contains(id));
         control.action=default();
         control.water=water;
         control.nearby=None;
@@ -389,6 +478,8 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     world.insert_resource(data.voices.unwrap_or_default());
     world.insert_resource(data.hair.unwrap_or_default());
     if let Some(mut v) = world.get_resource_mut::<build::Village>() {
+        let (town, bridges) = town.map_or_else(default, |(t, b)| (Some(t), b));
+        v.replace_town(town, bridges);
         v.replace_ledger(buildings_ledger);
     }
     if let Some(mut f) = world.get_resource_mut::<fauna::Flock>() {
@@ -402,10 +493,18 @@ fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static str> {
     if let Some(mut cast) = world.get_resource_mut::<figure::Cast>() {
         cast.invalidate();
     }
+    if let Some(mut t)=world.get_resource_mut::<timber::Timber>() {t.reset_quarry();}
+    if let Some(n) = data.first_night {
+        timber::clear(world);
+        n.restore(&mut world.resource_mut::<timber::Timber>());
+    } else if direct_mode {
+        timber::replace(world, data.wood);
+    }
+    ride::replace(world, data.rides);
     world.insert_resource(SimulationSession(data.engine));
     world.insert_resource(data.vision);
     world.insert_resource(ResidentSelection(selected));
-    world.insert_resource(market::Player { index: player, trip, feedback: String::new() });
+    world.insert_resource(market::Player { index: player, trip, feedback: String::new(), closed: false });
     world.insert_resource(SimulationSpeed(data.speed));
     world.insert_resource(TickAccumulator(data.remainder));
     world.insert_resource(CameraRig { target: Vec3::from_array(data.target), distance: data.distance });
@@ -784,6 +883,92 @@ mod tests {
         roster::Roster::classic().activate();
     }
 
+    /// The ordinary world of an age, as it is after the opening screen.
+    fn town_app(era: chronicles_mind::era::Era, city: bool) -> App {
+        roster::Roster::classic().activate();
+        let mut app = crate::tests::direct_app();
+        app.init_resource::<timber::Timber>();
+        let (roster, sim, control, village, folk) =
+            roster::build_procedural_world_with_options(roster::WorldOptions {
+                seed: profile::SEED,
+                era,
+                culture: None,
+                resident_count: 8,
+                player_name: None,
+                player_male: None,
+                city,
+            });
+        app.insert_resource(roster)
+            .insert_resource(SimulationSession(sim))
+            .insert_resource(control)
+            .insert_resource(village)
+            .insert_resource(folk);
+        app
+    }
+
+    #[test]
+    fn a_town_its_walls_and_its_felled_trees_come_back_from_a_save() {
+        use chronicles_mind::era::Era;
+        for era in [Era::Paleolithic, Era::Medieval] {
+            let mut app = town_app(era, true);
+            // Fell one tree, hit another, keep three boards.
+            {
+                let world = app.world_mut();
+                let c = world.resource::<direct::Control>();
+                let mut trees = c.sites.iter().copied().filter(|n| {
+                    n.source == chronicles_core::harvest::Source::Tree && !c.removed.contains(n)
+                });
+                let (cut, hit) = (trees.next().unwrap(), trees.next().unwrap());
+                let mut t = timber::Timber::default();
+                t.felled_nodes.insert(cut);
+                t.tree_hits.insert(hit, 1);
+                t.planks = 3;
+                world.insert_resource(t);
+                let mut c = world.resource_mut::<direct::Control>();
+                c.removed.insert(cut);
+                assert!(c.removed.len() > 1, "the ground of a town was cleared");
+            }
+            app.world_mut().resource_scope(|world, mut c: Mut<direct::Control>| {
+                build::rebuild_walk_area(&mut c, world.resource::<build::Village>());
+            });
+            let bytes = encode(app.world()).unwrap();
+            // Into the same world, one of another age, and one without a town.
+            for (into, city) in [(era, true), (Era::Classical, true), (era, false)] {
+                let mut other = town_app(into, city);
+                restore(other.world_mut(), &bytes).unwrap();
+                let (a, b) = (app.world(), other.world());
+                let [v, w] = [a, b].map(|x| x.resource::<build::Village>());
+                assert_eq!(v.town, w.town);
+                assert_eq!(format!("{:?}", v.bridges), format!("{:?}", w.bridges));
+                assert_eq!(v.ledger.len(), w.ledger.len());
+                let [c, d] = [a, b].map(|x| x.resource::<direct::Control>());
+                assert_eq!(c.removed, d.removed);
+                assert_eq!(c.sites, d.sites);
+                assert_eq!(c.building_obstacles, d.building_obstacles);
+                assert_eq!(c.area.obstacles, d.area.obstacles);
+                assert_eq!(c.water.decks, d.water.decks);
+                let t = b.resource::<timber::Timber>();
+                assert_eq!((t.planks, t.felled_nodes.len(), t.tree_hits.len()), (3, 1, 1));
+                assert_eq!(encode(b).unwrap(), bytes, "nothing is lost on the way");
+            }
+        }
+        roster::Roster::classic().activate();
+    }
+
+    #[test]
+    fn worlds_saved_before_there_were_towns_keep_their_few_houses() {
+        use chronicles_mind::era::Era;
+        let old = town_app(Era::Medieval, false);
+        let bytes = encode(old.world()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("\\\"town\\\""));
+        let mut app = town_app(Era::Medieval, true);
+        restore(app.world_mut(), &bytes).unwrap();
+        let v = app.world().resource::<build::Village>();
+        assert!(v.town.is_none() && v.bridges.is_empty());
+        assert_eq!(v.ledger.len(), old.world().resource::<build::Village>().ledger.len());
+        roster::Roster::classic().activate();
+    }
+
     #[test]
     fn conversation_topic_memories_persist_per_world_save_file() {
         let dir = std::env::temp_dir().join(format!(
@@ -803,6 +988,7 @@ mod tests {
                     resident_count: 6,
                     player_name: Some("Bara".into()),
                     player_male: Some(true),
+                    city: false,
                 });
             app.world_mut()
                 .resource_mut::<SimulationSession>()

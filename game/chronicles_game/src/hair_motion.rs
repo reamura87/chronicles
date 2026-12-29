@@ -144,6 +144,8 @@ pub(in super::super) struct Hair {
     height: f32,
     accumulated: f32,
     pending: f32,
+    /// Whether it is theirs in this picture, in a crowd.
+    turn: bool,
     /// How the head was held when the locks were hung last.
     held: Option<(Vec3, [Limb; LIMBS], Option<Floor>)>,
     /// How it is worn, and what that is made of once it has changed.
@@ -443,6 +445,7 @@ impl Hair {
             skull,
             accumulated: 0.,
             pending: 0.,
+            turn: false,
             held: None,
             worn: shape::Worn::default(),
             ways: None,
@@ -604,6 +607,7 @@ fn air_at(
         _ => breeze::velocity(pos, t),
     };
     if let Some(w) = weather {
+        if !local {wind *= w.wind_scale();}
         wind *= 1. + 0.4 * w.cloud() + 0.55 * w.rain();
         if local && w.storm.z > 0. {
             wind = wind * 0.65 + weather::vortex(w.storm, pos) * 0.16;
@@ -656,6 +660,9 @@ pub(in super::super) fn fasten(
     }
 }
 
+/// How many heads of a crowd are drawn anew in one picture.
+const HEADS: usize = 3;
+
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn simulate(
     time: Res<Time>,
@@ -666,14 +673,46 @@ pub(in super::super) fn simulate(
     motor: Option<Res<direct::Control>>,
     weather: Option<Res<weather::Weather>>,
     mut roots: Query<(&Transform, &mut Pose, &Visibility, &ResidentVisual)>,
-    mut pieces: Query<(&ChildOf, &Transform, &Visibility, &Mesh3d, &mut Hair)>,
+    mut pieces: Query<(
+        Entity,
+        &ChildOf,
+        &Transform,
+        &Visibility,
+        &Mesh3d,
+        &mut Hair,
+    )>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let (motor, weather, portrait) = (motor.as_deref(), weather.as_deref(), view.portrait());
     let (editor, paused, t) = (&*editor, session.0.is_paused(), time.elapsed_secs());
+    // All of somebody's hair is copied to the graphics card when it moves,
+    // more than a megabyte. In a crowd they take turns: who waited longest.
+    let mut turns = [(0_f32, None); HEADS];
+    for (e, parent, _, visible, _, mut hair) in &mut pieces {
+        hair.turn = false;
+        // Nobody holds a turn whose hair does not move, or has it anyway.
+        let moves = roots.get(parent.parent()).is_ok_and(|(_, pose, shown, _)| {
+            *visible != Visibility::Hidden
+                && *shown != Visibility::Hidden
+                && pose.lod == 0
+                && !pose.direction.awake
+        });
+        if !moves {
+            continue;
+        }
+        let least = turns.iter_mut().min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(slot) = least.filter(|s| hair.pending + time.delta_secs() > s.0) {
+            *slot = (hair.pending + time.delta_secs(), Some(e));
+        }
+    }
+    for e in turns.into_iter().filter_map(|t| t.1) {
+        if let Ok((.., mut hair)) = pieces.get_mut(e) {
+            hair.turn = true;
+        }
+    }
     pieces
         .par_iter_mut()
-        .for_each(|(parent, part, visible, _, mut hair)| {
+        .for_each(|(_, parent, part, visible, _, mut hair)| {
             let Ok((root, pose, shown, resident)) = roots.get(parent.parent()) else {
                 return;
             };
@@ -702,10 +741,12 @@ pub(in super::super) fn simulate(
                 0.
             } else if resident.0 == direct::actor(player.index) {
                 1. / 30.
+            } else if pose.small() {
+                1. / 10.
             } else {
                 1. / 18.
             };
-            if hair.pending + 0.00001 < period {
+            if hair.pending + 0.00001 < period || !close && !hair.turn {
                 return;
             }
             let elapsed = std::mem::take(&mut hair.pending);
@@ -721,14 +762,16 @@ pub(in super::super) fn simulate(
             hair.wear(pose.profile, pose.dress.worn());
             let ground = |p: Vec3| {
                 let p = root.transform_point(p);
-                let level = motor.map_or(root.translation.y, |m| m.ground_y(p.x, p.z));
+                let level = motor.map_or(root.translation.y, |m| {
+                    m.ground_near(p.x, p.z, root.translation.y)
+                });
                 (level - root.translation.y) / root.scale.y
             };
             hair.hang(held, &pose.body, close, ground);
             hair.stale |= hair.update(head, held, air, elapsed, t);
             hair.touch(finger(&pose.body));
         });
-    for (parent, .., id, mut hair) in &mut pieces {
+    for (_, parent, .., id, mut hair) in &mut pieces {
         if let Some(places) = hair.places.take()
             && let Ok((_, mut pose, ..)) = roots.get_mut(parent.parent())
         {

@@ -9,6 +9,36 @@ The aim is a copy of the real world: people who decide for themselves, on a plan
 
 Built in Rust with [Bevy](https://bevyengine.org) 0.16. Version 0.01, in active development.
 
+### Debug 004 · Malam pertama
+
+Run `cargo run -p chronicles_game -- --debug-004` for a random solo start. Add
+`--seed 4217` to revisit a particular world. F5 saves and F9 loads in
+`saves/debug-004/world-<seed>.json`. F6 shows the seed.
+
+Walk with WASD, hold Shift to sprint. Shallow water slows movement and deep water blocks it.
+Stop within two metres of a marked find and press E. Movement cancels the action.
+J opens inventory and C eats ripe fruit when hungry.
+
+1. Gather two hard stones. Press 5 to chip a head and keep the hammerstone.
+2. Gather two bundles of plant fibre. Press 6 to twist a cord.
+3. Find a forked branch. Press 7 to bind the head to the handle.
+4. Left-click near a tree to use the stone axe.
+5. Press 0 to make a pick from a branch, two stones and two bundles of fibre.
+   Left-click near a boulder to mine it.
+
+The starting patch is checked for reachable materials. Beyond it, foraging
+uses a moving 3 × 3 window of 16 m tiles. Look for stones on slopes and river
+banks, branches in woods and along shores, fibre on grassland or damp ground,
+and fruit in warmer, moist areas. Some terrain offers very little. At high
+debug travel speeds, stop to let the local resources appear.
+
+Left-click a fallen tree twice to cut logs. G starts or stops dragging a log.
+Left-click a log twice to split it into boards. Collect boards with E or a click.
+Press F5 before leaving. F9 restores harvested locations, landed axe hits,
+fall progress, stumps, logs and loose boards. Dragging and unfinished swings
+stop on load. Older Debug 004 saves keep their inventory and starting patch.
+Wood positions that older builds never recorded cannot be recovered.
+
 [![Scenes from the game: the village, a conversation, the character studio, the weather, other lands, a river and a house being built](https://github.com/reamura87/chronicles/releases/download/v0.01/preview.webp)](https://github.com/reamura87/chronicles/releases/download/v0.01/preview.mp4)
 
 **[Watch the preview with sound](https://github.com/reamura87/chronicles/releases/download/v0.01/preview.mp4)** (48 seconds, 1080p, recorded in the game)
@@ -22,8 +52,14 @@ Built in Rust with [Bevy](https://bevyengine.org) 0.16. Version 0.01, in active 
 - **Conversation in your own words.** Type anything. The simulation decides what a resident thinks of it. A language model on your own computer can put the answer into words, but the game also works without one.
 - **Voices and faces.** Each resident has a voice, and expressions drawn from their own seed. Lips follow the words.
 - **Bodies.** They breathe, walk on uneven ground, gesture, embrace, weep, age and get hurt.
-- **Building.** Draw a house on a blueprint and watch it go up in the style of its era and culture, then walk in.
-- **Character studio.** Change face, body, hair, age and voice, or generate expressions and voices from a seed.
+- **Building.** Draw a house room by room on the spot where it is to stand, stake it out, bring the wood, stone, clay and fibre it takes, and walk in when it is done.
+- **Towns of three ages.** Stone Age camps, classical cities with temples and medieval towns with churches, laid out anew from every seed. Climb the stairs of the houses, and watch people shop, carry loads and bring things to each other's doors.
+- **Six kinds of place.** From a baron's hamlet of ten houses to an emperor's walled capital of three hundred, amid fields, paddies, pastures and roads that suit the climate.
+- **A new map every time.** Continents, ranges, deserts and forests from the seed, with more than a hundred towns on each continent. Press `/` for the atlas. You can travel to every place on it, and climb the mountains.
+- **Families, nobles and a guard.** Residents know their grandparents, parents and children, whom they learned their work from and what happened to them: ask, or press **F6** in a conversation. Nobles expect the right words and a bow (**F4**), and lose patience. Soldiers patrol the gates; join them, keep watch for pay, and hold the gate when another town comes.
+- **Work and a market.** Ask a resident for work: carry loads, gather, forge, or hunt the bandits outside with a mandate from the town. Spend the wage at a market with traders and shoppers. At night the stalls are covered and everybody goes home.
+- **Sword fights.** Bandits were somebody once: each has a family, a lost trade and a reason. They ask for money first. Pay (`1`), threaten (`2`), fight (`3`) or ask how it came to this (`4`). In a fight the left button cuts, the right button thrusts, and holding `F` wards off; a ward raised in time throws the other blade back.
+- **Character studio.** Shape eyes, nose, cheeks, jaw and forehead with numbered sliders, mix colours on a wheel, choose among 33 cuts or design one, grow one of nine beards, and change body, age and voice. Expressions and voices can be generated from a seed.
 - **Animals, trees and stone.** Pet the animals, gather wood and stone, make tools and trade at the market.
 
 All visuals are generated by code: no image files, no imported artwork. The head and body start from CC0 data that was converted to Rust.
@@ -46,13 +82,21 @@ cargo run -p chronicles_game
 
 The first build takes a while. The game opens with the screen for a new world, where you choose the world and your character.
 
+Everything is in this one world: the town of your age with its people, work and market, the woods and boulders around it, and the caves beyond. Pick up branches, stones and fruit with `E`, make a handle (`5`), an axe (`6`) and a pick (`0`), fell trees and split them into boards for building, and press `.` for the way to the nearest cave. The debug modes below only show single parts of it.
+
 | Option | What it does |
 |---|---|
 | `--seed 42` | Starts from this world seed |
 | `--era medieval` | Starts in this era: `paleolithic`, `neolithic`, `bronze`, `iron`, `axial`, `classical`, `medieval`, `renaissance`, `industrial` or `modern` |
+| `--rank capital` | Size of your town: `hamlet`, `village`, `town`, `large-town`, `city` or `capital` |
+| `--climate tropical` | Where it lies: `cold`, `mild`, `mediterranean`, `dry` or `tropical` |
 | `--residents 24` | Number of residents, 4 to 24 (default 16) |
 | `--skip-creation` | Goes straight into the world |
-| `--debug-001` | The small test village with Aru, Sena and Luma |
+| `--debug-001` | The small test village with Arthur, Selena and Luna |
+| `--debug-005 --era purba\|klasik\|pertengahan` | Looks at one town after the other, and saves nothing by itself. `;` goes on to the next age, `'` to another world. `--seed N` brings one back |
+| `--debug-006 --era klasik\|pertengahan` | The same town under siege. `,` shoots the trebuchet at the house in view, Shift+`,` throws a burning stone, Ctrl+`,` turns the bombardment on and off |
+| `--debug-007` | A medieval village where everybody is single and can fall for the player. **F3** calls somebody over; in a conversation it makes them ready for the next step |
+| `--debug-008` | A medieval village at war: the player serves in its guard, and enemies come to the gate after 14 seconds |
 
 Options go after `--`, for example:
 
@@ -60,7 +104,7 @@ Options go after `--`, for example:
 cargo run -p chronicles_game -- --seed 42 --era medieval --skip-creation
 ```
 
-Worlds are saved in `saves/` with **F5**.
+Worlds are saved in `saves/` with **F5**, with the town, what you built and the trees you felled.
 
 **The build ends with `LNK1120` and names that contain `.llvm.`?** The code is fine; the cache of an earlier build is damaged. Delete the cache and build again. That takes some minutes once:
 
@@ -68,35 +112,47 @@ Worlds are saved in `saves/` with **F5**.
 Remove-Item -Recurse -Force target\debug\incremental
 ```
 
-### Optional: local language model and voices
+### The residents' language model and voices
 
-Both run on your own computer. Nothing is sent to the cloud, and neither is part of this repository. On Windows:
+Both are part of the game and run on your own computer. Nothing is sent to the cloud. They are too large for this repository, so install them once. On Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\llm\setup.ps1
-powershell -ExecutionPolicy Bypass -File tools\voice\setup.ps1
+powershell -ExecutionPolicy Bypass -File setup.ps1
 ```
 
-| | Download | Without it |
+| | Download | If a computer cannot run it |
 |---|---|---|
 | [Language model](tools/llm/README.md) (Qwen3 4B, llama.cpp) | about 2.6 GB | Residents answer with the mind's own replies |
 | [Voices](tools/voice/README.md) (Supertonic 3) | about 400 MB | Residents speak with voices made by rule |
 
-Everything stays inside the project folder. The linked pages cover Linux and macOS.
+The game starts the language model with the world, starts it again if it fails, and ends it when you quit. Everything stays inside the project folder. The linked pages cover Linux and macOS.
 
 ## Controls
 
 | Key | Action |
 |---|---|
 | **W A S D**, mouse, wheel | Walk, look around, zoom |
+| **Shift** with W A S D | Sprint, while the wind lasts. The wheel with the runner shows how much is left |
+| **E** beside a horse or carriage | Get on, or off again |
+| **W A S D** in the saddle or on the box | Ride or drive. **Shift** gallops, **Ctrl** keeps to a walk |
+| **H** while riding | The horse calls; standing still it rears |
+| **X** in a carriage | Change between the box and the seats inside |
 | **Enter** | Talk with the resident beside you, and send what you typed |
-| **Tab** in a conversation | Handshake, hug and other touches |
-| **E** | Use what is near: drink, rest, buy food, or hold to gather wood and stone |
+| **Tab** in a conversation | Handshake, hug, dance and other touches |
+| **F6** in a conversation | Their family, work and life |
+| **F4** before a noble | Bow |
+| **0** with that menu open, or a click on the picture that beats | Ask for the next step: friend, best friend, flower, sweetheart, ring, wedding. If they asked for it, this says yes |
+| **E** | Use what is near: drink, rest, buy food, hold to gather wood, stone, clay and fibre, or bring them to a staked plan |
 | **C** | Eat |
-| **5 6 7** | Make a handle, a stone axe, a wall frame |
+| **E** at a stall | Buy and sell with the trader, **1**–**7** or a click |
+| **E** at work | Lift, put down, strike the iron |
+| **F2** in a conversation | Ask for work, or for the wage |
+| **Left click** | Fell a tree, cut a log, or mine a boulder with a pick |
+| **J** | Inventory and crafting |
+| **5 6 7 0** | Make a handle, a stone axe, a wall frame, a pick |
 | **8 9** | Buy wood, buy stone |
 | **F** | Pet an animal |
-| **B** | Plan and build a house |
+| **B** | Draw the plan of a house. Left mouse draws, right mouse turns the view or takes away, **WASD** and the wheel move it, **R** turns furniture, **T** shows the roof, **Ctrl+Z / Y** undo and redo, **Enter** stakes it out |
 | **Y** | Attack the resident beside you |
 | **Tab**, then **P** and **Enter** | Choose another resident and play as them |
 | **Space**, **1 2 4** | Pause, and speed of time |
@@ -106,7 +162,7 @@ Everything stays inside the project folder. The linked pages cover Linux and mac
 | **F2** | Character studio |
 | **F4** | New world |
 | **F5**, **F9** | Save, load |
-| **F6** | Show or hide the interface |
+| **F6** | Show or hide the panel with everything in words |
 
 For trying things out: **\\** adds a resident, **[ ]** change the hour, **Insert** makes it noon, **End** returns to the real hour, **F7 / F8** preview another kind of land and **F11** changes the weather.
 
@@ -121,6 +177,7 @@ The simulation does not depend on Bevy. The game only shows it and passes on wha
 | [`chronicles_core`](crates/chronicles_core) | The state of the world and its rules |
 | [`chronicles_mind`](crates/chronicles_mind) | The residents' minds, society and dialogue |
 | [`chronicles_motion`](crates/chronicles_motion) | How bodies stand, walk, gesture and touch |
+| [`chronicles_horse`](crates/chronicles_horse) | The horse: anatomy, coats, gaits, tack and voice |
 | [`chronicles_build`](crates/chronicles_build) | Blueprints, architecture and construction |
 | [`chronicles_voice`](crates/chronicles_voice) | The local language model |
 | [`chronicles_speech`](crates/chronicles_speech) | Text to speech in plain Rust |

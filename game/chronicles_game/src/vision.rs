@@ -155,7 +155,7 @@ mod tests {
         vision.sample(&mut engine).unwrap();
         assert_eq!(engine.world().observations_of(&aru).unwrap().len(), 2);
         assert_eq!(engine.world().observations_of(&sena).unwrap().len(), 1);
-        assert!(vision.details(&engine, &sena).contains("Luma  |  4.00  |  too far"));
+        assert!(vision.details(&engine, &sena).contains("Luna  |  4.00  |  too far"));
         vision.wide = true;
         vision.sample(&mut engine).unwrap();
         assert_eq!(engine.world().observations_of(&sena).unwrap().len(), 2);
@@ -164,8 +164,8 @@ mod tests {
         vision.screened = true;
         vision.sample(&mut engine).unwrap();
         let details = vision.details(&engine, &aru);
-        assert!(details.contains("Sena  |  2.15  |  blocked"));
-        assert!(details.contains("Luma  |  2.15  |  in view"));
+        assert!(details.contains("Selena  |  2.15  |  blocked"));
+        assert!(details.contains("Luna  |  2.15  |  in view"));
         assert_eq!(engine.world().observations_of(&aru).unwrap().len(), 2);
         assert!(engine.world().beliefs.is_empty());
     }

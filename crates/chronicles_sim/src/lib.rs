@@ -5,6 +5,7 @@ pub mod engine;
 pub mod event;
 pub mod life_course;
 pub mod perception;
+pub mod wildlife;
 
 pub use command::SimulationCommand;
 pub use engine::{SimulationEngine, SimulationError};

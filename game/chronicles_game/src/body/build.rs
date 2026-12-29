@@ -261,6 +261,8 @@ impl Build {
             q -= t * edge * Vec3::new(side * 1.6, 0., 0.8);
         }
         if o > 0. {
+            // A face shows them sooner than a body does.
+            let o = (1.32 * o.powf(0.78)).min(1.40);
             // The pads of the cheeks go down and lie on the fold by the
             // mouth and on the edge of the jaw.
             let malar = gauss((x - 37.) / 17., (y + 20.) / 13.) * ahead * lids;

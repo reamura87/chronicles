@@ -890,10 +890,10 @@ pub(crate) fn face(
         *v *= strength;
     }
     let m = motion(cue);
-    let Some(t) = t else {
-        return expression(&s);
-    };
     let way = who.way(cue);
+    let Some(t) = t else {
+        return detail(expression(&s), way, cue, strength, 0.);
+    };
     let breathes = matches!(cue, Cue::Laugh | Cue::Cry);
     let beat = breath
         .filter(|_| breathes)
@@ -974,7 +974,75 @@ pub(crate) fn face(
         s[GazeY as usize] = (get(&s, GazeY) + 0.08 * (t * 1.3).sin() * strength) * (1. - back);
         s[Brow as usize] += 0.05 * (t * 0.5).sin() * strength;
     }
-    expression(&s)
+    // A short change of tension runs across the face before it settles.
+    // Drive it from the age of the performance, never from a frame count.
+    let age = t * (0.85 + 0.35 * way.unit(116));
+    let attack = smooth(age / 0.14) * (1. - smooth((age - 0.19) / 0.46));
+    let base = expression(&s);
+    let active = detail(base, way, cue, strength, attack);
+    // The base shape already follows the fade above. Crossfade only the
+    // muscle accents, so a laugh settles into this person's own smile.
+    if let Some((_, quieter, amount)) = m.settle.filter(|_| going < 1.) {
+        let rest = detail(base, who.way(quieter), quieter, strength * amount, 0.);
+        rest.lerp(active, going)
+    } else {
+        active
+    }
+}
+
+/// Secondary muscle controls. Each side has its own brow tail, separate
+/// from the one-sided mouth draw. Keep the jaw available for articulation.
+fn detail(mut e: Expression, way: Way, cue: Cue, strength: f32, attack: f32) -> Expression {
+    use Cue::*;
+    let k = strength.min(1.) * (0.74 + 0.26 * way.unit(117));
+    let bias = way.side() * (0.65 + 0.35 * way.unit(118));
+    let lift = |both: f32, one: f32| (Vec2::splat(both) + Vec2::new(-bias, bias) * one) * k;
+    e.dimple = (0.78 * e.smile.max(0.) + 0.22 * e.squint) * (0.8 + 0.2 * way.unit(119));
+    e.chin = 0.65 * e.pout + 0.23 * e.press;
+    match cue {
+        Smile | Laugh | Love | Grateful | Relieved => {
+            e.arch = lift(0.12 + 0.24 * attack, 0.16);
+            e.dimple += 0.22 * k;
+            e.squint += 0.13 * e.smile.max(0.) * k;
+        }
+        Smirk | Proud | Doubt | Curious | Think | Confused => {
+            e.arch = lift(0.06, 0.54 + 0.28 * attack);
+            e.knit = if matches!(cue, Doubt | Confused | Think) {
+                0.42 * k
+            } else {
+                0.
+            };
+        }
+        Angry | Jealous | Annoyed | Determined | Disgust => {
+            e.arch = lift(0.16, 0.14);
+            e.knit = (0.74 + 0.26 * attack) * k;
+            e.flare = (0.54 + 0.38 * attack) * k;
+            e.head.x += 0.13 * k;
+        }
+        Cry | Sad | Ashamed | Pleading | Worried | Pain => {
+            e.arch = lift(-0.47, 0.12);
+            e.knit = 0.63 * k;
+            e.chin += (0.44 + 0.20 * attack) * k;
+            e.flare = (0.18 + 0.40 * attack) * k;
+        }
+        Afraid | Surprised => {
+            e.arch = lift(0.47 + 0.32 * attack, 0.12);
+            e.flare = (0.31 + 0.48 * attack) * k;
+            e.lids += 0.22 * attack * k;
+            e.head.x -= 0.22 * attack * k;
+        }
+        Cold | Tired | Shy => {
+            e.arch = lift(-0.22, 0.12);
+            e.chin += 0.25 * k;
+        }
+        Calm | Nod | Shake | Cough => {}
+    }
+    e.chin = e.chin.min(1.);
+    e.dimple = e.dimple.min(1.);
+    e.squint = e.squint.min(1.);
+    e.lids = e.lids.min(1.);
+    e.head.x = e.head.x.clamp(-1., 1.);
+    e
 }
 
 /// A stab of pain, 0 to 1, over whatever face somebody wears: for a moment it
@@ -1121,10 +1189,11 @@ mod tests {
     fn within(e: Expression) -> bool {
         let signed = [
             e.smile, e.round, e.brow, e.inner, e.lids, e.skew, e.gaze.x, e.gaze.y, e.head.x,
-            e.head.y, e.head.z,
+            e.head.y, e.head.z, e.arch.x, e.arch.y,
         ];
         let unit = [
-            e.open, e.squint, e.sneer, e.press, e.pout, e.stretch, e.blush,
+            e.open, e.squint, e.sneer, e.press, e.pout, e.stretch, e.blush, e.knit, e.flare,
+            e.chin, e.dimple,
         ];
         signed.iter().all(|v| (-1.0..=1.0).contains(v))
             && unit.iter().all(|v| (0.0..=1.0).contains(v))

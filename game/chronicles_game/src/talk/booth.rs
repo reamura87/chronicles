@@ -55,13 +55,15 @@ pub(crate) struct Tone {
 impl Tone {
     pub fn of(folk: &folk::Folk, voices: &Voices, index: usize) -> Option<Self> {
         let mind = folk.mind(index);
-        let low = folk.society.get(mind)?.sex == chronicles_mind::soul::Sex::Male;
+        let p = folk.society.get(mind)?;
+        let low = p.sex == chronicles_mind::soul::Sex::Male;
+        let years = p.age(folk.society.date) as f32;
         let own = Speaker::new(folk.society.seed, &mind.0, low);
         let born = own.number();
         // The number they were born with stands for that very voice.
         let given = voices.given(&direct::actor(index)).filter(|n| *n != born);
         Some(Self {
-            speaker: given.map_or(own, |n| Speaker::numbered(n, low)),
+            speaker: given.map_or(own, |n| Speaker::numbered(n, low)).aged(years),
             seed: given.unwrap_or(born),
             born,
         })
@@ -89,6 +91,7 @@ pub(crate) struct Booth {
     voice: Playback,
     line: usize,
     now: Option<(Entry, Speaker, Cue)>,
+    mouth: Frame,
 }
 
 impl Default for Booth {
@@ -98,6 +101,7 @@ impl Default for Booth {
             voice: Playback::default(),
             line: 0,
             now: None,
+            mouth: Frame::default(),
         }
     }
 }
@@ -120,6 +124,7 @@ impl Booth {
             ));
         }
         self.line += 1;
+        self.mouth = Frame::default();
         self.now = (!entry.text.is_empty()).then_some((entry, tone.speaker, cue));
     }
 
@@ -140,8 +145,16 @@ impl Booth {
         self.voice.engine = self.engine;
         let heard =
             bus.is_some_and(|bus| self.voice.drive(bus, self.line, entry, speaker, 34., dt));
-        if !heard {
+        if heard {
+            self.mouth = self.voice.current().unwrap_or_default();
+        } else {
+            // A missing device or stalled worker leaves the text clock
+            // running. Use the same consonant contacts as in conversation.
             entry.advance(34., dt);
+            self.mouth = Frame::default();
+            if entry.holding().is_none() {
+                (self.mouth.open, self.mouth.round) = entry.articulation(entry.shown);
+            }
         }
     }
 
@@ -156,8 +169,7 @@ impl Booth {
 
     /// What the mouth does now, and the feeling it is said with.
     pub(super) fn frame(&self) -> Option<(Frame, Cue)> {
-        let (_, _, cue) = self.now.as_ref()?;
-        Some((self.voice.current()?, *cue))
+        self.now.as_ref().map(|(_, _, cue)| (self.mouth, *cue))
     }
 }
 
@@ -166,6 +178,28 @@ mod tests {
     use super::super::voice::Reader;
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn a_silent_studio_preview_still_articulates_and_releases_the_jaw() {
+        let mut booth = Booth::default();
+        let tone = Tone {
+            speaker: Speaker::numbered(72, false),
+            seed: 72,
+            born: 72,
+        };
+        booth.say("Mama", Some(Cue::Smile), &tone);
+        let mut jaw = [0.; 4];
+        for (i, aperture) in jaw.iter_mut().enumerate() {
+            booth.goes(None, if i == 0 { 0.5 / 34. } else { 1. / 34. });
+            let (frame, cue) = booth.frame().unwrap();
+            assert_eq!(cue, Cue::Smile);
+            *aperture = frame.open;
+        }
+        assert_eq!([jaw[0], jaw[2]], [0., 0.]);
+        assert!(jaw[1] > 0.3 && jaw[3] > 0.3);
+        booth.hush(None);
+        assert!(booth.frame().is_none());
+    }
 
     #[test]
     fn every_engine_says_what_is_typed_and_moves_the_mouth_with_it() {

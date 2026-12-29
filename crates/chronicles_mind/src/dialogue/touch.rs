@@ -37,10 +37,25 @@ pub enum Touch {
     HandInHand,
     /// In the arms, until the other is put down.
     Carry,
+    /// Two palms clap above the shoulders: friends.
+    HighFive,
+    /// Two little fingers hooked into each other: a promise for good.
+    Pinky,
+    /// A flower is held out and taken.
+    Flower,
+    /// Both hands taken, and it is said out loud.
+    Avow,
+    /// On one knee, with a ring.
+    Ring,
+    /// Both hands held, foreheads together: husband and wife.
+    Vows,
+    Dance,
+    /// Forehead to forehead.
+    Foreheads,
 }
 
 impl Touch {
-    pub const ALL: [Touch; 8] = [
+    pub const ALL: [Touch; 16] = [
         Touch::Handshake,
         Touch::Salim,
         Touch::Hug,
@@ -49,6 +64,14 @@ impl Touch {
         Touch::KissLips,
         Touch::HandInHand,
         Touch::Carry,
+        Touch::HighFive,
+        Touch::Pinky,
+        Touch::Flower,
+        Touch::Avow,
+        Touch::Ring,
+        Touch::Vows,
+        Touch::Dance,
+        Touch::Foreheads,
     ];
 
     /// Whether it goes on until somebody ends it.
@@ -66,6 +89,14 @@ impl Touch {
             Touch::KissLips => Bi::new("kiss", "ciuman"),
             Touch::HandInHand => Bi::new("holding hands", "bergandengan tangan"),
             Touch::Carry => Bi::new("carrying", "gendongan"),
+            Touch::HighFive => Bi::new("high five between friends", "tos"),
+            Touch::Pinky => Bi::new("pinky promise", "janji kelingking"),
+            Touch::Flower => Bi::new("flower", "setangkai bunga"),
+            Touch::Avow => Bi::new("avowal of love", "pernyataan cinta"),
+            Touch::Ring => Bi::new("proposal with a ring", "lamaran"),
+            Touch::Vows => Bi::new("wedding vows", "janji nikah"),
+            Touch::Dance => Bi::new("dance", "dansa"),
+            Touch::Foreheads => Bi::new("foreheads together", "dahi bertemu dahi"),
         }
     }
 
@@ -88,6 +119,26 @@ impl Touch {
             Touch::KissLips => Bi::new("leans in for a kiss", "mendekat hendak mencium"),
             Touch::HandInHand => Bi::new("reaches for their hand", "meraih tangan untuk digandeng"),
             Touch::Carry => Bi::new("bends to lift them up", "membungkuk hendak menggendong"),
+            Touch::HighFive => Bi::new("holds up a palm", "mengangkat telapak tangan untuk tos"),
+            Touch::Pinky => Bi::new("holds out a little finger", "menyodorkan jari kelingking"),
+            Touch::Flower => Bi::new("holds out a flower", "menyodorkan setangkai bunga"),
+            Touch::Avow => Bi::new(
+                "takes both their hands",
+                "menggenggam kedua tangan dan menatap dalam",
+            ),
+            Touch::Ring => Bi::new(
+                "goes down on one knee with a ring",
+                "berlutut dengan sebentuk cincin",
+            ),
+            Touch::Vows => Bi::new(
+                "takes both hands to say the vows",
+                "menggenggam kedua tangan untuk mengucap janji nikah",
+            ),
+            Touch::Dance => Bi::new("holds out a hand for a dance", "mengajak berdansa"),
+            Touch::Foreheads => Bi::new(
+                "leans their forehead against theirs",
+                "menempelkan dahi ke dahi",
+            ),
         }
     }
 
@@ -100,6 +151,15 @@ impl Touch {
             Touch::KissCheek | Touch::KissBrow | Touch::HandInHand => 0.46,
             Touch::Carry => 0.50,
             Touch::KissLips => 0.52,
+            Touch::Dance => 0.30,
+            Touch::Foreheads => 0.46,
+            // Steps are weighed on their own (`tie::takes`).
+            Touch::HighFive
+            | Touch::Pinky
+            | Touch::Flower
+            | Touch::Avow
+            | Touch::Ring
+            | Touch::Vows => 0.0,
         }
     }
 
@@ -113,13 +173,33 @@ impl Touch {
             Touch::KissLips => 0.042,
             Touch::HandInHand => 0.028,
             Touch::Carry => 0.030,
+            Touch::HighFive => 0.030,
+            Touch::Pinky | Touch::Dance | Touch::Foreheads => 0.036,
+            Touch::Flower => 0.045,
+            Touch::Avow => 0.060,
+            Touch::Ring | Touch::Vows => 0.090,
         }
+    }
+
+    /// Whether the one who does it lays hands on the other without waiting
+    /// for a yes. Everything else is an offer that can simply be left.
+    pub fn grabs(self) -> bool {
+        self.leads_to().is_none() && self != Touch::Dance
     }
 
     /// How far it goes when it is not wanted.
     fn offends(self) -> f32 {
         match self {
             Touch::Handshake | Touch::Salim => 0.0,
+            // To be asked is no offence, whatever the answer.
+            Touch::HighFive
+            | Touch::Pinky
+            | Touch::Flower
+            | Touch::Avow
+            | Touch::Ring
+            | Touch::Vows => 0.0,
+            Touch::Dance => 0.10,
+            Touch::Foreheads => 0.55,
             Touch::HandInHand => 0.35,
             Touch::Hug => 0.45,
             Touch::Carry => 0.60,
@@ -182,6 +262,8 @@ pub enum Refusal {
     Enough,
     /// Any other time: there is a storm, or it is a child of the house.
     Later,
+    /// It may well come to that, but not yet.
+    Soon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +346,57 @@ const NOT: &[&str] = &[
     "dont", "not", "never", "won't", "can't", "no", "lepaskan",
 ];
 
+/// The step two take together that the words ask for, if they do.
+fn step(tokens: &[String]) -> Option<Touch> {
+    let any = |words: &[&str]| tokens.iter().any(|t| words.contains(&t.as_str()));
+    let root = |roots: &[&str]| tokens.iter().any(|t| roots.iter().any(|r| t.contains(r)));
+    if any(NOT) || any(TOLD) || any(&["kalau", "if", "siapa", "who", "kapan", "when"]) {
+        return None;
+    }
+    let asks = any(&[
+        "mau", "maukah", "bolehkah", "boleh", "ayo", "mari", "yuk", "jadilah", "jadi", "will",
+        "would", "let", "be", "may",
+    ]);
+    let me = any(ME)
+        || any(&["me", "my", "i", "us", "we", "kita"])
+        || tokens.iter().any(|t| {
+            t.len() > 4 && (t.ends_with("ku") || t.ends_with("mu")) || t.starts_with("denganku")
+        });
+    if any(&["kelingking", "pinky"]) {
+        return Some(Touch::Pinky);
+    }
+    if any(&["tos", "highfive"]) || any(&["high"]) && any(&["five"]) {
+        return Some(Touch::HighFive);
+    }
+    if any(&["berdansa", "dansa", "menari", "dance"]) && asks {
+        return Some(Touch::Dance);
+    }
+    if any(&["bunga", "flower", "flowers"])
+        && (any(&["untukmu", "buatmu"])
+            || any(&["untuk", "buat", "for"]) && any(YOU)
+            || any(&["terimalah"]))
+    {
+        return Some(Touch::Flower);
+    }
+    if !(asks && me) {
+        return None;
+    }
+    if root(&["menikah", "nikahi", "lamar", "marry"]) {
+        let now = any(&["sekarang", "now", "today", "akad"]) || any(&["hari"]) && any(&["ini"]);
+        return Some(if now { Touch::Vows } else { Touch::Ring });
+    }
+    if root(&["pacar", "kekasih", "girlfriend", "boyfriend"]) {
+        return Some(Touch::Avow);
+    }
+    if root(&["sahabat"]) {
+        return Some(Touch::Pinky);
+    }
+    if any(&["berteman", "temanku", "temanmu", "friends", "friend"]) {
+        return Some(Touch::HighFive);
+    }
+    None
+}
+
 /// What the words ask for, if they ask to touch. `named` when they speak of
 /// somebody else.
 pub(super) fn heard(tokens: &[String], named: bool) -> Option<Wish> {
@@ -271,6 +404,13 @@ pub(super) fn heard(tokens: &[String], named: bool) -> Option<Wish> {
         return None;
     }
     let has = |w: &str| tokens.iter().any(|t| t == w);
+    if let Some(touch) = step(tokens) {
+        return Some(Wish {
+            touch,
+            giver: Speaker::Player,
+            open: false,
+        });
+    }
     // "Did you" asks of the past; "boleh aku peluk dulu" does not tell of it.
     let asks = [
         "boleh", "bolehkah", "mau", "maukah", "may", "can", "sini", "ayo", "yuk", "let",
@@ -384,7 +524,7 @@ pub fn lifts(society: &Society, who: &Person, whom: &Person) -> bool {
 }
 
 /// How near the other is to this person.
-pub(super) fn nearness(b: &Bond) -> f32 {
+pub(crate) fn nearness(b: &Bond) -> f32 {
     let tie = match (b.kin, b.romance) {
         (Some(Kin::Spouse), _) | (_, Romance::Married) => 0.26,
         (_, Romance::Courting | Romance::Betrothed) => 0.18,
@@ -498,9 +638,16 @@ pub fn welcome(
     if family && t == Touch::KissLips {
         return Refused(Refusal::Kin);
     }
+    if let Some(answer) = crate::tie::takes(society, npc, other, &b, t, nearness(&b)) {
+        return if times >= 2 && matches!(answer, Gladly | Willing | Shy) {
+            Refused(Refusal::Enough)
+        } else {
+            answer
+        };
+    }
     let taken = npc.spouse.as_ref().is_some_and(|s| *s != other.id)
         || other.spouse.as_ref().is_some_and(|s| *s != npc.id);
-    let tender = !hands && t != Touch::Hug && !family;
+    let tender = !hands && !matches!(t, Touch::Hug | Touch::Dance) && !family;
     if tender && !lovers && taken {
         return Refused(Refusal::Taken);
     }
@@ -530,7 +677,7 @@ pub fn welcome(
         }
     }
     if super::situation::danger(society).is_some()
-        && !matches!(t, Touch::Hug | Touch::HandInHand | Touch::Carry)
+        && !matches!(t, Touch::Hug | Touch::HandInHand | Touch::Carry | Touch::Foreheads)
     {
         return Refused(Refusal::Later);
     }
@@ -618,6 +765,7 @@ pub(super) fn weigh(npc: &Person, player: &Person, a: &Answer) -> [f32; 4] {
                 | Refusal::Enough
                 | Refusal::Watched
                 | Refusal::Unwed
+                | Refusal::Soon
                 | Refusal::Later => 0.0,
                 Refusal::Sore | Refusal::Afraid => 0.6,
                 Refusal::Young | Refusal::Kin | Refusal::Taken => 1.0,
@@ -643,8 +791,10 @@ pub(super) fn felt(npc: &mut Person, a: &Answer) {
     let near = !matches!(a.wish.touch, Touch::Handshake | Touch::Salim);
     match a.welcome {
         Welcome::Refused(why) => {
-            if !matches!(why, Refusal::Later | Refusal::Heavy | Refusal::Enough)
-                && a.wish.giver == Speaker::Player
+            if !matches!(
+                why,
+                Refusal::Later | Refusal::Heavy | Refusal::Enough | Refusal::Soon
+            ) && a.wish.giver == Speaker::Player
             {
                 let bonus = if a.wish.touch == Touch::Carry {
                     0.16
@@ -670,7 +820,16 @@ pub(super) fn felt(npc: &mut Person, a: &Answer) {
                 npc.needs.add(Need::Comfort, 0.05);
                 npc.affect.stress *= 0.90;
             }
-            if matches!(a.wish.touch, Touch::KissLips | Touch::HandInHand) {
+            if matches!(
+                a.wish.touch,
+                Touch::KissLips
+                    | Touch::HandInHand
+                    | Touch::Flower
+                    | Touch::Avow
+                    | Touch::Ring
+                    | Touch::Vows
+                    | Touch::Foreheads
+            ) {
                 npc.affect.feel(Emotion::Love, 0.10);
             }
         }
@@ -688,7 +847,16 @@ pub(super) fn stance(npc: &Person, a: &Answer) -> Stance {
         };
     }
     match (a.welcome, a.wish.touch) {
+        // A question honestly asked gets an honest answer.
+        (Welcome::Refused(why), touch) if touch.leads_to().is_some() => match why {
+            Refusal::Soon | Refusal::Enough | Refusal::Later => Stance::Flustered,
+            Refusal::Afraid => Stance::Afraid,
+            Refusal::Sore => Stance::Cold,
+            _ => Stance::Uncomfortable,
+        },
+        (_, Touch::Ring | Touch::Vows) => Stance::Moved,
         (Welcome::Refused(why), touch) => match why {
+            Refusal::Soon => Stance::Flustered,
             Refusal::Heavy | Refusal::Enough | Refusal::Later => Stance::Warm,
             Refusal::Watched | Refusal::Unwed => Stance::Flustered,
             Refusal::Afraid => Stance::Afraid,
@@ -791,7 +959,11 @@ pub(super) fn moved_to(
     } else if has(Act::Greet) && turn == 0 && good {
         if reveres && !spouse && at(7) < 0.8 {
             Touch::Salim
-        } else if b.familiarity < 0.08 && b.kin.is_none() && at(7) < 0.35 + 0.3 * warm {
+        } else if b.familiarity < 0.08
+            && b.kin.is_none()
+            && society.courtly(npc, player).is_none()
+            && at(7) < 0.35 + 0.3 * warm
+        {
             Touch::Handshake
         } else if near > 0.62 && at(7) < 0.35 * warm {
             Touch::Hug
@@ -833,7 +1005,8 @@ type Pair = (&'static str, &'static str);
 pub(super) fn words(a: &Answer) -> &'static [Pair] {
     use Touch::*;
     use Welcome::{Gladly, Refused, Shy};
-    if a.forced() {
+    // Whoever only asks once more is told no once more, not to let go.
+    if a.forced() && a.wish.touch.grabs() {
         return &[
             ("I said no!", "Sudah kubilang tidak!"),
             (
@@ -846,9 +1019,15 @@ pub(super) fn words(a: &Answer) -> &'static [Pair] {
     if let Refused(why) = a.welcome {
         return refusal(why, a.wish);
     }
+    if let Some(lines) = yes(a) {
+        return lines;
+    }
     let given = a.wish.giver == Speaker::Npc;
     let own = a.by == Speaker::Npc;
     match (a.wish.touch, a.welcome) {
+        (HighFive | Pinky | Flower | Avow | Ring | Vows | Dance | Foreheads, _) => {
+            &[("All right, {a}.", "Baiklah, {a}.")]
+        }
         (Handshake, _) => &[
             ("Well met, {a}.", "Salam kenal, {a}."),
             ("Your hand is warm, {a}.", "Tanganmu hangat, {a}."),
@@ -981,7 +1160,175 @@ pub(super) fn words(a: &Answer) -> &'static [Pair] {
     }
 }
 
+/// The yes to a step, and what is said over a dance.
+fn yes(a: &Answer) -> Option<&'static [Pair]> {
+    use Touch::*;
+    let own = a.by == Speaker::Npc;
+    let shy = a.welcome == Welcome::Shy;
+    Some(match a.wish.touch {
+        HighFive => &[
+            (
+                "Friends it is, {a}! [laugh] High five!",
+                "Mulai hari ini kita teman, {a}! [laugh] Tos!",
+            ),
+            (
+                "Ha! [smile] I thought we already were. Friends, then!",
+                "Ha! [smile] Kukira kita memang sudah berteman. Tos dulu!",
+            ),
+        ],
+        Pinky => &[
+            (
+                "Promise. [smile] Whatever happens, you can come to me, {a}.",
+                "Janji. [smile] Apa pun yang terjadi, datanglah padaku, {a}.",
+            ),
+            (
+                "Best friends, {a}. [proud] And whoever breaks it buys the food!",
+                "Sahabat, {a}. [proud] Yang ingkar harus traktir makan!",
+            ),
+        ],
+        Flower if shy => &[
+            (
+                "For... for me? [shy] Nobody has ever given me a flower. [love] Thank you, {a}.",
+                "Un-untukku? [shy] Belum pernah ada yang memberiku bunga. [love] Terima kasih, {a}.",
+            ),
+            (
+                "Oh! [surprised] It smells lovely. [shy] You are making me blush.",
+                "Eh! [surprised] Wangi sekali. [shy] Kau membuat pipiku panas.",
+            ),
+        ],
+        Flower => &[
+            (
+                "How beautiful! [smile] You remembered what I like, {a}.",
+                "Cantik sekali! [smile] Kau ingat kesukaanku, {a}.",
+            ),
+            (
+                "For me? [love] Then I will wear it all day.",
+                "Untukku? [love] Akan kubawa seharian.",
+            ),
+        ],
+        Avow if shy => &[
+            (
+                "I... [shy] I have felt the same for so long. [love] Yes, {a}. Yes.",
+                "Aku... [shy] aku juga sudah lama merasakannya. [love] Mau, {a}. Aku mau.",
+            ),
+            (
+                "Can you hear my heart? [shy] That is my answer. [love] I love you too.",
+                "Dengar detak jantungku? [shy] Itu jawabannya. [love] Aku juga mencintaimu.",
+            ),
+        ],
+        Avow => &[
+            (
+                "I was afraid you would never say it! [laugh] Yes, {a}. [love] I love you too.",
+                "Kukira kau tak akan pernah bilang! [laugh] Mau, {a}. [love] Aku juga cinta padamu.",
+            ),
+            (
+                "Yes. [love] From today I am yours, and you are mine.",
+                "Mau. [love] Mulai hari ini aku milikmu, dan kau milikku.",
+            ),
+        ],
+        Ring if own => &[
+            (
+                "{a}, [love] I want to grow old with you.",
+                "{a}, [love] aku ingin menua bersamamu.",
+            ),
+        ],
+        Ring => &[
+            (
+                "Oh... [surprised] you are on your knee... [cry] Yes! [love] A thousand times yes, {a}!",
+                "Oh... [surprised] kau berlutut... [cry] Ya! [love] Seribu kali ya, {a}!",
+            ),
+            (
+                "{a}... [cry] I was waiting for this. [love] Yes, I will marry you.",
+                "{a}... [cry] inilah yang kutunggu. [love] Ya, aku mau menikah denganmu.",
+            ),
+        ],
+        Vows => &[
+            (
+                "In joy and in sorrow, [love] I will stay by your side, {a}. [cry] For all my life.",
+                "Dalam suka dan duka, [love] aku akan di sisimu, {a}. [cry] Seumur hidupku.",
+            ),
+            (
+                "I take you, {a}, [love] with everything you are. [smile] Now we are home.",
+                "Kuterima kau, {a}, [love] dengan segala adamu. [smile] Sekarang kita sudah pulang.",
+            ),
+        ],
+        Dance if shy => &[(
+            "I will step on your feet... [shy] but all right, {a}.",
+            "Nanti kakimu kuinjak... [shy] tapi baiklah, {a}.",
+        )],
+        Dance => &[
+            (
+                "There is no music! [laugh] Then we will hum, {a}. Come!",
+                "Mana musiknya? [laugh] Ya sudah, kita senandungkan sendiri, {a}. Ayo!",
+            ),
+            (
+                "Lead me, {a}. [smile] I will follow.",
+                "Pimpin aku, {a}. [smile] Aku ikut langkahmu.",
+            ),
+        ],
+        Foreheads => &[
+            (
+                "Stay like this. [calm] Just breathe with me.",
+                "Tetaplah begini. [calm] Bernapaslah bersamaku.",
+            ),
+            (
+                "Your eyes are so near. [love] I can see myself in them.",
+                "Matamu dekat sekali. [love] Aku bisa melihat diriku di sana.",
+            ),
+        ],
+        _ => return None,
+    })
+}
+
+/// A step that is turned down, kindly.
+fn not_yet(why: Refusal, touch: Touch) -> Option<&'static [Pair]> {
+    use Touch::*;
+    Some(match (why, touch) {
+        (Refusal::Soon, HighFive) => &[(
+            "We have only just met, {a}. [smile] Talk with me a little first.",
+            "Kita baru saja kenal, {a}. [smile] Mengobrollah dulu denganku.",
+        )],
+        (Refusal::Soon, Pinky) => &[(
+            "A promise like that takes time, {a}. [smile] Let us be good friends first.",
+            "Janji seperti itu butuh waktu, {a}. [smile] Kita berteman baik dulu, ya.",
+        )],
+        (Refusal::Soon, Flower | Avow) => &[
+            (
+                "You are sweet, {a}, [shy] but this is too fast for me. Give me time.",
+                "Kau manis, {a}, [shy] tapi ini terlalu cepat buatku. Beri aku waktu.",
+            ),
+            (
+                "Let me get to know you better first, all right? [smile]",
+                "Biar aku mengenalmu lebih jauh dulu, ya? [smile]",
+            ),
+        ],
+        (Refusal::Soon, Ring | Vows) => &[(
+            "I do love being with you, {a}. [worried] But marriage... not yet. Please wait for me.",
+            "Aku senang bersamamu, {a}. [worried] Tapi menikah... belum sekarang. Tunggulah aku.",
+        )],
+        (Refusal::Soon, _) => &[("Not yet, {a}.", "Belum, {a}.")],
+        (Refusal::Unwilling, t) if t.leads_to().is_some() => &[
+            (
+                "I am sorry, {a}. [sad] I like you, but only as a friend.",
+                "Maaf, {a}. [sad] Aku suka padamu, tapi hanya sebagai teman.",
+            ),
+            (
+                "That was brave of you. [worried] But my heart says something else, {a}.",
+                "Kau berani mengatakannya. [worried] Tapi hatiku berkata lain, {a}.",
+            ),
+        ],
+        (Refusal::Taken, t) if t.leads_to().is_some() => &[(
+            "One of us belongs to somebody else, {a}. [worried] Let us not do this.",
+            "Salah satu dari kita sudah ada yang punya, {a}. [worried] Jangan, ya.",
+        )],
+        _ => return None,
+    })
+}
+
 fn refusal(why: Refusal, wish: Wish) -> &'static [Pair] {
+    if let Some(lines) = not_yet(why, wish.touch) {
+        return lines;
+    }
     if wish.giver == Speaker::Player
         && !matches!(why, Refusal::Heavy | Refusal::Later | Refusal::Enough)
         && wish.touch == Touch::Carry
@@ -1087,7 +1434,7 @@ fn refusal(why: Refusal, wish: Wish) -> &'static [Pair] {
             "Ha! You would break your back, {a}.",
             "Ha! Nanti pinggangmu patah, {a}.",
         )],
-        Refusal::Later => &[(
+        Refusal::Later | Refusal::Soon => &[(
             "Later, all right? Not now.",
             "Nanti saja, ya. Jangan sekarang.",
         )],
@@ -1124,6 +1471,7 @@ pub(super) fn describe(a: &Answer, name: &str) -> String {
         Welcome::Shy => "they are shy about it but want it, and it is happening now as they speak",
         Welcome::Refused(why) => {
             if a.wish.giver == Speaker::Player
+                && a.wish.touch.grabs()
                 && !matches!(why, Refusal::Later | Refusal::Heavy | Refusal::Enough)
             {
                 let action = if a.wish.touch == Touch::Carry {
@@ -1170,6 +1518,9 @@ pub(super) fn describe(a: &Answer, name: &str) -> String {
                     Refusal::Heavy => "it would be too heavy; they laugh about it",
                     Refusal::Enough => "it has been enough for today; they say so kindly",
                     Refusal::Later => "this is not the moment; they say so kindly",
+                    Refusal::Soon => {
+                        "it is too early for that; they are honest and gentle about it"
+                    }
                 }
             ) + if a.forced() {
                 " The player was told no before and goes on: they are past being polite."
@@ -1184,7 +1535,7 @@ pub(super) fn describe(a: &Answer, name: &str) -> String {
 /// The stage direction that goes with it.
 pub(super) fn gesture(a: &Answer, lang: Lang) -> &'static str {
     let (en, id) = match (a.welcome, a.wish.touch) {
-        (Welcome::Refused(Refusal::Later), _) => ("shakes their head gently", "menggeleng pelan"),
+        (Welcome::Refused(Refusal::Later | Refusal::Soon), _) => ("shakes their head gently", "menggeleng pelan"),
         (Welcome::Refused(Refusal::Heavy | Refusal::Enough), _) => {
             ("laughs and shakes their head", "tertawa sambil menggeleng")
         }
@@ -1201,6 +1552,14 @@ pub(super) fn gesture(a: &Answer, lang: Lang) -> &'static str {
             "menggenggam jemarimu",
         ),
         (_, Touch::Carry) => ("holds on tight", "berpegangan erat"),
+        (_, Touch::HighFive) => ("claps the raised palm", "menepuk telapak tanganmu"),
+        (_, Touch::Pinky) => ("hooks a little finger in", "mengaitkan jari kelingking"),
+        (_, Touch::Flower) => ("takes the flower and smells it", "menerima bunga dan menciumnya"),
+        (_, Touch::Avow) => ("holds both hands tight", "menggenggam erat kedua tanganmu"),
+        (_, Touch::Ring) => ("a hand to the mouth, eyes wet", "menutup mulut, matanya basah"),
+        (_, Touch::Vows) => ("holds both hands, eyes wet", "menggenggam tanganmu, matanya basah"),
+        (_, Touch::Dance) => ("steps into the dance", "ikut melangkah"),
+        (_, Touch::Foreheads) => ("leans their forehead in", "menyandarkan dahinya"),
     };
     lang.pick(en, id)
 }
@@ -1288,6 +1647,7 @@ mod tests {
             Refusal::Heavy,
             Refusal::Enough,
             Refusal::Later,
+            Refusal::Soon,
         ];
         for touch in Touch::ALL {
             for giver in [Speaker::Player, Speaker::Npc] {

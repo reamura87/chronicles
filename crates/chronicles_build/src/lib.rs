@@ -7,18 +7,28 @@
 //! independently of rendering.
 
 pub mod architect;
+pub mod bill;
 pub mod blueprint;
 pub mod construction;
+pub mod rubble;
+pub mod ruin;
+pub mod sacred;
+pub mod storeys;
 pub mod style;
+pub mod town;
+pub mod walk;
 
 pub use architect::{
     AiPlanProposal, HousePreset, adapt_to_era_culture, apply_proposal, generate_house,
 };
+pub use bill::bill;
 pub use blueprint::{
     Blueprint, BlueprintError, BuildingId, Facing, Fixture, FixtureKind, MAX_GRID, RoofStyle,
     RoomKind, WallAxis, WallEdge, WallKind,
 };
-pub use construction::{BuildingRecord, ConstructionPhase};
+pub use construction::{BuildingRecord, ConstructionPhase, Stock};
+pub use sacred::{Holy, HolyKind, Nave, Purpose};
+pub use storeys::Flight;
 pub use style::{ArchitecturalStyle, FoundationKind, RoofProfile, ScaffoldKind, style_for};
 
 use chronicles_core::{GroundPoint, WalkRect};
@@ -74,26 +84,92 @@ impl VillageLedger {
         Ok(id)
     }
 
+    /// Put up a finished house of a town, whose streets keep houses apart.
+    pub fn settle(&mut self, mut blueprint: Blueprint) -> Result<BuildingId, BlueprintError> {
+        blueprint.validate()?;
+        let id = self.allocate_id();
+        blueprint.id = id;
+        let mut record = BuildingRecord::new(blueprint);
+        record.progress = 1.;
+        self.buildings.insert(id, record);
+        Ok(id)
+    }
+
+    /// Stake out a plan. It is built from what people bring to it.
+    pub fn stake(&mut self, blueprint: Blueprint) -> Result<BuildingId, BlueprintError> {
+        let id = self.start_construction(blueprint)?;
+        if let Some(r) = self.buildings.get_mut(&id) {
+            r.stock = Some(Stock::default());
+        }
+        Ok(id)
+    }
+
+    /// Draw a staked plan anew. What was brought and is no longer wanted is
+    /// returned.
+    pub fn redraw(
+        &mut self,
+        id: BuildingId,
+        mut blueprint: Blueprint,
+    ) -> Result<Stock, BlueprintError> {
+        blueprint.validate()?;
+        if self.overlaps_but(&blueprint, Some(id)) {
+            return Err(BlueprintError::OverlapsExisting);
+        }
+        blueprint.id = id;
+        let had = self.buildings.get(&id).and_then(|r| r.stock);
+        let had = had.unwrap_or_default();
+        let brought = had.brought.least(bill(&blueprint));
+        let planks = had.planks.min(brought.wood);
+        let record = BuildingRecord {
+            stock: Some(Stock { brought, planks }),
+            ..BuildingRecord::new(blueprint)
+        };
+        self.buildings.insert(id, record);
+        Ok(Stock {
+            brought: had.brought.less(brought),
+            planks: had.planks - planks,
+        })
+    }
+
     /// Check whether a candidate blueprint's world footprint overlaps any
     /// existing building (including a 1 m breathing margin).
     pub fn overlaps(&self, candidate: &Blueprint) -> bool {
+        self.overlaps_but(candidate, None)
+    }
+
+    /// The same, without the one that is being drawn anew.
+    pub fn overlaps_but(&self, candidate: &Blueprint, but: Option<BuildingId>) -> bool {
         let Some(cand) = candidate.footprint_rect(10) else {
             return false;
         };
-        self.buildings.values().any(|b| {
-            b.blueprint
-                .footprint_rect(0)
-                .is_some_and(|existing| rects_overlap(cand, existing))
-        })
+        self.buildings
+            .iter()
+            .filter(|(id, _)| Some(**id) != but)
+            .any(|(_, b)| {
+                b.blueprint
+                    .footprint_rect(0)
+                    .is_some_and(|existing| rects_overlap(cand, existing))
+            })
     }
 
     /// Advance every active construction site by `dt_secs` of simulation time.
     /// Returns true if any building completed on this step (caller should
     /// rebuild `WalkArea`).
     pub fn advance(&mut self, dt_secs: f32) -> bool {
+        self.advance_where(dt_secs, |_| true)
+    }
+
+    /// The same, at the sites where work can go on.
+    pub fn advance_where(&mut self, dt_secs: f32, goes: impl Fn(&BuildingRecord) -> bool) -> bool {
         let mut completed_any = false;
         for record in self.buildings.values_mut() {
-            if record.advance(dt_secs) {
+            if !goes(record) {
+                continue;
+            }
+            let plan = record.is_plan();
+            let done = record.advance(dt_secs);
+            // A site is fenced off as soon as something stands on it.
+            if done || plan != record.is_plan() {
                 completed_any = true;
             }
         }
@@ -128,6 +204,7 @@ impl VillageLedger {
         let mut spots = Vec::new();
         for (&id, record) in &self.buildings {
             if record.is_complete()
+                && !record.scorched()
                 && let Some(spot) = record.blueprint.primary_interior_point()
             {
                 spots.push((id, spot));
@@ -140,7 +217,7 @@ impl VillageLedger {
     pub fn completed_home_slots(&self) -> Vec<(BuildingId, Vec<GroundPoint>, Option<GroundPoint>)> {
         let mut out = Vec::new();
         for (&id, record) in &self.buildings {
-            if record.is_complete() {
+            if record.is_complete() && !record.scorched() {
                 let pts = record.blueprint.interior_walk_points();
                 if !pts.is_empty() {
                     out.push((id, pts, record.blueprint.porch_or_yard_point()));

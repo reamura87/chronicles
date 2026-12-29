@@ -20,7 +20,7 @@ mod resources;
 pub mod harvest;
 pub use resources::{
     FoodPurchase, FoodStall, Inventory, ProvisionPlan, ResourceAction, ResourceError, ResourceKind, ResourceLedger, ResourceOrder,
-    ResourceReceipt, SiteUse,
+    ResourceReceipt, SiteUse, TRADE_REACH,
 };
 mod revision;
 pub use revision::{BeliefPosition, BeliefRevision, RevisionKind, RevisionRecord};

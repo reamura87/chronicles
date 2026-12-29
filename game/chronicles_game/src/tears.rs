@@ -197,6 +197,8 @@ pub(super) struct Tears {
     lids: Vec4,
     /// See [`Living::build`].
     build: Vec4,
+    born_skin: [Vec4; 2],
+    roots: Vec4,
     born: Option<Profile>,
     /// See `blood`, which writes it.
     pub(super) blood: blood::Rows,
@@ -217,6 +219,8 @@ impl Tears {
             lines: [0.; 4],
             lids: Vec4::ZERO,
             build: Vec4::ZERO,
+            born_skin: [Vec4::ZERO; 2],
+            roots: Vec4::ZERO,
             born: None,
             blood: default(),
             shown: default(),
@@ -380,6 +384,8 @@ impl Tears {
         l.lines = Vec4::from(self.lines);
         l.lids = self.lids;
         l.build = self.build;
+        l.born = self.born_skin;
+        l.roots = self.roots;
         l.blood = self.blood;
         let Some(ways) = &self.ways else { return l };
         for (side, (e, way)) in self.eyes.iter().zip(ways.iter()).enumerate() {
@@ -412,7 +418,14 @@ pub(crate) struct Bead(Option<(Handle<Mesh>, Handle<StandardMaterial>)>);
 pub(crate) fn weep(
     mut commands: Commands,
     time: Option<Res<Time<Real>>>,
-    cameras: Query<&Transform, (With<Camera3d>, Without<Falling>, Without<Pose>)>,
+    cameras: Query<
+        &Transform,
+        (
+            water_view::mirror::MainCamera,
+            Without<Falling>,
+            Without<Pose>,
+        ),
+    >,
     mut roots: Query<(&mut Pose, &Children), Without<Falling>>,
     pieces: Query<(&Part, &Mesh3d, Option<&MeshMaterial3d<Portrait>>)>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -430,14 +443,19 @@ pub(crate) fn weep(
         let worn = [pose.direction.pale, pose.direction.worn];
         let passed = pose.passed();
         let settled = pose.tears.fades(worn, passed);
-        let old = body::build(pose.profile).old;
-        pose.tears.lines = creases(old, &pose.face);
+        pose.tears.lines = creases(pose.profile.marks(), &pose.face);
         if pose.tears.born != Some(pose.profile) {
             pose.tears.born = Some(pose.profile);
             pose.tears.lids = face::Face::new(pose.profile).lids();
             let p = pose.profile;
             let broad = f32::from(u8::from(p.broad));
             pose.tears.build = Vec4::new(body::definition(p), broad, 0., 0.);
+            let [spots, moles, flush, shine, scar, fold] = p.marked();
+            pose.tears.born_skin = [
+                Vec4::new(spots, moles, flush, shine),
+                Vec4::new(scar, fold, 0.13 * p.value(profile::HAIRLINE), 0.),
+            ];
+            pose.tears.roots = figure::roots(p).extend(1.);
         }
         if flow == 0. && settled && pose.tears.dry() && pose.tears.shown == pose.tears.living() {
             continue;
@@ -530,13 +548,13 @@ pub(crate) fn weep(
 /// How deep the skin is creased: by the years, by raised brows, by a frown and
 /// by a smile. A young face smooths out again; an old one keeps its lines.
 fn creases(old: f32, e: &face::Expression) -> [f32; 4] {
-    let old = old.clamp(0., 1.);
+    let old = old.clamp(0., 1.15);
     let raised = (e.brow.max(0.) + 0.6 * e.inner.max(0.)).min(1.);
     let frown = 0.5 * (-e.brow).max(0.) + 0.8 * (-e.inner).max(0.) + 0.3 * e.sneer + 0.2 * e.press;
     let smile = 0.8 * e.smile.max(0.) + 0.45 * e.squint + 0.35 * e.stretch + 0.4 * e.sneer;
-    let of = |stays: f32, now: f32| (stays * old + (0.34 + 0.5 * old) * now.min(1.)).min(1.2);
+    let of = |stays: f32, now: f32| (stays * old + (0.34 + 0.5 * old) * now.min(1.)).min(1.4);
     // In steps nobody sees, so that the skin is not sent anew each frame.
-    [old, of(0.72, raised), of(0.55, frown), of(0.80, smile)].map(|k| (k * 40.).round() / 40.)
+    [old, of(0.86, raised), of(0.74, frown), of(0.92, smile)].map(|k| (k * 40.).round() / 40.)
 }
 
 /// Whether a hand lies on the cheek or the eye this way goes over.

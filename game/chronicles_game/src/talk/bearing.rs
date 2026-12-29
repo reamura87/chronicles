@@ -389,6 +389,8 @@ pub(super) struct Showing {
     pub fixed: bool,
     /// Their hands are with somebody else.
     pub taken: bool,
+    /// Keep incidental hand movements clear of a face being filmed.
+    pub clear_face: bool,
 }
 
 impl Showing {
@@ -410,6 +412,7 @@ impl Showing {
             after: None,
             fixed: false,
             taken: false,
+            clear_face: false,
         }
     }
 }
@@ -536,6 +539,11 @@ pub(super) fn choose(
         .filter(|_| !s.fixed)
         .map(|(from, act)| (mix(who.way(from).stream ^ way.stream.rotate_left(21)), act));
     let able = |act| match act {
+        // Decide when choosing the gesture. A cut or change of speaker
+        // must never cancel a gesture the body has already begun.
+        HandToChin | ScratchHead | RubNeck | RubEyes | HoldCheeks | CoverMouth if s.clear_face => {
+            false
+        }
         TuckHair => s.hair.side,
         TwirlHair => s.hair.strand,
         // The studio shows it whichever way it is worn.
@@ -569,20 +577,22 @@ pub(super) fn choose(
         }
         (weight > 0.).then_some((act, weight))
     };
-    let choices: Vec<(Gesture, f32)> = rows(s.cue).iter().enumerate().filter_map(weigh).collect();
+    let choices = rows(s.cue).iter().enumerate().filter_map(weigh);
     if s.fixed || unit(entropy, 2, 0) < 0.80 {
-        let best = choices.iter().max_by(|a, b| a.1.total_cmp(&b.1));
-        return best.map(|(act, _)| *act);
+        let best = choices.max_by(|a, b| a.1.total_cmp(&b.1));
+        return best.map(|(act, _)| act);
     }
-    let all: f32 = choices.iter().map(|(_, w)| w).sum();
+    let all: f32 = choices.clone().map(|(_, w)| w).sum();
     let mut at = unit(entropy, 3, 0) * all;
-    for (act, weight) in &choices {
+    let mut fallback = None;
+    for (act, weight) in choices {
+        fallback = Some(act);
         at -= weight;
         if at <= 0. {
-            return Some(*act);
+            break;
         }
     }
-    choices.last().map(|(act, _)| *act)
+    fallback
 }
 
 /// What a person is about to do, for the studio to say.
@@ -707,6 +717,16 @@ pub(super) fn name(act: Gesture) -> &'static str {
         PutDown => "Puts a load down",
         Browse => "Looks at the wares",
         Tell => "Talks with the hands",
+        Guard => "Stands on guard",
+        Slash => "Cuts from the right",
+        Backslash => "Cuts from the left",
+        Thrust => "Thrusts",
+        Parry => "Wards off a blade",
+        Deflect => "Throws a blade off",
+        Rebound => "Is thrown back",
+        Reel => "Is struck",
+        DrawSword => "Draws a sword",
+        Sheathe => "Puts the sword away",
     }
 }
 

@@ -37,20 +37,21 @@ fn trees() -> Arc<(u64, Vec<(NodeId, f32)>)> {
                 let t = Tree::new(p, &earth, None);
                 // Wind torque grows with crown area and lever arm. Trunk
                 // resistance grows with section modulus (radius cubed).
-                let leverage = (t.height * t.spread.powi(2) / 13.) * (0.17 / t.radius).powi(3);
-                list.push((p.id(), leverage.clamp(0.32, 2.3)));
+                list.push((p.id(), t.wind_load.clamp(0.32, 2.3)));
             }
         }
     }
     list.sort_unstable_by_key(|v| v.0);
     let built = Arc::new((region.0, list));
-    *lock.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(built.clone());
+    *lock
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(built.clone());
     built
 }
 
 impl Windfall {
-    pub fn decay(&mut self,id:NodeId) {
-        self.0.retain(|s|s.id!=id);
+    pub fn decay(&mut self, id: NodeId) {
+        self.0.retain(|s| s.id != id);
     }
     pub fn valid(&self, clock: u64) -> bool {
         let tree_list = trees();
@@ -212,10 +213,7 @@ pub(super) fn spawn(
         let mut crown = Cards::default();
         tree.shade(&mut crown, false, c.water.desert);
         if !crown.uv.is_empty() {
-            let mesh = crown
-                .batch
-                .mesh()
-                .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, crown.uv);
+            let mesh = crown.mesh();
             commands.spawn((
                 ChildOf(id),
                 Mesh3d(meshes.add(mesh)),

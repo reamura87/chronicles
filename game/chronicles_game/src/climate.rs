@@ -5,6 +5,7 @@ use std::f32::consts::TAU;
 use terrain::{land, Region, smooth};
 
 pub fn latitude(z: f32) -> f32 {
+    if !land().is_classic() {return planet::latitude(z.round() as i32);}
     let z = z.clamp(-128., 128.);
     if z < 0. {
         23. - 67. * z / 128.

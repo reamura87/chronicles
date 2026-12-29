@@ -4,7 +4,7 @@ use crate::tests::{frame, keys, where_is};
 use chronicles_mind::body::{Ailment, Cause, Site};
 use core::f32::consts::FRAC_PI_8;
 
-/// Aru, who is played, his neighbour, and his wife.
+/// Arthur, who is played, his neighbour, and his wife.
 const ME: usize = 0;
 const SENA: usize = 1;
 const WIFE: usize = 2;
@@ -16,6 +16,7 @@ fn square(sena: (i32, i32), wife: (i32, i32)) -> App {
     app.init_resource::<Assets<Image>>()
         .init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<StandardMaterial>>();
+    app.world_mut().resource_mut::<hail::Hail>().quiet();
     let control = direct::Control::default();
     let mut session = app.world_mut().resource_mut::<SimulationSession>();
     for (who, (x, z)) in [(SENA, sena), (WIFE, wife)] {

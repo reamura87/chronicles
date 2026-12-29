@@ -65,7 +65,7 @@ impl History {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Epoch {
-    tick: u64,
+    pub(crate) tick: u64,
     storage: i16,
     storms: u64,
     cyclone: u64,
@@ -97,8 +97,11 @@ impl super::Water {
 // Upwind relief adds a local rain shadow, even on an unvisited continent.
 pub fn climate_at(x: i32, z: i32, s: planet::Site, tick: u64) -> biome::Climate {
     let lat = planet::latitude(z);
-    let ocean = climate::Ocean::sample(land(), tick);
+    let ocean = climate::Ocean::sample(land(), highlands::season_tick(z,tick));
     let mut c = s.seasonal(x, z, ocean);
+    if !planet::validating_old_sites() && !planet::original() {
+        return highlands::wind::Barrier::at(IVec2::new(x,z)).air(c);
+    }
     let wind = climate::circulation(lat).normalize_or_zero();
     let mut lift = 0.0_f32;
     let mut lee = 0.0_f32;
@@ -147,6 +150,16 @@ fn exposure(x: i32, z: i32) -> f32 {
     0.
 }
 
+impl super::Water {
+    pub(crate) fn remote_pattern(&self) -> Pattern {
+        if self.desert && self.mode == Pattern::Auto {
+            Pattern::Drought
+        } else {
+            self.mode
+        }
+    }
+}
+
 pub fn sky(x: i32, z: i32, s: planet::Site, tick: u64, mode: Pattern) -> Kind {
     if mode == Pattern::Drought {
         return Kind::Clear;
@@ -155,7 +168,7 @@ pub fn sky(x: i32, z: i32, s: planet::Site, tick: u64, mode: Pattern) -> Kind {
     weather_at(x, z, s.zone(), c, tick, mode)
 }
 
-fn weather_at(
+pub(crate) fn weather_at(
     x: i32,
     z: i32,
     zone: biome::Zone,
@@ -163,6 +176,9 @@ fn weather_at(
     tick: u64,
     mode: Pattern,
 ) -> Kind {
+    if mode == Pattern::Drought {
+        return Kind::Clear;
+    }
     let lat = planet::latitude(z);
     let ocean = climate::Ocean::sample(land(), tick);
     let slot = tick / 180;
@@ -276,7 +292,8 @@ struct Runoff {
 impl Runoff {
     fn new(p: IVec2, time: Epoch) -> Self {
         let x = planet::wrap(p.x);
-        let s = planet::site(x, p.y);
+        let mut s = planet::site(x, p.y);
+        highlands::activity::apply(&mut s,IVec2::new(x,p.y),time.tick);
         let c = climate_at(x, p.y, s, time.tick);
         // Delayed response to recent storms. Snow releases water on thaw.
         let mut rain = 0.;
@@ -298,11 +315,15 @@ impl Runoff {
             0.
         };
         let storage = (time.storage as f32 + time.surge as f32 * coast) / 120.;
+        // Snowmelt feeds the regional source, never the resident litre
+        // ledger directly. Ash and cooling lava suppress infiltration.
+        let melt=s.summit.melt;
         let soil = (c.moisture * 0.67 + rain / weight * 0.78 + storage
+            +0.34*melt-0.12*s.summit.ash-0.35*s.summit.lava
             - 0.12 * smooth(c.temp / 30.))
         .clamp(0., 1.);
         let rain = ((0.025 + 0.37 * soil + 0.81 * rain / weight + storage)
-            * smooth((c.temp + 6.) / 10.))
+            * smooth((c.temp + 6.) / 10.) + 0.45*melt)
         .clamp(0., 1.4);
         // Irreversible erosion potential, bounded by the rock substrate.
         // Sample past fronts at fixed intervals. After the first 24 samples
@@ -310,9 +331,14 @@ impl Runoff {
         let periods = time.wear - time.storms - time.cyclone;
         let mut energy = 0.;
         let samples = periods.min(24);
+        let terrain_air = if samples > 0 && !planet::validating_old_sites() && !planet::original() {
+            highlands::wind::Barrier::at(IVec2::new(x, p.y))
+        } else {
+            highlands::wind::Barrier::default()
+        };
         for k in 0..samples {
             let t = k * PERIOD + PERIOD / 2;
-            let local = s.seasonal(x, p.y, climate::Ocean::sample(land(), t));
+            let local = terrain_air.air(s.seasonal(x, p.y, climate::Ocean::sample(land(), t)));
             energy += match weather_at(x, p.y, s.zone(), local, t, Pattern::Auto) {
                 Kind::Storm => 1.8,
                 Kind::Rain => 0.72,
@@ -399,6 +425,23 @@ impl Basin {
         let u = q.x / SPAN as f32;
         let runoff = a.mix(b, u).mix(c.mix(d, u), q.y / SPAN as f32);
         out.soil = runoff.soil;
+        // Streams run underneath permanent ice. Do not replace the
+        // glacier's exposed surface with the coarse river-bed chord.
+        let exposed = 1. - smooth(site.summit.ice / 0.20);
+        if exposed == 0. {
+            out.site.bed += highlands::relief(p, site.bed, 1.) * (1. - 0.88 * site.summit.ice);
+            return out;
+        }
+        // On a mountain the 128 m drainage chord can be tens of metres
+        // above a saddle or under a spur. Follow the local folded bed there
+        // and limit the stream's incision instead of building vertical walls.
+        let mountain = smooth(site.summit.lift / 28.);
+        let mut ground = site.bed;
+        if mountain > 0. {
+            ground += mountain * (highlands::relief(p,site.bed,1.) + site.summit.grading)
+                * (1.-0.88*site.summit.ice);
+            out.site.bed = ground;
+        }
         let mut nearest = 1.;
         for r in &self.reaches {
             let t = if r.lake {
@@ -417,7 +460,8 @@ impl Basin {
                 continue;
             }
             nearest = distance / extent;
-            let y = r.head - r.drop * t;
+            let chord = r.head - r.drop * t;
+            let y = chord.lerp(ground + (chord-ground).clamp(-1.45,0.3),mountain);
             let slope = r.drop / r.ab.length().max(1.);
             let shear = (area.sqrt() * 0.36 + slope * 5.).min(1.6);
             let bank = distance / radius;
@@ -429,8 +473,9 @@ impl Basin {
                     + 0.18 * bend_side * (1. - smooth((bank - 1.).abs() / 0.64)));
             let cross = -0.72 + 0.89 * smooth(bank) + 0.29 * (bank - 1.).max(0.);
             let bed = y + cross - wear;
-            let blend = smooth((distance - 1.95 * radius) / (extent - 1.95 * radius));
-            out.site.bed = bed.lerp(site.bed, blend);
+            let bank_mix = smooth((distance - 1.95 * radius) / (extent - 1.95 * radius));
+            let blend = (1. - exposed) + exposed * bank_mix;
+            out.site.bed = bed.lerp(ground, blend);
             out.wear = wear * (1. - blend);
             let supply = runoff.rain * (0.76 + 0.13 * area.sqrt());
             let level = (y - 0.80 + 1.18 * supply.min(1.29)).max(WATER);
@@ -440,7 +485,7 @@ impl Basin {
                 (level - out.site.bed).max(0.) * (1. - blend)
             };
             out.site.water = depth.max(WATER - out.site.bed);
-            out.channel = bank <= 1.;
+            out.channel = bank <= 1. && exposed > 0.5;
             out.flood = bank > 1. && depth > 0.025;
             out.soil =
                 (runoff.soil + 0.4 * (1. - smooth(bank / 2.2)) * smooth(supply / 0.27)).min(1.);
@@ -455,6 +500,18 @@ impl Basin {
                 speed * depth * width * 1.46
             };
         }
+        // Preserve the entire wet cross-section, including the floodplain.
+        // A dry, stable apron fades up into the fractured mountain surface.
+        if mountain<1. && !out.channel && !out.flood && out.site.water <= 0. && !planet::validating_old_sites() && !planet::original() {
+            let bank=(1. - exposed) + exposed * smooth((nearest - 0.74) / 0.26);
+            let fine=highlands::relief(p,site.bed,bank)+site.summit.grading*bank;
+            out.site.bed += fine * (1.-0.88*site.summit.ice) * (1.-mountain);
+        }
+        if out.channel || out.flood {
+            out.site.summit.ice=0.;
+        } else if out.site.summit.lift > 0. {
+            highlands::snow::settle(&mut out.site, p);
+        }
         out
     }
 }
@@ -463,8 +520,9 @@ const HALF_SAFE: i32 = terrain::HALF + 24;
 // Bounded per-worker memo. No locks on the parallel terrain path, no
 // dependence of simulation state on which worker generated a tile.
 thread_local! {
-    static BASINS:RefCell<VecDeque<(Epoch,Basin)>>=const { RefCell::new(VecDeque::new()) };
+    static BASINS:RefCell<VecDeque<CachedBasin>>=const { RefCell::new(VecDeque::new()) };
 }
+type CachedBasin = ((u64, bool, bool), Epoch, Basin);
 impl Epoch {
     pub fn growing_season(period: u64) -> Self {
         Self {
@@ -484,13 +542,15 @@ impl Epoch {
     }
     fn regional(self, x:i32,z:i32)->Sample{
         let p = IVec2::new(planet::wrap(x), z);
-        let s = planet::site(p.x, p.y);
+        let mut s = planet::site(p.x, p.y);
         if s.ocean || p.abs().max_element() <= HALF_SAFE {
             return Sample::plain(s, z);
         }
+        highlands::activity::apply(&mut s,p,self.tick);
         let base = IVec2::new(p.x.div_euclid(SPAN), p.y.div_euclid(SPAN)) * SPAN;
         BASINS.with_borrow_mut(|cache| {
-            if let Some((_, b)) = cache.iter().find(|(key, b)| *key == self && b.base == base) {
+            let seed=(land().0,planet::validating_old_sites(),planet::original());
+            if let Some((_,_, b)) = cache.iter().find(|(s,key, b)| *s==seed && *key == self && b.base == base) {
                 return b.sample(p, s);
             }
             let b = Basin::new(base, self);
@@ -498,7 +558,7 @@ impl Epoch {
             if cache.len() >= 12 {
                 cache.pop_back();
             }
-            cache.push_front((self, b));
+            cache.push_front((seed,self, b));
             result
         })
     }

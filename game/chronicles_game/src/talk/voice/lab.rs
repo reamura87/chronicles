@@ -365,7 +365,8 @@ pub(crate) fn say(list: &Path) -> std::io::Result<()> {
         let speaker = Speaker::numbered(
             job["seed"].as_u64().unwrap_or(1) as u32,
             job["low"].as_bool().unwrap_or(false),
-        );
+        )
+        .aged(job["age"].as_f64().unwrap_or(30.) as f32);
         let e = entry(
             job["text"].as_str().unwrap_or_default(),
             cue.unwrap_or(Cue::Calm),

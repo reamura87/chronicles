@@ -37,6 +37,7 @@ impl Face {
         static ROWS: std::sync::LazyLock<[(f32, f32); 15]> = std::sync::LazyLock::new(|| {
             std::array::from_fn(|i| ((i as f32 / 14. - 0.32) * 2.86).sin_cos())
         });
+        let first = m.normals.len();
         patch(m, Surface::Skin, 24, 14, |u, v| {
             let lateral = u * 2. - 1.;
             let side = lateral * lateral;
@@ -59,6 +60,19 @@ impl Face {
             let tint = pink.lerp(edge, 0.61 * side + 0.12 * groove) * light;
             (world(p), tint)
         });
+        inside(m, first);
+    }
+}
+
+/// The mouth throws no shadow on what is in it, so light from behind the head
+/// would shine on its sides. They all face the opening instead.
+fn inside(m: &mut Paint, first: usize) {
+    for n in &mut m.normals[first..] {
+        let own = Vec3::from(*n);
+        *n = own
+            .lerp(Vec3::new(0., 0.22, 1.), 0.78)
+            .normalize_or(Vec3::Z)
+            .to_array();
     }
 }
 

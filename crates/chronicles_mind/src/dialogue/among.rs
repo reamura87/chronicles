@@ -1758,11 +1758,12 @@ pub fn settles(society: &mut Society, a: &CharacterId, b: &CharacterId, matter: 
     }
     match matter {
         Matter::Topic(t) => {
+            let player_id = society.player.clone();
             if let Some(p) = society.get_mut(a) {
-                p.memory.mark_topic_shared(&t.label, b);
+                p.memory.mark_topic_shared(&t.with, &t.label, b);
             }
             if let Some(p) = society.get_mut(b) {
-                p.memory.adopt_shared_topic(a, day, t);
+                p.memory.adopt_shared_topic(a, player_id.as_ref(), day, t);
             }
         }
         Matter::Grudge => {

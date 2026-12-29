@@ -8,7 +8,9 @@ pub(super) fn rock(m: &mut Batch, base: Vec3, axes: Vec3, stone: Vec3, phase: f3
     if axes.x.max(axes.z) >= 0.135 {
         m.stones.push(water_view::Stone { base, axes, phase });
     }
-    let (sides, rings) = if scale > 0.42 {
+    let (sides, rings) = if m.thin {
+        if scale > 0.19 { (10, 4) } else { (6, 3) }
+    } else if scale > 0.42 {
         (24usize, 10usize)
     } else if scale > 0.19 {
         (16, 7)
@@ -128,11 +130,17 @@ pub(super) fn tuft(
 ) {
     let gain = biome::wind_gain(p.xz());
     let (count, steps, width, foot) = match kind {
-        Grass::Short => (6, 6, 0.012, 0.059),
+        Grass::Short => (6_u64, 3, 0.013, 0.072),
         Grass::Sedge => (13, 10, 0.014, 0.051),
         Grass::Reed => (11, 12, 0.018, 0.079),
         Grass::Meadow => (9, 10, 0.010, 0.054),
         Grass::Lavender => (8, 7, 0.008, 0.039),
+    };
+    // Where a blade is narrower than a pixel, one stands for two.
+    let (count, steps, width) = match kind {
+        _ if !m.thin => (count, steps, width),
+        Grass::Short => (count / 2, 1, width * 2.),
+        _ => (count.div_ceil(2), 3, width * 2.),
     };
     let rand = |salt: u64| {
         land().hash(
@@ -147,6 +155,7 @@ pub(super) fn tuft(
         0.12 * (p.x * 0.68 + p.z * 0.43).sin(),
     );
     let size = (height * 3.).clamp(0.51, 1.1);
+    m.uv.resize(m.positions.len(), ground_art::NEUTRAL);
     m.begin_patch();
     for i in 0..count {
         let key = i * 8;
@@ -173,14 +182,23 @@ pub(super) fn tuft(
         );
         // Flex is the bending lever in metres. Both edges of each section
         // get identical weights, irrespective of slope or blade direction.
-        let lever = (gain * h * (0.76 + 0.24 * rand(key + 7))).min(0.98);
+        let lever = (gain * h * (0.76 + 0.24 * dry)).min(0.98);
         let offset = m.positions.len() as u32;
         for k in 0..steps {
             let u = k as f32 / steps as f32;
-            let t = u + 0.031 * (TAU * u).sin();
+            let t = if kind == Grass::Short {
+                u
+            } else {
+                u + 0.031 * (TAU * u).sin()
+            };
             let center = root.lerp(mid, t).lerp(mid.lerp(tip, t), t);
             let cross = side + d * (turn * (1.9 * t - 0.42));
-            let half = cross * w * (0.81 + 0.59 * t) * (1. - t * t).powf(0.81);
+            let taper = if kind == Grass::Short {
+                1. - 0.90 * t * t
+            } else {
+                (1. - t * t).powf(0.81)
+            };
+            let half = cross * w * (0.81 + 0.59 * t) * taper;
             let n = (Vec3::Y * (0.63 + t) + d * (0.87 - t * 0.47)).normalize();
             let pigment = c.lerp(light, t) * (0.24 + 0.86 * t);
             for s in [-1., 1.] {
@@ -189,6 +207,7 @@ pub(super) fn tuft(
                     (n + cross * s * 0.24).normalize(),
                     pigment * (1. + s * 0.11),
                 );
+                m.uv.push(ground_art::blade_uv(s, t));
                 m.colors.last_mut().unwrap()[3] = 1. - lever * t * t * (1.5 - 0.5 * t);
             }
             let a = offset + 2 * k;
@@ -197,7 +216,8 @@ pub(super) fn tuft(
                 m.indices.extend([a + 1, a + 2, a + 3]);
             }
         }
-        m.vertex(tip, (Vec3::Y + d * 0.17).normalize(), light * 1.18);
+        m.vertex(tip, (Vec3::Y + d * 0.17).normalize(), light * 1.31);
+        m.uv.push(ground_art::blade_uv(0., 1.));
         m.colors.last_mut().unwrap()[3] = 1. - lever;
     }
     m.end_patch();
@@ -233,6 +253,7 @@ pub(super) fn rosette(
     count: u32,
 ) {
     m.begin_patch();
+    m.uv.resize(m.positions.len(), ground_art::NEUTRAL);
     for i in 0..count {
         let a = seed * TAU + 2.39996 * i as f32;
         let d = Vec3::new(a.cos(), 0., a.sin());
@@ -242,19 +263,24 @@ pub(super) fn rosette(
         let end = p + (d * (1. - 0.71 * rank) + Vec3::Y * (0.24 + 0.88 * rank)) * length;
         let mid = p.lerp(end, 0.49) + length * (Vec3::Y * 0.41 + side * 0.17 * a.sin());
         let first = m.positions.len() as u32;
-        for j in 0..=5 {
-            let t = j as f32 / 5.;
+        // Far away three rows and no midrib keep the outline.
+        let (rows, columns) = if m.thin { (2, 2) } else { (5, 3) };
+        for j in 0..=rows {
+            let t = j as f32 / rows as f32;
             let center = p.lerp(mid, t).lerp(mid.lerp(end, t), t);
             let w = width * (0.035 + 4. * t * (1. - t)) * (0.88 + 0.23 * a.sin());
             let normal = (Vec3::Y + d * (0.94 - rank - 0.93 * t)).normalize();
-            for k in 0..3 {
-                let s = k as f32 - 1.;
+            for k in 0..columns {
+                let s = 2. * k as f32 / (columns - 1) as f32 - 1.;
                 let edge = center + w * (side * s - Vec3::Y * s.abs() * (0.32 + 0.17 * a.cos()));
                 let c = color * (0.25 + 0.81 * t + 0.085 * rank) * (1.09 - 0.26 * s.abs());
-                m.vertex(edge, (normal + side * s * 0.52).normalize(), c);
-                if j < 5 && k < 2 {
-                    let v = first + j * 3 + k;
-                    m.indices.extend([v, v + 3, v + 1, v + 1, v + 3, v + 4]);
+                m.vertex(edge, (normal + side * s * 0.36).normalize(), c * 1.29);
+                m.uv.push(ground_art::rosette_uv(s, t));
+                m.colors.last_mut().unwrap()[3] = 1. - (length * 0.79).min(0.94) * t * t;
+                if j < rows && k + 1 < columns {
+                    let v = first + j * columns + k;
+                    let up = v + columns;
+                    m.indices.extend([v, up, v + 1, v + 1, up, up + 1]);
                 }
             }
         }
@@ -263,6 +289,14 @@ pub(super) fn rosette(
 }
 
 fn bend_stalk(m: &mut Batch, start: usize, root: Vec3, height: f32) {
+    // Fill the atlas coordinates on both LODs, including seed heads and
+    // the disc of a flower. Petals already carry their own radial UVs.
+    m.uv.resize(start.max(m.uv.len()), ground_art::NEUTRAL);
+    for &[x, y, z] in &m.positions[m.uv.len()..] {
+        let s = ((x - root.x) * 23. + (z - root.z) * 17.).sin();
+        let t = (y - root.y) / height;
+        m.uv.push(ground_art::blade_uv(s, (t * 0.74).clamp(0., 1.)));
+    }
     let lever = (0.69 * height * biome::wind_gain(root.xz())).min(0.92);
     for (p, c) in m.positions[start..].iter().zip(&mut m.colors[start..]) {
         let f = ((p[1] - root.y) / height).clamp(0., 1.);
@@ -273,6 +307,13 @@ fn bend_stalk(m: &mut Batch, start: usize, root: Vec3, height: f32) {
 fn stem(m: &mut Batch, p: Vec3, stalk: Vec3, color: Vec3) -> Vec3 {
     let mid = p + stalk * Vec3::new(0.21, 0.55, 0.21);
     let top = p + stalk;
+    if m.thin {
+        let side = stalk.any_orthonormal_vector() * 0.009;
+        for q in [p - side, p + side, top] {
+            m.vertex(q, Vec3::Y, color * 0.57);
+        }
+        return top;
+    }
     let first = m.begin_patch();
     for j in 0..=4 {
         let f = j as f32 * 0.25;
@@ -299,6 +340,29 @@ fn stem(m: &mut Batch, p: Vec3, stalk: Vec3, color: Vec3) -> Vec3 {
 fn seed_head(m: &mut Batch, p: Vec3, axis: Vec3, kind: Grass, seed: f32) {
     let u = axis.any_orthonormal_vector();
     let v = u.cross(axis);
+    if m.thin {
+        // Two crossed spindles, as wide as what they stand for.
+        let (from, long, wide, pigment) = match kind {
+            Grass::Reed => (-0.012, 0.157, 0.022, Vec3::new(0.142, 0.061, 0.023)),
+            Grass::Lavender => (0., 0.15, 0.022, Vec3::new(0.41, 0.21, 0.65)),
+            _ => (0., 0.24, 0.02, Vec3::new(0.82, 0.71, 0.43)),
+        };
+        let a = p + axis * from;
+        for side in [u, v] {
+            let mid = a + axis * long * 0.45;
+            for q in [
+                a,
+                mid - side * wide,
+                a + axis * long,
+                a,
+                a + axis * long,
+                mid + side * wide,
+            ] {
+                m.vertex(q, (Vec3::Y + side * 0.4).normalize(), pigment * 0.9);
+            }
+        }
+        return;
+    }
     if kind == Grass::Reed {
         // A velvet brown spike with rounded ends, attached to its own stem.
         let first = m.begin_patch();
@@ -338,20 +402,46 @@ fn seed_head(m: &mut Batch, p: Vec3, axis: Vec3, kind: Grass, seed: f32) {
     } else {
         Vec3::new(0.67, 0.49, 0.16)
     };
-    for i in 0..12 {
-        let t = i as f32 / 12.;
+    // The panicle fans out from successive nodes on a continuous rachis.
+    let plume = kind == Grass::Meadow;
+    let count = if plume { 24 } else { 15 };
+    let pigment = if plume {
+        pigment.lerp(Vec3::new(0.92, 0.85, 0.62), 0.61)
+    } else {
+        pigment
+    };
+    let length = if plume { 0.215 } else { 0.133 };
+    let spine = |t: f32| p + axis * length * t + u * length * 0.33 * t * t;
+    for i in 0..count {
+        let t = i as f32 / count as f32;
         let (s, c) = (seed * TAU + i as f32 * 2.4).sin_cos();
         let d = u * c + v * s;
-        let a = p + axis * (0.116 * t);
-        let b = a + d * (0.033 - 0.023 * t) + axis * 0.054;
-        let wing = d.cross(axis) * 0.009;
-        let mid = a.lerp(b, 0.43) + d * 0.005;
-        for point in [a, mid - wing, b, b, mid + wing, a] {
-            m.vertex(
-                point,
-                (Vec3::Y + d * 0.75).normalize(),
-                pigment * (0.64 + 0.49 * t),
-            );
+        let a = spine(t);
+        let b = spine(t + 1. / count as f32);
+        let side = d.cross(axis);
+        let end = spine(t + 0.21) + d * (0.048 - 0.035 * t) * (0.91 + 0.21 * s);
+        let mid = a.lerp(end, 0.52) + d * 0.007;
+        let wing = side * if plume { 0.0048 } else { 0.008 };
+        let n = (Vec3::Y + d * 0.75).normalize();
+        let tint = pigment * (0.62 + 0.52 * t + 0.1 * c);
+        for point in [
+            a - u * 0.002,
+            a + u * 0.002,
+            b,
+            a,
+            mid - wing,
+            end,
+            end,
+            mid + wing,
+            a,
+        ] {
+            m.vertex(point, n, tint);
+        }
+        if plume {
+            let awn = end + (end - a) * 0.69;
+            for point in [mid - wing * 0.41, mid + wing * 0.41, awn] {
+                m.vertex(point, n, tint * 1.21);
+            }
         }
     }
 }
@@ -361,14 +451,31 @@ pub(super) fn flower_head(m: &mut Batch, p: Vec3, tint: Vec3, petal: Vec3, seed:
     let up = Vec3::new(c * 0.34, 1., s * 0.34).normalize();
     let start = m.positions.len();
     let st = stem(m, p, up * (0.21 + 0.14 * seed), tint);
+    m.uv.resize(start, ground_art::NEUTRAL);
+    for &[x, y, z] in &m.positions[start..] {
+        let offset = Vec3::new(x, y, z) - p;
+        let f = (offset.y / (st.y - p.y)).clamp(0., 1.);
+        m.uv.push(ground_art::blade_uv(((offset.x - offset.z) * 47.).sin(), f));
+    }
     let u = up.any_orthonormal_vector();
     let v = u.cross(up);
-    let count = 5 + (seed * 3.) as usize;
+    let count = 7 + (seed * 5.) as usize;
     for i in 0..count {
         let (s, c) = (seed + i as f32 * TAU / count as f32).sin_cos();
         let d = u * c + v * s;
         let side = d.cross(up);
         let length = 0.061 + 0.014 * seed + 0.006 * s;
+        if m.thin {
+            for (f, w) in [(0., 0.), (0.9, -0.024), (0.9, 0.024)] {
+                m.vertex(
+                    st + d * length * f + up * 0.012 * f + side * w,
+                    up,
+                    petal * 0.95,
+                );
+                m.uv.push(ground_art::rosette_uv(w / 0.024, f));
+            }
+            continue;
+        }
         let a = m.begin_patch();
         for (j, (f, w)) in [
             (0., 0.004),
@@ -380,17 +487,25 @@ pub(super) fn flower_head(m: &mut Batch, p: Vec3, tint: Vec3, petal: Vec3, seed:
         .into_iter()
         .enumerate()
         {
-            let center = st + d * length * f + up * (0.026 * f - 0.017 * f * f + 0.007 * c * f);
-            for sign in [-1., 1.] {
+            let center = st
+                + d * length * f
+                + up * (0.033 * f - 0.024 * f * f + 0.012 * c * f)
+                + side * 0.006 * s * f * f;
+            for sign in [-1_f32, 0., 1.] {
+                let fold = sign.abs() * w;
                 m.vertex(
-                    center + side * sign * w,
-                    (up + side * sign * 0.16).normalize(),
-                    petal * (0.62 + 0.47 * f),
+                    center + side * sign * w * (0.81 + 0.15 * s) + up * fold * (0.31 + 0.1 * c),
+                    (up - side * sign * 0.38 + d * (f - 0.44) * 0.62).normalize(),
+                    petal.lerp(Vec3::new(0.91, 0.39, 0.041), 0.62 * (1. - f).powi(3))
+                        * (0.71 + 0.44 * f - 0.11 * sign.abs()),
                 );
+                m.uv.push(ground_art::rosette_uv(sign, f));
             }
             if j < 4 {
-                let b = a + 2 * j as u32;
-                m.indices.extend([b, b + 1, b + 2, b + 1, b + 3, b + 2]);
+                for k in 0..2 {
+                    let b = a + 3 * j as u32 + k;
+                    m.indices.extend([b, b + 1, b + 3, b + 1, b + 4, b + 3]);
+                }
             }
         }
         m.end_patch();
@@ -439,9 +554,11 @@ mod tests {
             assert_ne!(m.positions, make(2.9).positions);
             assert!(m.positions.len() * 3 < m.indices.len());
             assert_eq!(m.uv.len(), m.positions.len());
+            let [left, top] = ground_art::uv(Finish::Crag, 0, 0, Vec3::ZERO);
+            let [right, bottom] = ground_art::uv(Finish::Crag, 0, 0, Vec3::splat(4.));
             assert!(
                 m.uv.iter()
-                    .all(|&[u, v]| u > 0. && u < 0.5 && v > 1. / 3. && v < 2. / 3.)
+                    .all(|&[u, v]| { (left..=right).contains(&u) && (top..=bottom).contains(&v) })
             );
             let mut edges = BTreeMap::new();
             for f in m.indices.chunks_exact(3) {
@@ -465,18 +582,36 @@ mod tests {
     #[test]
     fn grass_flex_is_zero_at_roots_and_continuous_across_blade_width() {
         let mut m = Batch::default();
-        tuft(&mut m,Vec3::ZERO,0.42,Vec3::ONE,0.46,Grass::Short,&default());
-        for blade in m.colors.chunks_exact(13) {
-            assert_eq!(blade[0][3],1.);
+        tuft(
+            &mut m,
+            Vec3::ZERO,
+            0.42,
+            Vec3::ONE,
+            0.46,
+            Grass::Short,
+            &default(),
+        );
+        assert_eq!(m.colors.len(), 6 * 7);
+        assert_eq!(m.indices.len(), 6 * 5 * 3);
+        check_geometry(&m);
+        for blade in m.colors.chunks_exact(7) {
+            assert_eq!(blade[0][3], 1.);
             for section in blade.chunks_exact(2) {
-                assert_eq!(section[0][3],section[1][3]);
+                assert_eq!(section[0][3], section[1][3]);
             }
-            assert!(blade.windows(2).all(|v| v[0][3]>=v[1][3]));
-            assert!(blade[12][3] < 0.9);
+            assert!(blade.windows(2).all(|v| v[0][3] >= v[1][3]));
+            assert!(blade[6][3] < 0.9);
         }
-        let start=m.colors.len();
-        rock(&mut m,Vec3::ZERO,Vec3::splat(0.34),Vec3::ONE,2.,Zone::Wetland);
-        assert!(m.colors[start..].iter().all(|c|c[3]==1.));
+        let start = m.colors.len();
+        rock(
+            &mut m,
+            Vec3::ZERO,
+            Vec3::splat(0.34),
+            Vec3::ONE,
+            2.,
+            Zone::Wetland,
+        );
+        assert!(m.colors[start..].iter().all(|c| c[3] == 1.));
     }
 
     #[test]

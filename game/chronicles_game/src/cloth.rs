@@ -35,6 +35,28 @@ pub enum Fabric {
     Crumple,
 }
 
+/// What is woven into a cloth or sewn on it, drawn by the shader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Motif {
+    #[default]
+    Plain,
+    /// One colour, with a woven band along its edges.
+    Edged,
+    /// Broken lines up and down, as in the best wool.
+    Zigzag,
+    /// Rows of rings with a flower in each.
+    Rings,
+    /// Gold thread in the pattern of the cloth and broad borders of it.
+    Gold,
+    /// A key pattern along the edges.
+    Key,
+    /// White fur with black tails.
+    Ermine,
+    /// A strap set with studs.
+    Studs,
+}
+
 const ALL: [Fabric; 9] = [
     Fabric::Cotton,
     Fabric::Satin,
@@ -71,6 +93,12 @@ impl Fabric {
     pub fn code(self, hem: Self, band: f32) -> f32 {
         let steps = (band / 0.004).round().clamp(0., 127.);
         self as usize as f32 + 16. * hem as usize as f32 + 256. * steps
+    }
+
+    /// The same with something woven into it, whose border goes `band`
+    /// metres up from the hem. The number still has room for a fraction.
+    pub fn woven(self, motif: Motif, band: f32) -> f32 {
+        self.code(self, band) + 32768. * motif as usize as f32
     }
 
     /// How high the thread lies, how light it is, and what is there of it.
@@ -412,6 +440,18 @@ const SOURCE: &str = r#"
 @group(2) @binding(102) var<uniform> feel:array<vec4<f32>,9>;
 @group(2) @binding(103) var<uniform> stain:array<vec4<f32>,9>;
 
+// People are drawn as a painter would: what is dark goes deeper and colder,
+// what is lit goes warmer. The world round them is left as it is.
+fn painted(c:vec3<f32>)->vec3<f32> {
+    let level=max(dot(c,vec3<f32>(0.30,0.59,0.11)),1e-4);
+    // What is bright is held back, so that a face in the sun keeps its shape.
+    let over=max(level-0.29,0.);
+    let held=min(level,0.29)+over/(1.+over/0.46);
+    let gain=pow(clamp(level/0.22,0.36,1.7),0.17)*held/level;
+    let warm=smoothstep(0.03,0.42,level);
+    return c*gain*mix(vec3<f32>(0.95,0.985,1.05),vec3<f32>(1.025,1.,0.955),warm);
+}
+
 struct Drawn {
     @location(0) color:vec4<f32>,
 #ifdef SAMPLED
@@ -510,6 +550,65 @@ fn plane(p:vec2<f32>,px:vec2<f32>,py:vec2<f32>,wx:vec3<f32>,wy:vec3<f32>,kind:u3
     return Felt(along*s.x+up*s.y,fine.z,fine.w);
 }
 
+fn step_in(d:f32,soft:f32)->f32 {return smoothstep(-soft,soft,d);}
+fn wrapped(x:f32)->f32 {return abs(fract(x)-0.5);}
+// How much of the second yarn is seen at `p`, in metres, where a pixel is
+// `grain` wide. What is finer than that is an even mixture of both.
+fn figure(p:vec2<f32>,motif:u32,grain:f32)->f32 {
+    if motif==2u {
+        let lean=2.*wrapped(p.x/0.034);
+        let t=fract((p.y+0.017*lean)/0.024);
+        let soft=max(grain/0.024,0.04);
+        let one=step_in(t-0.10,soft)*step_in(0.46-t,soft)+step_in(t-0.62,soft)*step_in(0.72-t,soft);
+        return mix(clamp(one,0.,1.),0.46,smoothstep(0.25,0.7,grain/0.024));
+    }
+    // Rings, each second row moved by half.
+    let q=p/vec2<f32>(0.074,0.074);
+    let odd=0.5*(floor(q.y)-2.*floor(q.y*0.5));
+    let c=vec2<f32>(fract(q.x+odd)-0.5,fract(q.y)-0.5);
+    let r=length(c);
+    let a=atan2(c.y,c.x);
+    let soft=max(grain/0.074,0.012);
+    let ring=step_in(0.034-abs(r-0.395),soft);
+    let petal=0.20+0.085*cos(4.*a);
+    let flower=step_in(petal-r,soft)*step_in(r-0.055,soft);
+    let leaf=step_in(0.024-abs(r-0.305+0.02*cos(8.*a)),soft)*step(0.,cos(8.*a));
+    // And a small cross where four of them meet.
+    let e=abs(vec2<f32>(fract(q.x+odd+0.5)-0.5,fract(q.y+0.5)-0.5));
+    let knot=step_in(0.080-(e.x+e.y),soft);
+    return mix(clamp(ring+flower+leaf+knot,0.,1.),0.30,smoothstep(0.10,0.32,grain/0.074));
+}
+// A border `wide` metres broad: x how much gold thread there is, y how much
+// of the ground is dark. `s` goes along it and `t` from its edge inwards.
+fn border(s:f32,t:f32,wide:f32,motif:u32,grain:f32)->vec2<f32> {
+    let soft=max(grain/wide,0.02);
+    var on=step_in(0.045-abs(t-0.085),soft)+step_in(0.045-abs(t-0.915),soft);
+    let k=s/wide;
+    if motif==5u {
+        // The key: a line that turns back into itself.
+        let x=fract(k*1.05);
+        let y=(t-0.2)/0.6;
+        let w=0.075;
+        let g=max(soft,0.05);
+        var key=step_in(w-abs(y-0.06),g);
+        key+=step_in(w-abs(x-0.10),g)*step_in(y,g)*step_in(1.-y,g);
+        key+=step_in(w-abs(y-0.94),g)*step_in(x-0.10,g)*step_in(0.80-x,g);
+        key+=step_in(w-abs(x-0.76),g)*step_in(y-0.36,g)*step_in(1.-y,g);
+        key+=step_in(w-abs(y-0.40),g)*step_in(x-0.40,g)*step_in(0.80-x,g);
+        on+=clamp(key,0.,1.)*step_in(t-0.18,soft)*step_in(0.82-t,soft);
+    } else {
+        let x=abs(fract(k*1.25)-0.5)*1.6;
+        let y=abs(t-0.5)*1.45;
+        let d=x+y;
+        on+=step_in(0.055-abs(d-0.44),soft)+step_in(0.15-d,soft);
+        if motif==4u || motif==3u {
+            let z=abs(fract(k*1.25+0.5)-0.5)*1.6;
+            on+=step_in(0.10-length(vec2<f32>(z,y-0.36)),soft)+step_in(0.028-abs(d-0.60),soft);
+        }
+    }
+    return vec2<f32>(mix(clamp(on,0.,1.),0.42,smoothstep(0.12,0.40,grain/wide)),1.);
+}
+
 @fragment
 fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
     var pbr=pbr_input_from_standard_material(in,front);
@@ -522,8 +621,10 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
     let hem=in.color.a;
     let hx=dpdx(hem);
     let hy=dpdy(hem);
-    let code=u32(floor(in.uv_b.y));
-    let beside=clamp((in.uv_b.y-f32(code)-0.2)/0.6,0.,1.);
+    let whole=u32(floor(in.uv_b.y));
+    let beside=clamp((in.uv_b.y-f32(whole)-0.2)/0.6,0.,1.);
+    let motif=whole/32768u;
+    let code=whole%32768u;
     let band=f32(code/256u)*0.004;
     let trimmed=hem<band;
     let kind=min(select(code%16u,(code/16u)%16u,trimmed),7u);
@@ -578,6 +679,62 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
         base*=mix(0.88,1.30,felt.cover);
         rough-=0.20*felt.cover;
     }
+    var gold=0.;
+    if motif>0u {
+        // The threads of a pattern are laid out as the cloth is, only that a
+        // figure is seen from one side alone.
+        let flat_p=select(vec2<f32>(rest.x,rest.y+lean*rest.z),rest.zy,side>0.5);
+        let gx=select(vec2<f32>(rx.x,rx.y+lean*rx.z),rx.zy,side>0.5);
+        let gy=select(vec2<f32>(ry.x,ry.y+lean*ry.z),ry.zy,side>0.5);
+        let wide_px=max(length(gx),length(gy));
+        let level=dot(base,vec3<f32>(0.3,0.59,0.11));
+        let other=max(mix(base.brg,vec3<f32>(level),0.38)*0.46,vec3<f32>(0.010));
+        let thread=vec3<f32>(0.640,0.400,0.130);
+        if trimmed && motif<6u {
+            // Which way the edge runs there: round the neck, or straight.
+            let det=gx.x*gy.y-gx.y*gy.x;
+            let up=vec2<f32>(hx*gy.y-hy*gx.y,hy*gx.x-hx*gy.x)*sign(det);
+            let away=normalize(up+vec2<f32>(0.,1e-9));
+            let neck=vec2<f32>(rest.x,1.475-rest.y);
+            let ray=normalize(neck+vec2<f32>(1e-6,0.));
+            var along=select(flat_p.y,flat_p.x,abs(away.y)>abs(away.x));
+            if rest.y>1.32 && side<=0.5 && abs(dot(vec2<f32>(away.x,-away.y),ray))>0.72 {
+                along=atan2(neck.x,neck.y)*0.105;
+            }
+            let made=border(along,
+                clamp(hem/band,0.,1.),band,motif,max(wide_px,length(vec2<f32>(hx,hy))));
+            let yarn=select(select(thread,vec3<f32>(0.62,0.45,0.20),motif==1u),vec3<f32>(0.72,0.56,0.30),motif==5u);
+            base=mix(select(other,base*0.40,motif==5u),yarn*felt.tone,made.x);
+            gold=made.x*select(0.85,0.,motif==1u || motif==5u);
+        } else if motif==2u || motif==3u {
+            let on=figure(flat_p,motif,wide_px);
+            let second=select(base*0.48,mix(base*1.5,vec3<f32>(0.52,0.37,0.17),0.42),motif==3u);
+            base=mix(base,second,0.86*on);
+        } else if motif==4u {
+            gold=0.62*felt.cover;
+            base=mix(base*0.90,thread*0.92,gold);
+        } else if motif==6u {
+            // Tails sewn on in rows, a little ragged.
+            let q=flat_p/vec2<f32>(0.034,0.046);
+            let odd=0.5*(floor(q.y)-2.*floor(q.y*0.5));
+            let c=vec2<f32>(fract(q.x+odd)-0.5,fract(q.y)-0.5);
+            let tail=step_in(0.115*(1.-1.5*c.y)-abs(c.x)-0.02*sin(c.y*40.),max(wide_px/0.034,0.05))*step_in(0.30-abs(c.y),0.05);
+            base=mix(base,vec3<f32>(0.018,0.014,0.013),tail*(1.-smoothstep(0.3,0.9,wide_px/0.034)));
+            rough=0.95;
+        } else if motif==7u {
+            // Studs along the middle of the strap and a line beside each edge.
+            let round_it=atan2(rest.x,rest.z)*0.15;
+            let c=vec2<f32>((fract(round_it/0.026)-0.5)*0.026,hem-0.0225);
+            let r=length(c);
+            let soft=max(wide_px,0.0006);
+            let stud=step_in(0.0066-r,soft);
+            let seam=step_in(0.0009-abs(hem-0.0055),soft);
+            gold=max(stud*(1.-0.5*step_in(0.0026-r,soft)*step_in(r-0.0014,soft)),0.8*seam);
+            base=mix(base,thread*1.15,gold);
+            n+=(normalize(wx+vec3<f32>(0.,1e-6,0.))*c.x+vec3<f32>(0.,1.,0.)*c.y)*stud*70.;
+        }
+        rough=mix(rough,0.36,gold);
+    }
     // The hem is turned over and sewn down.
     let grain=length(vec2<f32>(hx,hy));
     if hem<0.03 && kind!=7u && kind!=4u {
@@ -604,6 +761,7 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
     pbr.material.base_color=vec4<f32>(base,1.);
     pbr.material.perceptual_roughness=clamp(rough+0.06*(1.-felt.tone),0.08,1.);
     if kind==7u {pbr.material.metallic=0.92;}
+    if gold>0. {pbr.material.metallic=max(pbr.material.metallic,0.55*gold);}
     if kind==1u {pbr.material.reflectance=vec3<f32>(0.48);}
     if kind==3u {pbr.material.reflectance=vec3<f32>(0.50);}
 
@@ -622,7 +780,7 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
     }
     let tint=mix(base,vec3<f32>(dot(base,vec3<f32>(0.3,0.5,0.2))),0.2);
     lit=vec4<f32>(lit.rgb+glow*tint*1.3,1.);
-    out.color=main_pass_post_lighting_processing(pbr,lit);
+    out.color=main_pass_post_lighting_processing(pbr,vec4<f32>(painted(lit.rgb),lit.a));
     out.color.a=1.;
     return out;
 }
@@ -672,6 +830,14 @@ mod tests {
                 assert_eq!(code % 16, main as usize as u32);
                 assert_eq!((code / 16) % 16, hem as usize as u32);
                 assert_eq!(code / 256, 26);
+            }
+            // With a motif there is still room for which way it faces.
+            let code = main.woven(Motif::Studs, 0.052);
+            assert_eq!(code as u32 / 32768, 7);
+            assert_eq!((code as u32 % 32768) / 256, 13);
+            assert_eq!(code as u32 % 16, main as usize as u32);
+            for side in [0.2_f32, 0.5, 0.8] {
+                assert!(((code + side).fract() - side).abs() < 0.01);
             }
         }
     }

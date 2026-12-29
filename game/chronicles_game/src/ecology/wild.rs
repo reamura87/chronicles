@@ -53,7 +53,7 @@ fn recruits(corner: IVec2, age: u64, adults_only: bool) -> Vec<Prop> {
                 continue;
             }
             let s = seeds.at(bank.x, bank.y);
-            if s.channel || s.site.ocean || s.site.bed < 0.18 {
+            if s.channel || s.site.ocean || s.site.bed < 0.18 || s.site.summit.growth() < 0.4 {
                 continue;
             }
             let c = hydro::world::climate_at(bank.x, bank.y, s.site, born * PERIOD);
@@ -127,17 +127,53 @@ fn unvisited_woodland_matures_without_camera_or_resident_and_retains_ids() {
 }
 
 impl direct::Control {
-    pub fn woodland(&self, mut corner: IVec2, adults_only: bool) -> Vec<Prop> {
+    pub fn woodland(&self, corner: IVec2, adults_only: bool) -> Vec<Prop> {
+        self.stand(corner, adults_only, false)
+    }
+
+    pub(crate) fn stand(&self, mut corner: IVec2, adults_only: bool, snags: bool) -> Vec<Prop> {
         corner.x = planet::wrap(corner.x);
         let mut trees = planet::trees(corner);
         let age = self.water.epoch().growth;
         if age >= 6 {
             let eco = &self.water.ecology;
             trees.extend(recruits(corner, age, adults_only).into_iter().filter(|p| {
-                !eco.colonists(corner)
-                    .any(|t| p.id().position().distance_squared(t.id().position()) < 25 * 25)
+                !country::cleared(p.id())
+                    && !eco
+                        .colonists(corner)
+                        .any(|t| p.id().position().distance_squared(t.id().position()) < 25 * 25)
             }));
         }
+        if let Some(v) = cave::at(corner) {
+            trees.retain(|t| !v.mouth_clear(t.id().position()));
+        }
+        // Filter only the visible and harvestable stand. Saved seed parents
+        // and the catalogue used for validating older harvests stay intact.
+        trees.retain_mut(|tree| {
+            let p = IVec2::new(tree.x.div_euclid(10), tree.z.div_euclid(10));
+            let mut s = self.surface(p);
+            // The original stand determines which trunks are left standing.
+            // Harvest and seed queries see only the surviving trees.
+            if s.site.summit.scorch > 0.5 {
+                if !snags || s.site.summit.lava > 0.5 {
+                    return false;
+                }
+                s.site.summit = planet::site(p.x, p.y).summit;
+            }
+            // Deposits inhibit germination, but a standing tree does not
+            // disappear merely because a plume passes over its crown.
+            s.site.summit.ash = 0.;
+            if s.site.summit.ice > 0.1 || s.site.summit.growth() < 0.25 || s.site.summit.trail > 0.1
+            {
+                return false;
+            }
+            if s.site.bed <= highlands::FOOT || s.channel {
+                return true;
+            }
+            let h = highlands::habitat(self, p, s.site);
+            tree.size *= 1. - h.weight * (0.44 - 0.48 * h.forest);
+            land().hash(p.x, p.y, 9824) < h.tree_cover()
+        });
         trees
     }
 }

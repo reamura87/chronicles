@@ -65,6 +65,9 @@ pub struct Water {
     exchange: i64,
     #[serde(default)]
     upstream: u32,
+    /// Where a bridge carries people over the water.
+    #[serde(skip)]
+    pub decks: std::collections::BTreeSet<(i32, i32)>,
 }
 
 impl Default for Water {
@@ -85,6 +88,7 @@ impl Default for Water {
             soil: vec![0; COUNT],
             exchange: 0,
             upstream: 0,
+            decks: Default::default(),
         }
     }
 }
@@ -202,9 +206,9 @@ impl Water {
     }
 
     pub fn depth(&self, x: i32, z: i32) -> f32 {
-        let x = crate::terrain::wrap(x);
+        let x = crate::terrain::basin_x(x);
         if x.abs().max(z.abs()) > EXTENT {
-            if land().coast(x as f32, z as f32) <= 0. {
+            if land().ocean(x as f32, z as f32) <= 0. {
                 (WATER - super::terrain::base(x, z)).max(0.)
             } else {
                 0.
@@ -216,7 +220,7 @@ impl Water {
     pub fn blocked(&self, x: i32, z: i32) -> bool {
         [(x, z), (x + 1, z), (x, z + 1), (x + 1, z + 1)]
             .into_iter()
-            .any(|(i, j)| self.depth(i, j) >= 0.18)
+            .any(|(i, j)| self.depth(i, j) >= if crate::terrain::solo() { 0.78 } else { 0.18 })
     }
     #[cfg(test)]
     pub fn total(&self) -> u32 {

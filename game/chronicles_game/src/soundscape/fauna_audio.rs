@@ -1,13 +1,8 @@
-//! Zero-allocation procedural DSP synthesizer for fauna calls.
-//!
-//! Runs directly on the 24 kHz audio thread inside `soundscape::synth::Mixer`.
-//! Up to 4 simultaneous spatialized stereo calls are supported via lock-free
-//! `AtomicU32` event slots packed with `(species, variant, gain, pan, pitch)`.
-
-use super::synth::{DT, Noise};
+//! Embedded mono calls, interpolated and panned in the existing stereo mixer.
+//! The render thread reads the same waveform for articulation. Neither
+//! thread needs a decoder, shared cursor, lock or runtime file access.
+use super::synth::RATE;
 use crate::fauna::Species;
-use crate::terrain::smooth;
-use std::f32::consts::{PI, TAU};
 
 /// Pack a spatialized animal call into one lock-free `u32`.
 pub(crate) fn pack_call(species: Species, variant: u8, gain: f32, pan: f32, pitch: f32) -> u32 {
@@ -19,197 +14,140 @@ pub(crate) fn pack_call(species: Species, variant: u8, gain: f32, pan: f32, pitc
     s | v | g | p | pt
 }
 
+fn clip(species: Species, variant: u8) -> &'static [u8] {
+    macro_rules! pcm {
+        ($name:literal) => {
+            include_bytes!(concat!("../../../../assets/fauna/", $name, ".pcm"))
+        };
+    }
+    match (species, variant) {
+        (Species::Chicken, 0) => pcm!("crow"),
+        (Species::Chicken, _) => pcm!("cluck"),
+        (Species::Dog, 0) => pcm!("bark"),
+        (Species::Dog, 2) => pcm!("pant"),
+        (Species::Dog, _) => pcm!("barks"),
+        (Species::Boar, _) => pcm!("boar"),
+        (Species::Tiger, 1) => pcm!("tiger_growl"),
+        (Species::Tiger, _) => pcm!("tiger"),
+        (Species::Deer, _) => pcm!("deer"),
+        (Species::Goat, _) => pcm!("goat"),
+        (Species::Cat, 1) => pcm!("purr"),
+        (Species::Cat, 2) => pcm!("mew"),
+        (Species::Cat, _) => pcm!("meow"),
+        (Species::Lion, 1) => pcm!("lion_grunt"),
+        (Species::Lion, _) => pcm!("lion"),
+        (Species::Banteng, 1) => pcm!("banteng_snort"),
+        (Species::Banteng, _) => pcm!("banteng"),
+        (Species::Bear, 1) => pcm!("bear_huff"),
+        (Species::Bear, _) => pcm!("bear"),
+        (Species::Bird, 1) => pcm!("chirp"),
+        (Species::Bird, _) => pcm!("bird"),
+    }
+}
+
+#[inline]
+fn read(data: &[u8], index: usize) -> f32 {
+    i16::from_le_bytes([data[index], data[index + 1]]) as f32 / 32768.
+}
+
 #[derive(Clone, Copy, Default)]
 struct CallVoice {
-    species: u8,
-    variant: u8,
-    gain: f32,
-    pan: f32,
-    pitch: f32,
-    age: f32,
-    len: f32,
-    phase: f32,
-    phase2: f32,
-    lp1: f32,
-    lp2: f32,
+    data: &'static [u8],
+    cursor: f32,
+    step: f32,
+    gain: [f32; 2],
+    low: f32,
+    cutoff: f32,
 }
 
 impl CallVoice {
     fn active(&self) -> bool {
-        self.species != 0 && self.age < self.len
+        2 * (self.cursor as usize + 1) < self.data.len()
     }
 
     fn start(&mut self, packed: u32) {
-        let species = (packed & 0x0F) as u8;
-        if species == 0 {
+        let id = (packed & 15) as u8;
+        let Some(&species) = Species::ALL.get(id.wrapping_sub(1) as usize) else {
             return;
-        }
-        let variant = ((packed >> 4) & 0x0F) as u8;
-        let gain = ((packed >> 8) & 0xFF) as f32 / 255.0;
-        let pan = (((packed >> 16) & 0xFF) as f32 / 255.0) * 2.0 - 1.0;
-        let pitch = 0.85 + (((packed >> 24) & 0xFF) as f32 / 255.0) * 0.30;
-        let len = match (species, variant) {
-            (1, 0) => 1.55, // rooster crow
-            (1, _) => 0.65, // hen cluck burst
-            (2, 0) => 0.24, // single dog bark
-            (2, _) => 0.56, // double dog bark
-            (3, _) => 0.62, // wild boar grunt / snort
-            (4, _) => 1.35, // tiger deep growl / roar
-            (5, _) => 0.72, // deer alert bleat
-            _ => 0.78,      // goat bleat
         };
+        let variant = ((packed >> 4) & 15) as u8;
+        let gain = ((packed >> 8) & 255) as f32 / 255.;
+        let right = ((packed >> 16) & 255) as f32 / 255.;
         *self = Self {
-            species,
-            variant,
-            gain,
-            pan,
-            pitch,
-            age: 0.0,
-            len,
-            phase: 0.0,
-            phase2: 0.0,
-            lp1: 0.0,
-            lp2: 0.0,
+            data: clip(species, variant),
+            cursor: 0.,
+            step: 0.85 + (packed >> 24) as f32 * (0.30 / 255.),
+            gain: [gain * (1. - right).sqrt(), gain * right.sqrt()],
+            low: 0.,
+            // Distant calls lose their high frequencies first.
+            cutoff: 0.35 + 0.65 * gain.sqrt(),
         };
     }
 
     #[inline]
-    fn low(&mut self, x: f32, a: f32) -> f32 {
-        self.lp1 += a * (x - self.lp1);
-        self.lp1
-    }
-
-    #[inline]
-    fn low2(&mut self, x: f32, a: f32) -> f32 {
-        self.lp2 += a * (x - self.lp2);
-        self.lp2
-    }
-
-    /// Synthesize one mono sample and pan it to `[left, right]`.
-    fn sample(&mut self, r: &mut Noise) -> [f32; 2] {
+    fn sample(&mut self) -> [f32; 2] {
         if !self.active() {
-            return [0.0; 2];
+            return [0.; 2];
         }
-        let t = self.age;
-        self.age += DT;
-        let pt = self.pitch;
-        let mono = match self.species {
-            // 1. Chicken (Ayam): variant 0 = rooster crow ("kukuruyuk"), else hen cluck
-            1 if self.variant == 0 => {
-                let (hz, env) = if t < 0.16 {
-                    let u = t / 0.16;
-                    (520.0 + 180.0 * u, smooth(u * 5.0) * smooth((1.0 - u) * 4.0))
-                } else if t < 0.34 {
-                    let u = (t - 0.16) / 0.18;
-                    (660.0 + 160.0 * u, smooth(u * 5.0) * smooth((1.0 - u) * 4.0))
-                } else if t < 0.56 {
-                    let u = (t - 0.34) / 0.22;
-                    (740.0 + 230.0 * (u * 2.2).sin(), smooth(u * 6.0) * smooth((1.0 - u) * 4.0))
-                } else {
-                    let u = ((t - 0.56) / 0.99).clamp(0.0, 1.0);
-                    let f = 920.0 - 290.0 * u + 28.0 * (t * 28.0).sin();
-                    (f, smooth(u * 10.0) * (-u * 2.1).exp())
-                };
-                self.phase = (self.phase + hz * pt * DT).fract();
-                let a = TAU * self.phase;
-                let buzz = 0.55 * a.sin() + 0.32 * (2.0 * a).sin() + 0.18 * (3.0 * a).sin()
-                    + 0.09 * (4.0 * a).sin();
-                let nasal = self.low(buzz + 0.08 * r.next(), 0.42);
-                0.24 * nasal * env
-            }
-            1 => {
-                // Hen cluck burst: 3 short staccato clucks
-                let slot = (t / 0.20).floor();
-                let u = (t - slot * 0.20) / 0.14;
-                if u > 1.0 || slot >= 3.0 {
-                    0.0
-                } else {
-                    let hz = (460.0 + slot * 45.0) + 280.0 * (1.0 - u).powi(2);
-                    self.phase = (self.phase + hz * pt * DT).fract();
-                    let a = TAU * self.phase;
-                    let env = smooth(u * 12.0) * (-u * 5.2).exp();
-                    let tone = a.sin() + 0.35 * (2.0 * a).sin() + 0.14 * r.next();
-                    0.22 * self.low(tone, 0.38) * env
-                }
-            }
-            // 2. Dog (Anjing): crisp resonant bark (single or double)
-            2 => {
-                let u = if self.variant == 0 {
-                    t / 0.22
-                } else if t < 0.22 {
-                    t / 0.20
-                } else if t < 0.32 {
-                    2.0
-                } else {
-                    (t - 0.32) / 0.22
-                };
-                if u > 1.0 {
-                    0.0
-                } else {
-                    let hz = (300.0 + 360.0 * (-u * 4.5).exp()) * pt;
-                    self.phase = (self.phase + hz * DT).fract();
-                    let a = TAU * self.phase;
-                    let raw = 0.62 * a.sin() + 0.40 * (2.0 * a).sin() + 0.24 * (3.0 * a).sin()
-                        + 0.32 * r.next();
-                    let env = smooth(u * 14.0) * (-u * 4.2).exp();
-                    0.34 * self.low(raw, 0.28) * env
-                }
-            }
-            // 3. Wild Boar (Babi Hutan): guttural grunt + nasal snort
-            3 => {
-                let u = t / self.len;
-                let hz = (88.0 + 26.0 * (1.0 - u) + 18.0 * (t * 24.0).sin()) * pt;
-                self.phase = (self.phase + hz * DT).fract();
-                self.phase2 = (self.phase2 + 27.0 * DT).fract();
-                let flutter = 0.65 + 0.35 * (TAU * self.phase2).sin();
-                let saw = 2.0 * self.phase - 1.0;
-                let grunt = self.low(saw * flutter, 0.14);
-                let snort = self.low2(r.next(), 0.42) * smooth((u - 0.35) * 6.0) * smooth((1.0 - u) * 5.0);
-                let env = smooth(u * 9.0) * smooth((1.0 - u) * 4.5);
-                0.38 * (grunt + 0.42 * snort) * env
-            }
-            // 4. Tiger (Macan): deep menacing growl / low chest roar
-            4 => {
-                let u = t / self.len;
-                let hz = (56.0 + 24.0 * smooth(u * 4.0) * (1.0 - 0.55 * u)
-                    + 6.0 * (t * 17.0).sin()) * pt;
-                self.phase = (self.phase + hz * DT).fract();
-                self.phase2 = (self.phase2 + (22.0 + 9.0 * u) * DT).fract();
-                let mod_g = 0.58 + 0.42 * (TAU * self.phase2).sin();
-                let a = TAU * self.phase;
-                let core = 0.65 * (a.sin() + 0.52 * (2.0 * a).sin() + 0.28 * (3.0 * a).sin());
-                let breath = self.low2(r.next(), 0.18) * 0.72;
-                let env = smooth(u * 6.5) * smooth((1.0 - u) * 2.8);
-                0.42 * self.low((core * mod_g) + breath, 0.16) * env
-            }
-            // 5. Deer (Rusa): soft nasal alert call
-            5 => {
-                let u = t / self.len;
-                let hz = (510.0 + 180.0 * (u * PI).sin() + 18.0 * (t * 14.0).sin()) * pt;
-                self.phase = (self.phase + hz * DT).fract();
-                let a = TAU * self.phase;
-                let tone = 0.60 * a.sin() + 0.34 * (2.0 * a).sin() + 0.18 * (3.0 * a).sin()
-                    + 0.10 * r.next();
-                let env = smooth(u * 8.0) * smooth((1.0 - u) * 3.2);
-                0.24 * self.low(tone, 0.36) * env
-            }
-            // 6. Goat (Kambing): classic vibrato "mbeek" bleat
-            _ => {
-                let u = t / self.len;
-                let vibrato = 0.55 + 0.45 * (TAU * 13.5 * t).sin();
-                let hz = (290.0 + 95.0 * (u * PI).sin() + 26.0 * (TAU * 12.5 * t).sin()) * pt;
-                self.phase = (self.phase + hz * DT).fract();
-                let saw = 2.0 * self.phase - 1.0;
-                let raw = (0.72 * saw + 0.22 * r.next()) * vibrato;
-                let env = smooth(u * 9.0) * smooth((1.0 - u) * 3.5);
-                0.28 * self.low(raw, 0.24) * env
-            }
+        let i = self.cursor as usize;
+        let a = read(self.data, 2 * i);
+        let b = read(self.data, 2 * i + 2);
+        let value = a + (b - a) * (self.cursor - i as f32);
+        self.cursor += self.step;
+        self.low += self.cutoff * (value - self.low);
+        [self.low * self.gain[0], self.low * self.gain[1]]
+    }
+}
+
+/// A sparse 32 ms envelope drives the mouth, independent of listener volume.
+#[derive(Default)]
+pub(crate) struct Vocal {
+    data: &'static [u8],
+    cursor: f32,
+    step: f32,
+    open: f32,
+    gape: f32,
+}
+
+impl Vocal {
+    pub(crate) fn start(&mut self, species: Species, variant: u8, pitch: f32) {
+        // A purr is closed-mouth and the dog has a separate breathing rig.
+        self.data = match (species, variant) {
+            (Species::Cat, 1) | (Species::Dog, 2) => &[],
+            _ => clip(species, variant),
         };
-        let out = mono * self.gain;
-        let pan = self.pan.clamp(-1.0, 1.0);
-        let l = (0.707 * (1.0 - pan * 0.65)).clamp(0.0, 1.0);
-        let r_g = (0.707 * (1.0 + pan * 0.65)).clamp(0.0, 1.0);
-        [out * l, out * r_g]
+        self.cursor = 0.;
+        self.step = pitch * RATE as f32;
+        self.gape = match (species, variant) {
+            (Species::Banteng, 1) => 0.18,
+            (Species::Bear, 1) => 0.52,
+            _ => 1.,
+        };
+    }
+
+    pub(crate) fn advance(&mut self, dt: f32) -> f32 {
+        if self.data.is_empty() && self.open == 0. {
+            return 0.;
+        }
+        let i = self.cursor as usize * 2;
+        let mut energy = 0.;
+        if i < self.data.len() {
+            let window = &self.data[i..(i + 1536).min(self.data.len())];
+            for k in (0..window.len()).step_by(62) {
+                energy += read(window, k).abs();
+            }
+            self.cursor += self.step * dt;
+        } else {
+            self.data = &[];
+        }
+        // The banteng snorts through the nostrils, barely parting its lips.
+        let target = (energy * 0.55).min(1.).sqrt() * self.gape;
+        let rate = if target > self.open { 38. } else { 14. };
+        self.open += (target - self.open) * (1. - (-dt * rate).exp());
+        if self.open < 0.005 {
+            self.open = 0.;
+        }
+        self.open
     }
 }
 
@@ -241,14 +179,12 @@ impl Bank {
     }
 
     #[inline]
-    pub(super) fn sample(&mut self, r: &mut Noise) -> [f32; 2] {
+    pub(super) fn sample(&mut self) -> [f32; 2] {
         let mut out = [0.0; 2];
         for v in &mut self.voices {
-            if v.active() {
-                let s = v.sample(r);
-                out[0] += s[0];
-                out[1] += s[1];
-            }
+            let s = v.sample();
+            out[0] += s[0];
+            out[1] += s[1];
         }
         out
     }
@@ -257,33 +193,75 @@ impl Bank {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::soundscape::synth::RATE;
+    #[test]
+    fn variant_clips_and_mouths_settle_even_at_slow_pitch() {
+        for sp in Species::ALL {
+            for variant in 0..=2 {
+                let mut voice = CallVoice::default();
+                voice.start(pack_call(sp, variant, 1., 0., 0.85));
+                let data = clip(sp, variant);
+                assert_eq!(voice.data, data);
+                assert_eq!(data.len() % 2, 0);
+                assert_eq!(read(data, 0), 0.);
+                assert_eq!(read(data, data.len() - 2), 0.);
+                let mut face = Vocal::default();
+                face.start(sp, variant, 0.85);
+                let mut peak = 0.0_f32;
+                for _ in 0..180 {
+                    for _ in 0..RATE / 60 {
+                        voice.sample();
+                    }
+                    peak = peak.max(face.advance(1. / 60.));
+                }
+                assert!(!voice.active());
+                assert_eq!(face.advance(1. / 60.), 0.);
+                assert_eq!(
+                    peak > 0.1,
+                    !matches!((sp, variant), (Species::Dog, 2) | (Species::Cat, 1))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pant_and_purr_are_finite_spatialized_and_fade_to_silence() {
+        for (species, variant) in [(Species::Dog, 2), (Species::Cat, 1)] {
+            let mut voice = CallVoice::default();
+            voice.start(pack_call(species, variant, 1., -1., 1.));
+            let mut energy = 0.;
+            for _ in 0..2 * RATE {
+                let [l, r] = voice.sample();
+                assert!(l.is_finite() && l.abs() >= r.abs() && l.abs() < 1.);
+                energy += l * l;
+            }
+            assert!(energy > 0.5);
+            assert!(!voice.active());
+        }
+    }
 
     #[test]
     fn every_species_call_is_bounded_distinct_and_terminates() {
         let mut powers = Vec::new();
         for sp in Species::ALL {
             let mut bank = Bank::default();
-            let mut noise = Noise::new(0xFA0A_1234);
             let packed = pack_call(sp, 0, 1.0, 0.25, 1.0);
             bank.trigger_many([packed, 0, 0, 0]);
             let mut peak = 0.0_f32;
             let mut energy = 0.0_f32;
             for _ in 0..(2 * RATE) {
-                let [l, r] = bank.sample(&mut noise);
+                let [l, r] = bank.sample();
                 assert!(l.is_finite() && r.is_finite());
                 peak = peak.max(l.abs()).max(r.abs());
                 energy += l * l + r * r;
             }
             assert!(peak > 0.05 && peak < 0.95, "{sp:?} peak={peak}");
-            assert_eq!(bank.sample(&mut noise), [0.0; 2], "{sp:?} should finish");
+            assert_eq!(bank.sample(), [0.0; 2], "{sp:?} should finish");
             powers.push(energy);
         }
         // Rooster crow and hen cluck should both produce audible sound.
         let mut bank = Bank::default();
-        let mut noise = Noise::new(0xC0C0_0001);
         bank.trigger_many([pack_call(Species::Chicken, 1, 1.0, -0.5, 1.0), 0, 0, 0]);
-        let hen_energy: f32 = (0..RATE).map(|_| bank.sample(&mut noise)[0].powi(2)).sum();
+        let hen_energy: f32 = (0..RATE).map(|_| bank.sample()[0].powi(2)).sum();
         assert!(hen_energy > 0.5 && powers.iter().all(|&p| p > 0.5));
     }
 }
