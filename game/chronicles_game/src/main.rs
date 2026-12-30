@@ -3,6 +3,7 @@ mod gathering;
 mod cave;
 mod first_night;
 mod inventory;
+mod gear;
 mod timber;
 mod item_art;
 mod skin;
@@ -244,6 +245,7 @@ fn main() {
             f.tick_with_village(&mut eng, &ctrl, 0, Some(&v));
             folk_ns += tf.elapsed().as_nanos();
             let tl = std::time::Instant::now();
+            planet::atlas::journal::caravan::advance(&mut eng, &r, &mut f, &ctrl, 0);
             life::tick_lives(&mut eng, &r, &f, &ctrl, Some(&v), 0);
             life_ns += tl.elapsed().as_nanos();
             let tn = std::time::Instant::now();
@@ -403,6 +405,9 @@ fn main() {
             app.add_systems(Update, (first_night::stream,first_night::draw).chain().after(planet::rebase));
             if std::env::args().any(|a|a=="--capture-004") {
                 app.add_systems(Last,first_night::capture);
+                if highland && (highlands::preview().fire || highlands::preview().coat) {
+                    app.add_systems(PreUpdate, first_night::warm_preview.after(bevy::input::InputSystem));
+                }
                 if highland && highlands::preview().snow && highlands::preview().walk {
                     app.add_systems(PreUpdate, highlands::snow::walk_preview.after(bevy::input::InputSystem));
                 }
@@ -420,8 +425,11 @@ fn main() {
             if mode.cold {
                 // Preview half a game hour at this site's actual temperature.
                 let id=proc_folk.mind(0).clone();
-                if let Some(person)=proc_folk.society.get_mut(&id) {
-                    cold::step(&mut person.body.cold,&proc_ctrl,&weather::Front::new(&proc_ctrl.water),pos,false,0.5);
+                let (air,loss)=cold::sample(&proc_ctrl,&weather::Front::new(&proc_ctrl.water),pos,false,0.);
+                proc_folk.society.chill(&id,air,loss,if mode.faint {0.85} else {0.5});
+                if let Some(person)=proc_folk.society.get(&id) {
+                    proc_ctrl.wind.cold=person.body.cold;
+                    proc_ctrl.wind.hypothermia=proc_ctrl.wind.cold.hypothermia(&proc_folk.society.rules.nature);
                 }
             }
             if mode.hut && let Some(peak) = highlands::massif::Summit::at(p)
@@ -482,6 +490,15 @@ fn main() {
         if let Some(d) = last {
             println!("Debug 009/010 | {} memulai tanpa kenalan dan tanpa harta", d.name);
             app.insert_resource(studio::Edits([(direct::actor(0), d.look)].into()));
+        } else if highland && highlands::preview().cold {
+            // Control the starting insulation in the cold fixtures. A random
+            // winter parka could otherwise warm the subject from frame one.
+            let id = active_roster.entries[0].id.clone();
+            let broad = proc_folk.society.get(proc_folk.mind(0)).map(|p| p.sex == chronicles_mind::soul::Sex::Male);
+            let mut p = profile::Profile::founder_with_sex(active_roster.world_seed, &id, broad);
+            p.era = active_roster.era;
+            p.sliders[profile::OUTFIT] = profile::set_slot(if p.broad { 0 } else { 2 });
+            app.insert_resource(studio::Edits([(id, p.sliders)].into()));
         }
         app.insert_resource(active_roster)
             .insert_resource(save::Slot {
@@ -777,10 +794,18 @@ fn main() {
         .add_plugins(bevy::core_pipeline::experimental::taa::TemporalAntiAliasPlugin)
         .add_plugins(settings::SettingsPlugin)
         .add_plugins((skin::SkinPlugin, hud::HudPlugin))
-        .add_plugins(inventory::InventoryPlugin)
+        .add_plugins((inventory::InventoryPlugin,gear::GearPlugin))
         .add_plugins((creation::CreationPlugin, anew::AnewPlugin))
         .add_systems(Last, save::leave.run_if(on_event::<AppExit>))
-        .add_systems(Update,(planet::atlas::show,landscape::woods::show))
+        .init_resource::<planet::atlas::journal::Journal>()
+        .add_systems(Update, (
+            (
+                planet::atlas::show,
+                planet::atlas::journal::observe,
+                planet::atlas::journal::show,
+            ).chain().after(planet::rebase).after(save::handle),
+            landscape::woods::show,
+        ))
         .add_plugins(overlay::Overlay)
         .run();
 }
@@ -863,7 +888,12 @@ fn setup_scene(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     commands.spawn((
-        Camera3d::default(),
+        Camera3d {
+            // The film pass reads how far off everything is, people too.
+            depth_texture_usages:(bevy::render::render_resource::TextureUsages::RENDER_ATTACHMENT
+                | bevy::render::render_resource::TextureUsages::TEXTURE_BINDING).into(),
+            ..default()
+        },
         Camera { hdr:true, ..default() },
         // Single-sample HDR avoids multisampling all the depth and grass passes.
         Msaa::Off,
@@ -1049,6 +1079,7 @@ fn advance_simulation(
     mut folk: Option<ResMut<folk::Folk>>,
     village: Option<Res<build::Village>>,
     roster: Option<Res<roster::Roster>>,
+    edits: Option<Res<studio::Edits>>,
     mut player: ResMut<market::Player>,
     mut vision: ResMut<PreviewVision>,
     time: Res<Time>,
@@ -1057,6 +1088,12 @@ fn advance_simulation(
     mut session: ResMut<SimulationSession>,
     talk: Option<Res<talk::Talk>>,
 ) {
+    // Refresh only on roster, save or outfit changes, even when the next
+    // world tick is still several frames away.
+    if let (Some(f), Some(r), Some(e)) = (folk.as_deref_mut(), roster.as_ref(), edits.as_ref())
+        && (r.is_changed() || e.is_changed() || f.gear.warm != f.gear.turn || f.warmth.clothes.len() != r.entries.len()) {
+        f.dress(r,e);
+    }
     // A conversation holds the world still.
     if session.0.is_paused() || talk.is_some_and(|t| t.still()) {
         return;
@@ -1079,6 +1116,7 @@ fn advance_simulation(
             if let Some(c)=motor.as_deref_mut() {
                 let changed=c.water.simulate(&mut c.earth,&mut c.motion,&c.removed);
                 if let (Some(f), Some(r)) = (folk.as_deref_mut(), roster.as_deref()) {
+                    f.warmth.settlement(r,village.as_ref().and_then(|v|v.town.as_ref()));
                     f.exposure(&mut session.0, c, r, player.index);
                 }
                 fauna::expose(&mut session.0, c.water.clock, &mut animals);
@@ -1097,6 +1135,7 @@ fn advance_simulation(
             if let (Some(f), Some(c)) = (folk.as_deref_mut(), motor.as_deref()) {
                 f.tick_with_village(&mut session.0, c, player.index, village.as_deref());
                 if let Some(r) = roster.as_deref() {
+                    planet::atlas::journal::caravan::advance(&mut session.0, r, f, c, player.index);
                     life::tick_lives(&mut session.0, r, f, c, village.as_deref(), player.index);
                 }
             }
@@ -1118,6 +1157,7 @@ type NextStep = (u64, GroundPoint, Option<GroundPoint>, GroundPoint);
 /// sight, observations and HUD positions use completed integer steps.
 fn render_residents(
     motor:Option<Res<direct::Control>>,
+    folk: Option<Res<folk::Folk>>,
     session: Res<SimulationSession>,
     accumulator: Res<TickAccumulator>,
     mut visuals: Query<(&ResidentVisual, &mut Transform)>,
@@ -1130,6 +1170,15 @@ fn render_residents(
             continue;
         };
         let from = state.position();
+        if let Some(c) = motor.as_deref()
+            && let Some(j) = folk.as_ref().and_then(|f| f.caravans.get(&resident.0)).and_then(|l| l.current())
+            && j.position() == from
+        {
+            let at = c.local(j.previous()).lerp(c.local(from), fraction);
+            transform.translation.x = at.x;
+            transform.translation.z = at.y;
+            continue;
+        }
         let key = (session.0.tick(), from, state.destination());
         let known = ways.get(&resident.0).filter(|w| (w.0, w.1, w.2) == key).map(|w| w.3);
         let to = known.unwrap_or_else(|| {
@@ -1868,6 +1917,46 @@ mod tests {
         }
     }
 
+    /// Who has left the land round the town can walk back in on every side.
+    #[test]
+    fn the_town_can_be_entered_from_every_side() {
+        let mut app = direct_app();
+        let me = direct::actor(0);
+        let wide = planet::bounds();
+        let mut ways = [0; 4];
+        for (side, ways) in ways.iter_mut().enumerate() {
+            for k in -12..=12 {
+                let (out, along) = (terrain::LIMIT + 1, k * 100 + 3);
+                let (at, by) = match side {
+                    0 => ((-out, along), Vec2::X),
+                    1 => ((out, along), Vec2::NEG_X),
+                    2 => ((along, -out), Vec2::Y),
+                    _ => ((along, out), Vec2::NEG_Y),
+                };
+                let from = GroundPoint { x: at.0, z: at.1 };
+                for by in [by, by + 0.8 * by.perp()] {
+                    let on = |p: GroundPoint| p.x.abs().max(p.z.abs()) <= terrain::LIMIT;
+                    app.world_mut().resource_scope(|w, mut c: Mut<direct::Control>| {
+                        let engine = &mut w.resource_mut::<SimulationSession>().0;
+                        engine.relocate_debug(&me, from, &wide).unwrap();
+                        c.off = Vec2::ZERO;
+                        c.roam(0, engine, by * 3.);
+                    });
+                    let p = where_is(&app, 0);
+                    let c = app.world().resource::<direct::Control>();
+                    if on(p) && !c.on_sea(p) {
+                        assert!(c.area.open(p), "through something at {p:?}");
+                        *ways += 1;
+                    }
+                }
+            }
+        }
+        // Water and cliffs may be in the way here and there, and a coast
+        // takes up a whole side.
+        println!("ways in: {ways:?}");
+        assert!(ways.iter().filter(|n| **n > 12).count() >= 3, "{ways:?}");
+    }
+
     #[test]
     fn fixed_motor_matches_split_frames_and_diagonal_speed_is_normalized() {
         let mut a = direct_app();
@@ -2461,9 +2550,24 @@ mod tests {
         keys(&mut a,&[KeyS],1250);
         let tree=GroundPoint{x:-127,z:26};
         assert_eq!(where_is(&a,0),GroundPoint{x:-131,z:14});
-        assert!(hud(&mut a).contains("Chop tree"));
+        assert!(hud(&mut a).contains("Need an axe"));
+        // Bare hands get no wood from a tree that stands.
+        keys(&mut a,&[KeyE],2400);
+        assert_eq!(harvest_bag(&a,0).wood,0);
+        assert!(!a.world().resource::<direct::Control>().area.open(tree));
         keys(&mut a,&[F5],0);
-        keys(&mut a,&[KeyE],1200);
+        {
+            let node=chronicles_core::harvest::NodeId {
+                seed:terrain::land().0,x:tree.x,z:tree.z,source:chronicles_core::harvest::Source::Tree};
+            let sites=a.world().resource::<direct::Control>().sites.clone();
+            let engine=&mut a.world_mut().resource_mut::<SimulationSession>().0;
+            engine.gather(&direct::actor(0),node,&sites).unwrap();
+            let mut control=a.world_mut().resource_mut::<direct::Control>();
+            let control=&mut *control;
+            control.removed.insert(node);
+            control.area=direct::area_with_buildings(&control.removed,&control.earth,&control.water,&control.building_obstacles);
+        }
+        keys(&mut a,&[],100);
         assert_eq!(harvest_bag(&a,0).wood,3);
         assert!(a.world().resource::<direct::Control>().area.open(tree));
         keys(&mut a,&[KeyS],3000);

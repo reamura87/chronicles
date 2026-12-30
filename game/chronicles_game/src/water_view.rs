@@ -9,6 +9,25 @@ pub mod mirror;
 mod wakes;
 pub(super) use wakes::{Obstacles,Stone};
 const N:usize=6;
+
+/// How much each of four neighbours in a row counts between the middle two.
+/// Rounds the metre lattice off, where straight lines would show its steps.
+const SMOOTH: [[f32; 4]; N + 1] = {
+    let mut out = [[0.; 4]; N + 1];
+    let mut k = 0;
+    while k <= N {
+        let t = k as f32 / N as f32;
+        let (t2, t3) = (t * t, t * t * t);
+        out[k] = [
+            (1. - 9. * t + 15. * t2 - 7. * t3) / 18.,
+            (16. - 36. * t2 + 21. * t3) / 18.,
+            (1. + 9. * t + 27. * t2 - 21. * t3) / 18.,
+            (7. * t3 - 6. * t2) / 18.,
+        ];
+        k += 1;
+    }
+    out
+};
 type Heights=[[f32;N+1];N+1];
 type Shallows=std::collections::BTreeMap<(i32,i32),Heights>;
 
@@ -193,8 +212,8 @@ impl<'a> Frame<'a> {
             -0.10 * b.cos() - 0.15 * speed * dir.y * phase.cos(),
         )
         .normalize();
-        let shallow = Vec3::new(0.115, 0.358, 0.234);
-        let deep = Vec3::new(0.018, 0.134, 0.166);
+        let shallow = Vec3::new(0.104, 0.251, 0.182);
+        let deep = Vec3::new(0.017, 0.107, 0.128);
         let mut c = shallow.lerp(deep, (d * 2.1).min(1.))
             + Vec3::splat(0.016 * (1. + a.cos() * b.sin()) + 0.066 * speed * phase.sin().max(0.));
         if x.abs()<=terrain::HALF && z < -R && (p.y - terrain::land().fall_z()).abs() <= 2. {
@@ -281,6 +300,9 @@ impl<'a> Frame<'a> {
     // terrain diagonal. The displacement fades on fully wet or dry edges,
     // so neighbouring metre cells meet even at a change of resolution.
     fn shallows(&self,out:&mut Batch,corners:[(Vec3,Vec3,Vec3);4],bed:[f32;4],rocks:&[(&Stone,Vec2)])->Heights {
+        let (x0,z0)=(corners[0].0.x.round() as i32,corners[0].0.z.round() as i32);
+        let around:[[f32;4];4]=std::array::from_fn(|j|std::array::from_fn(|i|
+            self.bed(x0+i as i32-1,z0+j as i32-1)));
         let point=|i:usize,j:usize| {
             let u=i as f32/N as f32;
             let v=j as f32/N as f32;
@@ -300,12 +322,19 @@ impl<'a> Frame<'a> {
                 let coarse=terrain::land().noise(p.x,p.z,0.49,529);
                 let grain=terrain::land().noise(p.x,p.z,0.17,530);
                 let ripple=0.006*(p.x*7.+p.z*11.-self.time*1.9).sin();
+                // The ground is drawn in flat metre-wide triangles, and level
+                // water would meet them in a saw. Follow the rounded bank.
+                let mut round=0.;
+                for (row,b) in around.iter().zip(SMOOTH[j]) {
+                    round+=b*row.iter().zip(SMOOTH[i]).map(|(h,a)|h*a).sum::<f32>();
+                }
+                p.y+=blend*(floor-round).clamp(-0.3,0.3);
                 p.y+=blend*((coarse-0.5)*0.071+(grain-0.5)*0.039+ripple);
                 let depth=(p.y-floor).max(0.);
                 // 0.318 is a sediment colour channel, not 1/π.
                 #[allow(clippy::approx_constant)]
                 let bottom=Vec3::new(0.081,0.118,0.069).lerp(Vec3::new(0.318,0.309,0.163),grain);
-                let pool=Vec3::new(0.056,0.259,0.185)*(0.76+0.39*coarse);
+                let pool=Vec3::new(0.058,0.196,0.146)*(0.76+0.39*coarse);
                 let shallow=bottom.lerp(pool,terrain::smooth(depth*8.));
                 // A few broken highlights near the bank, fading away in
                 // deeper water. Use continuous world phases across seams.
@@ -598,7 +627,7 @@ pub fn draw(
     let rain=if weather.rain()>0.01 {Vec4::new(weather.rain(),weather.time,at.x,at.z)}
         else {Vec4::new(0.,0.,at.x,at.z)};
     let murk=spilt.map(|s|s.rows()).unwrap_or_default();
-    let transmission=if settings.is_some_and(|s|s.lod_quality==settings::LodQuality::High) {0.36} else {0.};
+    let transmission=if settings.is_some_and(|s|s.lod_quality>=settings::LodQuality::High) {0.36} else {0.};
     if let Ok(handle) = surface.single() {
         if materials.iter().any(|(_,m)|m.extension.weather!=rain || m.extension.murk!=murk || m.base.specular_transmission!=transmission) {
             for (_,m) in materials.iter_mut(){

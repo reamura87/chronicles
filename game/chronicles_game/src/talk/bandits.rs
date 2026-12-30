@@ -1,8 +1,9 @@
 //! Bandits: people from elsewhere with a fire outside the town, whom the
 //! town has put outside of its law.
 //!
-//! They come with the contract to hunt them. To whoever comes near their
-//! fire, or was sent for them, one of them goes over and asks for money, and
+//! They come with the contract to hunt them, and by themselves as well: then
+//! they go about by day from one place outside to the next, and sit at their
+//! fire by night. To whoever comes near them, or was sent for them, one of them goes over and asks for money, and
 //! politely at first. It can be paid, answered with a threat, or with the
 //! sword; whoever only stands there is attacked ([`super::duel`]). They are
 //! after coins and not after lives, and what they took is on them when they
@@ -16,14 +17,18 @@ use chronicles_mind::society::Society;
 use std::collections::BTreeSet;
 
 /// Metres at which they see somebody who was sent, and anybody else.
-const SPIES: [f32; 2] = [17., 7.];
-/// Metres from the fire at which they turn back.
+const SPIES: [f32; 2] = [17., 12.];
+/// Metres from where they met somebody at which they turn back.
 const LEASH: f32 = 42.;
+/// Those who are this near to the first one take part in it.
+const HEARS: f32 = 30.;
 /// Those who wait for their turn keep this far away.
 const RING: f32 = 3.2;
 /// Metres at which one of them speaks to somebody, and at which they fence.
 const SPEAKS: f32 = 2.1;
 const FENCES: f32 = 1.65;
+/// Metres at which they take a drawn sword for an attack.
+const DRAWN: f32 = 8.;
 /// Seconds after which another one of them takes over.
 const TURNS: f32 = 9.;
 /// Seconds they wait for an answer.
@@ -32,12 +37,19 @@ pub(super) const PATIENCE: f32 = 14.;
 const SCARED: f32 = 200.;
 /// How far from the middle of the town their fire is, in metres, nearest
 /// first.
-const OUTSIDE: [f32; 8] = [46., 54., 62., 70., 78., 86., 96., 108.];
+const OUTSIDE: [f32; 11] = [46., 54., 62., 70., 78., 86., 96., 108., 120., 134., 148.];
+/// The same where a large town leaves no such place.
+const CLOSE: i32 = 80;
 /// Decimetres they keep from every house, and from the wall.
 const SHY: i32 = 170;
 
 /// So many people there can be, the dead as well.
-const MOST: usize = 44;
+const MOST: usize = 90;
+/// Seconds between two looks whether new ones have come.
+const NEWS: f32 = 6.;
+/// Seconds they stay at one place on their round, and how many it has.
+const STAYS: f32 = 38.;
+const ROUND: usize = 4;
 
 #[derive(Resource, Default)]
 pub(crate) struct Band {
@@ -56,7 +68,80 @@ pub(crate) struct Band {
     calm: f32,
     /// Seconds the player has lain before them.
     loot: f32,
-    emptied: BTreeSet<usize>,
+    /// Until somebody looks for new ones.
+    news: f32,
+    round: Round,
+    /// Where it began with the player.
+    stand: Option<Vec2>,
+    /// Who of them carries the player off, who is a child ([`brood`]).
+    pub(super) takes: Option<usize>,
+}
+
+impl Band {
+    /// They leave the player alone for so long at least.
+    pub(super) fn rests(&mut self, seconds: f32) {
+        self.calm = self.calm.max(seconds);
+    }
+}
+
+/// The places they go to by day, one after the other.
+#[derive(Default)]
+struct Round {
+    /// The fire it belongs to.
+    fire: Option<GroundPoint>,
+    places: Vec<GroundPoint>,
+    /// Where they are on it, and for how long.
+    at: usize,
+    stays: f32,
+    tried: usize,
+}
+
+impl Round {
+    fn last(&self, home: GroundPoint) -> GroundPoint {
+        let k = self.at % (self.places.len() + 1);
+        if k == 0 { home } else { self.places[k - 1] }
+    }
+
+    /// Where they want to be now. Looks for one more place at a time, as
+    /// that takes a long look at the land.
+    fn goal(
+        &mut self,
+        fire: GroundPoint,
+        (night, there, dt): (bool, bool, f32),
+        find: impl FnOnce(u64) -> Option<GroundPoint>,
+    ) -> GroundPoint {
+        if self.fire != Some(fire) {
+            *self = Self {
+                fire: Some(fire),
+                ..default()
+            };
+        }
+        if night {
+            return fire;
+        }
+        self.stays += dt;
+        // Those who cannot get there try the next one after a while.
+        if there && self.stays > STAYS || self.stays > STAYS * 5. {
+            self.stays = 0.;
+            self.at += 1;
+            if self.places.len() < ROUND && self.tried < 2 * ROUND {
+                self.tried += 1;
+                let new = find(self.tried as u64);
+                let far = |p: &GroundPoint, q: &GroundPoint| {
+                    (p.x - q.x).abs().max((p.z - q.z).abs()) > 150
+                };
+                if let Some(p) = new.filter(|p| far(p, &fire))
+                    && self.places.iter().all(|q| far(&p, q))
+                {
+                    self.places.push(p);
+                }
+            }
+        }
+        match self.at % (self.places.len() + 1) {
+            0 => fire,
+            k => self.places[k - 1],
+        }
+    }
 }
 
 /// Open ground outside, from where one gets into town.
@@ -66,15 +151,10 @@ pub(super) fn camp(
     seed: u64,
     from: GroundPoint,
 ) -> Option<GroundPoint> {
-    let houses = village.ledger.buildings.values();
-    let houses: Vec<_> = houses
-        .filter_map(|b| b.blueprint.footprint_rect(SHY))
-        .collect();
     let towers = village.town.iter().flat_map(|t| &t.towers);
     let wall = towers.fold([0_f32; 2], |w, t| {
         [w[0].max(t[0].abs()), w[1].max(t[1].abs())]
     });
-    let wall = wall.map(|w| if w > 0. { (w * 10.) as i32 + SHY } else { 0 });
     let turn = unit(seed, 0xCA3F, 1) * std::f32::consts::TAU;
     // On a meadow if there is one, where people see each other.
     let land = terrain::land();
@@ -94,16 +174,29 @@ pub(super) fn camp(
             < 5. * 0.42;
         grass && bare && stands.filter(near).count() < 3
     };
-    for open in [true, false] {
+    // What was wrong with the places: built up, blocked, steep, cut off.
+    let mut wrong = [0; 4];
+    for (open, shy) in [(true, SHY), (false, SHY), (false, CLOSE)] {
+        let houses = village.ledger.buildings.values();
+        let houses: Vec<_> = houses
+            .filter_map(|b| b.blueprint.footprint_rect(shy))
+            .collect();
+        let wall = wall.map(|w| if w > 0. { (w * 10.) as i32 + shy } else { 0 });
         let mut tries = 0;
         for (far, k) in OUTSIDE.iter().flat_map(|f| (0..32).map(move |k| (*f, k))) {
-            let a = turn + k as f32 * std::f32::consts::TAU / 32.;
+            // Now on this side of the town and now on that: one of them may lie
+            // behind a river.
+            let a = turn + (k * 13 % 32) as f32 * std::f32::consts::TAU / 32.;
             let p = GroundPoint {
                 x: (a.cos() * far * 10.) as i32,
                 z: (a.sin() * far * 10.) as i32,
             };
             let inside = p.x.abs() < wall[0] && p.z.abs() < wall[1];
-            if inside || houses.iter().any(|r| r.contains(p)) || open && !meadow(p) {
+            if inside || houses.iter().any(|r| r.contains(p)) {
+                wrong[0] += 1;
+                continue;
+            }
+            if open && !meadow(p) {
                 continue;
             }
             let room = (-1..=1).all(|x| {
@@ -122,6 +215,7 @@ pub(super) fn camp(
             let steep = (h(-20, 0) - h(20, 0)).abs();
             let steep = steep.max((h(0, -20) - h(0, 20)).abs());
             if !room || steep >= 1.4 {
+                wrong[if room { 2 } else { 1 }] += 1;
                 continue;
             }
             tries += 1;
@@ -131,34 +225,50 @@ pub(super) fn camp(
             if control.area.route_far(from, p).is_some() {
                 return Some(p);
             }
+            wrong[3] += 1;
         }
     }
+    debug!("bandits: no camp from {from:?}: built, blocked, steep, cut off {wrong:?}, wall {wall:?}");
     None
 }
 
-/// They sit round their fire when somebody is sent for them.
+/// They sit round their fire when somebody is sent for them, or when they
+/// have come by themselves (`own`).
 fn arrive(
     folk: &mut folk::Folk,
     engine: &mut SimulationEngine,
     roster: &mut roster::Roster,
     (control, village): (&direct::Control, &build::Village),
     me: usize,
+    own: bool,
 ) {
     let there = |r: &roster::Roster, f: &folk::Folk| {
-        (0..r.entries.len()).find(|&i| f.society.bandit(f.mind(i)))
+        (0..r.entries.len()).find(|&i| {
+            let mind = f.mind(i);
+            let lives = || f.society.get(mind).is_some_and(|p| p.alive());
+            f.society.bandit(mind) && (!own || lives())
+        })
     };
     let old = there(roster, folk).map(|i| roster.entries[i].hangout_spot);
     let from = engine.world().spatial_state(&direct::actor(me));
     let from = from.map_or(GroundPoint { x: 0, z: 0 }, |s| s.position());
-    let seed = roster.world_seed ^ u64::from(folk.society.board.given);
+    let mut seed = roster.world_seed ^ u64::from(folk.society.board.given);
+    if own {
+        seed ^= (folk.society.board.outlaws.len() as u64) << 24;
+    }
     let Some(fire) = old.or_else(|| camp(control, village, seed, from)) else {
         // Nowhere to be: the town was mistaken, and nobody loses by it.
         warn!("bandits: no room for a camp");
+        if own {
+            return;
+        }
         folk.society.quit_work();
         folk.society.board.place(Calling::Hunter, false);
         return;
     };
-    folk.society.band();
+    if !own {
+        folk.society.band();
+    }
     // Also those who found no place the last time.
     let here: BTreeSet<_> = folk.minds_slice().iter().cloned().collect();
     let outlaws = folk.society.board.outlaws.iter().cloned();
@@ -174,13 +284,27 @@ fn arrive(
             Ok(name) => info!("bandits: {name} is at the fire"),
             Err(e) => {
                 warn!("bandits: {e}");
-                folk.society.quit_work();
+                if !own {
+                    folk.society.quit_work();
+                }
                 return;
             }
         }
     }
     let full = roster.entries.len() + 3 > MOST;
     folk.society.board.place(Calling::Hunter, !full);
+}
+
+/// Whether there are some who have no place here yet.
+fn comes(folk: &mut folk::Folk, roster: &roster::Roster) -> bool {
+    if roster.entries.len() + 4 > MOST {
+        return false;
+    }
+    let n = roster.world_seed ^ folk.society.board.outlaws.len() as u64;
+    folk.society.prowl(2 + (unit(n, 0xBA2D, 7) * 3.) as usize);
+    let here: BTreeSet<_> = folk.minds_slice().iter().collect();
+    let mut all = folk.society.board.outlaws.iter();
+    all.any(|m| !here.contains(m) && folk.society.get(m).is_some_and(|p| p.alive()))
 }
 
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
@@ -218,6 +342,15 @@ pub(super) fn tend(
         let c = open.filter(|c| c.calling == Calling::Hunter)?;
         Some(c.goal - c.done)
     };
+    band.news -= time.delta_secs();
+    if !cfg!(test) && !terrain::solo() && band.news <= 0. {
+        band.news = NEWS;
+        if comes(&mut folk, &roster) {
+            let land = (&*control, &*village);
+            arrive(&mut folk, engine, &mut roster, land, me, true);
+            return;
+        }
+    }
     if folk.society.board.outlaws.is_empty() && hunts(&folk).is_none() {
         if duel.stage != Stage::Peace {
             duel.stage = Stage::Peace;
@@ -227,30 +360,14 @@ pub(super) fn tend(
     let outlaws: Vec<usize> = (0..roster.entries.len())
         .filter(|&i| i != me && folk.society.bandit(folk.mind(i)))
         .collect();
-    let (alive, dead): (Vec<usize>, Vec<usize>) = outlaws
-        .into_iter()
-        .partition(|&i| identity::alive(engine, &direct::actor(i)));
+    let mut alive = outlaws;
+    alive.retain(|&i| identity::alive(engine, &direct::actor(i)));
     if hunts(&folk).is_some_and(|n| n as usize > alive.len()) {
-        arrive(&mut folk, engine, &mut roster, (&control, &village), me);
+        arrive(&mut folk, engine, &mut roster, (&control, &village), me, false);
         return;
     }
     let dt = time.delta_secs().min(0.1);
     let mine = direct::actor(me);
-    let purse = |engine: &SimulationEngine, id: &CharacterId| {
-        engine.world().resources.balance(id).unwrap_or(0)
-    };
-    // What the dead took is taken back.
-    for i in dead {
-        band.roused.remove(&i);
-        if band.emptied.insert(i) {
-            let from = direct::actor(i);
-            let amount = purse(engine, &from);
-            let to = mine.clone();
-            if amount > 0 && needs::tries(engine, ResourceAction::Pay { from, to, amount }) {
-                talk.notice = Some((format!("+{amount} koin dari kantong bandit"), 0.));
-            }
-        }
-    }
     for &i in &alive {
         if folk.free(i) {
             folk.take(engine, i);
@@ -260,6 +377,8 @@ pub(super) fn tend(
         return;
     };
     let lives = identity::alive(engine, &mine);
+    // Nobody draws on a child. They have another use for one.
+    let small = folk.minor(me);
     let fair = lives
         && control.rides.is_none()
         && !ailing.busy(me)
@@ -273,17 +392,31 @@ pub(super) fn tend(
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     band.roused.retain(|i| near.iter().any(|n| n.1 == *i));
     let first = near.iter().copied().find(|n| band.roused.contains(&n.1));
-    let fire = alive.first().map_or(here, |&i| {
-        let p = roster.entries[i].hangout_spot;
-        Vec2::new(scene_units(p.x), scene_units(p.z))
+    let flat = |p: GroundPoint| Vec2::new(scene_units(p.x), scene_units(p.z));
+    let fire = alive.first().map(|&i| {
+        let home = roster.entries[i].hangout_spot;
+        if hunts(&folk).is_some() || duel.stage != Stage::Peace {
+            // Those who are sent for are found where it was said.
+            return band.round.fire.map_or(home, |_| band.round.last(home));
+        }
+        let hour = daylight::Day::sample(engine.tick(), engine.ticks_per_day(), 0.).hour;
+        let night = !(6.0..19.0).contains(&hour);
+        let now = band.round.last(home);
+        let there = spot(engine, i).is_some_and(|p| p.distance(flat(now)) < 9.);
+        let seed = roster.world_seed ^ i as u64;
+        band.round.goal(home, (night, there, dt), |k| {
+            camp(&control, &village, seed ^ (k << 32), home)
+        })
     });
-    let away = here.distance(fire);
+    let fire = fire.map_or(here, flat);
+    // Not from their fire: they are on their way as often as they sit there.
+    let away = band.stand.map_or(0., |s| here.distance(s));
 
     band.calm = (band.calm - dt).max(0.);
     let peace = duel.stage == Stage::Peace;
     duel.prey = near
         .first()
-        .filter(|n| peace && fair && n.0 < duel::NEAR)
+        .filter(|n| peace && fair && !small && n.0 < duel::NEAR)
         .map(|n| n.1);
     goes(
         &mut band,
@@ -302,6 +435,23 @@ pub(super) fn tend(
         },
     );
 
+    if small && let Stage::Asks { who, .. } = duel.stage {
+        duel.stage = Stage::Peace;
+        band.roused.clear();
+        band.rests(120.);
+        band.takes = Some(who);
+    }
+    if small && duel.fights() {
+        duel.stage = Stage::Peace;
+        band.roused.clear();
+        band.rests(20.);
+    }
+
+    if duel.stage == Stage::Peace {
+        band.stand = None;
+    } else if band.stand.is_none() {
+        band.stand = Some(here);
+    }
     if std::mem::take(&mut band.robbed) {
         ailing.rouse(me, 3.);
     }
@@ -336,12 +486,12 @@ pub(super) fn tend(
         let state = engine.world().spatial_state(&direct::actor(i));
         state.is_some_and(|s| s.destination().is_none())
     };
-    if duel.stage == Stage::Peace && fair && band.calm <= 0. && away < LEASH {
+    if duel.stage == Stage::Peace && fair && band.calm <= 0. {
         let sent = |i: usize| folk.society.lawful(folk.mind(me), folk.mind(i));
         let sees = |n: &&(f32, usize)| n.0 < SPIES[usize::from(!sent(n.1))];
         if let Some(&(_, who)) = near.iter().find(sees) {
             // One goes over to them, and the others come along.
-            band.roused.extend(near.iter().map(|n| n.1));
+            band.roused.extend(along(&near));
             duel.stage = Stage::Comes { who, age: 0. };
         }
     }
@@ -363,8 +513,16 @@ pub(super) fn tend(
         let Some(at) = spot(engine, i) else { continue };
         if !band.roused.contains(&i) {
             if at.distance(fire) > 4. && (!folk.seeking(i) || stands(engine, i)) {
-                let home = roster.entries[i].home;
-                folk.bolt(engine, &control.area, i, home);
+                // Side by side, and not all on one spot.
+                let a = i as f32 * 2.1;
+                let near = [2.2, 1.2, 0.].map(|r| ground(fire + Vec2::from_angle(a) * r));
+                let far = at.distance(fire) > 24.;
+                if !far || looks {
+                    let _ = near
+                        .into_iter()
+                        .filter(|p| control.area.open(*p))
+                        .any(|p| folk.bolt_by(engine, &control.area, i, p, far));
+                }
                 if band.calm < SCARED {
                     folk.march(i);
                 }
@@ -410,6 +568,12 @@ pub(super) fn tend(
     }
 }
 
+/// Those who come along when there is somebody to be met.
+fn along(near: &[(f32, usize)]) -> impl Iterator<Item = usize> + '_ {
+    let first = near.first().map_or(0., |n| n.0);
+    near.iter().filter(move |n| n.0 < first + HEARS).map(|n| n.1)
+}
+
 /// How the player and the band stand to each other in this frame.
 struct Place<'a> {
     me: usize,
@@ -448,7 +612,7 @@ fn goes(
     };
     if answer == Some(Answer::Strikes) && !duel.fights() && p.fair {
         // Whoever strikes first has no more talk to expect.
-        band.roused.extend(p.near.iter().map(|n| n.1));
+        band.roused.extend(along(p.near));
         (band.calm, band.loot) = (0., 0.);
         duel.breaks_out(p.near.first().map(|n| n.1));
         return;
@@ -468,6 +632,13 @@ fn goes(
                 band.roused.clear();
                 return;
             };
+            if duel.out && far < DRAWN {
+                // A naked blade is an answer already.
+                let text = lang.pick("A sword? Get him!", "Mau main pedang? Serang!");
+                says(duel, who, text.to_owned(), Cue::Angry);
+                duel.breaks_out(Some(who));
+                return;
+            }
             if far > SPEAKS + 0.8 {
                 duel.stage = Stage::Comes {
                     who,
@@ -736,6 +907,14 @@ mod tests {
         assert_eq!(band.calm > SCARED, worked);
         assert_eq!(purse(&eng), left);
 
+        // So does a sword in the hand, before a word is said.
+        let (mut band, mut duel) = (Band::default(), Duel::default());
+        band.roused.extend([1, 2, 3]);
+        duel.stage = Stage::Comes { who: 1, age: 0. };
+        duel.out = true;
+        go(&mut band, &mut duel, &mut eng, &mut f, (false, 0.1));
+        assert!(duel.fights());
+
         // The first blow ends all talk.
         let (mut band, mut duel, _) = asks(&mut eng, &mut f, &mut go);
         duel.answer = Some(Answer::Strikes);
@@ -772,9 +951,9 @@ mod tests {
             assert!(list.contains(&Calling::Hunter), "{era:?}: {list:?}");
             let take = Some(hire::Means::Take(Calling::Hunter));
             hire::answer(&mut f, &mut eng, who, None, "", take).unwrap();
-            arrive(&mut f, &mut eng, &mut r, (&c, &v), 0);
+            arrive(&mut f, &mut eng, &mut r, (&c, &v), 0, false);
             assert_eq!(r.entries.len(), n + 3, "{era:?}");
-            arrive(&mut f, &mut eng, &mut r, (&c, &v), 0);
+            arrive(&mut f, &mut eng, &mut r, (&c, &v), 0, false);
             assert_eq!(r.entries.len(), n + 3, "{era:?}: twice");
             for i in n..n + 3 {
                 let at = spot(&eng, i).unwrap();
@@ -798,6 +977,40 @@ mod tests {
             let pay = f.society.pay_for(Calling::Hunter) as u64;
             assert_eq!(purse(&eng), had + pay, "{era:?}");
             assert!(f.society.board.open.is_none());
+
+            // Later others come, whom nobody has sent for.
+            assert!(!comes(&mut f, &r), "{era:?}: at once");
+            for _ in 0..chronicles_mind::hire::QUIET {
+                f.society.tick_day();
+            }
+            assert!(comes(&mut f, &r), "{era:?}");
+            arrive(&mut f, &mut eng, &mut r, (&c, &v), 0, true);
+            let more = r.entries.len() - n - 3;
+            assert!((2..=4).contains(&more), "{era:?}: {more}");
+            assert!(!comes(&mut f, &r));
+            for i in n + 3..r.entries.len() {
+                let at = spot(&eng, i).unwrap();
+                assert!((40. ..115.).contains(&at.length()), "{era:?} {at}");
+                assert!(!f.society.lawful(&me, f.mind(i)));
+            }
+        }
+    }
+
+    #[test]
+    fn they_go_round_by_day_and_sit_at_the_fire_by_night() {
+        let p = |x: i32| GroundPoint { x, z: 0 };
+        let mut round = Round::default();
+        let mut seen = BTreeSet::new();
+        for _ in 0..600 {
+            let find = |k: u64| Some(p(500 + 200 * k as i32));
+            seen.insert(round.goal(p(500), (false, true, 1.), find).x);
+        }
+        assert_eq!(seen.len(), ROUND + 1, "{seen:?}");
+        assert_eq!(round.goal(p(500), (true, true, 1.), |_| None), p(500));
+        // Nowhere else to go: they stay.
+        let mut round = Round::default();
+        for _ in 0..600 {
+            assert_eq!(round.goal(p(9), (false, true, 1.), |_| None), p(9));
         }
     }
 }

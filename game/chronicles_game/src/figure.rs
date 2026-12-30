@@ -255,7 +255,7 @@ mod hair_motion;
 pub(super) use hair_motion::{fasten, simulate as move_hair};
 
 #[path="body.rs"]
-mod body;
+pub(crate) mod body;
 #[path="body_motion.rs"]
 mod body_motion;
 #[path="stride.rs"]
@@ -293,6 +293,10 @@ pub(super) fn announce(mut events:EventReader<AssetEvent<Mesh>>,mut drawn:Query<
 
 #[path="wear.rs"]
 mod wear;
+
+pub(crate) fn insulation(p: Profile) -> f32 {
+    wear::Outfit::of(p).insulation(p)
+}
 
 /// Dresses somebody: cuts the clothes out of all of the skin, and leaves out
 /// of it what they hide.
@@ -886,6 +890,8 @@ pub struct Cast {
     skin: Option<portrait::Portrait>,
     roster_key: Option<(u64, usize, chronicles_mind::era::Era)>,
     has_folk: bool,
+    /// The turn of [`gear::Store`] they were last dressed for.
+    gear: u32,
 }
 
 impl Cast {
@@ -904,16 +910,19 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
     mut binds:ResMut<Assets<BindPoses>>, mut cloths:ResMut<Assets<cloth::Cloth>>, mut roots:Query<(Entity,&ResidentVisual,&mut Pose,&mut Transform)>,
     pieces:Query<(Entity,&ChildOf,&Part,&Mesh3d)>) {
     let (mut images,edits,editor,selection,folk)=art;
-    let selected=editor.study(selection.0);
+    // Nobody who is not of age, whatever was asked for before.
+    let selected=editor.study(selection.0).filter(|_|folk.as_deref().is_none_or(|f|!f.minor(selection.0)));
     let world=session.0.world();
     let active_era=roster::era();
     let roster_key=Some((roster::world_seed(),world.characters.len(),active_era));
     let has_folk=folk.is_some();
-    if cast.cached.as_ref()==Some(&world.parentage) && cast.edits==*edits && cast.study==selected && cast.roster_key==roster_key && cast.has_folk==has_folk { return; }
+    let gear=folk.as_ref().map_or(0,|f|f.gear.turn);
+    if cast.cached.as_ref()==Some(&world.parentage) && cast.edits==*edits && cast.study==selected && cast.roster_key==roster_key && cast.has_folk==has_folk && cast.gear==gear { return; }
     cast.study=selected;
     cast.edits=(*edits).clone();
     cast.roster_key=roster_key;
     cast.has_folk=has_folk;
+    cast.gear=gear;
     if cast.cached.is_none() {
         let material=surface::material(&mut images);
         cast.eyes=portraits.add(portrait::eyes(&material));
@@ -948,6 +957,11 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
             }
         }
     }
+    if let Some(folk)=folk.as_deref() {
+        // What was taken from others lies over their own. The studio shows theirs.
+        let study=cast.study.clone();
+        for (id,p) in cast.profiles.iter_mut().filter(|(id,_)|study.as_ref()!=Some(id)) {folk.gear.dresses(id,p);}
+    }
     // Under a helmet that they chose no more hangs out than under one they serve in.
     for p in cast.profiles.values_mut().filter(|p|p.headwear()==profile::Hat::Helmet) {
         p.sliders[profile::LENGTH]=p.sliders[profile::LENGTH].min(12);
@@ -969,10 +983,10 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         // An edit keeps what life has made of them, which goes on in `grow`.
         let life=match &found {
             _ if study=>profile::PLAIN,
-            Some((_,_,old,_)) if !old.study=>(old.profile.weight,old.profile.years),
+            Some((_,_,old,_)) if !old.study && !old.profile.young()=>(old.profile.weight,old.profile.years),
             _=>growth::lived(folk.as_deref(),i,profile::PLAIN),
         };
-        let p=p.lived(life);
+        let p=p.lived(life).childlike();
         cast.profiles.insert(id.clone(),p);
         if let Some((entity,_,mut old,mut transform))=found {
             if old.profile==p && old.study==study {continue;}
@@ -1213,6 +1227,27 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
 
         // Eyes and speech react faster than cheeks and brows.
         let mut goal=direction.mood;
+        let bare=pose.study;
+        let mut mood=if bare {still()} else {direction.bearing};
+        pose.frost_air=0.;
+        let mut chilled=false;
+        if !bare && !editor.open && !direction.buried && pose.lod<3
+            && let (Some(i),Some(folk))=(who,folk.as_deref()) {
+            let (shiver,air)=folk.frost(i);
+            pose.frost_air=air;
+            chilled=shiver>=0.5 && !s.afloat && !s.jumped;
+            mood.shiver=mood.shiver.max(shiver);
+            mood.closed=mood.closed.max(shiver);
+            mood.tense=mood.tense.max(shiver);
+            // Ease the brows and eyelids along with the usual expression.
+            // Keep voiced consonants and vowels free of lip compression.
+            goal.knit=goal.knit.max(0.32*shiver);
+            goal.squint=goal.squint.max(0.24*shiver);
+            if !direction.articulating && !direction.voiced && direction.speech<=0. {
+                goal.press=goal.press.max(0.28*shiver);
+                goal.chin=goal.chin.max(0.18*shiver);
+            }
+        }
         // Speech parts the lips over whatever the mood holds.
         goal.open=goal.open.max(direction.speech);
         let gaze=std::mem::take(&mut goal.gaze);
@@ -1235,21 +1270,8 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             eased.round=fast.round;
         }
 
-        let bare=pose.study;
-        let mut mood=if bare {still()} else {direction.bearing};
-        pose.frost_air=0.;
-        if !bare && !editor.open && !direction.buried && pose.lod<3
-            && let (Some(i),Some(folk))=(who,folk.as_deref()) {
-            let (shiver,air)=folk.frost(i);
-            pose.frost_air=air;
-            // The motion solver eases the posture and adds its own seeded
-            // tremor to shoulders, arms and head without moving the feet.
-            mood.shiver=mood.shiver.max(shiver);
-            mood.closed=mood.closed.max(shiver);
-            mood.tense=mood.tense.max(shiver);
-        }
         s.ask=chronicles_motion::person::Ask {
-            mood,
+            mood, chilled,
             act:direction.act.filter(|_|!bare && !s.afloat),
             speech:direction.speech,
             stress:direction.stress,

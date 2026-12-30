@@ -19,7 +19,9 @@ use chronicles_motion::seat::Seat;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+mod caravan;
 pub(crate) mod drive;
+pub(crate) const CARAVAN_RANGE: i32 = look::FAR as i32;
 mod look;
 mod mount;
 mod place;
@@ -352,32 +354,39 @@ pub(crate) struct Riding;
 
 impl Plugin for Riding {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Stable>().add_systems(
-            Update,
-            (
-                listen
-                    .after(build::hired::input)
-                    .before(direct::input)
-                    .run_if(resource_exists::<SimulationSession>),
-                (place::find, go)
-                    .chain()
-                    .after(planet::rebase)
-                    .before(render_residents)
-                    .run_if(resource_exists::<SimulationSession>)
-                    .run_if(build::closed)
-                    .run_if(studio::closed)
-                    .run_if(settings::closed)
-                    .run_if(creation::closed),
-                look::show
-                    .after(go)
-                    .after(figure::animate)
-                    .run_if(resource_exists::<Assets<Mesh>>)
-                    .run_if(resource_exists::<Assets<StandardMaterial>>),
-                sign.after(build::hired::draw)
-                    .run_if(resource_exists::<build::Yard>),
-            )
-                .run_if(resource_exists::<direct::Control>),
-        );
+        app.init_resource::<Stable>()
+            .init_resource::<caravan::Teams>()
+            .add_systems(
+                Update,
+                (
+                    listen
+                        .after(build::hired::input)
+                        .before(direct::input)
+                        .run_if(resource_exists::<SimulationSession>),
+                    (place::find, go)
+                        .chain()
+                        .after(planet::rebase)
+                        .before(render_residents)
+                        .run_if(resource_exists::<SimulationSession>)
+                        .run_if(build::closed)
+                        .run_if(studio::closed)
+                        .run_if(settings::closed)
+                        .run_if(creation::closed),
+                    caravan::lead
+                        .after(go)
+                        .before(look::show)
+                        .run_if(resource_exists::<SimulationSession>)
+                        .run_if(resource_exists::<Assets<Mesh>>),
+                    look::show
+                        .after(go)
+                        .after(figure::animate)
+                        .run_if(resource_exists::<Assets<Mesh>>)
+                        .run_if(resource_exists::<Assets<StandardMaterial>>),
+                    sign.after(build::hired::draw)
+                        .run_if(resource_exists::<build::Yard>),
+                )
+                    .run_if(resource_exists::<direct::Control>),
+            );
         look::install(app);
     }
 }
@@ -462,6 +471,8 @@ fn sign(
 
 /// The world by the metre, as horses see it.
 struct Land<'a> {
+    /// Trees that stand, in tenths of a metre.
+    trunks: Vec<(i32, i32)>,
     control: &'a direct::Control,
     bounds: WalkArea,
 }
@@ -492,6 +503,13 @@ impl<'a> Land<'a> {
         };
         Self {
             control,
+            trunks: control
+                .sites
+                .iter()
+                .filter(|id| (id.x - p.x).abs().max((id.z - p.z).abs()) <= r + 5)
+                .filter(|id| !control.removed.contains(id))
+                .map(|id| (id.x, id.z))
+                .collect(),
             bounds: WalkArea {
                 bounds: control.area.bounds,
                 obstacles: control
@@ -516,9 +534,10 @@ impl<'a> Land<'a> {
             && !c.on_sea(p)
             && c.cave_step(p, p).is_some_and(|c| c.is_none())
             && country::soon(g).is_none_or(|k| !k.blocked(p))
-            && !c.sites.iter().any(|id| {
-                (id.x - p.x).abs().max((id.z - p.z).abs()) <= 5 && !c.removed.contains(id)
-            })
+            && !self
+                .trunks
+                .iter()
+                .any(|(x, z)| (x - p.x).abs().max((z - p.z).abs()) <= 5)
     }
 
     fn height(&self, at: DVec2) -> f32 {
@@ -968,7 +987,10 @@ fn beasts(
         } else {
             1. / 5.
         };
-        if far > 260. || b.owed < every || dt <= 0. && b.horse.going() > 0. {
+        // Whoever rides it is where it is, and the camera comes after them. If
+        // it waited for the camera, neither would ever leave the spot once the
+        // world is moved under them or a world is loaded far from home.
+        if !used && far > 260. || b.owed < every || dt <= 0. && b.horse.going() > 0. {
             b.owed = b.owed.min(0.1);
             continue;
         }

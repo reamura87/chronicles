@@ -12,8 +12,34 @@ const REACH: f32 = 680.;
 /// No more squares than this are begun in one frame.
 const PACE: usize = 6;
 
+/// How much of every tree is made.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Detail {
+    /// A crown of a few sides.
+    #[default]
+    Plain,
+    /// Boughs with leaves, as they are seen from far away.
+    Some,
+    All,
+}
+
+/// Up to here every leaf counts; a little further they stay as they were.
+const FULL: f32 = 230.;
+
+impl Detail {
+    fn at(rich: bool, far: f32, was: Self) -> Self {
+        let full = FULL + if was == Self::All { WIDE as f32 } else { 0. };
+        match (rich, far < full) {
+            (false, _) => Self::Plain,
+            (true, false) => Self::Some,
+            (true, true) => Self::All,
+        }
+    }
+}
+
 struct Patch {
     entity: Entity,
+    detail: Detail,
     job: Option<Task<Option<Mesh>>>,
 }
 
@@ -26,9 +52,11 @@ pub(crate) struct Woods {
     wanted: Vec<(i32, i32)>,
     middle: Option<IVec2>,
     tick: u64,
+    /// Every tree has boughs with leaves.
+    rich: bool,
 }
 
-fn crown(m: &mut Batch, p: Vec3, zone: Zone, luck: f32, snow: f32) {
+fn crown(m: &mut Batch, p: Vec3, zone: Zone, [luck, snow]: [f32; 2], detail: Detail) {
     let needles = matches!(zone, Zone::Taiga | Zone::Alpine | Zone::Polar);
     let leaf = match zone {
         Zone::Cherry => Vec3::new(0.52, 0.17, 0.26),
@@ -38,6 +66,9 @@ fn crown(m: &mut Batch, p: Vec3, zone: Zone, luck: f32, snow: f32) {
         _ => Vec3::new(0.050, 0.135, 0.040),
     } * (0.82 + 0.36 * luck);
     let leaf = leaf.lerp(SNOW, 0.05 * snow);
+    if detail != Detail::Plain {
+        return grown(m, p, leaf, needles, luck, detail == Detail::All);
+    }
     // Height above the ground, width, and light, from below to the top.
     let (tall, rings): (f32, &[(f32, f32, f32)]) = if needles {
         (7.5 + 6. * luck, &[(0.14, 0.16, 0.50), (0.50, 0.10, 0.85)])
@@ -47,7 +78,7 @@ fn crown(m: &mut Batch, p: Vec3, zone: Zone, luck: f32, snow: f32) {
             &[(0.32, 0.20, 0.42), (0.52, 0.38, 0.72), (0.80, 0.27, 1.02)],
         )
     };
-    const SIDES: usize = 6;
+    let sides = 6;
     let turn = luck * 17.;
     // No crown is round.
     let rough = |k: usize| (luck * 977. + k as f32 * 2.399).sin();
@@ -69,10 +100,10 @@ fn crown(m: &mut Batch, p: Vec3, zone: Zone, luck: f32, snow: f32) {
     m.end_patch();
     let first = m.begin_patch();
     for (j, &(y, r, light)) in rings.iter().enumerate() {
-        for k in 0..SIDES {
-            let odd = rough(j * SIDES + k);
-            let (r, y) = (r * (1. + 0.24 * odd), y + 0.055 * rough(j * SIDES + k + 40));
-            let a = turn + k as f32 * std::f32::consts::TAU / SIDES as f32;
+        for k in 0..sides {
+            let odd = rough(j * sides + k);
+            let (r, y) = (r * (1. + 0.24 * odd), y + 0.055 * rough(j * sides + k + 40));
+            let a = turn + k as f32 * std::f32::consts::TAU / sides as f32;
             let d = Vec3::new(a.cos(), 0., a.sin());
             let up = if needles { 0.35 } else { (y - 0.4) * 1.4 };
             m.vertex(
@@ -83,7 +114,7 @@ fn crown(m: &mut Batch, p: Vec3, zone: Zone, luck: f32, snow: f32) {
         }
     }
     m.vertex(p + Vec3::Y * tall, Vec3::Y, leaf * 1.12);
-    let n = SIDES as u32;
+    let n = sides as u32;
     for k in 0..n {
         let next = (k + 1) % n;
         for r in 0..rings.len() as u32 {
@@ -100,8 +131,135 @@ fn crown(m: &mut Batch, p: Vec3, zone: Zone, luck: f32, snow: f32) {
     m.end_patch();
 }
 
+/// A tree for those who want to see every one of them: a trunk with boughs,
+/// and clumps of leaves on each, so that the sky is seen between them.
+fn grown(m: &mut Batch, p: Vec3, leaf: Vec3, needles: bool, luck: f32, all: bool) {
+    let own = |k: usize| ((luck * 977. + k as f32 * 78.233).sin() * 43_758.547).rem_euclid(1.);
+    let bark = Vec3::new(0.085, 0.060, 0.042);
+    let tall = if needles { 7.5 } else { 6. } + if needles { 6. } else { 4.5 } * luck;
+    m.begin_patch();
+    // Three corners, lit as the round of the crown is.
+    let blade = |m: &mut Batch, at: [Vec3; 3], out: Vec3, color: [Vec3; 3]| {
+        let n = m.vertex_count() as u32;
+        let face = (at[1] - at[0]).cross(at[2] - at[0]);
+        for k in 0..3 {
+            m.vertex(p + at[k] * tall, out, color[k]);
+        }
+        // Whoever stands outside sees it.
+        let turned = face.dot(out) < 0.;
+        m.indices.extend(if turned {
+            [n, n + 2, n + 1]
+        } else {
+            [n, n + 1, n + 2]
+        });
+    };
+    let bough = |m: &mut Batch, a: Vec3, b: Vec3, wide: f32| {
+        for k in 0..3 {
+            let [d, e] = [k, k + 1].map(|k| {
+                let t = luck * 17. + k as f32 * std::f32::consts::TAU / 3.;
+                Vec3::new(t.cos(), 0., t.sin())
+            });
+            let out = (d + e).normalize();
+            blade(
+                m,
+                [a + d * wide, a + e * wide, b],
+                out,
+                [bark, bark, bark * 1.2],
+            );
+        }
+    };
+    bough(m, Vec3::Y * -0.05, Vec3::Y * 0.93, 0.026);
+    let round = |k: f32| {
+        Vec3::new(
+            (k * 2.39996 + luck * 37.).cos(),
+            0.,
+            (k * 2.39996 + luck * 37.).sin(),
+        )
+    };
+    if needles {
+        // Boughs that hang, shorter and shorter, all the way up.
+        let (many, broad) = if all { (34, 0.62) } else { (15, 1.) };
+        for k in 0..many {
+            let f = (k as f32 + 0.5) / many as f32;
+            let d = round(k as f32);
+            let side = d.cross(Vec3::Y);
+            let long = (0.205 * (1. - f) + 0.022) * (0.80 + 0.45 * own(k));
+            let y = 0.13 + 0.83 * f;
+            let root = Vec3::Y * (y + 0.055);
+            let tip = d * long + Vec3::Y * (y - 0.06 * (1. - f));
+            let mid = d * long * 0.55 + Vec3::Y * y;
+            let light = 0.42 + 0.66 * f + 0.16 * own(k + 90);
+            let out = (d + Vec3::Y * 0.55).normalize();
+            let wide = side * long * broad;
+            let ink = [leaf * light * 0.66, leaf * light, leaf * light * 1.16];
+            blade(m, [root, mid - wide, tip], out, ink);
+            blade(m, [root, mid + wide, tip], out, ink);
+        }
+        let d = round(0.) * 0.03;
+        let ink = [leaf, leaf, leaf * 1.2];
+        for turn in [Vec3::X, Vec3::Z] {
+            let w = turn * 0.028 + d * 0.2;
+            let y = Vec3::Y;
+            blade(
+                m,
+                [y * 0.88 - w, y * 0.88 + w, y * 1.02],
+                turn.cross(y),
+                ink,
+            );
+            blade(
+                m,
+                [y * 0.88 - w, y * 0.88 + w, y * 1.02],
+                -turn.cross(y),
+                ink,
+            );
+        }
+    } else {
+        // Every bough carries a cloud of leaves of its own.
+        let (clouds, leaves, broad) = if all { (8, 22, 0.80) } else { (5, 8, 1.5) };
+        for j in 0..clouds {
+            let f = (j as f32 + 0.5) / clouds as f32;
+            let far = 0.27 * (1. - (1.6 * f - 0.62).powi(2)).max(0.).sqrt();
+            let d = round(j as f32);
+            let y = 0.42 + 0.42 * f + 0.05 * (own(j) - 0.5);
+            let c = d * far * (0.75 + 0.45 * own(j + 20)) + Vec3::Y * y;
+            let r = 0.128 + 0.055 * own(j + 40);
+            bough(m, Vec3::Y * (y - 0.19), c, 0.011);
+            let shade = 0.36 + 0.62 * f + 0.14 * own(j + 60);
+            for k in 0..leaves {
+                // All round the cloud, and flatter below.
+                let h = 1. - 2. * (k as f32 + 0.5) / leaves as f32;
+                let around = round(k as f32 + j as f32 * 3.7);
+                let n = around * (1. - h * h).sqrt() + Vec3::Y * h;
+                let i = j * leaves + k;
+                let at = c + n * Vec3::new(1.15, 0.80, 1.15) * r * (0.72 + 0.34 * own(i + 100));
+                let side = n.cross(Vec3::Y).normalize_or(Vec3::X);
+                let up = side.cross(n);
+                let (sn, cs) = (own(i + 300) * std::f32::consts::TAU).sin_cos();
+                let (a, b) = (side * cs + up * sn, up * cs - side * sn);
+                // Each leans its own way: the edge of the crown is ragged.
+                let lean = n * (own(i + 500) - 0.35) * 0.75;
+                let wide = broad * r * (0.80 + 0.45 * own(i + 700));
+                let light = shade * (0.74 + 0.40 * h + 0.18 * own(i + 900));
+                let out = (n + Vec3::Y * 0.35 + d * 0.3).normalize_or(Vec3::Y);
+                let ink = leaf * light;
+                blade(
+                    m,
+                    [
+                        at + (a + lean) * wide,
+                        at + (b * 0.80 - a * 0.55) * wide,
+                        at - (b * 0.80 + a * 0.55) * wide,
+                    ],
+                    out,
+                    [ink * 1.22, ink, ink * 0.86],
+                );
+            }
+        }
+    }
+    m.end_patch();
+}
+
 /// All trees of one square, measured from its corner.
-fn grow(corner: IVec2, forced: Option<Zone>, tick: u64) -> Option<Mesh> {
+fn grow(corner: IVec2, forced: Option<Zone>, tick: u64, detail: Detail) -> Option<Mesh> {
     let region = land();
     let mut m = Batch::default();
     let bed = |x: i32, z: i32| planet::site(planet::wrap(x), z);
@@ -164,8 +322,8 @@ fn grow(corner: IVec2, forced: Option<Zone>, tick: u64) -> Option<Mesh> {
                 &mut m,
                 Vec3::new(at.x, site.bed, at.y),
                 zone,
-                tall,
-                site.snow(),
+                [tall, site.snow()],
+                detail,
             );
         }
     }
@@ -200,12 +358,15 @@ pub(crate) fn show(
         (None, None) => true,
         _ => false,
     };
-    if !same || woods.zone != control.zone() {
+    let most = settings.as_deref().map(|s| s.lod_quality);
+    let rich = most == Some(settings::LodQuality::Max);
+    if !same || woods.zone != control.zone() || woods.rich != rich {
         for p in std::mem::take(&mut woods.patches).into_values() {
             commands.entity(p.entity).despawn();
         }
         woods.of = now;
         woods.zone = control.zone();
+        woods.rich = rich;
         woods.middle = None;
     }
     if woods.of.is_none() {
@@ -265,6 +426,17 @@ pub(crate) fn show(
         // Taken from the end.
         wanted.sort_by(|a, b| distance(*b).total_cmp(&distance(*a)));
         woods.wanted = wanted;
+        // Whoever comes nearer sees more, in the place of what is there.
+        for (k, patch) in &mut woods.patches {
+            let detail = Detail::at(rich, distance(*k), patch.detail);
+            if detail != patch.detail {
+                patch.detail = detail;
+                let corner = IVec2::new(k.0, k.1) * WIDE;
+                let zone = control.zone();
+                let job = async move { grow(corner, zone, tick, detail) };
+                patch.job = Some(AsyncComputeTaskPool::get().spawn(job));
+            }
+        }
     }
     // At a run through the sky nobody looks at single squares.
     let count = if control.fast > 0 { 1 } else { PACE };
@@ -272,7 +444,9 @@ pub(crate) fn show(
         let Some(k) = woods.wanted.pop() else { break };
         let zone = woods.zone;
         let corner = IVec2::new(k.0, k.1) * WIDE;
-        let job = AsyncComputeTaskPool::get().spawn(async move { grow(corner, zone, tick) });
+        let detail = Detail::at(rich, distance(k), Detail::Plain);
+        let job =
+            AsyncComputeTaskPool::get().spawn(async move { grow(corner, zone, tick, detail) });
         let entity = commands
             .spawn((
                 Transform::default(),
@@ -281,7 +455,14 @@ pub(crate) fn show(
             ))
             .id();
         let job = Some(job);
-        woods.patches.insert(k, Patch { entity, job });
+        woods.patches.insert(
+            k,
+            Patch {
+                entity,
+                detail,
+                job,
+            },
+        );
     }
     for (k, patch) in &mut woods.patches {
         if let Some(mesh) = patch.job.as_mut().and_then(|t| block_on(poll_once(t))) {
@@ -322,12 +503,13 @@ mod tests {
         let seed = begin(5000, Some(Standing::Town), Some(Belt::Temperate));
         terrain::elsewhere(Some(seed));
         country::enter(Era::Medieval, CultureKey::RiverCurrent);
-        let count = |x: i32, z: i32| {
-            grow(IVec2::new(x, z) * WIDE, None, 0).map_or(0, |m| {
+        let counts = |x: i32, z: i32, detail: Detail| {
+            grow(IVec2::new(x, z) * WIDE, None, 0, detail).map_or(0, |m| {
                 assert!(m.indices().unwrap().len() % 3 == 0);
                 m.count_vertices()
             })
         };
+        let count = |x: i32, z: i32| counts(x, z, Detail::Plain);
         let t = std::time::Instant::now();
         // Far from every town there are woods somewhere.
         let g = planet::continents::Globe::new(land());
@@ -342,6 +524,15 @@ mod tests {
         println!("W {wild} in 40 squares, {:?}", t.elapsed());
         assert!(wild > 2000, "{wild}");
         assert!(wild < 40 * 5000, "{wild}");
+        // The same trees, with more of each, and less of that far away.
+        let all = |detail: Detail| -> usize {
+            let squares = (20..60).map(|k| inland(k * 100));
+            squares.map(|(x, z)| counts(x, z, detail)).sum()
+        };
+        let (some, full) = (all(Detail::Some), all(Detail::All));
+        println!("W some {some}, all {full}");
+        assert!(wild < some && 2 * some < full, "{wild} {some} {full}");
+        assert!(full < 40 * 80_000, "{full}");
         terrain::elsewhere(None);
     }
 }

@@ -59,6 +59,9 @@ pub(crate) mod bandits;
 mod bearing;
 pub(crate) mod blade;
 mod booth;
+pub(crate) mod brood;
+mod cards;
+pub(crate) mod cell;
 mod cries;
 mod foresee;
 mod gift;
@@ -67,12 +70,15 @@ mod chat;
 pub(crate) mod cinematic;
 pub(crate) mod duel;
 mod hail;
+mod healer;
 pub(crate) mod hire;
 pub(crate) mod look;
 mod lineage;
 mod mood;
 mod performance;
 mod preview;
+mod quick;
+mod regard;
 mod seeds;
 mod stage;
 mod style;
@@ -113,6 +119,8 @@ const TRAILING_GRACE: f32 = 1.6;
 const LONGEST: usize = 240;
 /// Seconds a finished conversation lingers before the scene lets go.
 const LINGER: f32 = 3.2;
+/// Seconds in which somebody who has said goodbye may still be held back.
+const STAYS: f32 = 7.;
 /// Seconds what is left of a strong feeling shows once it has ebbed.
 const EBBING: f32 = 12.;
 
@@ -135,6 +143,8 @@ enum Typed {
     /// Ask about work, or take what lies on the board.
     Work,
     Hire(usize),
+    /// Say one of the lines that lie there to choose from.
+    Quick(usize),
     /// Ask for the next step of what the two are to each other, or say yes to
     /// the one they have asked for.
     Step,
@@ -611,6 +621,7 @@ pub(super) struct Session {
     /// The voice has read this conversation's dossier.
     read: bool,
     foresight: foresee::Foresight,
+    picks: quick::Quick,
     /// What they and the player are doing together does to their face.
     heart: Option<(Cue, f32)>,
     /// How openly the listener shows what they feel, from 0.2 to 1.
@@ -642,6 +653,8 @@ pub(super) struct Session {
     pub work: Vec<chronicles_mind::hire::Calling>,
     /// The line comes from there.
     means: Option<hire::Means>,
+    map_offer: Option<planet::atlas::journal::trade::Offer>,
+    barter: Option<barter::Sheet>,
     /// Rows the player has turned a long reply back, all in all.
     pub turned: f32,
     /// The player wrote that they do not want to live any more. It may be
@@ -719,6 +732,9 @@ impl Session {
             reaching: false,
             work: Vec::new(),
             means: None,
+            map_offer: None,
+            barter: None,
+            picks: default(),
             turned: 0.,
             grave: false,
             conversation,
@@ -847,6 +863,23 @@ impl Session {
                 .speaking_line()
                 .and_then(Entry::holding)
                 .is_some_and(|m| m.cue == Cue::Think)
+    }
+
+    /// Whether they have said goodbye and nobody holds them back: they go.
+    fn departs(&self) -> bool {
+        let stays = match self.conversation.pressed_turns {
+            0 => STAYS,
+            _ => STAYS * 0.5,
+        };
+        self.conversation.reluctant
+            && !self.ended
+            && !self.leaving
+            && !self.reaching
+            && self.waiting.is_none()
+            && self.input.trim().is_empty()
+            && self.work.is_empty()
+            && self.log.last().is_some_and(|e| e.npc && e.done())
+            && self.quiet > stays
     }
 
     /// Seconds a face lingers once a reply is said, before the listener
@@ -1382,6 +1415,21 @@ impl Speech {
         .is_some()
     }
 
+    /// Have it write what the player might say next.
+    fn suggest(&self, society: &chronicles_mind::Society, c: &Conversation) -> Option<Ticket> {
+        self.with(|w| {
+            if !matches!(w.state, VoiceState::Ready(_)) {
+                return None;
+            }
+            let v = w.voice.as_mut()?;
+            Some(v.suggest(Conversation::system(), &c.dossier, &c.options(society)))
+        })
+    }
+
+    fn suggested(&self, ticket: Ticket) -> Option<Vec<String>> {
+        self.with(|w| w.voice.as_mut().and_then(|v| v.suggested(ticket)))
+    }
+
     /// Stop using the voice for this session; the mind answers alone.
     fn silence(&self, reason: String) {
         self.with(|w| {
@@ -1541,6 +1589,8 @@ impl Talk {
         };
         let mut next = self.companions.remove(pos);
         if let Some(mut prev) = self.session.take() {
+            prev.map_offer = None;
+            prev.barter = None;
             next.input = std::mem::take(&mut prev.input);
             next.reaching = prev.reaching;
             next.age = prev.age;
@@ -1772,12 +1822,17 @@ impl Plugin for Conversations {
             .init_resource::<bandits::Band>()
             .init_resource::<duel::Duel>()
             .init_resource::<guard::Watch>()
+            .init_resource::<cards::Cards>()
+            .init_resource::<guard::campaign::Host>()
+            .init_resource::<cell::Cell>()
+            .init_resource::<brood::Brood>()
+            .init_resource::<regard::Regard>()
             .init_resource::<blade::panic::Eyes>()
             .add_systems(Update, blade::panic::watch.before(blade::tend))
             .init_resource::<cries::Cries>()
             .add_systems(
                 PreUpdate,
-                (capture, duel::read, blade::choose)
+                (capture, cards::read, duel::read, blade::choose)
                     .chain()
                     .after(bevy::input::InputSystem)
                     .before(bevy::ui::UiSystem::Focus),
@@ -1794,7 +1849,8 @@ impl Plugin for Conversations {
                         together::tend,
                         blade::tend,
                         bandits::tend,
-                        guard::tend,
+                        (guard::campaign::tend, guard::tend).chain(),
+                        (cell::tend, brood::tend, regard::tend).chain(),
                         duel::tend,
                         ailing::tend,
                         cries::tend,
@@ -1808,6 +1864,11 @@ impl Plugin for Conversations {
                     stage::play
                         .after(advance_simulation)
                         .before(figure::animate),
+                    brood::carries
+                        .after(figure::populate)
+                        .run_if(resource_exists::<figure::Cast>)
+                        .run_if(resource_exists::<Assets<Mesh>>)
+                        .run_if(resource_exists::<Assets<StandardMaterial>>),
                 ),
             );
     }
@@ -1837,6 +1898,7 @@ fn capture(
     let mut blade_open = blade.menu.is_some();
     let input_empty = talk.session.as_ref().is_some_and(|s| s.input.is_empty());
     let cards = talk.session.as_ref().map_or(0, |s| s.work.len());
+    let choices = talk.session.as_ref().map_or(0, |s| s.choices().len());
     let mut queued_text = false;
     for e in events.read() {
         if !e.state.is_pressed() {
@@ -1892,11 +1954,10 @@ fn capture(
         }
         if let Key::Character(c) = &e.logical_key
             && c.eq_ignore_ascii_case("y")
-            && (ctrl || (input_empty && !open && !queued_text))
+            && ctrl
         {
             blade_open = true;
-            let pending = (!ctrl && input_empty).then(|| c.chars().next().unwrap_or('y'));
-            talk.typed.push(Typed::BladeToggle(pending));
+            talk.typed.push(Typed::BladeToggle(None));
             continue;
         }
         let typed = match &e.logical_key {
@@ -1928,9 +1989,13 @@ fn capture(
                 Some(text) if !ctrl => {
                     let digit = text.parse::<usize>().ok();
                     let card = digit.filter(|n| (1..=cards).contains(n));
+                    let choice = digit.filter(|n| (1..=choices).contains(n));
                     match digit.filter(|_| open) {
                         None if !open && input_empty && !queued_text && card.is_some() => {
                             Typed::Hire(card.unwrap_or(1) - 1)
+                        }
+                        None if !open && input_empty && !queued_text && choice.is_some() => {
+                            Typed::Quick(choice.unwrap_or(1) - 1)
                         }
                         Some(n) if (1..=KEYED).contains(&n) => Typed::Touch(n - 1),
                         Some(0) => Typed::Step,
@@ -2626,8 +2691,9 @@ fn commit(
     }
     // Non-ending pamit: only force-close on emergency runs (e.g. saving a child).
     // Otherwise keep the conversation open so the player can press on or press Esc.
+    // Unless they are left alone, [`Session::departs`] then lets them go.
     let _ = weary;
-    if outcome.ended && runs {
+    if outcome.ended && (runs || s.conversation.pressed_turns >= 2) {
         s.ended = true;
     }
     outcome
@@ -2675,6 +2741,9 @@ fn speak_live(
         s.quiet = 0.;
     }
 }
+
+mod maps;
+mod barter;
 
 /// Debug commands, typed with a leading slash while the debug panel is open.
 fn command(s: &mut Session, folk: &mut folk::Folk, speech: &Speech, line: &str) {
@@ -2912,6 +2981,11 @@ fn reach(s: &mut Session, me: usize, player: bool, together: &mut Together, dt: 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 fn converse(
     mut talk: ResMut<Talk>,
+    (mut journal, residents, village): (
+        Option<ResMut<planet::atlas::journal::Journal>>,
+        Option<Res<roster::Roster>>,
+        Option<Res<build::Village>>,
+    ),
     mut blade: ResMut<blade::Blade>,
     sound: Option<Res<soundscape::Sound>>,
     mut folk: ResMut<folk::Folk>,
@@ -2929,7 +3003,7 @@ fn converse(
     ailing: Res<ailing::Ailing>,
     player: Res<market::Player>,
     mut slot: Option<ResMut<save::Slot>>,
-    (buttons, hostile_btns, part_btns, target_btn, kill_btn, aim_rows, ask, cards, steps, presses): (
+    (buttons, hostile_btns, part_btns, target_btn, kill_btn, aim_rows, ask, cards, steps, presses, map_buttons, quick_rows): (
         Query<(&Interaction, &look::Reach)>,
         Query<(&Interaction, &look::HostileButton)>,
         Query<(&Interaction, &look::ParticipantPick)>,
@@ -2940,6 +3014,8 @@ fn converse(
         Query<(&Interaction, &hire::Card)>,
         Query<&Interaction, With<tie::Step>>,
         Query<(&Interaction, &lineage::Press)>,
+        Query<(&Interaction, &maps::Action, &Visibility)>,
+        Query<(&Interaction, &quick::Row)>,
     ),
     (mut sim_session, control, mut timber): (
         Option<ResMut<SimulationSession>>,
@@ -3013,6 +3089,17 @@ fn converse(
     if talk.companions.is_empty() {
         s.foresee(&folk.society, &speech, dt);
     }
+    let floor = talk.queue.is_empty()
+        && (talk.companions.is_empty() || talk.floor == GroupFloor::AwaitingPlayer);
+    let who = [player.index, s.partner];
+    let engine = sim_session.as_deref().map(|s| &s.0);
+    s.offer(
+        &folk.society,
+        &speech,
+        floor,
+        || healer::fee(&folk, engine?, who),
+        dt,
+    );
     let mut struck_in_talk = false;
     let mut queued_actions = std::mem::take(&mut talk.typed);
     for mut typed in queued_actions.drain(..) {
@@ -3033,10 +3120,33 @@ fn converse(
                 && let Some((_, row)) = aim_rows.iter().find(|(i, _)| **i != Interaction::None)
             {
                 typed = Typed::BladePick(row.0);
+            } else if let Some((_, action, _)) = map_buttons.iter().find(|(i, _, v)| {
+                **i != Interaction::None && **v != Visibility::Hidden
+            }) {
+                if !talk.queue.is_empty() || !maps::ready(s) || !action.applies(s) {
+                    continue;
+                }
+                if action.on_counter() {
+                    if let Some(sim) = sim_session.as_deref_mut() {
+                        barter::click(s,*action,player.index,&mut folk,&mut sim.0);
+                    }
+                    continue;
+                }
+                let Some(line) = action.phrase(folk.society.lang) else {
+                    s.map_offer = None;
+                    continue;
+                };
+                s.input.push_str(line);
+                typed = Typed::Send;
             } else if ask.iter().any(|i| *i != Interaction::None) {
                 typed = Typed::Work;
             } else if let Some((_, card)) = cards.iter().find(|(i, _)| **i != Interaction::None) {
                 typed = Typed::Hire(card.0);
+            } else if let Some((_, row)) = quick_rows
+                .iter()
+                .find(|(i, row)| **i != Interaction::None && row.0 < s.choices().len())
+            {
+                typed = Typed::Quick(row.0);
             } else if kill_btn.iter().any(|i| *i != Interaction::None) {
                 typed = Typed::BladeToggle(None);
             } else if let Some((_, press)) = presses.iter().find(|(i, _)| **i != Interaction::None) {
@@ -3076,6 +3186,13 @@ fn converse(
             };
             typed = Typed::Touch(n);
         }
+        if let Typed::Quick(k) = typed {
+            let Some(choice) = s.choices().get(k).filter(|_| still) else {
+                continue;
+            };
+            s.input = choice.said.clone();
+            typed = Typed::Send;
+        }
         let means = match typed {
             Typed::Work => Some(hire::Means::Work),
             Typed::Hire(k) => s.work.get(k).copied().map(hire::Means::Take),
@@ -3092,7 +3209,7 @@ fn converse(
             typed = Typed::Send;
         }
         match typed {
-            Typed::Click | Typed::Work | Typed::Hire(_) | Typed::Step => {}
+            Typed::Click | Typed::Work | Typed::Hire(_) | Typed::Quick(_) | Typed::Step => {}
             Typed::Ripen => {
                 if tie::wanted()
                     && let Some(step) = s.step(&folk.society)
@@ -3442,6 +3559,7 @@ fn converse(
                             talk.banter_target = None;
                         }
                         let line = std::mem::take(&mut s.input).trim().to_owned();
+                        let prior = s.map_offer.take();
                         if talk.debug && line.starts_with('/') {
                             command(s, &mut folk, &speech, &line);
                             continue;
@@ -3463,8 +3581,18 @@ fn converse(
                             continue;
                         }
                         let who = [player.index, s.partner];
-                        let arms = means.is_none().then(|| guard::answer(&mut folk, who, &line)).flatten();
-                        let said = arms.map(|spoken| (Vec::new(), spoken)).or_else(|| {
+                        let answer = means.is_none().then(|| {
+                            sim_session.as_deref_mut().and_then(|sim| {
+                                barter::answer(s,&line,player.index,&mut folk,&mut sim.0)
+                            }).or_else(|| maps::answer(
+                                &line, who, &folk, prior, &mut s.map_offer,
+                                journal.as_deref_mut(), residents.as_deref(), sim_session.as_deref_mut(),
+                                control.as_deref(), village.as_deref(),
+                            ))
+                                .or_else(|| guard::answer(&mut folk, who, &line))
+                                .or_else(|| healer::answer(&mut folk, sim_session.as_deref_mut()?, who, &line))
+                        }).flatten();
+                        let said = answer.map(|spoken| (Vec::new(), spoken)).or_else(|| {
                             let sim = sim_session.as_deref_mut()?;
                             let planks = timber.as_deref_mut().map(|t| &mut t.planks);
                             let (reply, spoken) =
@@ -3697,7 +3825,6 @@ fn converse(
                         &mut talk.weary,
                         &mut together,
                     );
-                    speech.read_ahead(&folk.society, &s.conversation);
                     talk.question_pending = outcome.reply.contains('?');
                     if let Some(slot) = slot.as_deref_mut()
                         && slot.autosave
@@ -3944,7 +4071,8 @@ fn converse(
         s.leaving = true;
     }
     let s = talk.session.as_ref().unwrap();
-    let should_end = s.ended && s.quiet > LINGER + 1.8 * f32::from(s.act.cue == Cue::Cry);
+    let goes = talk.trio.is_none() && !together.busy(s.partner) && s.departs();
+    let should_end = goes || s.ended && s.quiet > LINGER + 1.8 * f32::from(s.act.cue == Cue::Cry);
     let mut leaving = s.leaving;
     if should_end {
         if !talk.companions.is_empty() {
@@ -4217,6 +4345,150 @@ mod tests {
                 &control.area,
             )
             .unwrap();
+    }
+
+    /// Nobody has to type: three lines lie there after everything they say,
+    /// and a digit says one. Whoever writes a number writes it.
+    #[test]
+    fn a_whole_talk_can_be_had_by_choosing() {
+        let mut app = village();
+        neighbours(&mut app);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        let choices = |app: &mut App| -> Vec<quick::Choice> {
+            for _ in 0..600 {
+                let s = app.world().resource::<Talk>().session.as_ref().unwrap();
+                if !s.choices().is_empty() {
+                    return s.choices().to_vec();
+                }
+                frame(app, 50);
+            }
+            panic!("nothing to choose");
+        };
+        for k in 1..=2_usize {
+            let lines = choices(&mut app);
+            assert_eq!(lines.len(), 3);
+            press(&mut app, Key::Character(k.to_string().into()), Some(&k.to_string()));
+            frame(&mut app, 16);
+            let s = app.world().resource::<Talk>().session.as_ref().unwrap();
+            let mine = s.log.iter().rev().find(|e| !e.npc).unwrap();
+            assert_eq!(mine.text, lines[k - 1].said);
+            assert!(s.choices().is_empty() && s.input.is_empty());
+        }
+        choices(&mut app);
+        press(&mut app, Key::Character("a".into()), Some("a"));
+        press(&mut app, Key::Character("2".into()), Some("2"));
+        frame(&mut app, 16);
+        let s = app.world().resource::<Talk>().session.as_ref().unwrap();
+        assert_eq!(s.input, "a2");
+        assert!(s.choices().is_empty());
+    }
+
+    #[test]
+    fn asking_for_the_map_records_the_speakers_places_without_a_voice_server() {
+        use crate::planet::atlas::journal::Journal;
+        let mut app = village();
+        app.init_resource::<Journal>();
+        neighbours(&mut app);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        assert!(app.world().resource::<Journal>().is_empty());
+        type_line(&mut app, "Tunjukkan peta");
+        let maps = app.world().resource::<Journal>();
+        assert!(!maps.is_empty());
+        assert!(maps.valid(app.world().resource::<roster::Roster>()));
+    }
+
+    #[test]
+    fn cartography_requires_an_explicit_purchase_and_saves_the_receipt() {
+        use crate::planet::atlas::journal::Journal;
+        let mut app = village();
+        app.init_resource::<Journal>();
+        neighbours(&mut app);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        let coins = |app: &App| {
+            let sim = &app.world().resource::<SimulationSession>().0;
+            [0, 1].map(|i| sim.world().resources.balance(&direct::actor(i)).unwrap())
+        };
+        let before = coins(&app);
+        type_line(&mut app, "Beli peta");
+        assert!(app.world().resource::<Talk>().session.as_ref().unwrap().map_offer.is_some());
+        assert_eq!(coins(&app), before);
+        assert!(app.world().resource::<Journal>().is_empty());
+        for _ in 0..400 {
+            frame(&mut app, 50);
+            let s = app.world().resource::<Talk>().session.as_ref().unwrap();
+            if s.waiting.is_none() && s.log.last().is_some_and(Entry::done) {
+                break;
+            }
+        }
+        type_line(&mut app, "Setuju beli peta");
+        let after = coins(&app);
+        assert_eq!(after, [before[0] - 3, before[1] + 3]);
+        let maps = app.world().resource::<Journal>();
+        assert!(!maps.is_empty());
+        assert!(maps.valid(app.world().resource::<roster::Roster>()));
+        let receipt = serde_json::to_string(&maps).unwrap();
+        let data = save::encode(app.world()).unwrap();
+        app.insert_resource(Journal::default());
+        save::restore(app.world_mut(), &data).unwrap();
+        assert_eq!(coins(&app), after);
+        assert_eq!(serde_json::to_string(app.world().resource::<Journal>()).unwrap(), receipt);
+    }
+
+    #[test]
+    fn cartography_buttons_show_the_price_before_buying_and_cancel_for_free() {
+        use crate::planet::atlas::journal::Journal;
+        use maps::Action;
+
+        let mut app = village();
+        app.init_resource::<Journal>()
+            .add_systems(Startup, maps::spawn)
+            .add_systems(Update, maps::show.after(converse));
+        neighbours(&mut app);
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+
+        let click = |app: &mut App, want: Action| {
+            let world = app.world_mut();
+            let mut q = world.query::<(&Action, &Visibility, &mut Interaction)>();
+            let mut found = false;
+            for (action, visible, mut interaction) in q.iter_mut(world) {
+                *interaction = if *action == want && *visible != Visibility::Hidden {
+                    found = true;
+                    Interaction::Pressed
+                } else {
+                    Interaction::None
+                };
+            }
+            assert!(found, "expected a visible {want:?} button");
+            world.resource_mut::<Talk>().typed.push(Typed::Click);
+            frame(app, 16);
+        };
+        let coins = |app: &App| app.world().resource::<SimulationSession>().0.world()
+            .resources.balance(&direct::actor(0)).unwrap();
+        let before = coins(&app);
+        for next in [Action::Cancel, Action::Confirm] {
+            click(&mut app, Action::Quote);
+            assert!(app.world().resource::<Journal>().is_empty());
+            for _ in 0..400 {
+                frame(&mut app, 50);
+                let s = app.world().resource::<Talk>().session.as_ref().unwrap();
+                if maps::ready(s) { break; }
+            }
+            let world = app.world_mut();
+            assert!(world.query_filtered::<&Text, With<maps::Label>>().iter(world)
+                .any(|t| t.0.contains("3 koin") || t.0.contains("3 coins")));
+            assert_eq!(coins(&app), before);
+            click(&mut app, next);
+            if next == Action::Cancel {
+                assert_eq!(coins(&app), before);
+                assert!(app.world().resource::<Journal>().is_empty());
+            }
+        }
+        assert_eq!(coins(&app), before - 3);
+        assert!(!app.world().resource::<Journal>().is_empty());
     }
 
     fn mark(cue: Cue, strength: f32, pause: f32) -> Piece {
@@ -5591,6 +5863,36 @@ mod tests {
         let s = talk.session.as_ref().expect("conversation must stay open after farewell");
         assert!(s.conversation.reluctant, "NPC should want to leave (pamit)");
         assert!(!s.ended, "session must remain open for pressing or persuasion");
+    }
+
+    #[test]
+    fn whoever_said_goodbye_goes_by_themselves() {
+        let mut app = village();
+        frame(&mut app, 16);
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        type_line(&mut app, "selamat tinggal");
+        let mut waited = 0;
+        while app.world().resource::<Talk>().session.is_some() {
+            waited += 1;
+            assert!(waited < 900, "they still stand there");
+            frame(&mut app, 50);
+        }
+        assert!(waited > 100, "gone after {waited} frames");
+
+        // Somebody who still writes is waited for.
+        for _ in 0..40 {
+            frame(&mut app, 50);
+        }
+        crate::tests::keys(&mut app, &[KeyCode::Enter], 16);
+        type_line(&mut app, "sampai jumpa");
+        for _ in 0..60 {
+            frame(&mut app, 50);
+        }
+        press(&mut app, Key::Character("t".into()), Some("t"));
+        for _ in 0..600 {
+            frame(&mut app, 50);
+        }
+        assert!(app.world().resource::<Talk>().session.is_some());
     }
 
     #[test]

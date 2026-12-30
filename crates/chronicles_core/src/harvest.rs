@@ -68,10 +68,16 @@ pub struct HarvestLedger {
     /// Wood and stone that went into buildings.
     #[serde(default,skip_serializing_if="Materials::is_empty")]
     built:Materials,
+    /// Spent fuel cannot be reclaimed from a construction site.
+    #[serde(default)]
+    firewood:u64,
     /// Wood and stone that no counted tree or boulder gave: in the goods that
     /// traders brought, and what was picked up loose from the ground.
     #[serde(default,skip_serializing_if="Materials::is_empty")]
     brought:Materials,
+    /// Raw inputs of finished goods and materials accepted by a town depot.
+    #[serde(default,skip_serializing_if="Materials::is_empty")]
+    shipped:Materials,
 }
 
 impl HarvestLedger {
@@ -103,6 +109,18 @@ pub struct HarvestReceipt {
 pub enum HarvestError {Paused,Unknown,Unavailable,Depleted,TooFar,Overflow}
 
 impl WorldState {
+    pub fn burn_firewood(&mut self, actor: &CharacterId) -> bool {
+        if !self.character_life(actor).is_ok_and(|life| life.is_alive()) {
+            return false;
+        }
+        let Some(bag) = self.harvest.carried.get_mut(actor) else { return false; };
+        let Some(wood) = bag.wood.checked_sub(1) else { return false; };
+        let Some(spent) = self.harvest.firewood.checked_add(1) else { return false; };
+        bag.wood = wood;
+        self.harvest.firewood = spent;
+        true
+    }
+
     pub fn renew_tree(&mut self, node:NodeId)->bool {
         if node.source!=Source::Tree || !self.harvest.removed.contains(&node) {return false;}
         let Some(count)=self.harvest.renewed.checked_add(1) else {return false;};
@@ -123,6 +141,14 @@ impl WorldState {
             available.0=total;
             available.1+=u64::from(gain.stone);
         }
+        let Some(unburned)=available.0.checked_sub(self.harvest.firewood) else {return false;};
+        available.0=unburned;
+        let shipped = self.harvest.shipped;
+        if u64::from(shipped.wood) > available.0 || u64::from(shipped.stone) > available.1 {
+            return false;
+        }
+        available.0 -= u64::from(shipped.wood);
+        available.1 -= u64::from(shipped.stone);
         let built=self.harvest.built;
         if u64::from(built.wood)>available.0 || u64::from(built.stone)>available.1 {return false;}
         available.0-=u64::from(built.wood);
@@ -174,6 +200,50 @@ mod tests {
     use chronicles_time::GameDate;
 
     #[test]
+    fn a_bandage_is_made_of_fibre_and_used_once() {
+        use craft::{CraftError, Recipe, Technique};
+        let (mut world, id, _) = fixture();
+        world.harvest.technique = Technique::Handwork;
+        assert!(!world.use_bandage(&id));
+        assert_eq!(world.craft(&id, Recipe::Bandage), Err(CraftError::Fibre));
+        let mut load = world.harvest.load(&id);
+        load.fibre = Recipe::STRIPS + 1;
+        world.harvest.keep(&id, load);
+        world.craft(&id, Recipe::Bandage).unwrap();
+        assert_eq!(world.harvest.load(&id).fibre, 1);
+        assert_eq!(world.craft(&id, Recipe::Bandage), Err(CraftError::Fibre));
+        assert!(world.use_bandage(&id));
+        assert!(!world.use_bandage(&id));
+        assert_eq!(world.harvest.goods(&id), Goods::default());
+        let old = r#"{"handles":1,"axes":0,"frames":0}"#;
+        assert_eq!(serde_json::from_str::<Goods>(old).unwrap().bandages, 0);
+    }
+
+    #[test]
+    fn a_sword_takes_a_handle_and_flint_or_ore() {
+        use craft::{CraftError, Recipe};
+        let (mut world, id, tree) = fixture();
+        world.harvest.brought = Materials { wood: 2, stone: 3 };
+        world.harvest.carried.insert(id.clone(), Materials { wood: 2, stone: 3 });
+        assert_eq!(world.craft(&id, Recipe::FlintSword), Err(CraftError::Handle));
+        world.craft(&id, Recipe::Handle).unwrap();
+        world.craft(&id, Recipe::FlintSword).unwrap();
+        world.craft(&id, Recipe::Handle).unwrap();
+        assert_eq!(world.craft(&id, Recipe::IronSword), Err(CraftError::Iron));
+        assert_eq!(world.harvest.goods(&id).handles, 1);
+        let iron = minerals::Mineral::Iron;
+        for x in 1..=2 {
+            let node = NodeId { source: Source::Boulder, x, ..tree };
+            world.mine_deposit(&id, node, |_| Some(iron)).unwrap();
+        }
+        world.craft(&id, Recipe::IronSword).unwrap();
+        assert_eq!(world.harvest.goods(&id).swords, 2);
+        assert_eq!(world.harvest.mineral_count(&id, iron), 0);
+        assert_eq!(world.harvest.carried(&id).stone, 0);
+        assert!(world.harvest_valid());
+    }
+
+    #[test]
     fn mineral_depletion_outlives_the_owner_and_rejects_invalid_claims() {
         let (mut world,id,mut node)=fixture();
         let iron=minerals::Mineral::Iron;
@@ -198,6 +268,19 @@ mod tests {
             birth_date:GameDate::new(1998,1,1).unwrap(),home_village:None}).unwrap();
         world.place_character(&id,GroundPoint{x:0,z:0}).unwrap();
         (world,id,node)
+    }
+
+    #[test]
+    fn campfire_fuel_is_conserved_and_cannot_be_reclaimed_as_lumber() {
+        let (mut world,id,node)=fixture();
+        assert!(!world.burn_firewood(&id));
+        world.gather(&id,node,&BTreeSet::from([node])).unwrap();
+        let initial=world.harvest.carried(&id).wood;
+        assert!(world.burn_firewood(&id) && world.harvest_valid());
+        assert!(world.hand_back(&id,load::Load { wood: 1, ..Default::default() }).is_empty());
+        assert_eq!(world.harvest.carried(&id).wood,initial-1);
+        world.harvest.carried.get_mut(&id).unwrap().wood=initial;
+        assert!(!world.harvest_valid());
     }
 
     #[test]
@@ -239,7 +322,7 @@ mod tests {
         world.craft(&id, Recipe::Handle).unwrap();
         world.craft(&id, Recipe::StoneAxe).unwrap();
         world.craft(&id, Recipe::WallFrame).unwrap();
-        assert_eq!(world.harvest.goods(&id), Goods { handles: 0, axes: 1, frames: 1, picks: 0 });
+        assert_eq!(world.harvest.goods(&id), Goods { axes: 1, frames: 1, ..Goods::default() });
         assert_eq!(world.harvest.carried(&id), Materials::default());
         assert_eq!(world.craft(&id, Recipe::WallFrame), Err(CraftError::Wood));
         assert!(world.harvest_valid());

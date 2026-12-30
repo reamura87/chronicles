@@ -107,6 +107,13 @@ pub(super) fn of(region: Region, coast: [f32; 2]) -> Option<&'static Plates> {
 }
 
 impl Plates {
+    // A seed being typed is a draft. Drop its plates with the render job
+    // instead of retaining each prefix in the permanent gameplay cache.
+    pub(super) fn draft(region: Region, coast: [f32; 2]) -> Option<Self> {
+        let belt = crate::realm::read(region.0)?.belt;
+        crate::realm::folded(region.0).then(|| Self::new(region, coast, belt))
+    }
+
     fn new(region: Region, coast: [f32; 2], belt: Belt) -> Self {
         let roll = |a: usize, b: usize, k: u64| region.hash(a as i32, b as i32, 0xD0_0000 + k);
         // How the world broke: like ours, in many pieces, two halves with

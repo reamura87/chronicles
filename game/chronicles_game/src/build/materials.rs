@@ -57,6 +57,8 @@ pub(super) fn words(load: Load) -> String {
 pub(crate) struct Yard {
     /// Where the wheel hangs, if there is something to do.
     pub aim: Option<hud::Aim>,
+    /// The bed one stands before with a hoe goes before all else.
+    pub farms: Option<hud::Aim>,
     /// The plan one stands beside, or is near enough to read.
     pub site: Option<BuildingId>,
     around: Option<(IVec2, IVec2, usize)>,
@@ -409,7 +411,7 @@ pub(super) fn work(
         || talk.is_some_and(|t| t.session.is_some())
         || creation.is_some_and(|c| c.open)
         || settings.is_some_and(|s| s.open)
-        || inv.is_some_and(|i| i.open)
+        || inv.is_some_and(|i| i.busy())
         || control.aim.is_some()
         || control.lies
         || control.pending.is_some()
@@ -424,6 +426,11 @@ pub(super) fn work(
         return;
     };
     yard.site = plan_near(&village, at, 90);
+    if let Some(aim) = yard.farms.take() {
+        yard.at_work = None;
+        yard.aim = Some(aim);
+        return;
+    }
     // Whatever has always answered to E goes first.
     let taken = direct::nearby(player.index, &session.0).is_some()
         || session

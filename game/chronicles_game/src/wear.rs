@@ -63,7 +63,7 @@ impl Outfit {
             // Other sleeves or another cloth need another cut of the same.
             _ if chosen(profile::SLEEVES)
                 || chosen(profile::PATTERN)
-                || matches!(p.piece(profile::OVER), Some(6 | 7))
+                || matches!(p.piece(profile::OVER), Some(13 | 15))
                 || chosen(profile::SKIRT) && !own.falls() =>
             {
                 Robe::like(own)
@@ -111,6 +111,24 @@ impl Outfit {
             [Self::Dress, Self::Pleats, Self::Tiers, Self::Short]
         };
         all[pick]
+    }
+
+    /// Fraction of one layer of still, dry air protected by the garment.
+    pub(super) fn insulation(self, p: Profile) -> f32 {
+        if cloak::worn(p) {
+            return 1.;
+        }
+        let base: f32 = match self {
+            Self::HunterHide | Self::Tunic | Self::Tiers => 1.,
+            Self::HideTunic | Self::PeltWrap | Self::Vest | Self::Dress => 0.5,
+            Self::Robe(robe) => return robe.insulation(),
+            _ => 0.,
+        };
+        if p.piece(profile::OVER).is_some() {
+            base.max(Robe::like(self).altered(p).insulation())
+        } else {
+            base
+        }
     }
 
     /// Whether what it consists of hangs from the waist.

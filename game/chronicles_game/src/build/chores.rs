@@ -210,6 +210,7 @@ struct Job {
 struct Left(Load, Site);
 
 /// What the body of somebody at work does.
+#[derive(Clone, Copy)]
 pub(crate) struct Work {
     pub act: Act,
     pub age: f32,
@@ -266,6 +267,41 @@ pub(crate) struct Chores {
     blows: u32,
     /// Hammers that came down since somebody last asked.
     pub rang: Vec<usize>,
+    pub(super) lanes: std::sync::Arc<chronicles_core::Lanes>,
+    /// Who works a bed of the fields, and how.
+    tends: Vec<Option<Work>>,
+}
+
+impl Chores {
+    /// `i` goes to work on the bed at a point, with the hoe or with their
+    /// hands, or leaves it.
+    pub(super) fn digs(&mut self, i: usize, bed: Option<(Vec3, bool, u32)>) {
+        if self.tends.len() <= i {
+            self.tends.resize(i + 1, None);
+        }
+        self.tends[i] = bed.map(|(at, hoe, turn)| Work {
+            act: if hoe { Act::Mine } else { Act::Browse },
+            age: 0.,
+            turn: turn.wrapping_mul(64),
+            at,
+            turns: true,
+        });
+    }
+
+    pub(super) fn age(&mut self, i: usize, t: f32) {
+        if let Some(Some(w)) = self.tends.get_mut(i) {
+            let blow = if w.act == Act::Mine { BLOW } else { f32::MAX };
+            let n = (t / blow).floor();
+            w.turn = (w.turn & !63) + n as u32;
+            w.age = t - if n > 0. { n * blow } else { 0. };
+        }
+    }
+
+    fn hoes(&self) -> impl Iterator<Item = usize> + '_ {
+        let hoe = |w: &Option<Work>| w.as_ref().is_some_and(|w| w.act == Act::Mine);
+        let all = self.tends.iter().enumerate();
+        all.filter(move |(_, w)| hoe(w)).map(|(i, _)| i)
+    }
 }
 
 fn near(a: GroundPoint, b: GroundPoint, dm: i32) -> bool {
@@ -373,11 +409,15 @@ impl Chores {
     }
 
     fn taken(&self, at: GroundPoint) -> bool {
+        self.used(at) || self.shut.contains(&at)
+    }
+
+    fn used(&self, at: GroundPoint) -> bool {
         let of = |j: &Job| {
             let bears = matches!(j.stage, Stage::Bears | Stage::Puts);
             near(j.from.at, at, 8) && !bears || j.load.is_some_and(|l| near(l.1.at, at, 8))
         };
-        self.jobs.iter().flatten().any(of) || self.shut.contains(&at)
+        self.jobs.iter().flatten().any(of)
     }
 
     pub fn stalls(&self) -> usize {
@@ -474,6 +514,16 @@ impl Chores {
         free.truncate(8);
         let i = (kit::roll(seed, k, 93) * free.len() as f32) as usize;
         free.get(i).copied()
+    }
+
+    /// The same for the player, who may be hired anywhere and finds ways that
+    /// residents do not: with nothing near by, it is the nearest there is.
+    fn seek(&self, sites: &[Site], from: GroundPoint, seed: u64, k: i32) -> Option<Site> {
+        let far = |s: &&Site| (s.at.x - from.x).abs() + (s.at.z - from.z).abs();
+        self.pick(sites, from, seed, k).or_else(|| {
+            let free = sites.iter().filter(|s| far(s) >= 30 && !self.used(s.at));
+            free.min_by_key(far).copied()
+        })
     }
 
     /// Something to do for `i`, who is at `at`.
@@ -653,7 +703,10 @@ impl Chores {
                 continue;
             }
             let lost = i == me || !identity::alive(engine, id);
-            if lost {
+            // A job picked on the previous frame may still be waiting for
+            // its first step when the merchant sets out. Release it before
+            // it can reserve the merchant for a shift back in town.
+            if lost || folk.travelling(id) {
                 self.jobs[i] = None;
                 folk.works[i] = folk::Works::No;
                 continue;
@@ -725,7 +778,9 @@ impl Chores {
                             thinks = false;
                             self.think = THINKS;
                             job.tries += 1;
-                            let way = area.route(at, goal, 32).filter(|_| job.tries < 5);
+                            let way = self.lanes.route(area, at, goal, i as u64);
+                            let way = way.or_else(|| area.route(at, goal, 32));
+                            let way = way.filter(|_| job.tries < 5);
                             let Some(waypoints) = way else {
                                 // There is no way. What they carry stays here.
                                 if job.tries < 5 {
@@ -825,8 +880,8 @@ impl Chores {
             };
             self.jobs[me] = match calling {
                 Calling::Porter => {
-                    let from = self.pick(&self.places.stores, at, seed, 2);
-                    let to = from.and_then(|f| self.pick(&self.places.stalls, f.at, seed, 3));
+                    let from = self.seek(&self.places.stores, at, seed, 2);
+                    let to = from.and_then(|f| self.seek(&self.places.stalls, f.at, seed, 3));
                     from.zip(to).map(|(from, to)| {
                         let load = Load::of(town.pattern, seed, 1);
                         begins(
@@ -900,6 +955,19 @@ impl Chores {
         self.jobs[me] = Some(job);
     }
 
+    #[cfg(test)]
+    pub fn trace(&self, i: usize) -> String {
+        let p = &self.places;
+        let free = |s: &[Site]| (s.iter().filter(|s| !self.taken(s.at)).count(), s.len());
+        format!(
+            "{:?}, stores {:?} and stalls {:?}, {} shut",
+            self.jobs.get(i),
+            free(&p.stores),
+            free(&p.stalls),
+            self.shut.len()
+        )
+    }
+
     /// Where the player is wanted next for what they carry or make.
     pub fn prompt(&self, me: usize, at: GroundPoint, control: &direct::Control) -> Option<Prompt> {
         let job = self.jobs.get(me)?.as_ref()?;
@@ -954,6 +1022,9 @@ impl Chores {
 
     /// What the body of `i` does about it.
     pub fn work(&self, i: usize, control: &direct::Control) -> Option<Work> {
+        if let Some(Some(w)) = self.tends.get(i) {
+            return Some(*w);
+        }
         let job = self.jobs.get(i)?.as_ref()?;
         let site = match (job.stage, job.load) {
             (Stage::Puts, Some(l)) => l.1,
@@ -1085,6 +1156,9 @@ pub(crate) fn tend(
             }
         }
     }
+    if !std::sync::Arc::ptr_eq(&chores.lanes, &control.lanes) {
+        chores.lanes = control.lanes.clone();
+    }
     chores.step(engine, &mut folk, &roster, town, area, player.index, dt);
     let laden = chores.laden().any(|i| i == player.index);
     if control.laden != laden {
@@ -1155,7 +1229,7 @@ pub(super) fn show(
     mats: Option<Res<Materials>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut looks: Local<HashMap<Load, Handle<Mesh>>>,
-    (mut iron, village): (Local<Vec<Entity>>, Res<Village>),
+    (mut tooled, village): (Local<[Vec<Entity>; 2]>, Res<Village>),
     poses: Query<(&figure::Pose, &ResidentVisual)>,
     mut seen: Query<(
         Entity,
@@ -1167,43 +1241,52 @@ pub(super) fn show(
     mut tools: Query<(&mut Transform, &mut Visibility), Without<Carried>>,
 ) {
     let Some(mats) = mats else { return };
-    if chores.jobs.is_empty() && seen.is_empty() {
+    let hoes = chores.hoes().next().is_some() || !tooled[1].is_empty();
+    if chores.jobs.is_empty() && seen.is_empty() && !hoes {
         return;
     }
     if looks.is_empty() {
         looks.extend(Load::ALL.map(|l| (l, meshes.add(l.mesh()))));
     }
     let mut holds: Vec<Option<Transform>> = vec![None; chores.jobs.len()];
-    // One hammer for each of those who swing one.
-    let mut hands = Vec::new();
-    if chores.smiths().next().is_some() {
+    // One hammer, or one hoe, for each of those who swing one.
+    let mut hands = [Vec::new(), Vec::new()];
+    if hoes || chores.smiths().next().is_some() {
         for (pose, who) in &poses {
-            if let Some(i) = roster::index_of(&who.0)
-                && chores.smiths().any(|s| s == i)
-            {
-                hands.push(pose.axe());
+            let Some(i) = roster::index_of(&who.0) else {
+                continue;
+            };
+            if chores.smiths().any(|s| s == i) {
+                hands[0].push(pose.axe());
+            } else if chores.hoes().any(|s| s == i) {
+                hands[1].push(pose.axe());
             }
         }
     }
-    while iron.len() < hands.len() {
-        let pattern = village.town.as_ref().map_or(Pattern::Grown, |t| t.pattern);
-        let mesh = meshes.add(town::hammer(pattern));
-        let hammer = (
-            stand::mesh_pair(mesh, &mats),
-            hands[iron.len()],
-            Name::new("Hammer"),
-        );
-        iron.push(commands.spawn(hammer).id());
-    }
-    for (k, e) in iron.iter().enumerate() {
-        if let Ok((mut t, mut v)) = tools.get_mut(*e) {
-            v.set_if_neq(if k < hands.len() {
-                Visibility::Visible
-            } else {
-                Visibility::Hidden
-            });
-            if let Some(now) = hands.get(k) {
-                t.set_if_neq(*now);
+    for (kind, (iron, hands)) in tooled.iter_mut().zip(&hands).enumerate() {
+        while iron.len() < hands.len() {
+            let pattern = village.town.as_ref().map_or(Pattern::Grown, |t| t.pattern);
+            let mesh = match kind {
+                0 => town::hammer(pattern),
+                _ => town::hoe(pattern),
+            };
+            let tool = (
+                stand::mesh_pair(meshes.add(mesh), &mats),
+                hands[iron.len()],
+                Name::new("Tool"),
+            );
+            iron.push(commands.spawn(tool).id());
+        }
+        for (k, e) in iron.iter().enumerate() {
+            if let Ok((mut t, mut v)) = tools.get_mut(*e) {
+                v.set_if_neq(if k < hands.len() {
+                    Visibility::Visible
+                } else {
+                    Visibility::Hidden
+                });
+                if let Some(now) = hands.get(k) {
+                    t.set_if_neq(*now);
+                }
             }
         }
     }
@@ -1264,6 +1347,53 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How much of their way people of a town go on the streets.
+    #[test]
+    fn people_walk_in_the_streets() {
+        for era in [Era::Classical, Era::Medieval] {
+            let (r, mut eng, c, v, mut f) =
+                roster::build_procedural_world_with_options(roster::WorldOptions {
+                    seed: profile::SEED,
+                    era,
+                    culture: None,
+                    resident_count: 24,
+                    player_name: None,
+                    player_male: None,
+                    city: true,
+                });
+            assert!(!c.lanes.is_empty());
+            let hour = 8 * u64::from(eng.ticks_per_day()) / 24;
+            while eng.tick() < hour {
+                let _ = needs::advance(&mut eng, Some(&c.area));
+                eng.drain_events();
+            }
+            let mut on = [0_u32; 3];
+            let mut most = std::time::Duration::ZERO;
+            for _ in 0..1500 {
+                let at = |eng: &SimulationEngine, i: usize| {
+                    eng.world().spatial_state(&r.entries[i].id).unwrap().position()
+                };
+                let before: Vec<_> = (1..r.entries.len()).map(|i| at(&eng, i)).collect();
+                let _ = needs::advance(&mut eng, Some(&c.area));
+                f.tick_with_village(&mut eng, &c, 0, Some(&v));
+                let t = std::time::Instant::now();
+                life::tick_lives(&mut eng, &r, &f, &c, Some(&v), 0);
+                most = most.max(t.elapsed());
+                needs::plan(&mut eng, 0, true, &f.kept());
+                eng.drain_events();
+                for (i, was) in (1..r.entries.len()).zip(before) {
+                    let p = at(&eng, i);
+                    if p != was {
+                        on[c.lanes.at(p) as usize] += 1;
+                    }
+                }
+            }
+            let all: u32 = on.iter().sum();
+            println!("{era:?}: {on:?} steps in grass, yard and street; {most:?} at most");
+            assert!(all > 500 && on[2] * 2 > all, "{era:?}: {on:?}");
+        }
+    }
 
     /// Some minutes in a town of every age: people carry things about, and
     /// what they carry gets where it should.

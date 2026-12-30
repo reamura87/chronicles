@@ -27,6 +27,11 @@ pub(crate) struct Wind {
     pub lava: bool,
     pub cold: chronicles_mind::body::Cold,
     pub hypothermia: f32,
+    pub warming: bool,
+    pub froze: bool,
+    pub notice: Option<(&'static str, f32)>,
+    pub thick: bool,
+    pub fire: bool,
     spent: bool,
     /// How many times as fast as a walk they go by now.
     pace: f32,
@@ -41,6 +46,11 @@ impl Default for Wind {
             lava: false,
             cold: default(),
             hypothermia: 0.,
+            warming: false,
+            froze: false,
+            notice: None,
+            thick: false,
+            fire: false,
             spent: false,
             pace: 1.,
         }
@@ -55,18 +65,32 @@ impl Wind {
     }
 
     pub fn warning(&self) -> Option<&'static str> {
-        if self.lava {
+        if self.froze {
+            Some("Meninggal karena hipotermia")
+        } else if self.cold.collapsed {
+            Some(if self.warming {
+                "Pingsan. Tubuh mulai menghangat"
+            } else {
+                "Pingsan karena hipotermia"
+            })
+        } else if self.lava {
             Some("Terbakar! Segera keluar dari aliran lava")
         } else if self.ash >= ENOUGH {
             Some("Sesak terkena abu vulkanik · Cari udara bersih")
+        } else if let Some((notice, _)) = self.notice {
+            Some(notice)
         } else if self.hypothermia > 0. {
-            Some(if self.cold.air == 0. {
-                "Hipotermia · Tubuh mulai menghangat"
+            Some(if self.cold.air == 0. || self.warming {
+                "Hipotermia. Tubuh mulai menghangat"
             } else {
-                "Hipotermia · Cari rumah, gua, atau turun ke tempat hangat"
+                "Hipotermia. Ctrl+8 api unggun   Ctrl+9 jubah"
             })
         } else if self.cold.load >= ENOUGH && self.cold.air > 0. {
-            Some("Menggigil · Cari tempat berlindung")
+            Some(if self.warming {
+                "Tubuh mulai menghangat"
+            } else {
+                "Kedinginan. Ctrl+8 api unggun   Ctrl+9 jubah"
+            })
         } else {
             None
         }
@@ -132,8 +156,14 @@ mod tests {
 
     #[test]
     fn cold_costs_stamina_and_hypothermia_stops_a_run_until_recovery() {
-        let mut warm = Wind { asked: true, ..default() };
-        let mut chilly = Wind { asked: true, ..default() };
+        let mut warm = Wind {
+            asked: true,
+            ..default()
+        };
+        let mut chilly = Wind {
+            asked: true,
+            ..default()
+        };
         chilly.cold.advance(1., 1., ENOUGH);
         run(&mut warm, true, 1., 1.);
         run(&mut chilly, true, 1., 1.);

@@ -15,10 +15,11 @@ pub enum Ware {
     Fibre,
     Axe,
     Pick,
+    Sword,
 }
 
 impl Ware {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Food,
         Self::Wood,
         Self::Stone,
@@ -26,6 +27,7 @@ impl Ware {
         Self::Fibre,
         Self::Axe,
         Self::Pick,
+        Self::Sword,
     ];
     /// Coins for a meal at the market.
     pub const MEAL: u64 = 3;
@@ -33,7 +35,7 @@ impl Ware {
     const MADE: u64 = 4;
 
     /// Wood and stone in one of it.
-    fn inputs(self) -> (u64, u64) {
+    pub fn inputs(self) -> (u64, u64) {
         match self {
             Self::Wood => (1, 0),
             Self::Stone => (0, 1),
@@ -44,6 +46,11 @@ impl Ware {
             .inputs(),
             Self::Pick => Goods {
                 picks: 1,
+                ..Goods::default()
+            }
+            .inputs(),
+            Self::Sword => Goods {
+                swords: 1,
                 ..Goods::default()
             }
             .inputs(),
@@ -58,6 +65,8 @@ impl Ware {
         match self {
             Self::Food => Self::MEAL,
             Self::Axe | Self::Pick => wood + stone + Self::MADE,
+            // A smith is at it for three days.
+            Self::Sword => wood + stone + 3 * Self::MADE,
             _ => 1,
         }
     }
@@ -76,6 +85,7 @@ impl HarvestLedger {
             Ware::Fibre => load.fibre,
             Ware::Axe => goods.axes,
             Ware::Pick => goods.picks,
+            Ware::Sword => goods.swords,
         }
     }
 
@@ -90,8 +100,9 @@ impl HarvestLedger {
             Ware::Fibre => load.fibre = count,
             Ware::Axe => goods.axes = count,
             Ware::Pick => goods.picks = count,
+            Ware::Sword => goods.swords = count,
         }
-        if matches!(ware, Ware::Axe | Ware::Pick) {
+        if matches!(ware, Ware::Axe | Ware::Pick | Ware::Sword) {
             self.products.insert(owner.clone(), goods);
         } else {
             self.keep(owner, load);
@@ -116,6 +127,25 @@ impl HarvestLedger {
             self.put(from, ware, left);
             self.put(to, ware, got);
         }
+        true
+    }
+
+    /// Materials leave the character ledger at a depot. Finished tools take
+    /// their inputs with them, including wood or stone harvested locally.
+    pub(crate) fn ship(&mut self, owner: &CharacterId, ware: Ware, count: u32) -> bool {
+        let Some(left) = self.wares(owner, ware).checked_sub(count) else {
+            return false;
+        };
+        let (wood, stone) = ware.inputs();
+        let total = |had: u32, units| u32::try_from(u64::from(had) + u64::from(count) * units).ok();
+        let (Some(wood), Some(stone)) = (
+            total(self.shipped.wood, wood),
+            total(self.shipped.stone, stone),
+        ) else {
+            return false;
+        };
+        self.put(owner, ware, left);
+        self.shipped = Materials { wood, stone };
         true
     }
 

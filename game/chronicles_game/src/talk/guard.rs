@@ -17,9 +17,12 @@ use chronicles_core::{ResourceAction, WalkArea};
 use chronicles_mind::army::{Grade, garrison};
 use std::collections::BTreeSet;
 
+pub(crate) mod campaign;
+mod justice;
+
 /// So many people there can be on their feet, and with the dead.
-const LIVING: usize = 44;
-const MOST: usize = 60;
+const LIVING: usize = 54;
+const MOST: usize = 90;
 /// Most who come against the town at a time.
 const HOST: usize = 9;
 /// Real seconds at one post before the watch moves on.
@@ -40,9 +43,6 @@ const HOLDS: f32 = 10.;
 const PATIENT: f32 = 90.;
 /// Seconds after which they have had enough.
 const LONG: f32 = 260.;
-/// Metres at which a guard sees what somebody does, and what it costs.
-const SEES: f32 = 24.;
-const FINE: u64 = 25;
 
 /// `--debug-008`: a garrison, and somebody who comes against it soon.
 pub(crate) fn wanted() -> bool {
@@ -71,6 +71,26 @@ struct Front {
     camp: GroundPoint,
     /// Enemies the player had beaten before.
     felled: u32,
+    /// It is not at the gate but out in the open ([`campaign`]), and somebody
+    /// else says when it is over.
+    field: Option<Lines>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Lines {
+    /// Where those of the town and the others go without a foe before them.
+    goals: [Vec2; 2],
+    /// Nobody strikes for now.
+    truce: bool,
+    /// Who of the others does not fight yet.
+    waits: Option<usize>,
+}
+
+impl Front {
+    /// Blades stay down for now.
+    fn quiet(&self) -> bool {
+        matches!(self.step, Step::Runs(_)) || self.field.is_some_and(|f| f.truce)
+    }
 }
 
 #[derive(Resource)]
@@ -98,9 +118,16 @@ pub(crate) struct Watch {
     paid: i64,
     /// Seconds without a foe near the player.
     apart: f32,
-    /// The guard who comes for the player, and for how long already.
-    warrant: Option<(usize, f32)>,
-    seen: bool,
+    law: justice::Law,
+    /// Everybody in arms has been called together.
+    mustered: bool,
+}
+
+impl Watch {
+    /// There is a war, or the player is wanted for something.
+    pub(super) fn stirs(&self) -> bool {
+        self.mustered || self.front.is_some() || self.law.hunts() || self.law.sent().is_some()
+    }
 }
 
 impl Default for Watch {
@@ -121,8 +148,8 @@ impl Default for Watch {
             stood: 0.,
             paid: i64::MIN,
             apart: 0.,
-            warrant: None,
-            seen: false,
+            law: default(),
+            mustered: false,
         }
     }
 }
@@ -231,6 +258,7 @@ pub(super) fn tend(
     mut ailing: ResMut<ailing::Ailing>,
     blade: Res<blade::Blade>,
     sound: Option<Res<soundscape::Sound>>,
+    (mut cards, mut cell): (ResMut<cards::Cards>, ResMut<cell::Cell>),
     time: Res<Time>,
 ) {
     let engine = &mut session.0;
@@ -323,7 +351,8 @@ pub(super) fn tend(
     for &i in &men {
         let serves = folk.society.serves(folk.mind(i));
         let on =
-            war || serves.is_some_and(|s| s.night == night || s.grade == Grade::Captain && !night);
+            war || watch.mustered
+                || serves.is_some_and(|s| s.night == night || s.grade == Grade::Captain && !night);
         if on && !folk.duty.contains(&i) {
             if folk.free(i) && !together.busy(i) {
                 folk.take(engine, i);
@@ -362,7 +391,9 @@ pub(super) fn tend(
         },
         dt,
     );
-    if watch.front.is_some() {
+    if watch.front.as_ref().is_some_and(|f| f.field.is_some()) || watch.mustered {
+        // How this one ends is said elsewhere.
+    } else if watch.front.is_some() {
         ends(
             watch,
             (&mut folk, engine),
@@ -374,13 +405,21 @@ pub(super) fn tend(
         );
     } else {
         stands_watch(watch, (&mut folk, engine), &mut talk, (me, here), dt);
-        law(
-            watch,
+        let fair = identity::alive(engine, &direct::actor(me))
+            && control.rides.is_none()
+            && !ailing.lies(me)
+            && !together.busy(me)
+            && !cell.holds()
+            && talk.session.is_none();
+        let strikes = blade.strike.is_some();
+        justice::tend(
+            &mut watch.law,
             (&mut folk, engine),
             (&mut talk, &mut duel),
-            &blade,
-            (area, &men),
-            (me, here),
+            (&mut cards, &mut cell),
+            &mut ailing,
+            (area, &men, &watch.posts),
+            (me, here, fair, strikes),
             dt,
         );
     }
@@ -398,14 +437,18 @@ pub(super) fn tend(
         let state = engine.world().spatial_state(&direct::actor(i));
         state.is_some_and(|s| s.destination().is_none())
     };
+    if watch.mustered && watch.front.as_ref().is_none_or(Front::quiet) {
+        return;
+    }
     let Some(front) = &watch.front else {
-        let warrant = watch.warrant.map(|w| w.0);
+        let sent = watch.law.sent();
         for (k, &i) in men.iter().enumerate().filter(|(_, i)| look(**i)) {
             let busy = talk.session.as_ref().is_some_and(|s| s.partner == i)
                 || together.busy(i)
                 || ailing.busy(i)
                 || duel.fencer(i).is_some()
-                || warrant == Some(i)
+                || sent == Some(i)
+                || duel.fray[1].contains(&i)
                 || !folk.duty.contains(&i);
             if busy || !turns && !rests(engine, i) {
                 continue;
@@ -447,14 +490,17 @@ pub(super) fn tend(
         let foe = duel.fencer(i).and_then(|f| f.foe);
         let Some(them) = foe.and_then(|o| spot(engine, o)) else {
             // To the gate, and those from outside on to the square.
-            let goal = if ours || at.distance(front.gate) > 7. && at.length() > front.gate.length()
+            let goal = if let Some(f) = front.field {
+                f.goals[usize::from(!ours)]
+            } else if ours || at.distance(front.gate) > 7. && at.length() > front.gate.length()
             {
                 front.gate - front.gate.normalize_or(Vec2::X) * if ours { 4. } else { 0. }
             } else {
                 Vec2::ZERO
             };
             let ring = Vec2::from_angle(i as f32 * 2.4) * (1.2 + 0.4 * (i % 5) as f32);
-            if still && at.distance(goal + ring) > 2.5 && !long {
+            let waits = front.field.is_some_and(|f| f.waits == Some(i));
+            if still && !waits && at.distance(goal + ring) > 2.5 && !long {
                 let runs = ours && at.distance(goal) > 12.;
                 sends(&mut folk, engine, area, i, goal + ring, (runs, true));
                 long = true;
@@ -620,6 +666,7 @@ fn begins(
         gate,
         camp,
         felled: 0,
+        field: None,
     });
 }
 
@@ -641,6 +688,10 @@ fn fight(
 ) {
     let place = |i: usize| spot(engine, i).unwrap_or(Vec2::INFINITY);
     let Some(front) = &watch.front else {
+        if watch.law.hunts() || watch.mustered {
+            // They have somebody else to see to.
+            return;
+        }
         // Those on duty come to help against a bandit.
         let mut help = BTreeSet::new();
         if duel.fights() {
@@ -658,14 +709,16 @@ fn fight(
         }
         return;
     };
-    let fled = matches!(front.step, Step::Runs(_));
+    let fled = front.quiet();
+    let waits = front.field.and_then(|f| f.waits);
     let sees = |i: usize, all: &[usize]| {
         let at = place(i);
         all.iter().any(|&o| place(o).distance(at) < SPIES)
     };
     let up = |i: &usize| !ailing.busy(*i);
     let ours: BTreeSet<_> = men.iter().copied().filter(up).collect();
-    let theirs: BTreeSet<_> = foes.iter().copied().filter(up).collect();
+    let theirs = foes.iter().copied().filter(up);
+    let theirs: BTreeSet<_> = theirs.filter(|&i| Some(i) != waits).collect();
     // Before they see each other everybody can run with both hands.
     let mut all: Vec<usize> = foes.to_vec();
     duel.fray[0] = ours
@@ -888,101 +941,6 @@ pub(super) fn answer(folk: &mut folk::Folk, [me, npc]: [usize; 2], line: &str) -
         gesture: gesture.to_owned(),
         body: Vec::new(),
     })
-}
-
-/// Whoever hurts somebody before the eyes of a guard pays for it. It is the
-/// law and not revenge: nobody draws a blade.
-fn law(
-    watch: &mut Watch,
-    (folk, engine): (&mut folk::Folk, &mut SimulationEngine),
-    (talk, duel): (&mut Talk, &mut Duel),
-    blade: &blade::Blade,
-    (area, men): (&WalkArea, &[usize]),
-    (me, here): (usize, Vec2),
-    dt: f32,
-) {
-    let hit = blade
-        .strike
-        .filter(|s| s.who[0] == me && s.age > s.times.hit);
-    let crime = hit.is_some_and(|s| !folk.society.outlaw(folk.mind(s.who[1])));
-    let fresh = crime && !std::mem::replace(&mut watch.seen, crime);
-    watch.seen = crime;
-    if fresh && watch.warrant.is_none() {
-        let far = |i: usize| spot(engine, i).map_or(f32::INFINITY, |p| p.distance(here));
-        let victim = hit.map(|s| s.who[1]);
-        let near = men.iter().copied().filter(|&i| Some(i) != victim);
-        let near = near.min_by(|a, b| far(*a).total_cmp(&far(*b)));
-        watch.warrant = near.filter(|&i| far(i) < SEES).map(|i| (i, 0.));
-        if let Some((i, _)) = watch.warrant {
-            let text = folk
-                .society
-                .lang
-                .pick("Stop! Stay where you are!", "Berhenti! Diam di tempat!");
-            duel.say(i, text, Cue::Angry);
-            folk.take(engine, i);
-            folk.duty.insert(i);
-        }
-    }
-    let Some((i, age)) = watch.warrant else {
-        return;
-    };
-    // The blow and what comes of it are over first.
-    let waits = blade.strike.is_some() || talk.session.is_some();
-    let age = if waits { age } else { age + dt };
-    watch.warrant = Some((i, age));
-    if !men.contains(&i) || age > 45. {
-        watch.warrant = None;
-        return;
-    }
-    let far = spot(engine, i).map_or(f32::INFINITY, |p| p.distance(here));
-    if far > 2.4 {
-        if (age / 0.6) as u32 != ((age - dt) / 0.6) as u32 {
-            let way = spot(engine, i).map_or(Vec2::X, |p| (p - here).normalize_or(Vec2::X));
-            sends(folk, engine, area, i, here + way * 1.7, (far > 6., false));
-        }
-        return;
-    }
-    if waits {
-        return;
-    }
-    watch.warrant = None;
-    let mine = direct::actor(me);
-    let purse = engine.world().resources.balance(&mine).unwrap_or(0);
-    let sum = purse.min(FINE.max(purse / 4));
-    let pays = ResourceAction::Pay {
-        from: mine,
-        to: direct::actor(i),
-        amount: sum,
-    };
-    let paid = sum > 0 && needs::tries(engine, pays);
-    let who = folk.mind(me).clone();
-    let out = folk.society.discharge(&who);
-    let lang = folk.society.lang;
-    let mut text = match (paid, lang) {
-        (true, Lang::En) => {
-            format!("Nobody draws a blade on people here. That is {sum} coins, by law.")
-        }
-        (true, Lang::Id) => {
-            format!(
-                "Tak seorang pun boleh melukai warga di sini. Dendanya {sum} koin, itu hukumnya."
-            )
-        }
-        (false, Lang::En) => "Not a coin on you? Then everybody will hear what you did.".to_owned(),
-        (false, Lang::Id) => {
-            "Sekoin pun kau tak punya? Maka semua orang akan mendengar perbuatanmu.".to_owned()
-        }
-    };
-    if out {
-        text = format!(
-            "{text} {}",
-            lang.pick(
-                "And you are no longer one of us.",
-                "Dan kau bukan lagi bagian dari kami."
-            )
-        );
-    }
-    talk.notice = Some((format!("{}: \"{text}\"", roster::name(i)), -4.));
-    duel.say(i, text, Cue::Determined);
 }
 
 #[cfg(test)]

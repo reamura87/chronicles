@@ -164,11 +164,14 @@ pub(super) struct Blend {
 
 impl Blend {
     pub(super) fn of(speaker: &Speaker) -> Self {
-        let low = speaker.seed >> 63 != 0;
+        // The voice of a boy breaks at about fourteen. Before that he speaks
+        // as high as a girl.
+        let man = speaker.seed >> 63 != 0;
+        let low = man && speaker.age >= 14.;
         let mut rng = DeterministicRng::from_key(speaker.seed, b"npc.voice.blend");
         let mut draw = || rng.next_f64() as f32;
         // Whoever has a high voice in the other engines has one here too.
-        let (middle, wide) = if low { (116_f32, 0.29) } else { (234., 0.20) };
+        let (middle, wide) = if man { (116_f32, 0.29) } else { (234., 0.20) };
         let place = ((speaker.base / middle).ln() / wide).clamp(-1., 1.);
         let voices = &HEARD[usize::from(low)];
         let mean = voices.iter().map(|v| v[0].ln()).sum::<f32>() / 5.;
@@ -189,7 +192,9 @@ impl Blend {
         let old = timbre::old(speaker);
         // Women's voices sink with the years, and men's rise a little.
         let years = if low { 0.8 } else { -1.6 } * old;
-        let steps = 1.6 * place + 0.9 * (2. * draw() - 1.) + years;
+        // A child is smaller, and so is the throat.
+        let young = ((18. - speaker.age) / if low { 4. } else { 13. }).clamp(0., 1.);
+        let steps = 1.6 * place + 0.9 * (2. * draw() - 1.) + years + if low { 2.5 } else { 4.8 } * young;
         use Feeling::*;
         let habits = [Joy, Sorrow, Anger, Surprise, Ease];
         let habit = habits[(draw() * 5.).min(4.) as usize];

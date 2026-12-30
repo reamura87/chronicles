@@ -137,6 +137,7 @@ fn fresh(site: Site, depth: f32, day: i64) -> Wound {
         open: 1.,
         day,
         by: None,
+        bound: false,
     }
 }
 

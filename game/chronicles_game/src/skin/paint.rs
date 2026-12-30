@@ -69,11 +69,19 @@ pub enum Sign {
     Crown,
     /// Somebody who bows.
     Bow,
+    /// What keeps a door shut, and what one sits behind.
+    Lock,
+    Bars,
+    /// A cloth on a pole, that others gather round.
+    Banner,
 }
 
 impl Sign {
     #[cfg(test)]
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 41] = [
+        Self::Lock,
+        Self::Bars,
+        Self::Banner,
         Self::Man,
         Self::Woman,
         Self::Crown,
@@ -1056,6 +1064,49 @@ fn sign(age: Age, sign: Sign) -> Canvas {
             draw(&[(0.28, 0.32), (0.28, 0.68)], 1.4);
             draw(&[(0.26, 0.50), (0.10, 0.50)], 1.7);
             draw(&[(0.92, 0.24), (0.92, 0.76)], 1.0);
+        }
+        Sign::Lock => {
+            draw(
+                &[(0.20, 0.44), (0.80, 0.44), (0.80, 0.88), (0.20, 0.88), (0.20, 0.44)],
+                1.5,
+            );
+            draw(
+                &[
+                    (0.31, 0.44),
+                    (0.31, 0.28),
+                    (0.38, 0.16),
+                    (0.50, 0.11),
+                    (0.62, 0.16),
+                    (0.69, 0.28),
+                    (0.69, 0.44),
+                ],
+                1.5,
+            );
+            draw(&[(0.50, 0.60), (0.50, 0.74)], 2.4);
+        }
+        Sign::Bars => {
+            draw(&[(0.12, 0.14), (0.88, 0.14)], 1.6);
+            draw(&[(0.12, 0.86), (0.88, 0.86)], 1.6);
+            for x in [0.22, 0.41, 0.60, 0.79] {
+                draw(&[(x, 0.14), (x, 0.86)], 1.4);
+            }
+            draw(&[(0.12, 0.50), (0.88, 0.50)], 1.1);
+        }
+        Sign::Banner => {
+            draw(&[(0.22, 0.08), (0.22, 0.94)], 1.6);
+            draw(
+                &[
+                    (0.22, 0.14),
+                    (0.48, 0.19),
+                    (0.84, 0.13),
+                    (0.68, 0.34),
+                    (0.84, 0.56),
+                    (0.48, 0.61),
+                    (0.22, 0.56),
+                ],
+                1.3,
+            );
+            draw(&[(0.34, 0.37), (0.58, 0.37)], 2.0);
         }
         Sign::Shield => {
             draw(

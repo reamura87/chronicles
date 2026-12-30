@@ -90,19 +90,33 @@ pub const SKIRT_CUTS: [&str; 7] = [
     "Ankle",
     "Floor",
 ];
-pub const OVERS: [&str; 13] = [
+/// Every other one is armour that came later: the older ones lie where they
+/// always did.
+pub const OVERS: [&str; 25] = [
     "Nothing",
+    "Mail shirt",
     "Mantle",
+    "Gambeson",
     "Shoulder cape",
+    "Mail hauberk",
     "Hooded cape",
+    "Brigandine",
     "Surcoat",
+    "Scale armour",
     "Jerkin",
+    "Lamellar",
     "As cut",
+    "Studded leather",
     "Apron",
+    "Linen cuirass",
     "Overfold",
+    "Hide armour",
     "Fur collar",
+    "Bone armour",
     "Shawl",
+    "Banded cuirass",
     "Breastplate",
+    "Plate harness",
     "Sash",
 ];
 pub const PATTERNS: [&str; 11] = [
@@ -159,19 +173,31 @@ pub const HATS_ID: [&str; 25] = [
     "Topi Besi",
     "Helm",
 ];
-pub const OVERS_ID: [&str; 13] = [
+pub const OVERS_ID: [&str; 25] = [
     "Tanpa Lapisan",
+    "Baju Rantai",
     "Selempang Lebar",
+    "Gambeson",
     "Jubah Bahu",
+    "Zirah Rantai Panjang",
     "Jubah Bertudung",
+    "Brigandin",
     "Surkot",
+    "Zirah Sisik",
     "Rompi Kulit",
+    "Zirah Lamelar",
     "Sesuai Potongan",
+    "Kulit Berpaku",
     "Celemek",
+    "Zirah Linen",
     "Lipatan Atas",
+    "Zirah Kulit Tebal",
     "Kerah Bulu",
+    "Zirah Tulang",
     "Selendang",
+    "Zirah Bilah",
     "Zirah Dada",
+    "Zirah Pelat",
     "Selempang",
 ];
 pub const CLOAKS_ID: [&str; 5] = [
@@ -394,6 +420,13 @@ impl Profile {
     pub fn set_name(self) -> &'static str {
         self.set()
             .map_or("Own choice", |set| set_names(self.era, self.broad)[set])
+    }
+
+    /// Puts on what somebody else has on, or had.
+    pub fn dress_as(&mut self, values: &Values) {
+        for at in [OUTFIT, HEADWEAR].into_iter().chain(SLEEVES..DRESS_COUNT) {
+            self.sliders[at] = values[at];
+        }
     }
 
     pub fn headwear(self) -> Hat {

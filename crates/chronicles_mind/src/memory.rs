@@ -229,7 +229,11 @@ const TOPIC_STOPWORDS: &[&str] = &[
     "hebat", "bagus", "keren", "oke", "siap", "mantap", "wajar", "biasa", "lanjut", "cukup",
     "gitu", "begitu", "seperti", "macam", "hal", "perkara", "urusan", "maksud", "maksudmu",
     "yaudah", "baiklah", "sampai", "jumpa", "menurut", "menurutmu", "pendapat", "pendapatmu",
-    "pikir", "pikirmu",
+    "pikir", "pikirmu", "lady", "lord", "tuan", "tuanku", "puan", "nyonya", "nona", "yang",
+    "mulia", "paduka", "hamba", "gusti", "kawan", "teman", "sobat", "tentu", "pasti", "mungkin",
+    "merasa", "rasa", "rasanya", "hidup", "semua", "semuanya", "sendiri", "sedikit", "banyak",
+    "tahu", "entah", "terserah", "mengerti", "paham", "maka", "jadi", "karena", "sebab", "tapi",
+    "namun", "senang", "bertemu", "ketemu", "kenal", "nama", "namaku", "namamu",
     // English
     "hello", "hi", "hey", "good", "morning", "afternoon", "evening", "night", "thanks",
     "thank", "sorry", "please", "you", "your", "yours", "what", "how", "why", "who", "when",
@@ -240,7 +244,9 @@ const TOPIC_STOPWORDS: &[&str] = &[
     "much", "many", "very", "also", "then", "now", "today", "tomorrow", "yesterday", "doing",
     "talk", "talking", "say", "said", "want", "like", "need", "going", "come", "look",
     "sure", "great", "nice", "true", "right", "thing", "stuff", "matter", "bye", "goodbye",
-    "farewell", "opinion", "thoughts",
+    "farewell", "opinion", "thoughts", "sir", "madam", "milady", "milord", "master", "mister",
+    "certainly", "maybe", "perhaps", "feel", "feeling", "all", "everything", "nothing", "name",
+    "idea", "whatever", "because", "pleased", "meet",
 ];
 
 const MAX_TOPICS: usize = 16;
@@ -257,6 +263,15 @@ fn clip_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// Indonesian words for what is done, and for what is one's own.
+fn deed(word: &str) -> bool {
+    let long = word.chars().count() >= 7;
+    long && ["meng", "meny", "mem", "men", "ber", "ter", "di"]
+        .iter()
+        .any(|p| word.starts_with(p))
+        || word.len() > 5 && word.ends_with("ku")
+}
+
 /// Extract a concise `(label, stemmed_keywords)` topic from a spoken line.
 pub fn extract_topic(text: &str, tokens: &[String]) -> Option<(String, Vec<String>)> {
     let trimmed = text.trim();
@@ -265,20 +280,32 @@ pub fn extract_topic(text: &str, tokens: &[String]) -> Option<(String, Vec<Strin
     }
     let mut words: Vec<String> = Vec::new();
     let mut stems: Vec<String> = Vec::new();
+    // Words that stood side by side make sense side by side.
+    let mut run: Vec<String> = Vec::new();
     for raw in tokens {
         let low = raw.to_lowercase();
         if low.len() < 3
             || lang::is_function_word(&low)
             || TOPIC_STOPWORDS.contains(&low.as_str())
         {
+            run.clear();
             continue;
         }
         let stem = lang::stem_id(&low).to_owned();
         if stem.len() < 3 || TOPIC_STOPWORDS.contains(&stem.as_str()) {
+            run.clear();
             continue;
         }
         if !stems.contains(&stem) {
-            words.push(low);
+            // What somebody does or has is no name for it.
+            if deed(&low) {
+                run.clear();
+            } else {
+                run.push(low);
+                if run.len() > words.len() && run.len() <= 3 {
+                    words.clone_from(&run);
+                }
+            }
             stems.push(stem);
         }
         if stems.len() >= 6 {
@@ -290,7 +317,7 @@ pub fn extract_topic(text: &str, tokens: &[String]) -> Option<(String, Vec<Strin
     if !valid {
         return None;
     }
-    let label = clip_chars(&words.iter().take(4).cloned().collect::<Vec<_>>().join(" "), 48);
+    let label = clip_chars(&words.join(" "), 48);
     if label.is_empty() {
         return None;
     }

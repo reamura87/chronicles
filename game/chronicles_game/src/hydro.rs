@@ -68,6 +68,9 @@ pub struct Water {
     /// Where a bridge carries people over the water.
     #[serde(skip)]
     pub decks: std::collections::BTreeSet<(i32, i32)>,
+    /// Ticks from midnight to where this clock began.
+    #[serde(skip)]
+    pub lag: u64,
 }
 
 impl Default for Water {
@@ -89,6 +92,7 @@ impl Default for Water {
             exchange: 0,
             upstream: 0,
             decks: Default::default(),
+            lag: 0,
         }
     }
 }
@@ -107,6 +111,10 @@ pub struct Motion {
 }
 
 impl Water {
+    /// The time of the day as people have it.
+    pub fn day(&self) -> crate::daylight::Day {
+        crate::daylight::Day::sample(self.clock + self.lag, crate::DAY, 0.)
+    }
     pub fn upgrade(&mut self) {
         if self.seed.is_none() && land().0 == crate::profile::SEED {
             self.seed = Some(land().0);

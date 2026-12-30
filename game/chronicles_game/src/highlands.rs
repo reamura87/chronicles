@@ -21,6 +21,9 @@ pub(crate) struct Preview {
     pub hut: bool,
     pub snow: bool,
     pub cold: bool,
+    pub faint: bool,
+    pub fire: bool,
+    pub coat: bool,
     pub aerial: bool,
     pub walk: bool,
     pub scree: bool,
@@ -36,6 +39,9 @@ pub(crate) fn preview() -> Preview {
             return Preview::default();
         }
         let flag = |name: &str| std::env::args().any(|a| a == name);
+        let fire = flag("--campfire-004");
+        let coat = flag("--coat-004");
+        let cold = flag("--hypothermia-004") || flag("--faint-004") || fire || coat;
         Preview {
             erupt: flag("--eruption-004")
                 || flag("--lava-004")
@@ -44,8 +50,11 @@ pub(crate) fn preview() -> Preview {
             lava: flag("--lava-004") || flag("--hut-004"),
             hut: flag("--hut-004"),
             ash: flag("--ash-004"),
-            snow: flag("--snow-004") || flag("--snowfall-004") || flag("--hypothermia-004"),
-            cold: flag("--hypothermia-004"),
+            snow: flag("--snow-004") || flag("--snowfall-004") || cold,
+            cold,
+            fire,
+            coat,
+            faint: flag("--faint-004"),
             scree: flag("--scree-004"),
             foothill: flag("--foothill-004"),
             aerial: flag("--aerial-004"),
@@ -120,7 +129,7 @@ pub(crate) fn capture(
         if (preview().snow || preview().scree || preview().foothill || preview().ash)
             && !preview().aerial
         {
-            let close = preview().cold;
+            let close = preview().cold && !(preview().fire || preview().coat || preview().faint);
             let focus = target + Vec3::Y * if close { 1.35 } else { 1.05 };
             let rise = |d: IVec2| c.surface(g + d).site.bed - c.surface(g - d).site.bed;
             let uphill = Vec2::new(rise(IVec2::X), rise(IVec2::Y)).normalize_or(peak.flow);
@@ -134,7 +143,7 @@ pub(crate) fn capture(
                 (uphill.perp() - uphill * 0.32).normalize()
             };
             let mut eye = if close {
-                target + Vec3::new(1.75, 1.63, 1.45)
+                target + Vec3::new(1.12, 1.53, 0.95)
             } else {
                 target + Vec3::new(back.x * 5.5, 2.45, back.y * 5.5)
             };
@@ -259,7 +268,6 @@ pub(crate) struct Patch {
     pub weight: f32,
     pub rock: f32,
     pub scree: f32,
-    pub snow: f32,
     pub grass: f32,
     pub forest: f32,
     pub frost: f32,
@@ -302,7 +310,6 @@ impl Patch {
             weight,
             rock,
             scree,
-            snow,
             grass: if barren { 0. } else { grass },
             forest: if barren || site.zone() == Zone::Alpine {
                 0.

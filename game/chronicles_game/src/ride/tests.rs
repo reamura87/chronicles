@@ -125,6 +125,25 @@ fn a_save_keeps_horses_carriages_and_who_sits_there() {
     assert!(!bad.sound());
 }
 
+/// The camera comes after the rider: nobody may wait for it to be near.
+#[test]
+fn whoever_rides_stays_on_the_horse_when_the_world_is_moved_or_loaded() {
+    let (mut s, mut control) = field();
+    let dt = 1. / 60.;
+    let far = DVec2::new(130.7, -2443.4);
+    s.beasts[0].mover.at = far;
+    s.on = Some(Perch::Saddle(0));
+    control.origin = planet::origin(point(far));
+    let land = Land::around(&control, far, 30.);
+    // The camera is where it was before.
+    let eye = Vec3::new(3., 2., 5.);
+    let on = s.on;
+    beasts(&mut s, &land, (None, eye, on), dt, None);
+    let r = mount::rider(&s, &control, 1., dt).unwrap();
+    let to = control.local(point(far));
+    assert!(r.root.xz().distance(to) < 0.3, "{} from {to}", r.root);
+}
+
 #[test]
 fn all_systems_can_run_beside_each_other() {
     let mut app = App::new();

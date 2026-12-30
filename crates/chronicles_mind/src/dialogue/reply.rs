@@ -299,9 +299,18 @@ fn templates(stance: Stance) -> &'static [Pair] {
             "Aku di sini, kalau kau butuh aku.",
         )],
         Stance::Leaving => &[
-            ("I must go.", "Aku harus pergi."),
-            ("That's enough for today.", "Cukup untuk hari ini."),
-            ("Excuse me, {a}.", "Permisi, {a}."),
+            (
+                "I must get on, {a}. We will talk another time.",
+                "Aku pamit dulu, {a}. Lain kali kita sambung.",
+            ),
+            (
+                "Good talking to you, {a}, but I am expected. Goodbye.",
+                "Senang mengobrol denganmu, {a}, tapi aku sudah ditunggu. Permisi.",
+            ),
+            (
+                "Well, I have things to see to. Until next time, {a}.",
+                "Nah, masih ada yang harus kuurus. Sampai jumpa, {a}.",
+            ),
         ],
     }
 }
@@ -325,7 +334,66 @@ fn told(cold: bool) -> &'static [Pair] {
     }
 }
 
+/// Whether they want something answered, with a question mark or without.
+pub(super) fn asks(text: &str) -> bool {
+    let low = text.to_lowercase();
+    text.contains('?')
+        || ["ingin tahu", "penasaran apa", "want to know", "wonder if", "wondering"]
+            .iter()
+            .any(|w| low.contains(w))
+}
+
+/// The same words without what asks for an answer. While more is to come
+/// (`open`) the sentence that is not at its end yet is held back, as nobody
+/// can tell what becomes of it.
+pub(super) fn unasking(raw: &str, open: bool) -> String {
+    let mut out = String::new();
+    let mut from = 0;
+    let mut marks = raw.char_indices().peekable();
+    while let Some((k, c)) = marks.next() {
+        let next = marks.peek().map(|n| n.1);
+        let ends = matches!(c, '.' | '!' | '?' | '\u{2026}')
+            && next.is_none_or(|n| n.is_whitespace() || n == '[');
+        if ends && (next.is_some() || !open) {
+            let to = k + c.len_utf8();
+            if !asks(&raw[from..to]) {
+                out.push_str(&raw[from..to]);
+            }
+            from = to;
+        }
+    }
+    if !open && !asks(&raw[from..]) {
+        out.push_str(&raw[from..]);
+    }
+    // Faces alone say nothing.
+    out.trim_start().to_owned()
+}
+
 /// What they say when it is the player who takes their leave.
+/// Whether somebody takes their leave in these words.
+fn takes_leave(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "pamit", "permisi", "sampai jumpa", "sampai nanti", "sampai bertemu", "sampai ketemu",
+        "lain kali", "pergi dulu", "harus pergi", "harus pulang", "pulang dulu", "lanjut dulu",
+        "selamat tinggal", "selamat jalan", "hati hati di jalan", "goodbye", "good bye", "bye",
+        "farewell", "until next", "see you", "must go", "must be going", "another time",
+        "excuse me",
+    ];
+    let low = format!(" {} ", crate::lang::tokenize(text).join(" "));
+    WORDS.iter().any(|w| low.contains(&format!(" {w} ")))
+}
+
+/// Somebody who means to go says so, whatever else they have to say. This is
+/// what is still missing from `text`.
+pub(super) fn goodbye(text: &str, addr: &str, lang: Lang, seed: u64) -> Option<String> {
+    if takes_leave(text) {
+        return None;
+    }
+    let list = templates(Stance::Leaving);
+    let (en, id) = list[index(seed, &[0xFA], list.len())];
+    Some(lang.pick(en, id).replace("{a}", addr))
+}
+
 fn parting(cold: bool) -> &'static [Pair] {
     if cold {
         &[("Go, then.", "Ya, pergilah."), ("Hm.", "Hm.")]
@@ -350,7 +418,26 @@ fn act_templates(a: &Analysis, acts: &[Act], stance: Stance) -> Option<&'static 
     let cold = stance == Stance::Cold;
     let has = |x: Act| acts.contains(&x);
     let plain = !a.question && acts.iter().all(|x| matches!(x, Act::Tell | Act::SmallTalk));
-    Some(if has(Act::Greet) {
+    Some(if a.shrugs {
+        if cold {
+            &[("As you like.", "Ya sudah."), ("Hm.", "Hm.")]
+        } else {
+            &[
+                (
+                    "No matter, {a}. It was only a thought.",
+                    "Tidak apa-apa, {a}. Aku cuma bertanya.",
+                ),
+                (
+                    "Never mind, then. Let us leave it.",
+                    "Ya sudah, tidak usah dibahas.",
+                ),
+                (
+                    "Fair enough. I know little about it myself.",
+                    "Wajar. Aku sendiri juga tidak banyak tahu.",
+                ),
+            ]
+        }
+    } else if has(Act::Greet) {
         if cold {
             &[("{a}.", "{a}."), ("Hm. You again.", "Hm. Kau lagi.")]
         } else {
@@ -578,8 +665,8 @@ pub fn fallback(
     {
         let label = &thread.label;
         text = match lang {
-            Lang::En => format!("Right, about {label} again — what do you think we should do next, {addr}?"),
-            Lang::Id => format!("Iya, soal {label} lagi — menurutmu langkah berikutnya bagaimana, {addr}?"),
+            Lang::En => format!("Right, about {label} again — I have thought about it since, {addr}."),
+            Lang::Id => format!("Iya, soal {label} lagi — sejak itu sempat kupikirkan juga, {addr}."),
         };
     }
     if a.question && j.stance == Stance::Engaged {
@@ -591,6 +678,25 @@ pub fn fallback(
             if a.topics.contains(&super::lexicon::Topic::Ancestors) {
                 text = lang.pick(&l.en, &l.id).to_owned();
             }
+        }
+    }
+    let age = npc.age(society.date);
+    let small = matches!(j.stance, Stance::Polite | Stance::Warm | Stance::Engaged | Stance::Pleased);
+    let said = j.touch.is_some() || j.recalled.is_some() || j.asks.is_some() || j.news.is_some();
+    if age < crate::childhood::GROWN && small && !said && j.proposal.is_none() {
+        if npc.bondage.is_some() {
+            text = lang
+                .pick(
+                    "Not so loud. They are listening. Do you know the way home?",
+                    "Jangan keras-keras. Mereka mendengar. Kau tahu jalan pulang?",
+                )
+                .to_owned();
+        } else if !a.question || age <= 10 {
+            text = (0..8)
+                .map(|k| crate::childhood::chatter(age, seed.wrapping_add(k), lang))
+                .find(|t| Some(*t) != avoid)
+                .unwrap_or_default()
+                .to_owned();
         }
     }
     if let Some(c) = &j.court {

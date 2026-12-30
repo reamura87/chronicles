@@ -128,7 +128,9 @@ fn people_come_up_to_the_player_for_different_reasons() {
             bond.familiarity = 0.1 * (k % 8) as f32;
             if let Some((why, much)) = overture(&s, id, &player) {
                 assert!((0.0..=1.0).contains(&much));
-                assert!(s.get(id).unwrap().age(s.date) >= 18);
+                // A child comes with a question and with nothing else.
+                let grown = s.get(id).unwrap().age(s.date) >= 18;
+                assert_eq!(why == Overture::Curious, !grown);
                 seen.insert(format!("{why:?}"));
                 assert_eq!(overture(&s, id, &player), Some((why, much)));
             }

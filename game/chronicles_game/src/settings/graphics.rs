@@ -37,6 +37,25 @@ pub enum Glow {
     Cinematic,
 }
 
+/// Shade in corners, shafts of the sun, and colours of the finished picture.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shader {
+    Off,
+    Soft,
+    #[default]
+    Rich,
+}
+
+impl Shader {
+    pub(crate) fn strength(self) -> f32 {
+        match self {
+            Self::Off => 0.,
+            Self::Soft => 0.55,
+            Self::Rich => 1.,
+        }
+    }
+}
+
 pub(super) fn rows(card: &mut ChildSpawnerCommands) {
     use ActionBtn::*;
     let mut options = |label: &str, choices: [(&str, ActionBtn); 3]| {
@@ -80,6 +99,14 @@ pub(super) fn rows(card: &mut ChildSpawnerCommands) {
             ("Mati", SetBlur(Blur::Off)),
             ("Ringan", SetBlur(Blur::Light)),
             ("Sinematik", SetBlur(Blur::Cinematic)),
+        ],
+    );
+    options(
+        "Shader",
+        [
+            ("Mati", SetShader(Shader::Off)),
+            ("Lembut", SetShader(Shader::Soft)),
+            ("Kaya", SetShader(Shader::Rich)),
         ],
     );
     options(

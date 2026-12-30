@@ -70,7 +70,7 @@ Two residents who love each other sometimes take hands after a talk. They walk t
 
 ## The knife
 
-**Y** beside somebody opens the choice of a place: chest, belly, back, an arm or a leg. **1-7** or the arrows and **Enter** choose, **Escape** puts the knife away. `talk/blade.rs` directs it, `together/stab.rs` moves both bodies, `blood.rs` lets it bleed.
+**Y** beside somebody (**Ctrl+Y** while talking) opens the choice of a place: chest, belly, back, an arm or a leg. **1-7** or the arrows and **Enter** choose, **Escape** puts the knife away. `talk/blade.rs` directs it, `together/stab.rs` moves both bodies, `blood.rs` lets it bleed.
 
 - A wound in the trunk kills. They stand for a moment with both hands on it, go down, and die with their eyes open. An arm or a leg does not kill at once, the second wound does. Whoever can still run, runs, and so does whoever saw it.
 - How they take it comes from who they are and what the other one was to them: anger, tears, fear, a plea, clenched teeth.
@@ -110,6 +110,8 @@ The mind keeps the account (`Society::{hurt, sicken, heal, tend}`): wounds with 
 - Whoever has too little strength left faints: they sway, the knees give, they fall as gravity has it, lie there breathing and get up bit by bit. They fall to a side where there is room: beside a bed or a wall they come round while they fall. Residents within earshot run right to their side, turn to them while they slow down and drop to their knees. The player can help with **Enter**. Everybody else walks round whoever lies there.
 - The player faints too, but is never killed by a wound or an illness. Residents can die. They lie where they fell until the day is over.
 
+- Wounds close by themselves, faster when they are dressed. The player makes bandages of fibre and winds them on in the inventory, pays the healer of a place (`mend.rs`), or sleeps: rest in a bed heals as much as it rests. Nobody is healed at once.
+
 One day of the world lasts an hour of play, so all of this is slow unless it is set in the studio or with a debug word.
 
 ## Clothes
@@ -136,11 +138,11 @@ Sewing takes 17 to 23 ms for one person on the development machine. It is done o
 
 `body/build.rs` sculpts over the shape the sliders make. Weight runs from −100 to 100. Fat gathers where it does with people: on a man over the belly and the sides, on a woman round the hips, the seat and the thighs, on both under the chin and on the upper arms. A belly hangs over the belt, and wool falls straight from the widest place. Wasting takes the belly, the seat and the cheeks first.
 
-Years run from 18 to 100. Until forty the shape stays the same. After that cheeks and lids sink, folds deepen beside nose and mouth, lips grow thin, the back goes round and the legs thin. The face runs ahead of the body.
+For grown people years run from 18 to 100. Until forty the shape stays the same. After that cheeks and lids sink, folds deepen beside nose and mouth, lips grow thin, the back goes round and the legs thin. The face runs ahead of the body.
 
 The skin itself begins a little after thirty (`Profile::marks`), sooner for some than for others. The shader of the skin (`portrait.rs`, `folds`) draws lines across the forehead, between the brows, beside and under the eyes, from nose to mouth and on to the chin, over the cheeks and round the neck, each in a soft shade of its own. Fine lines follow noise, so that they do not repeat. Spots come later. Old skin is also paler, with darker eye sockets and small red veins on cheeks and nose (`face/skin.rs`). Raised brows, a frown and a smile deepen the lines they belong to. Lines are only worked out close by, and never for a young face at rest. `CHRONICLES_SHOTS=age` with the studio's gallery photographs a man and a woman at 20, 40, 55, 70, 85 and 100.
 
-Hair turns grey somewhere between 27 and 42 to begin with, by each person's own draw. **Ages 0 to 17 are not modelled yet.** Nobody younger than eighteen is made by this code.
+Hair turns grey somewhere between 27 and 42 to begin with, by each person's own draw. Whoever is younger than eighteen has the stature and the larger head of their age and one plain, narrow build for girls and boys (`Profile::childlike`, `chronicles_mind::childhood`). They never stand in the studio. Those under four are carried and have no body of their own.
 
 Posture, stance and gait follow (`Skeleton::lived`): the old stoop, take shorter steps and spend longer on both feet; the heavy lean back against their belly, stand wide and swing their arms round it. Both squat less often when they weep or are ashamed.
 

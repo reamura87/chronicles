@@ -991,8 +991,6 @@ impl GeoWorld {
             coast_dir,
             coast_dist: coast_base,
             mtn1_center,
-            temp_bias: (rng.f32() - 0.45) * 14.0,
-            moisture_bias: (rng.f32() - 0.48) * 0.42,
         };
         Self {
             seed,

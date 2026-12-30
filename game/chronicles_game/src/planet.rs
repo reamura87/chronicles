@@ -1,7 +1,7 @@
 //! Global coordinates are signed decimetres. Render vertices stay within a
 //! few kilometres of the origin. No planet-sized arrays or f32 longitudes.
 use super::*;
-use chronicles_core::harvest::NodeId;
+use chronicles_core::harvest::{NodeId, Source};
 use terrain::{HALF, WATER, land, smooth};
 
 pub(crate) mod atlas;
@@ -354,6 +354,62 @@ fn anchors(corner: IVec2) -> Vec<terrain::Prop> {
     out
 }
 
+/// Boulders of the open country, one place in four metres at most. Everything
+/// of stone that lies there is one of these, and can be taken.
+fn rock_anchors(corner: IVec2) -> Vec<terrain::Prop> {
+    let mut out = vec![];
+    if (-HALF..HALF).contains(&wrap(corner.x)) && (-HALF..HALF).contains(&corner.y) {
+        return out;
+    }
+    let mut trees = None;
+    for i in 0..4 {
+        for j in 0..4 {
+            let x = wrap(corner.x + i * 4);
+            let z = corner.y + j * 4;
+            let roll = land().hash(x, z, 9080);
+            if roll > 0.24 || (z + 2).abs() >= POLE / 10 {
+                continue;
+            }
+            let p = site(x + 2, z + 2);
+            // Few in the meadows, more where little grows, most on the heights.
+            let density = if p.bed > highlands::FOOT {
+                0.24
+            } else if p.zone().bare() {
+                0.13
+            } else {
+                0.055
+            };
+            if p.ocean || p.bed < WATER + 0.3 || roll > density {
+                continue;
+            }
+            let prop = terrain::Prop {
+                x: x * 10 + 8 + (land().hash(x, z, 9081) * 25.) as i32,
+                z: z * 10 + 8 + (land().hash(x, z, 9082) * 25.) as i32,
+                rock: true,
+                size: 0.62 + 0.72 * land().hash(x, z, 9083),
+                tint: land().hash(x, z, 9084),
+            };
+            let at = prop.id().position();
+            let trees = trees.get_or_insert_with(|| anchors(corner));
+            if trees
+                .iter()
+                .all(|t| t.id().position().distance_squared(at) > 14 * 14)
+            {
+                out.push(prop);
+            }
+        }
+    }
+    out
+}
+
+/// A boulder by its name, wherever it lies.
+pub fn boulder(id: NodeId) -> Option<terrain::Prop> {
+    let (i, j) = (id.x.div_euclid(160), id.z.div_euclid(160));
+    let near = land().props(i, j).into_iter();
+    near.chain(rock_anchors(IVec2::new(i, j) * 16))
+        .find(|p| p.id() == id)
+}
+
 pub(crate) fn saved_tree(id: NodeId) -> bool {
     natural(id) || baseline(||natural(id)) || legacy::tree(id)
 }
@@ -363,6 +419,9 @@ pub fn natural(id: NodeId) -> bool {
         return false;
     }
     let corner = IVec2::new(id.x.div_euclid(160), id.z.div_euclid(160)) * 16;
+    if id.source == Source::Boulder {
+        return rock_anchors(corner).iter().any(|rock| rock.id() == id);
+    }
     anchors(corner).iter().any(|tree| tree.id() == id) || ecology::wild::possible(corner, id)
 }
 
@@ -376,6 +435,24 @@ pub fn trees(corner: IVec2) -> Vec<terrain::Prop> {
 }
 
 impl direct::Control {
+    /// The boulders that lie in the open country at a square of 16 metres.
+    pub fn rocks(&self, corner: IVec2) -> Vec<terrain::Prop> {
+        let mut rocks = rock_anchors(corner);
+        let cave = if rocks.is_empty() { None } else { cave::at(corner) };
+        rocks.retain(|r| {
+            let s = self.surface(IVec2::new(r.x.div_euclid(10), r.z.div_euclid(10)));
+            let top = s.site.summit;
+            !s.site.ocean
+                && !s.channel
+                && top.ice <= 0.1
+                && top.lava <= 0.1
+                && top.trail <= 0.1
+                && !cave.is_some_and(|v| v.mouth_clear(r.id().position()))
+                && !country::cleared(r.id())
+        });
+        rocks
+    }
+
     // Resident interaction uses a bounded catalogue. Depletion is global.
     pub fn refresh_trees(&mut self, p: GroundPoint) {
         let key = (p.x.abs().max(p.z.abs()) > terrain::LIMIT && !self.rushing())
@@ -404,6 +481,7 @@ impl direct::Control {
                     let corner = (tile + IVec2::new(i, j)) * 16;
                     let trees = self.woodland(corner, true);
                     self.sites.extend(trees.into_iter().map(|t| t.id()));
+                    self.sites.extend(self.rocks(corner).into_iter().map(|r| r.id()));
                     for tree in self.water.ecology.colonists(corner) {
                         let id = tree.id();
                         let g = IVec2::new(id.x.div_euclid(10),id.z.div_euclid(10));

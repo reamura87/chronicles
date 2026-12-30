@@ -42,20 +42,15 @@ impl Action {
     /// What is being taken apart by hand just now.
     pub fn target(&self)->Option<NodeId> {self.target.map(|(_,node)|node)}
     /// How far that has come, from nothing to one.
-    pub fn share(&self,axes:u32)->f32 {
-        self.target.map_or(0.,|(_,node)|(self.elapsed/duration(node,axes)).min(1.))
+    pub fn share(&self)->f32 {
+        self.target.map_or(0.,|_|(self.elapsed/duration()).min(1.))
     }
     /// It has come off, and the key is still down.
     pub fn done(&self)->bool {self.released_required}
 }
 
-fn duration(node:NodeId, axes:u32)->f32 {
-    if node.source == Source::Tree && axes > 0 {return 0.6;}
-    match node.source {Source::Tree=>1.2,Source::Boulder=>0.9}
-}
-
-fn label(node:NodeId)->&'static str {
-    match node.source {Source::Tree=>"Chop tree",Source::Boulder=>"Break rock"}
+fn duration()->f32 {
+    0.9
 }
 
 pub fn hint(engine:&SimulationEngine,control:&direct::Control,index:usize,at:GroundPoint)->String {
@@ -66,10 +61,11 @@ pub fn hint(engine:&SimulationEngine,control:&direct::Control,index:usize,at:Gro
         let hint=if control.water.ecology.sprouted(node) {
             "Growing sapling".to_owned()
         }else if node.in_reach(at) {
-            if let Some((_,target))=control.action.target {
-                let percent=(100.*control.action.elapsed/duration(target,ledger.goods(&direct::actor(index)).axes)) as u32;
-                format!("{}   {percent}%",label(target))
-            } else {format!("Hold E   {}",label(node))}
+            if node.source==Source::Tree {
+                (if ledger.goods(&direct::actor(index)).axes>0 {"Click   Chop tree"} else {"Tree   Need an axe"}).to_owned()
+            } else if control.action.target.is_some() {
+                format!("Break rock   {}%",(100.*control.action.share()) as u32)
+            } else {"Hold E   Break rock".to_owned()}
         } else {
             let kind=if node.source==Source::Tree {"Tree"} else {"Rock"};
             let distance=(at.distance_squared(node.position()) as f32).sqrt()/10.;
@@ -94,6 +90,9 @@ pub fn craft(engine: &mut SimulationEngine, index: usize, key: KeyCode) -> &'sta
         KeyCode::Digit6 => (Recipe::StoneAxe, "Made stone axe"),
         KeyCode::Digit7 => (Recipe::WallFrame, "Made wall frame"),
         KeyCode::Digit0 => (Recipe::Pick, "Made pick"),
+        KeyCode::Digit3 if skin::age() == chronicles_mind::era::Age::Stone => (Recipe::FlintSword, "Made sword"),
+        KeyCode::Digit3 => (Recipe::IronSword, "Made sword"),
+        KeyCode::Minus => (Recipe::Bandage, "Made bandage"),
         _ => return "Unknown recipe",
     };
     match engine.craft(&direct::actor(index), recipe) {
@@ -101,6 +100,8 @@ pub fn craft(engine: &mut SimulationEngine, index: usize, key: KeyCode) -> &'sta
         Err(CraftError::Wood) => "Need more wood",
         Err(CraftError::Stone) => "Need stone",
         Err(CraftError::Handle) => "Make a handle first",
+        Err(CraftError::Fibre) => "Need fibre",
+        Err(CraftError::Iron) => "Need iron ore",
         Err(CraftError::Axe) => "Need an axe",
         Err(CraftError::Technique) => "Stone tools not known",
         Err(_) => "Cannot craft now",
@@ -122,6 +123,12 @@ pub fn interact(control:&mut direct::Control,player:&mut market::Player,
         player.feedback="Growing sapling".into();
         return true;
     }
+    if node.source==Source::Tree {
+        // Wood comes from a tree that was felled with an axe, and from nothing else.
+        control.action=default();
+        player.feedback="Pohon harus ditebang dengan kapak (klik kiri)".into();
+        return true;
+    }
     if control.direction.x!=0 || control.direction.z!=0 {
         control.action=default();
         player.feedback="Stop moving to gather".into();
@@ -134,17 +141,14 @@ pub fn interact(control:&mut direct::Control,player:&mut market::Player,
         player.feedback.clear();
     }
     action.elapsed+=dt;
-    if action.elapsed+0.00001<duration(node,engine.world().harvest.goods(&id).axes) {return true;}
+    if action.elapsed+0.00001<duration() {return true;}
     *action=Action{released_required:true,..default()};
     match engine.gather(&id,node,&control.sites) {
         Ok(receipt)=>{
             // Trees felled with the axe are not in the ledger and stay down.
             control.removed.extend(engine.world().harvest.removed().iter().copied());
             control.area=direct::area_with_buildings(&control.removed,&control.earth,&control.water,&control.building_obstacles);
-            player.feedback=match node.source {
-                Source::Tree=>format!("Tree felled   +{} wood",receipt.gained.wood),
-                Source::Boulder=>format!("Rock broken   +{} stone",receipt.gained.stone),
-            };
+            player.feedback=format!("Rock broken   +{} stone",receipt.gained.stone);
         }
         Err(_)=>player.feedback="Cannot gather here".into(),
     }

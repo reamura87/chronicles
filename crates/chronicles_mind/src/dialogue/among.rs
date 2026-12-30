@@ -194,7 +194,10 @@ fn matters(society: &Society, a: &Person, b: &Person, r: &AmongRules) -> Vec<(Ma
         .topics
         .iter()
         .filter(|t| {
-            t.with != b.id && !t.shared_with.contains(&b.id) && day - t.last_day <= 14
+            t.with != b.id
+                && !t.shared_with.contains(&b.id)
+                && day - t.last_day <= 14
+                && society.speakable(&t.label)
         })
         .max_by(|x, y| {
             let score = |t: &crate::memory::TopicThread| {
@@ -581,8 +584,8 @@ pub fn brings_up(
             Act::Ask,
             &[
                 (
-                    "[curious] Have you seen anything unusual past the river today, {b}?",
-                    "[curious] Tadi di seberang sungai ada sesuatu yang janggal, {b}?",
+                    "[curious] Has anybody new come by today, {b}?",
+                    "[curious] Hari ini ada orang baru yang lewat, {b}?",
                 ),
                 (
                     "[smile] What are you planning to finish before dusk, {b}?",
@@ -1400,6 +1403,9 @@ impl Conversation {
                     "[tired] Sedang tidak begitu baik, {a}.",
                 ),
             ],
+            Matter::Greeting | Matter::Curiosity if meant(&saying.raw).is_some() => {
+                meant(&saying.raw)?
+            }
             Matter::Greeting if close => &[
                 (
                     "[smile] Well enough, {a}. And you?",
@@ -1419,10 +1425,9 @@ impl Conversation {
                     "[calm] Well, {a}. And you?",
                     "[calm] Baik, {a}. Kau sendiri?",
                 ),
-                ("[nod] Well, thank you.", "[nod] Sehat, syukurlah."),
                 (
-                    "[calm] Nowhere in particular, {a}.",
-                    "[calm] Tidak ke mana-mana, {a}.",
+                    "[nod] Good day to you, {a}.",
+                    "[nod] Baik, {a}. Terima kasih.",
                 ),
             ],
             Matter::Weather => under_the_sky(society, close),
@@ -1474,14 +1479,6 @@ impl Conversation {
             ],
             Matter::Curiosity => &[
                 (
-                    "[smile] Nothing strange yet, {a}, just the usual bustle.",
-                    "[smile] Belum ada yang aneh, {a}, hanya kesibukan biasa.",
-                ),
-                (
-                    "[think] I have been meaning to check the path before dark.",
-                    "[think] Aku berniat memeriksa jalan sebelum hari gelap.",
-                ),
-                (
                     "[curious] True enough. Maybe something interesting will turn up soon.",
                     "[curious] Benar juga. Siapa tahu sebentar lagi ada kabar baru.",
                 ),
@@ -1492,16 +1489,20 @@ impl Conversation {
             ],
             Matter::Topic(_) => &[
                 (
-                    "[think] That is worth mulling over, {a}. I see why you brought it up.",
-                    "[think] Menarik juga, {a}. Pantas masih kau pikirkan.",
+                    "[think] Hm. I have never given it much thought, {a}.",
+                    "[think] Hm. Aku belum pernah memikirkannya, {a}.",
                 ),
                 (
-                    "[curious] Really? Tell me more about what you two thought.",
-                    "[curious] Sungguh? Memangnya kalian menyimpulkan apa tadi?",
+                    "[smile] The things you two talk about!",
+                    "[smile] Ada-ada saja yang kalian bicarakan!",
                 ),
                 (
-                    "[nod] Hmm, if that holds true, it could matter to all of us.",
-                    "[nod] Hmm, kalau memang begitu, itu bisa berpengaruh bagi desa ini.",
+                    "[nod] I would have to hear that for myself.",
+                    "[nod] Aku harus dengar sendiri dulu ceritanya.",
+                ),
+                (
+                    "[calm] I know too little of it to say, {a}.",
+                    "[calm] Aku kurang paham soal begitu, {a}.",
                 ),
             ],
             Matter::Thanks => &[
@@ -1570,6 +1571,170 @@ impl Conversation {
             body: Vec::new(),
         })
     }
+}
+
+/// What is said to a greeting or a question that wants an answer of its own.
+fn meant(raw: &str) -> Option<&'static [Pair]> {
+    const ALL: &[(Pair, &[Pair])] = &[
+        (
+            ("Out early?", "Mau ke mana?"),
+            &[
+                (
+                    "[calm] Nowhere in particular, {a}.",
+                    "[calm] Tidak ke mana-mana, {a}.",
+                ),
+                (
+                    "[smile] Only stretching my legs.",
+                    "[smile] Cuma jalan-jalan sebentar.",
+                ),
+            ],
+        ),
+        (
+            ("Are you well?", "Sehat?"),
+            &[
+                (
+                    "[nod] Well, thank you. And you, {a}?",
+                    "[nod] Sehat, syukurlah. Kau sendiri, {a}?",
+                ),
+                ("[smile] Well enough, {a}.", "[smile] Sehat, {a}."),
+            ],
+        ),
+        (
+            ("Where have you been?", "Dari mana saja kau?"),
+            &[
+                (
+                    "[laugh] Here and there, {a}.",
+                    "[laugh] Dari sana-sini saja, {a}.",
+                ),
+                (
+                    "[smile] Never far away, {a}.",
+                    "[smile] Tidak jauh-jauh, {a}.",
+                ),
+            ],
+        ),
+        (
+            ("thinking of you", "Baru saja kupikirkan"),
+            &[
+                (
+                    "[laugh] Nothing bad, I hope!",
+                    "[laugh] Semoga bukan yang jelek-jelek!",
+                ),
+                (
+                    "[smile] And here I am, {a}.",
+                    "[smile] Nah, orangnya datang, {a}.",
+                ),
+            ],
+        ),
+        (
+            ("There you are", "Akhirnya ketemu"),
+            &[
+                (
+                    "[smile] Did you miss me, {a}?",
+                    "[smile] Kangen, ya, {a}?",
+                ),
+                ("[love] Here I am, {a}.", "[love] Ini aku, {a}."),
+            ],
+        ),
+        (
+            ("looking for you", "aku mencarimu"),
+            &[
+                (
+                    "[smile] Now you have found me, {a}.",
+                    "[smile] Sekarang sudah ketemu, {a}.",
+                ),
+                ("[love] So was I, {a}.", "[love] Aku juga, {a}."),
+            ],
+        ),
+        (
+            ("Come here a moment", "Sini sebentar"),
+            &[
+                ("[smile] Yes, {a}?", "[smile] Ya, {a}?"),
+                ("[love] I am here, {a}.", "[love] Aku di sini, {a}."),
+            ],
+        ),
+        (
+            ("anybody new come by", "orang baru yang lewat"),
+            &[
+                (
+                    "[calm] None that I saw, {a}.",
+                    "[calm] Aku tidak lihat, {a}.",
+                ),
+                (
+                    "[think] I was not paying heed, {a}.",
+                    "[think] Aku tidak memperhatikan, {a}.",
+                ),
+            ],
+        ),
+        (
+            ("planning to finish", "menyelesaikan apa"),
+            &[
+                (
+                    "[smile] As much as I can, {a}. No more.",
+                    "[smile] Sebisanya saja, {a}.",
+                ),
+                (
+                    "[tired] Only what cannot wait.",
+                    "[tired] Yang tidak bisa ditunda saja dulu.",
+                ),
+            ],
+        ),
+        (
+            ("old stories by the hearth", "bercerita panjang"),
+            &[
+                (
+                    "[smile] They always find one more to tell.",
+                    "[smile] Mereka memang tidak pernah kehabisan cerita.",
+                ),
+                (
+                    "[sad] A pity I was not there.",
+                    "[sad] Sayang aku tidak ikut mendengar.",
+                ),
+            ],
+        ),
+        (
+            ("Quiet around here", "terasa sepi"),
+            &[
+                (
+                    "[nod] It is. I do not mind it.",
+                    "[nod] Iya. Aku malah suka begini.",
+                ),
+                (
+                    "[calm] They will all be busy, {a}.",
+                    "[calm] Mungkin semua sedang sibuk, {a}.",
+                ),
+            ],
+        ),
+        (
+            ("fine birds", "kawanan burung"),
+            &[
+                (
+                    "[smile] I must have slept through it!",
+                    "[smile] Wah, aku pasti masih tidur!",
+                ),
+                (
+                    "[surprised] So many? I would have liked to see that.",
+                    "[surprised] Banyak? Aku jadi ingin lihat.",
+                ),
+            ],
+        ),
+        (
+            ("past the far ridge", "balik bukit"),
+            &[
+                (
+                    "[smile] Now and then, {a}. More hills, I suppose.",
+                    "[smile] Kadang-kadang, {a}. Paling-paling bukit lagi.",
+                ),
+                (
+                    "[think] I have enough to do on this side of it.",
+                    "[think] Di sisi sini saja urusanku sudah banyak.",
+                ),
+            ],
+        ),
+    ];
+    let list = ALL
+        .iter()
+        .find(|((en, id), _)| raw.contains(en) || raw.contains(id));
+    list.map(|(_, answers)| *answers)
 }
 
 fn hot(p: &Person) -> bool {

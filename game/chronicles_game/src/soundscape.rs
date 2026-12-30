@@ -116,12 +116,10 @@ const SURF: usize = 5;
 const RAIN: usize = 6;
 const ROAR: usize = 7;
 const THUNDER: usize = 8;
-/// How beside themselves the player is after a killing.
-const DREAD: usize = 9;
 /// Houses that burn near by, and a crowd that is beside itself.
-const FIRE: usize = 10;
-const CROWD: usize = 11;
-const CHANNELS: usize = 12;
+const FIRE: usize = 9;
+const CROWD: usize = 10;
+const CHANNELS: usize = 11;
 type Levels = [f32; CHANNELS];
 
 fn environment(c: &direct::Control, p: Vec2, d: daylight::Day, time: f32) -> Levels {
@@ -170,7 +168,6 @@ fn environment(c: &direct::Control, p: Vec2, d: daylight::Day, time: f32) -> Lev
         coast,
         0.,
         falls,
-        0.,
         0.,
         0.,
         0.,
@@ -267,7 +264,6 @@ pub(crate) fn hoofed(c: &direct::Control, p: Vec3) -> chronicles_horse::voice::F
 #[derive(Default)]
 struct Heard {
     strike: f32,
-    haunted: Option<f32>,
     down: Vec<(CharacterId, f32)>,
 }
 impl Heard {
@@ -275,9 +271,8 @@ impl Heard {
     const LANDS: f32 = 0.95;
 
     fn now(&mut self,blade:Option<&talk::blade::Blade>,ears:Vec3,
-        roots:&Query<(&ResidentVisual, &Transform, &figure::Pose)>)->(u32,f32) {
+        roots:&Query<(&ResidentVisual, &Transform, &figure::Pose)>)->u32 {
         let mut out=0;
-        let mut horror=0.;
         if let Some(b)=blade {
             let age=b.strike.map_or(0.,|s|s.age);
             if let Some(s)=b.strike {
@@ -286,14 +281,6 @@ impl Heard {
                 }
             }
             self.strike=age;
-            if let Some(t)=b.haunted {
-                horror=cinema::film::horror(t);
-                let was=self.haunted.filter(|w|*w<t).unwrap_or(-0.01);
-                let beats=|t:f32|cinema::film::beats(t);
-                if beats(t).floor()>beats(was).floor() {out|=dread::LUB;}
-                if (beats(t)-0.27).floor()>(beats(was)-0.27).floor() {out|=dread::DUB;}
-            }
-            self.haunted=b.haunted;
         }
         for (who,at,pose) in roots {
             let age=pose.direction.down.filter(|d|d.up.is_none()).map(|d|d.age);
@@ -308,7 +295,7 @@ impl Heard {
                 (None,None)=>{}
             }
         }
-        (out,horror)
+        out
     }
 }
 fn start(mut commands: Commands, mut sounds: ResMut<Assets<Sound>>) {
@@ -362,8 +349,7 @@ fn listen(
     let mut levels = environment(&control, pos.xz(), *day, time.elapsed_secs_wrapped());
     levels[RAIN] = weather.rain();
     levels[THUNDER] = weather.thunder;
-    let (happens, horror) = heard.now(blade.as_deref(), pos, &roots);
-    levels[DREAD] = horror;
+    let happens = heard.now(blade.as_deref(), pos, &roots);
     if let Some(d) = din {
         (levels[FIRE], levels[CROWD]) = (d.fire, d.crowd);
         levels[BIRDS] *= 1. - 0.9 * d.crowd.max(d.fire);

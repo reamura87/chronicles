@@ -28,7 +28,7 @@ pub struct Beard {
 
 impl Profile {
     pub fn beard(self) -> Beard {
-        if !self.broad {
+        if !self.broad || self.young() {
             return Beard::default();
         }
         let kind = match choice(self.sliders[BEARD], BEARDS.len()) {

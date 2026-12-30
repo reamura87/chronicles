@@ -58,6 +58,8 @@ pub(super) struct Control {
     pub rides: Option<ride::Rider>,
     /// Where horses and carriages stand, as far as walkers know.
     pub parked: Vec<WalkRect>,
+    /// The streets, by which people walk.
+    pub lanes: std::sync::Arc<chronicles_core::Lanes>,
 }
 
 pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
@@ -145,6 +147,7 @@ impl Default for Control {
             aloft: None,
             rides: None,
             parked: Vec::new(),
+            lanes: default(),
         }
     }
 }
@@ -221,10 +224,15 @@ pub(super) fn input(
     mut session: ResMut<SimulationSession>,
     mut rig: ResMut<CameraRig>,
     mut timber: Option<ResMut<timber::Timber>>,
+    (folk, cast, edits): (Option<ResMut<folk::Folk>>, Option<Res<figure::Cast>>, Option<ResMut<studio::Edits>>),
     time: Res<Time>,
 ) {
     let held = |key| i32::from(keys.pressed(key));
     control.wind.asked = sprint::asks(&keys, &control);
+    if let Some((msg, left)) = control.wind.notice {
+        let left = left - time.delta_secs();
+        control.wind.notice = (left > 0.).then_some((msg, left));
+    }
     if keys.just_pressed(KeyCode::F12) {
         control.water.mode=if keys.any_pressed([KeyCode::ShiftLeft,KeyCode::ShiftRight]) {
             weather::Pattern::Auto
@@ -261,7 +269,23 @@ pub(super) fn input(
     if !keys.pressed(KeyCode::KeyE) || session.0.is_paused() || control.pending.is_some() || control.lies
         || !identity::alive(&session.0,&actor(player.index)) {control.action=default();}
     // Who lies senseless on the ground does nothing at all.
-    if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() || control.lies {return;}
+    if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() || control.lies || control.wind.cold.collapsed {return;}
+    if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+        && (keys.just_pressed(KeyCode::Digit8) || keys.just_pressed(KeyCode::Digit9))
+    {
+        if control.pending.is_some() || talk.as_deref().is_some_and(|t| t.session.is_some())
+            || timber.as_ref().is_some_and(|t| t.swing.is_some() || t.is_dragging() || t.night.as_ref().is_some_and(|n| n.moves())) {return;}
+        if keys.just_pressed(KeyCode::Digit8) {
+            if let Some(mut folk)=folk {
+                let camp=timber.as_deref_mut().and_then(|t| t.night.as_mut());
+                let msg=folk.warmth.kindle(&control,&mut session.0,player.index,camp);
+                control.wind.notice=Some((msg,3.));
+            }
+        } else if let (Some(cast),Some(mut edits))=(cast,edits) {
+            control.wind.notice=Some((cold::dress(player.index,&cast,&mut edits),3.));
+        }
+        return;
+    }
     if control.cave.is_none() && keys.just_pressed(KeyCode::PageUp) {control.fast=(control.fast+1).min(planet::SPEED.len()-1);}
     if keys.just_pressed(KeyCode::PageDown) {control.fast=control.fast.saturating_sub(1);}
     if keys.just_pressed(KeyCode::Home) {
@@ -345,7 +369,8 @@ pub(super) fn input(
     }
     if let Some(t)=timber.as_deref_mut() {t.pry(&control,None);}
     if control.pending.is_none() && !keys.pressed(KeyCode::KeyE)
-        && let Some(key) = [KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit0]
+        && let Some(key) = [KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit0,
+            KeyCode::Digit3]
             .into_iter().find(|key| keys.just_pressed(*key))
     {
         player.feedback = gathering::craft(&mut session.0, player.index, key).into();
@@ -379,7 +404,12 @@ pub(super) fn input(
     } else if eat || (keys.just_pressed(KeyCode::KeyE) && control.pending.is_none()) {
         let shut = player.closed && !eat
             && nearby(player.index, &session.0).is_some_and(|s| s.kind == BiologicalNeedKind::Food);
-        player.feedback = if shut { Err("Market is closed".into()) } else { act(player.index, &mut session.0, eat) }.map(String::from).unwrap_or_else(|e| e);
+        let sleep = |engine: &SimulationEngine| engine.world().biological_needs(&actor(player.index)).map_or(0, |n| n.sleep);
+        let tired = sleep(&session.0);
+        let done = if shut { Err("Market is closed".into()) } else { act(player.index, &mut session.0, eat) };
+        let slept = sleep(&session.0).saturating_sub(tired);
+        let mended = folk.filter(|_| slept > 0).is_some_and(|mut f| f.rests(player.index, f32::from(slept) / 100.));
+        player.feedback = done.map(|t| if mended { "Tidur memulihkan lukamu".into() } else { String::from(t) }).unwrap_or_else(|e| e);
     } else if direction.x != 0 || direction.z != 0 {
         player.feedback.clear();
     }
@@ -423,7 +453,7 @@ impl Control {
     }
 
     pub fn walk(&mut self, index: usize, engine: &mut SimulationEngine, seconds: f32) {
-        if self.rides.is_some() { return; }
+        if self.rides.is_some() || self.lies || self.wind.cold.collapsed || self.wind.froze { return; }
         let d = self.direction;
         let moves = d.x != 0 || d.z != 0;
         // Nobody runs through water that is above the knees.
@@ -510,9 +540,17 @@ impl Control {
             if self.sites.iter().any(|id|near(id,next) && !near(id,p) && !self.removed.contains(id)) {return false;}
             if country::soon(IVec2::new(next.x.div_euclid(10),next.z.div_euclid(10))).is_some_and(|c|c.blocked(next) && !c.blocked(p)) {return false;}
         }
-        let route=if outside || self.on_sea(next) {
+        // In over the edge of the town's land, whose bounds do not hold the
+        // place it is entered from.
+        let home=|q:GroundPoint| q.x.abs().max(q.z.abs())<=terrain::LIMIT;
+        let enters=!outside && !home(p);
+        if enters && !self.on_sea(next) {
+            let corners=[next,GroundPoint{x:next.x,z:p.z},GroundPoint{x:p.x,z:next.z}];
+            if corners.into_iter().any(|q|home(q) && !self.area.open(q)) {return false;}
+        }
+        let route=if outside || enters || self.on_sea(next) {
             bounds
-        } else if let Some(a)=&self.aloft {a.area()} else if self.area.open(p) || p.x.abs().max(p.z.abs())>terrain::LIMIT {&self.area} else {
+        } else if let Some(a)=&self.aloft {a.area()} else if self.area.open(p) {&self.area} else {
             &*escape.get_or_insert_with(||navigation_with_buildings(&self.removed,&self.earth,None,&self.building_obstacles))
         };
         let went=matches!(engine.step_on_map(id, d, route, outside), Ok(true));

@@ -1,8 +1,11 @@
 //! Somebody begins anew: a stranger to everybody, with nothing to their name.
-//! This is no rebirth. Their age, looks and temperament stay; what goes is
-//! everything they had, everybody they knew, and all that others remember of
-//! them.
+//! This is no rebirth: whoever goes on as somebody else after a death has the
+//! people, the faith and the family of that one. Here age, looks and
+//! temperament stay; what goes is everything they had, everybody they knew,
+//! the customs and the faith they were raised in, and all that others
+//! remember of them.
 use crate::bond::Romance;
+use crate::culture::FaithKey;
 use crate::memory::{Ledger, Memory, Source};
 use crate::rules::SoulRules;
 use crate::society::Society;
@@ -158,9 +161,15 @@ impl Society {
         p.job = None;
         p.rank = Rank::Commoner;
         p.skill = 0.0;
-        // Of no lineage that is told of here.
+        // Of no lineage that is told of here, and of no people and no faith.
         p.house = u32::MAX;
         p.household = household;
+        p.rootless = true;
+        p.faith = FaithKey::Unbelief;
+        p.piety = 0.0;
+        p.psyche.weathered = Default::default();
+        p.psyche.moments.clear();
+        p.refresh_dispositions();
         true
     }
 }
@@ -287,6 +296,13 @@ mod tests {
         assert_eq!((p.job.as_deref(), p.rank), (None, Rank::Commoner));
         assert_eq!(s.households[p.household as usize].wallet, 0);
         assert_eq!((p.birth, p.looks), (age, looks));
+        // No customs and no faith, unlike whoever a life goes on as.
+        assert!(p.rootless && p.customs().taboos.is_empty() && p.piety == 0.0);
+        assert_eq!(p.faith, FaithKey::Unbelief);
+        assert!(!s.get(&friend).unwrap().rootless);
+        let mut old = serde_json::to_value(p).unwrap();
+        old.as_object_mut().unwrap().remove("rootless");
+        assert!(!serde_json::from_value::<crate::person::Person>(old).unwrap().rootless);
         // Everybody is an acquaintance at most, and life goes on.
         assert_eq!(
             Tie::of(s.get(&friend).unwrap().bonds.get(&who)),

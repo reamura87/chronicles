@@ -159,8 +159,16 @@ fn claim_free_spot(
 /// The whole way to what they need, unless it is as good as straight. Looked
 /// for again at every step, it led some of them back and forth round a block
 /// without end.
-fn whole_way(at: GroundPoint, goal: GroundPoint, area: &WalkArea, looks: bool) -> Vec<GroundPoint> {
-    let way = area.route(at, goal, 48);
+fn whole_way(
+    at: GroundPoint,
+    goal: GroundPoint,
+    control: &direct::Control,
+    who: usize,
+    looks: bool,
+) -> Vec<GroundPoint> {
+    let area = &control.area;
+    let way = control.lanes.route(area, at, goal, who as u64);
+    let way = way.or_else(|| area.route(at, goal, 48));
     let way = way.or_else(|| looks.then(|| area.route_far(at, goal)).flatten());
     way.filter(|w| w.len() > 2).unwrap_or_default()
 }
@@ -236,7 +244,7 @@ pub(super) fn tick_lives(
                 VisitPhase::Returning => visit.origin,
             };
             let looks = (tick / 16 + i as u64) % 8 == 0;
-            let waypoints = whole_way(at, goal, &control.area, looks);
+            let waypoints = whole_way(at, goal, control, i, looks);
             if !waypoints.is_empty() {
                 let _ = engine.execute(SimulationCommand::SetWalkingRoute {
                     character: entry.id.clone(),
@@ -279,6 +287,7 @@ pub(super) fn tick_lives(
                         entry.home
                     }
                 }
+                _ if folk.tended(i).is_some() => folk.tended(i).unwrap_or(at),
                 DailyPhase::Work => {
                     if entry.role == roster::LifeRole::Builder
                         && let Some(rect) = active_rect
@@ -346,7 +355,10 @@ pub(super) fn tick_lives(
         if goal == at || !control.area.open(goal) {
             continue;
         }
-        let mut way = control.area.route(at, goal, 32);
+        let mut way = control.lanes.route(&control.area, at, goal, i as u64);
+        if way.is_none() {
+            way = control.area.route(at, goal, 32);
+        }
         // Home is worth a longer look, for one of them at a time.
         if way.is_none() && phase == DailyPhase::Sleep && (tick / 16 + i as u64) % 8 == 0 {
             way = control.area.route_far(at, goal);

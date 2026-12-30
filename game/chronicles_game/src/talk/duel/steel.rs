@@ -8,8 +8,8 @@ use super::*;
 use bevy::render::mesh::Indices;
 use bevy::render::render_resource::PrimitiveTopology;
 use bevy::render::view::RenderLayers;
+use crate::gear::Arm;
 use chronicles_mind::era::Age;
-use chronicles_mind::hire::Calling;
 use std::f32::consts::TAU;
 
 const SPARKS: usize = 14;
@@ -81,6 +81,30 @@ impl Forge {
         self.loft(&rings, tint);
     }
 
+    /// Turns a plain sword into another one of its age: only what is beyond
+    /// the hilt, and of the grip its length.
+    fn like(mut self, arm: Arm, top: f32) -> Self {
+        for p in &mut self.at {
+            let [_, y, z] = *p;
+            if y > HILT {
+                let t = (y - HILT) / (top - HILT);
+                let (long, wide) = match arm {
+                    Arm::Common => (1., 1.),
+                    Arm::Great => (1.20, 1.16),
+                    // Heaviest before the point.
+                    Arm::Bent => (0.92, 1.05 + 0.75 * (3. * (t - 0.12).max(0.)).min(1.)),
+                    Arm::Short => (0.60, 1.12 - 0.25 * t),
+                };
+                let bent = if arm == Arm::Bent { 0.050 * t * t } else { 0. };
+                *p = [p[0], HILT + (y - HILT) * long, z * wide + bent];
+            } else if arm == Arm::Great && y < 0.04 {
+                // Room for the other hand.
+                *p = [p[0], 0.04 + (y - 0.04) * 1.55, z];
+            }
+        }
+        self
+    }
+
     fn mesh(self) -> Mesh {
         let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.at)
@@ -91,6 +115,9 @@ impl Forge {
         mesh
     }
 }
+
+/// Where the blade begins, above the fist.
+const HILT: f32 = 0.085;
 
 /// How long the blade of an age is, from the fist to the point.
 pub(super) fn long(age: Age) -> f32 {
@@ -116,7 +143,7 @@ fn shape(age: Age, t: f32) -> [f32; 2] {
 }
 
 /// The blade and all else of metal, then what is of wood, leather and stone.
-fn sword(age: Age) -> [Mesh; 2] {
+fn sword(age: Age, arm: Arm) -> [Mesh; 2] {
     let (mut metal, mut wood) = (Forge::default(), Forge::default());
     let v = Vec3::new;
     let top = long(age);
@@ -249,11 +276,11 @@ fn sword(age: Age) -> [Mesh; 2] {
             wood.turned(&grip, v(0.13, 0.055, 0.035));
         }
     }
-    [metal, wood].map(Forge::mesh)
+    [metal, wood].map(|f| f.like(arm, top).mesh())
 }
 
 /// What it is carried in, open at the top.
-fn sheath(age: Age) -> Mesh {
+fn sheath(age: Age, arm: Arm) -> Mesh {
     let mut f = Forge::default();
     let v = Vec3::new;
     let top = long(age);
@@ -281,14 +308,14 @@ fn sheath(age: Age) -> Mesh {
         };
         f.blade([low, high], band, trim);
     }
-    f.mesh()
+    f.like(arm, top).mesh()
 }
 
 /// What everything here is made of, for one age.
 pub(crate) struct Art {
     age: Age,
-    sword: [Handle<Mesh>; 2],
-    sheath: Handle<Mesh>,
+    /// By [`Arm`]: the blade and the hilt, and what they are carried in.
+    swords: Vec<([Handle<Mesh>; 2], Handle<Mesh>)>,
     metal: Handle<StandardMaterial>,
     wood: Handle<StandardMaterial>,
     spark: (Handle<Mesh>, Handle<StandardMaterial>),
@@ -296,6 +323,7 @@ pub(crate) struct Art {
 
 /// The sword of somebody.
 pub(crate) struct Worn {
+    arm: Arm,
     sword: Entity,
     sheath: Entity,
     /// Where it was let go, how it comes to lie, and since when.
@@ -316,7 +344,7 @@ pub(crate) fn carry(
     folk: Option<Res<folk::Folk>>,
     ailing: Res<ailing::Ailing>,
     control: Option<Res<direct::Control>>,
-    player: Res<market::Player>,
+    (player, session): (Res<market::Player>, Option<Res<SimulationSession>>),
     (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
     poses: Query<(&ResidentVisual, &figure::Pose)>,
     mut pieces: Query<(&mut Transform, &mut Visibility), (With<Piece>, Without<Spark>)>,
@@ -328,30 +356,40 @@ pub(crate) fn carry(
     let (Some(folk), Some(control)) = (folk, control) else {
         return;
     };
+    let me = player.index;
+    let mine = session.is_some_and(|s| super::owns(&folk, &s.0, me, me));
     let board = &folk.society.board;
     if board.outlaws.is_empty()
         && folk.society.army.is_empty()
         && duel.fencers.is_empty()
         && worn.is_empty()
+        && !mine
     {
         return;
     }
-    let me = player.index;
-    let sent = board
-        .open
-        .as_ref()
-        .is_some_and(|c| c.calling == Calling::Hunter);
-    let has = |i: usize| {
+    let known = |i: usize| folk.gear.sword(&direct::actor(i));
+    // Nobody leaves a captive their sword.
+    let bound = |i: usize| {
+        let person = folk.society.get(folk.mind(i));
+        person.is_some_and(|p| p.bondage.is_some())
+    };
+    let armed = |i: usize| {
         if i == me {
-            sent || folk.society.serves(folk.mind(i)).is_some()
-                || duel.stage != Stage::Peace
+            mine || duel.stage != Stage::Peace
                 || duel.fencers.contains_key(&i)
         } else {
             i < roster::len()
-                && (folk.society.outlaw(folk.mind(i))
-                    || folk.society.serves(folk.mind(i)).is_some())
+                && known(i).map_or_else(
+                    || {
+                        folk.society.outlaw(folk.mind(i))
+                            || folk.society.serves(folk.mind(i)).is_some()
+                    },
+                    |s| s.is_some(),
+                )
         }
     };
+    let has = |i: usize| armed(i) && !bound(i);
+    let makes = |i: usize| known(i).flatten().unwrap_or_default();
     let age = skin::age();
     if art.as_ref().is_none_or(|a| a.age != age) {
         for (_, w) in std::mem::take(&mut *worn) {
@@ -360,8 +398,13 @@ pub(crate) fn carry(
         }
         *art = Some(Art {
             age,
-            sword: sword(age).map(|m| meshes.add(m)),
-            sheath: meshes.add(sheath(age)),
+            swords: Arm::ALL
+                .iter()
+                .map(|&arm| {
+                    let blade = sword(age, arm).map(|m| meshes.add(m));
+                    (blade, meshes.add(sheath(age, arm)))
+                })
+                .collect(),
             metal: materials.add(StandardMaterial {
                 metallic: 0.95,
                 perceptual_roughness: 0.24,
@@ -383,7 +426,11 @@ pub(crate) fn carry(
         });
     }
     let Some(art) = art.as_ref() else { return };
-    let gone: Vec<usize> = worn.keys().copied().filter(|&i| !has(i)).collect();
+    let gone: Vec<usize> = worn
+        .keys()
+        .copied()
+        .filter(|&i| !has(i) || worn[&i].arm != makes(i))
+        .collect();
     for w in gone.into_iter().filter_map(|i| worn.remove(&i)) {
         commands.entity(w.sword).despawn();
         commands.entity(w.sheath).despawn();
@@ -393,6 +440,8 @@ pub(crate) fn carry(
         let Some(i) = roster::index_of(&resident.0).filter(|&i| has(i)) else {
             continue;
         };
+        let arm = makes(i);
+        let (blade, sheath) = &art.swords[arm as usize];
         let w = worn.entry(i).or_insert_with(|| {
             let layers = RenderLayers::layer(0).with(1);
             let root = (Piece, Visibility::Hidden);
@@ -400,19 +449,20 @@ pub(crate) fn carry(
                 .spawn((root.clone(), Transform::default(), Name::new("Sword")))
                 .with_children(|s| {
                     // An age without metal has none of it on the sword.
-                    let parts = [&art.metal, &art.wood].into_iter().zip(&art.sword);
+                    let parts = [&art.metal, &art.wood].into_iter().zip(blade);
                     for (m, mesh) in parts.skip(usize::from(age == Age::Stone)) {
                         let look = (Mesh3d(mesh.clone()), MeshMaterial3d(m.clone()));
                         s.spawn((look, layers.clone()));
                     }
                 })
                 .id();
-            let look = (Mesh3d(art.sheath.clone()), MeshMaterial3d(art.wood.clone()));
+            let look = (Mesh3d(sheath.clone()), MeshMaterial3d(art.wood.clone()));
             let sheath = commands
                 .spawn((root, Transform::default(), Name::new("Scabbard")))
                 .with_child((look, layers))
                 .id();
             Worn {
+                arm,
                 sword,
                 sheath,
                 falls: None,
@@ -525,9 +575,10 @@ mod tests {
     #[test]
     fn every_age_has_a_sword_that_is_whole() {
         for age in [Age::Stone, Age::Classical, Age::Medieval] {
-            let [metal, wood] = sword(age);
+            for arm in Arm::ALL {
+            let [metal, wood] = sword(age, arm);
             assert_eq!(age == Age::Stone, metal.count_vertices() == 0);
-            for m in [metal, wood, sheath(age)] {
+            for m in [metal, wood, sheath(age, arm)] {
                 let Some(at) = m.attribute(Mesh::ATTRIBUTE_POSITION) else {
                     panic!("{age:?}");
                 };
@@ -539,10 +590,11 @@ mod tests {
                 for (p, n) in at.iter().zip(n.as_float3().unwrap()) {
                     let (p, n) = (Vec3::from(*p), Vec3::from(*n));
                     assert!(p.is_finite() && n.is_finite(), "{age:?} {p} {n}");
-                    assert!((-0.13..0.92).contains(&p.y), "{age:?} {p}");
-                    assert!(p.x.abs() < 0.06 && p.z.abs() < 0.12, "{age:?} {p}");
+                    assert!((-0.22..1.08).contains(&p.y), "{age:?} {p}");
+                    assert!(p.x.abs() < 0.06 && p.z.abs() < 0.17, "{age:?} {p}");
                 }
                 assert!(at.len() < 6000, "{age:?}: {}", at.len());
+            }
             }
         }
     }

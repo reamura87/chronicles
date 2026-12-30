@@ -80,7 +80,7 @@ fn forest_light(
     let enable = !sky_blocked
         && matches!(projection, Projection::Perspective(_))
         && !view.portrait()
-        && (quality == LodQuality::High || (quality == LodQuality::Medium && forest()));
+        && (quality >= LodQuality::High || (quality == LodQuality::Medium && forest()));
     if !enable {
         if active.is_some() {
             commands.entity(entity).remove::<bevy::pbr::VolumetricFog>();
@@ -90,13 +90,13 @@ fn forest_light(
         }
         return;
     }
-    let (steps, diameter) = if quality == LodQuality::High {
+    let (steps, diameter) = if quality >= LodQuality::High {
         (16, 48.)
     } else {
         (9, 27.)
     };
     let scale = Vec3::splat(diameter);
-    let density = 0.0036 + 0.0164 * weather.mist();
+    let density = 0.0036 + 0.0090 * weather.mist();
     if let Some(mut fog) = active {
         if fog.step_count != steps {
             fog.step_count = steps;
@@ -166,7 +166,7 @@ pub struct Day {
     pub hour: f32,
     pub light: f32,
     pub twilight: f32,
-    sun: Vec3,
+    pub(super) sun: Vec3,
 }
 impl Default for Day {
     fn default() -> Self {
@@ -411,10 +411,14 @@ pub(crate) fn illuminate(
         let thin = altitude * clarity * (1. - 0.8 * cloud);
         let limit = 0.0013_f32.lerp(0.00019, aerial);
         let density = density.lerp(density.min(limit), smooth(thin * 1.35));
-        fog.color = rgb(haze.lerp(horizon * 0.91, mist)).with_alpha(1.);
+        // Fog takes the blue out of the air: it is as grey as the light in it.
+        let air = haze.lerp(horizon * 0.91, mist);
+        let grey = Vec3::splat(air.dot(Vec3::new(0.2126, 0.7152, 0.0722)));
+        fog.color = rgb(air.lerp(grey, 0.65 * mist)).with_alpha(1.);
         fog.directional_light_color = rgb(colors.sun).with_alpha(0.095 * d.light * (1. - cloud));
         fog.falloff = FogFalloff::ExponentialSquared {
-            density: density + 0.079 * mist * mist,
+            // The next houses are always to be seen.
+            density: density + 0.016 * mist.powf(1.4),
         };
     } else if mist > 0.001 {
         let center = view
@@ -580,6 +584,7 @@ pub(crate) fn illuminate(
                         settings::LodQuality::Low => 0.,
                         settings::LodQuality::Medium => 0.5,
                         settings::LodQuality::High => 0.78,
+                        settings::LodQuality::Max => 1.,
                     };
                     f32::max(preset, f32::from(s.world_detail) / 100.)
                 }),

@@ -170,6 +170,56 @@ fn whoever_faints_lies_on_the_ground_and_gets_to_their_feet() {
 }
 
 #[test]
+fn a_chilled_person_holds_both_arms_close_and_releases_them_to_walk() {
+    for broad in [false, true] {
+        let ask = |t: f32| {
+            let mut a = Ask {
+                chilled: t >= 0.,
+                ..Ask::default()
+            };
+            if a.chilled {
+                a.mood.shiver = 1.;
+                a.mood.closed = 1.;
+                a.mood.tense = 1.;
+            }
+            a
+        };
+        let run = spend(
+            &Day {
+                broad,
+                me: 42,
+                slope: Vec2::ZERO,
+                speed: &|t| if t < 3. { 0. } else { 1.2 },
+                ask: &ask,
+            },
+            5.,
+        );
+        let at = |t: f32| &run[((t + 1.) / DT) as usize];
+        for side in 0..2 {
+            let cold = at(2.8);
+            // The hand travels in front of the chest. The gait then
+            // reclaims the arm even though the person is still cold.
+            let height = |f: &Frame| f.at(side, bone::HAND).y - f.joints[bone::PELVIS].y;
+            // An idle hand might already be raised. Test which side of
+            // the sternum it reaches rather than its starting elevation.
+            let across = |f: &Frame| {
+                let x = f.at(side, bone::HAND).x - f.joints[bone::CHEST].x;
+                if side == 0 { x > 0. } else { x < 0. }
+            };
+            assert!(across(cold) && !across(at(4.9)));
+            assert!(height(cold) > height(at(4.9)) + 0.12);
+            assert!(cold.down[side]);
+            let hand = |f: &Frame| f.at(side, bone::HAND);
+            let step = run
+                .windows(2)
+                .map(|w| hand(&w[0]).distance(hand(&w[1])))
+                .fold(0., f32::max);
+            assert!(step < 0.12, "hand jumped {step} m in one frame");
+        }
+    }
+}
+
+#[test]
 fn the_dead_lie_still() {
     // One falls before our eyes, the other has lain there since yesterday.
     for age in [0., 7200.] {

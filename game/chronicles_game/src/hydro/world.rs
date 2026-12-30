@@ -160,12 +160,19 @@ impl super::Water {
     }
 }
 
-pub fn sky(x: i32, z: i32, s: planet::Site, tick: u64, mode: Pattern) -> Kind {
+pub fn sky(
+    x: i32,
+    z: i32,
+    s: planet::Site,
+    tick: u64,
+    mode: Pattern,
+    day: daylight::Day,
+) -> Kind {
     if mode == Pattern::Drought {
         return Kind::Clear;
     }
     let c = climate_at(x, z, s, tick);
-    weather_at(x, z, s.zone(), c, tick, mode)
+    weather_at(x, z, s.zone(), c, tick, mode, day)
 }
 
 pub(crate) fn weather_at(
@@ -175,16 +182,35 @@ pub(crate) fn weather_at(
     c: biome::Climate,
     tick: u64,
     mode: Pattern,
+    day: daylight::Day,
+) -> Kind {
+    let air = weather::pressure(x, z, tick);
+    under(air, (x, z), zone, c, tick, mode, day)
+}
+
+/// The weather that shaped the land of long ago came and went more quickly.
+/// What it has worn away stays as it is.
+fn bygone(x: i32, z: i32, zone: biome::Zone, c: biome::Climate, tick: u64) -> Kind {
+    let air = weather::pressure_by(x, z, tick, 180);
+    let day = daylight::Day::sample(tick, DAY, 0.);
+    under(air, (x, z), zone, c, tick, Pattern::Auto, day)
+}
+
+fn under(
+    air: f32,
+    (x, z): (i32, i32),
+    zone: biome::Zone,
+    c: biome::Climate,
+    tick: u64,
+    mode: Pattern,
+    day: daylight::Day,
 ) -> Kind {
     if mode == Pattern::Drought {
         return Kind::Clear;
     }
     let lat = planet::latitude(z);
     let ocean = climate::Ocean::sample(land(), tick);
-    let slot = tick / 180;
-    let pressure = |k| planet::field(x, z, 370, k + 8244);
-    let mut front = pressure(slot).lerp(pressure(slot + 1), smooth((tick % 180) as f32 / 180.))
-        + 0.27 * climate::horse(lat)
+    let mut front = air + 0.27 * climate::horse(lat)
         - 0.31 * climate::convergence(lat, ocean.axis);
     if mode == Pattern::Monsoon {
         front = 0.;
@@ -192,7 +218,6 @@ pub(crate) fn weather_at(
     if mode == Pattern::Cyclone && (5.0..=30.0).contains(&lat.abs()) && exposure(x, z) > 0. {
         return Kind::Storm;
     }
-    let day = daylight::Day::sample(tick, DAY, 0.);
     weather::forecast(c, zone, day, front)
 }
 
@@ -298,10 +323,17 @@ impl Runoff {
         // Delayed response to recent storms. Snow releases water on thaw.
         let mut rain = 0.;
         let mut weight = 0.;
+        let old = planet::validating_old_sites() || planet::original();
         for k in 0..12 {
             let past = time.tick.saturating_sub(k * 60);
             let w = (12 - k) as f32;
-            rain += w * match weather_at(x, p.y, s.zone(), c, past, Pattern::Auto) {
+            let day = daylight::Day::sample(past, DAY, 0.);
+            let kind = if old {
+                bygone(x, p.y, s.zone(), c, past)
+            } else {
+                weather_at(x, p.y, s.zone(), c, past, Pattern::Auto, day)
+            };
+            rain += w * match kind {
                 Kind::Storm => 1.0,
                 Kind::Rain => 0.58,
                 Kind::Snow => 0.45 * smooth(c.temp / 7.),
@@ -339,7 +371,7 @@ impl Runoff {
         for k in 0..samples {
             let t = k * PERIOD + PERIOD / 2;
             let local = terrain_air.air(s.seasonal(x, p.y, climate::Ocean::sample(land(), t)));
-            energy += match weather_at(x, p.y, s.zone(), local, t, Pattern::Auto) {
+            energy += match bygone(x, p.y, s.zone(), local, t) {
                 Kind::Storm => 1.8,
                 Kind::Rain => 0.72,
                 _ => 0.,
@@ -371,6 +403,50 @@ struct Reach {
     area: f32,
     gain: f32,
     lake: bool,
+    /// How high it runs at even steps along its bent way.
+    bank: [f32; BANKS],
+}
+/// The land between two nodes is looked at this often.
+const BANKS: usize = 17;
+/// How far a stream may cut into the land, and how far it may stand over it.
+const CUT: f32 = 2.4;
+const RISE: f32 = 0.2;
+
+impl Reach {
+    /// Keep to the land. The straight line from node to node passes high over
+    /// every hollow on the way, and the stream would run along a dam.
+    fn settle(&mut self, base: IVec2) {
+        let last = (BANKS - 1) as f32;
+        let land = |q: Vec2| {
+            let p = base + q.round().as_ivec2();
+            planet::site(planet::wrap(p.x), p.y).bed.max(WATER)
+        };
+        if self.lake {
+            // Its shore is as high as the lowest land around it.
+            let rim = (0..8)
+                .map(|k| land(self.a + Vec2::from_angle(k as f32 * 0.785) * 9.))
+                .fold(self.head, f32::min);
+            self.bank = [self.head.min(rim + RISE); BANKS];
+            return;
+        }
+        let raw: [f32; BANKS] = std::array::from_fn(|k| {
+            let t = k as f32 / last;
+            let bend = t * (1. - t) * 4. * self.bend;
+            let ground = land(self.a + self.ab * t + self.normal * bend);
+            ground + (self.head - self.drop * t - ground).clamp(-CUT, RISE)
+        });
+        self.bank = raw;
+        for k in 1..BANKS - 1 {
+            // Never so smooth that it stands over a dip again.
+            let even = 0.25 * raw[k - 1] + 0.5 * raw[k] + 0.25 * raw[k + 1];
+            self.bank[k] = even.min(raw[k] + RISE);
+        }
+    }
+    fn level(&self, t: f32) -> f32 {
+        let at = t.clamp(0., 1.) * (BANKS - 1) as f32;
+        let k = (at as usize).min(BANKS - 2);
+        self.bank[k].lerp(self.bank[k + 1], at - k as f32)
+    }
 }
 struct Basin {
     base: IVec2,
@@ -394,7 +470,7 @@ impl Basin {
             }
             let ab = end - a;
             let bend = (land().hash(planet::wrap(n.pos.x), n.pos.y, 9394) - 0.5) * 19.;
-            reaches.push(Reach {
+            let mut reach = Reach {
                 a,
                 ab,
                 normal: ab.normalize_or_zero().perp(),
@@ -404,7 +480,15 @@ impl Basin {
                 area: n.area,
                 gain: b.area - n.area,
                 lake,
-            });
+                bank: std::array::from_fn(|k| {
+                    n.head - (n.head - b.head) * k as f32 / (BANKS - 1) as f32
+                }),
+            };
+            // Worlds from before keep the drainage their finds were made with.
+            if !planet::validating_old_sites() && !planet::original() {
+                reach.settle(base);
+            }
+            reaches.push(reach);
         }
         let runoff = std::array::from_fn(|i| {
             Runoff::new(base + IVec2::new(i as i32 % 2, i as i32 / 2) * SPAN, time)
@@ -460,7 +544,7 @@ impl Basin {
                 continue;
             }
             nearest = distance / extent;
-            let chord = r.head - r.drop * t;
+            let chord = r.level(t);
             let y = chord.lerp(ground + (chord-ground).clamp(-1.45,0.3),mountain);
             let slope = r.drop / r.ab.length().max(1.);
             let shear = (area.sqrt() * 0.36 + slope * 5.).min(1.6);

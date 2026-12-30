@@ -5,7 +5,9 @@ use crate::inventory;
 use bevy::math::{Mat3, Quat, Vec2, Vec3};
 use chronicles_mind::era::Age;
 use inventory::ItemKind;
+mod armour;
 mod mineral;
+pub use armour::Look;
 
 /// Pixels along each side of a picture.
 pub const SIDE: usize = 128;
@@ -268,6 +270,42 @@ fn pick(p: Vec3, stoned: bool) -> Hit {
     }
 }
 
+/// Aslant as a whole: the grip below, the point above.
+fn sword(p: Vec3, age: Age) -> Hit {
+    let y = p.y + 0.52;
+    let t = (y / 1.36).clamp(0., 1.);
+    let grip = |r: f32| capsule(p, Vec3::Y * -0.84, Vec3::Y * -0.56, r, r);
+    let leather = |p: Vec3| wood(p, Vec3::X, 0.42);
+    if age == Age::Stone {
+        // Flakes of flint set into both edges of a paddle.
+        let q = Vec3::new(p.x, y - 0.66, p.z);
+        let d = cuboid(q, Vec3::new(0.095, 0.66, 0.034), 0.03);
+        let k = ((y - 0.08) / 0.17).round().clamp(0., 6.);
+        let tooth = Vec3::new(p.x.abs() - 0.115, y - 0.08 - 0.17 * k, p.z);
+        let bite = cuboid(tooth, Vec3::new(0.065, 0.075, 0.018), 0.012)
+            .max(tooth.x + 0.5 * tooth.y.abs() - 0.062);
+        let all = near((d, wood(p, Vec3::Y, 0.85)), (grip(0.045), leather(p)));
+        return near(all, (bite * 0.7, stone(p, Vec3::new(0.24, 0.25, 0.28))));
+    }
+    let (wide, thick) = if age == Age::Classical {
+        // Narrow above the hilt and broad before the point.
+        let swell = 0.095 + 0.028 * (std::f32::consts::TAU * (t - 0.30)).sin();
+        (swell * (1. - ((t - 0.70) / 0.30).max(0.).powi(2)), 0.026)
+    } else {
+        ((0.105 - 0.045 * t) * (1. - ((t - 0.86) / 0.14).max(0.).powi(2)), 0.024)
+    };
+    // Two faces that meet in an edge on either side.
+    let flat = (p.x.abs() / wide.max(0.004) + p.z.abs() / thick - 1.) * thick;
+    let blade = flat.max((y - 0.68).abs() - 0.68) * 0.6;
+    let edge = (p.x.abs() / wide.max(0.004)).clamp(0., 1.);
+    let mut all = near((blade, iron(p, 0.45 + 0.55 * edge)), (grip(0.040), leather(p)));
+    let cross = if age == Age::Classical { 0.15 } else { 0.27 };
+    let guard = cuboid(p + Vec3::Y * 0.53, Vec3::new(cross, 0.030, 0.042), 0.02);
+    let knob = egg(p + Vec3::Y * 0.89, Vec3::new(0.075, 0.062, 0.050));
+    all = near(all, (guard, iron(p, 0.2)));
+    near(all, (knob, iron(p, 0.2)))
+}
+
 fn round_wood(p: Vec3, half: f32, r: f32) -> Hit {
     let radius = Vec2::new(p.y, p.z).length();
     let rough = 0.020 * grain(Vec3::new(p.x * 3., p.y * 13., p.z * 13.));
@@ -312,6 +350,74 @@ fn berry(p: Vec3, at: Vec3, r: f32) -> Hit {
         q.length() - r + dent,
         stuff(0.74 * ripe, 0.10 * ripe, 0.07 * ripe, 0.62),
     )
+}
+
+fn plant(p: Vec3, crop: chronicles_core::farm::Crop) -> Hit {
+    use chronicles_core::farm::Crop::*;
+    let mut all = (9., stuff(0., 0., 0., 0.));
+    match crop {
+        Grain => {
+            let gold = stuff(0.86, 0.60, 0.20, 0.12);
+            for lean in [-0.34_f32, 0., 0.34] {
+                let foot = Vec3::new(lean * 0.25, -0.72, 0.);
+                let neck = Vec3::new(lean, 0.12, 0.04 * lean);
+                all = near(all, (capsule(p, foot, neck, 0.022, 0.018), stuff(0.72, 0.56, 0.24, 0.05)));
+                let up = (neck - foot).normalize();
+                for k in 0..5 {
+                    for side in [-1., 1.] {
+                        let at = neck + up * (0.04 + 0.11 * k as f32) + Vec3::X * side * 0.055;
+                        all = near(all, (egg(p - at, Vec3::new(0.05, 0.085, 0.05)), gold));
+                    }
+                }
+                let tip = neck + up * 0.62;
+                all = near(all, (egg(p - tip, Vec3::new(0.04, 0.10, 0.04)), gold));
+            }
+        }
+        Cabbage => {
+            let r = (p - Vec3::new(0., -0.05, 0.)).length();
+            let turn = p.z.atan2(p.x);
+            let folds = 0.022 * (turn * 5. + p.y * 6.).sin() + 0.012 * noise(p * 9.);
+            all = (
+                (r - 0.44 + folds) * 0.7,
+                stuff(0.46 + 2. * folds, 0.70 + 2. * folds, 0.30, 0.10),
+            );
+            for k in 0..6 {
+                let turn = Quat::from_rotation_y(k as f32 * 1.047) * Quat::from_rotation_z(-0.35);
+                let at = turn * Vec3::new(0.46, -0.26, 0.);
+                let q = turn.inverse() * (p - at);
+                let d = egg(q, Vec3::new(0.30, 0.07, 0.25));
+                all = near(all, (d * 0.8, stuff(0.30, 0.54, 0.20, 0.08)));
+            }
+        }
+        Flax => {
+            for (x, high) in [(-0.36_f32, 0.42), (-0.1, 0.62), (0.16, 0.5), (0.4, 0.34)] {
+                let top = Vec3::new(x, high, 0.1 * x);
+                let foot = Vec3::new(x * 0.2, -0.75, 0.);
+                all = near(all, (capsule(p, foot, top, 0.02, 0.014), stuff(0.44, 0.62, 0.26, 0.05)));
+                for k in 0..5 {
+                    let a = k as f32 * 1.257;
+                    let at = top + Vec3::new(a.cos(), 0.35, a.sin()) * 0.10;
+                    let petal = egg(p - at, Vec3::new(0.085, 0.045, 0.085));
+                    all = near(all, (petal, stuff(0.30, 0.44, 0.86, 0.10)));
+                }
+                all = near(all, ((p - top - Vec3::Y * 0.05).length() - 0.035, stuff(0.92, 0.80, 0.36, 0.1)));
+            }
+        }
+        Beans => {
+            for (k, x) in [-0.30_f32, 0.04, 0.36].into_iter().enumerate() {
+                let bend = |t: f32| Vec3::new(x + 0.14 * (t * 3.1).sin(), 0.5 - 1.0 * t, 0.06 * k as f32);
+                let green = stuff(0.36, 0.62, 0.20, 0.16);
+                for s in 0..5 {
+                    let (a, b) = (s as f32 / 5., (s + 1) as f32 / 5.);
+                    let mid = bend((a + b) / 2.);
+                    all = near(all, (capsule(p, bend(a), bend(b), 0.075, 0.075), green));
+                    all = near(all, ((p - mid).length() - 0.105, green));
+                }
+            }
+            all = near(all, leaf(p, Vec3::new(0., 0.60, 0.), Quat::from_rotation_x(0.6)));
+        }
+    }
+    all
 }
 
 fn leaf(p: Vec3, at: Vec3, turn: Quat) -> Hit {
@@ -463,6 +569,8 @@ fn scene(item: ItemKind, age: Age, p: Vec3) -> Hit {
     match item {
         ItemKind::Axe => axe(p, stoned),
         ItemKind::Pick => pick(p, stoned),
+        ItemKind::Sword => sword(p, age),
+        ItemKind::Gear(look) => armour::scene(look, age, p),
         ItemKind::Handle => {
             let (d, s) = haft(p);
             (d, s)
@@ -595,6 +703,21 @@ fn scene(item: ItemKind, age: Age, p: Vec3) -> Hit {
             all = near(all, (tie, stuff(0.70, 0.55, 0.30, 0.05)));
             all
         }
+        ItemKind::Bandage => {
+            // A roll of cloth with the end hanging out of it.
+            let r = Vec2::new(p.y, p.z).length();
+            let turn = p.y.atan2(p.z) / std::f32::consts::TAU;
+            let weave = 0.90 + 0.10 * (p.x * 95.).sin() * ((turn * 260.).sin());
+            let wound = 0.5 + 0.5 * ((r * 17. - turn) * std::f32::consts::TAU).sin();
+            let side = p.x.abs() > 0.265;
+            let light = if side { 0.62 + 0.38 * wound } else { weave };
+            let linen = |k: f32| stuff(0.86 * k, 0.80 * k, 0.67 * k, 0.04);
+            let roll = log(p, 0.27, 0.42 + 0.012 * (turn * 6.).sin()) * 0.85;
+            let q = p - Vec3::new(0., -0.40, 0.38);
+            let q = q - Vec3::Y * 0.05 * (q.z * 7.).sin();
+            let end = cuboid(q, Vec3::new(0.262, 0.018, 0.40), 0.012) * 0.8;
+            near((roll, linen(light)), (end, linen(0.94 * weave)))
+        }
         ItemKind::Clay => {
             // A lump pressed by hand, and two that came off it.
             let lump = |at: Vec3, r: Vec3, k: f32| {
@@ -623,6 +746,7 @@ fn scene(item: ItemKind, age: Age, p: Vec3) -> Hit {
                 ),
             )
         }
+        ItemKind::Seed(crop) => plant(p, crop),
         ItemKind::Cord => coil(p),
         ItemKind::Fruit => {
             let top = Vec3::new(0.02, 0.62, 0.);
@@ -663,6 +787,8 @@ fn view(item: ItemKind) -> (Quat, f32) {
     match item {
         ItemKind::Axe | ItemKind::Handle => (q(0.10, -0.42, -0.62), 0.80),
         ItemKind::Pick => (q(0.12, -0.35, -0.55), 0.84),
+        ItemKind::Sword => (q(0.10, -0.40, -0.72), 0.88),
+        ItemKind::Gear(look) => armour::view(look),
         ItemKind::Plank => (q(0.55, 0.55, 0.), 0.94),
         ItemKind::Wood => (q(0.42, 0.72, 0.), 0.92),
         ItemKind::WallFrame => (q(0.16, 0.50, 0.), 0.92),
@@ -675,6 +801,8 @@ fn view(item: ItemKind) -> (Quat, f32) {
         ItemKind::Branch => (q(0., -0.25, -0.30), 0.93),
         ItemKind::Fibre => (q(0.10, 0., -0.38), 0.86),
         ItemKind::Fruit => (q(0.22, 0., 0.), 0.88),
+        ItemKind::Seed(_) => (q(0.24, 0.3, 0.), 0.92),
+        ItemKind::Bandage => (q(0.45, 0.62, 0.), 0.88),
     }
 }
 

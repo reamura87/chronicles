@@ -33,6 +33,30 @@ fn affection(s: &Society, npc: &CharacterId, player: &CharacterId) -> f32 {
 }
 
 #[test]
+fn there_is_always_something_to_choose() {
+    let (mut s, _) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| p.age(s.date) > 20);
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for turn in 0..6 {
+        let lines = conv.own_options(&s);
+        assert_eq!(lines.len(), 3);
+        let apart: std::collections::BTreeSet<_> = lines.iter().collect();
+        assert_eq!(apart.len(), 3, "{lines:?}");
+        assert_eq!(lines, conv.own_options(&s));
+        let asked = conv.options(&s);
+        assert!(asked.starts_with(&conv.ahead(&s)) && asked.contains("Indonesian"));
+        if conv.ended {
+            break;
+        }
+        let line = lines[turn % 2].clone();
+        seen.extend(lines);
+        talk(&mut s, &mut conv, &line);
+    }
+    assert!(seen.len() > 5, "{seen:?}");
+}
+
+#[test]
 fn spamming_compliments_cannot_buy_affection() {
     let (mut s, player) = world(Era::Medieval, Rank::Commoner);
     let npc = someone(&s, |p| {
@@ -802,4 +826,178 @@ fn intimidate_coerces_fearful_npc_and_stops_leaving() {
         s.get(&npc).unwrap().bonds.get(&player).unwrap().fear > fear_before + 0.15,
         "intimidation should noticeably raise fear"
     );
+}
+
+#[test]
+fn somebody_who_knows_nothing_is_left_in_peace() {
+    let (mut s, _) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    talk(&mut s, &mut conv, "Halo, saya baru di sini");
+    let mut turns = 0;
+    let mut last = String::new();
+    while !conv.ended {
+        let line = ["saya tidak tahu", "entahlah", "tidak tahu juga"][turns % 3];
+        let p = conv.prepare(&s, line);
+        assert!(p.analysis.shrugs && p.moment.contains("DROP IT"));
+        let out = conv.commit(&mut s, p, None);
+        assert!(!out.stance.is_hostile(), "{:?}: {}", out.stance, out.reply);
+        assert!(!out.reply.contains('?'), "{}", out.reply);
+        last = out.reply;
+        turns += 1;
+        assert!(turns < 6, "still asking");
+    }
+    assert!(turns >= 2);
+    let low = last.to_lowercase();
+    assert!(
+        ["pamit", "permisi", "sampai jumpa"].iter().any(|w| low.contains(w)),
+        "{last}"
+    );
+    // Let go, they hold nothing against it.
+    let out = talk(&mut s, &mut conv, "oke baik");
+    assert!(out.ended && out.pressing.is_none(), "{:?}", out.pressing);
+    let topics = &s.get(&npc).unwrap().memory.topics;
+    assert!(topics.iter().all(|t| !t.label.contains("tahu")), "{topics:?}");
+}
+
+#[test]
+fn a_talk_does_not_go_on_for_ever() {
+    let (mut s, _) = world(Era::Medieval, Rank::Commoner);
+    let all: Vec<CharacterId> = s
+        .living()
+        .filter(|p| !p.is_player && p.age(s.date) > 20)
+        .map(|p| p.id.clone())
+        .take(12)
+        .collect();
+    let lines = [
+        "Hari ini ramai sekali jalannya",
+        "Aku datang dari utara minggu lalu",
+        "Rumah di sana dibangun dari kayu",
+        "Aku suka roti yang masih hangat",
+        "Kemarin ada anak kucing di depan pintu",
+        "Kakakku pandai bernyanyi",
+        "Sepatuku sudah bolong",
+        "Malam di sini terasa panjang",
+    ];
+    let mut turns = Vec::new();
+    for npc in all {
+        let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+        let mut n = 0;
+        while !conv.ended && n < 40 {
+            talk(&mut s, &mut conv, lines[n % lines.len()]);
+            n += 1;
+        }
+        turns.push(n);
+    }
+    println!("{turns:?}");
+    assert!(turns.iter().all(|n| (2..=20).contains(n)), "{turns:?}");
+}
+
+#[test]
+fn the_voice_does_not_begin_every_line_alike_and_says_goodbye() {
+    let (mut s, _) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    let says = |conv: &mut Conversation, s: &mut Society, line: &str, raw: &str| {
+        let raw = raw.to_owned();
+        conv.say(s, line, |_, _, _| {
+            Some(Spoken {
+                reading: None,
+                reply: raw,
+                gesture: String::new(),
+                body: Vec::new(),
+            })
+        })
+    };
+    let out = says(&mut conv, &mut s, "Halo", "[smile] Maka, siapa kau?");
+    assert_eq!(out.reply, "Siapa kau?");
+    let out = says(&mut conv, &mut s, "Aku pendatang", "[calm] Jadi kau orang baru.");
+    assert_eq!(out.reply, "Jadi kau orang baru.");
+    let out = says(&mut conv, &mut s, "Ya, dari utara", "Jadi begitu ceritanya.");
+    assert_eq!(out.reply, "Begitu ceritanya.");
+    let out = says(&mut conv, &mut s, "Selamat tinggal", "Makanan masih hangat.");
+    assert!(out.reply.starts_with("Makanan masih hangat. "), "{}", out.reply);
+}
+
+#[test]
+fn villagers_pass_on_only_what_can_be_called_a_topic() {
+    let (s, player) = world(Era::Medieval, Rank::Noble);
+    let name = s.get(&player).unwrap().name.to_lowercase();
+    for bad in [
+        &format!("lady {name}"),
+        "tentu mulia merasa hidup",
+        "subuh punggungku pegal semua",
+        "lord",
+    ] {
+        assert!(!s.speakable(bad), "{bad}");
+    }
+    for good in ["jembatan batu", "kapal", "pohon tua"] {
+        assert!(s.speakable(good), "{good}");
+    }
+}
+
+#[test]
+fn a_greeting_gets_the_answer_it_asks_for() {
+    use chronicles_mind::dialogue::among;
+    let (mut s, _) = world(Era::Medieval, Rank::Commoner);
+    let all: Vec<CharacterId> = s
+        .living()
+        .filter(|p| !p.is_player && p.age(s.date) > 20)
+        .map(|p| p.id.clone())
+        .take(8)
+        .collect();
+    let mut seen = [0; 2];
+    for a in &all {
+        for b in all.iter().filter(|b| *b != a) {
+            for seed in 0..4 {
+                let Some(saying) = among::greets(&s, a, b, seed) else {
+                    continue;
+                };
+                let hears = Conversation::between(&mut s, b, a, 0.0).unwrap();
+                let p = hears.hear(&s, &saying);
+                let Some(says) = hears.answers(&s, &saying, &p) else {
+                    continue;
+                };
+                let reply = says.reply;
+                if saying.raw.contains("Mau ke mana?") {
+                    seen[0] += 1;
+                    assert!(!reply.contains("Sehat") && !reply.contains("Kau sendiri"), "{reply}");
+                } else if saying.raw.contains("Sehat?") {
+                    seen[1] += 1;
+                    assert!(!reply.contains("ke mana-mana"), "{reply}");
+                }
+            }
+        }
+    }
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+}
+
+#[test]
+fn nobody_asks_twice_in_a_row() {
+    let (mut s, _) = world(Era::Medieval, Rank::Commoner);
+    let npc = someone(&s, |p| p.rank == Rank::Commoner && p.age(s.date) > 20);
+    let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+    let says = |conv: &mut Conversation, s: &mut Society, line: &str, raw: &str| {
+        let raw = raw.to_owned();
+        conv.say(s, line, |_, _, _| {
+            Some(Spoken {
+                reading: None,
+                reply: raw,
+                gesture: String::new(),
+                body: Vec::new(),
+            })
+        })
+    };
+    let out = says(&mut conv, &mut s, "Halo", "Halo juga. Kau dari mana?");
+    assert_eq!(out.reply, "Halo juga. Kau dari mana?");
+    let raw = "[calm] Tidak apa-apa. Aku hanya ingin tahu apakah kau suka ikan. Kau punya rumah?";
+    let out = says(&mut conv, &mut s, "Saya tidak tahu", raw);
+    assert_eq!(out.reply, "Tidak apa-apa.");
+    // With nothing left the mind answers by itself.
+    let out = says(&mut conv, &mut s, "entahlah", "Apa kau pernah ke pasar?");
+    assert!(!out.reply.is_empty() && !out.reply.contains("pasar?"), "{}", out.reply);
+    // While it is still being said, too.
+    let stance = out.stance;
+    let half = conv.perform(&s, stance, &Default::default(), "Baik. Apa kau mau", true);
+    assert_eq!(half.text().trim(), "Baik.");
 }

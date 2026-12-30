@@ -485,6 +485,32 @@ pub(super) fn extra_wood(out:&mut Batch,c:&direct::Control,key:(i32,i32)){
 }
 // Far terrain has no wood mesh. Keep a tapered stem and sparse branch
 // sprays together in the canopy batch instead of drawing orphaned leaves.
+/// A tree beyond the live grid, with sprays of leaves all round it and a
+/// shape one can tell its kind by.
+fn far_crown(out:&mut Cards,root:Vec3,(height,radius):(f32,f32),species:Species,h:f32,color:Vec3) {
+    let tile=species.spray()*4;
+    let needles=matches!(species,Pine|Spruce);
+    let low=if needles {0.17} else if matches!(species,Palm|Acacia) {0.68} else {0.34};
+    let count=if needles {15} else {13};
+    for i in 0..count {
+        let f=(i as f32+0.5)/count as f32;
+        let own=(h*311.+i as f32*7.13).sin()*0.5+0.5;
+        let (sn,cs)=(h*37.3+i as f32*2.39996).sin_cos();
+        let d=Vec3::new(cs,0.,sn);
+        // How far the crown reaches out at that height.
+        let wide=radius*if needles {1.06*(1.-f)+0.12} else {(1.-(1.7*f-0.72).powi(2)).max(0.09).sqrt()};
+        let at=root+Vec3::Y*height*(low+(0.93-low)*f)+d*wide*0.22;
+        let rise=if needles {-0.18+0.5*f} else {0.16+0.62*f+0.24*own};
+        let axis=(d+Vec3::Y*rise)*wide*(0.86+0.28*own);
+        let side=(d.cross(Vec3::Y)+Vec3::Y*(own-0.5)*0.5)*wide*0.62;
+        let light=color*(0.56+0.62*f+0.16*own);
+        out.card(tile+i%4,at,axis,side,light);
+        // One across it, so that it is not a line from the side.
+        out.card(tile+(i+2)%4,at+axis*0.3,Vec3::Y*wide*(0.52+0.3*own)+d*wide*0.2,side*0.94,light*1.06);
+    }
+    out.card(tile+3,root+Vec3::Y*height*0.8,Vec3::Y*height*0.23,Vec3::new(h.cos(),0.,h.sin())*radius*0.42,color*1.2);
+}
+
 fn distant_grove(key:(i32,i32),c:&direct::Control)->Cards {
     let mut out=Cards::default();
     let mut add=|tree:Tree| {
@@ -685,11 +711,12 @@ pub fn stream(
     }
     let (x, z) = terrain::focus(&rig, view.as_deref());
     let desert = control.water.desert;
+    let most=settings.as_deref().is_some_and(|s|s.lod_quality==settings::LodQuality::Max);
     let (near_r, canopy_r, shrub_r) = settings.as_deref().map_or((1, i32::MAX, i32::MAX), |s| {
         (
-            if s.world_detail==0 {s.lod_quality.near_canopy_radius()} else {s.detail_radius()},
+            if s.world_detail==0 && !most {s.lod_quality.near_canopy_radius()} else {s.detail_radius()},
             s.lod_quality.canopy_radius().max(s.chunk_radius()),
-            if s.world_detail==0 {s.lod_quality.shrub_radius()} else {s.detail_radius()},
+            if s.world_detail==0 && !most {s.lod_quality.shrub_radius()} else {s.detail_radius()},
         )
     });
     let material = cache
@@ -738,11 +765,13 @@ pub fn stream(
                     }
                     let base=root+Vec3::Y*height*if pine {0.19} else if matches!(species,Palm|Acacia) {0.67} else {0.39};
                     let axis=Vec3::Y*(height+root.y-base.y);
+                    if most {continue;}
                     line.card(tile+(h*3.99) as usize,base,axis+d*radius*(h-0.5),d*radius,color);
                     let flank=d.cross(Vec3::Y);
                     line.card(tile+(h*7.) as usize%4,base+axis*0.12,axis*0.57+flank*radius*0.72,
                         d*radius*0.85,color*0.84);
                 }
+                if most {far_crown(&mut line,root,(height,radius),species,h,color);}
             }
             let mut mesh=line.mesh();
             mesh.asset_usage=bevy::asset::RenderAssetUsages::RENDER_WORLD;

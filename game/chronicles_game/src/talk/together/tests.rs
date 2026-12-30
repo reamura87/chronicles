@@ -167,10 +167,14 @@ fn the_row_of_touches_opens_with_tab_and_leaves_digits_to_words() {
     regard(&mut app, WIFE, dear);
     frame(&mut app, 16);
     keys(&mut app, &[KeyCode::Enter], 16);
-    // Digits are letters as long as the row is closed.
-    press(&mut app, Key::Character("3".into()), Some("3"));
+    // Digits are letters as long as the row is closed. Alone they choose a
+    // line.
+    for key in ["a", "3"] {
+        press(&mut app, Key::Character(key.into()), Some(key));
+    }
     frame(&mut app, 16);
-    assert_eq!(session(&app).unwrap().input, "3");
+    assert_eq!(session(&app).unwrap().input, "a3");
+    press(&mut app, Key::Backspace, None);
     press(&mut app, Key::Backspace, None);
     press(&mut app, Key::Tab, None);
     frame(&mut app, 16);

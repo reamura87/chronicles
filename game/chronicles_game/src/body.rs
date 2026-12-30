@@ -38,7 +38,7 @@ const FIGURE: usize = bone::COUNT;
 
 /// A joint of the skin, by its number in [`chronicles_motion::bone`].
 #[derive(Component)]
-pub(crate) struct Joint(pub(super) usize);
+pub(crate) struct Joint(pub(crate) usize);
 
 pub(super) fn bind(
     commands: &mut Commands,
@@ -70,7 +70,7 @@ pub(super) fn attach(mesh: &mut Mesh, blend: Vec<Blend>) {
 }
 
 /// The skin of the trunk between two heights, for what is worn there.
-pub(super) fn trunk(p: Profile, high: std::ops::Range<f32>) -> Vec<(Vec3, Blend)> {
+pub(crate) fn trunk(p: Profile, high: std::ops::Range<f32>) -> Vec<(Vec3, Blend)> {
     let own = carriers().skip(carriers().len() - POINTS.len());
     POINTS
         .iter()

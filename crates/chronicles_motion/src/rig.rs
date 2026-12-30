@@ -85,6 +85,8 @@ pub struct Skeleton {
     /// How much further out than usual the arms hang, in radians, for the
     /// flanks that are in between.
     pub flank: f32,
+    /// How large the head is against the body, next to a grown up's.
+    pub head: f32,
 }
 
 /// The sole is this far under the ankle.
@@ -226,7 +228,14 @@ impl Skeleton {
             old: 0.,
             limbs: [1.; 4],
             flank: 0.,
+            head: 1.,
         }
+    }
+
+    /// The same bones under a head of another size, as children have it.
+    pub fn headed(mut self, head: f32) -> Self {
+        self.head = head;
+        self
     }
 
     /// The same bones in a body that has grown fat, thin or old.

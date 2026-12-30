@@ -106,7 +106,7 @@ impl Trail {
     }
 }
 
-fn bearing(v: Vec2) -> &'static str {
+pub(crate) fn bearing(v: Vec2) -> &'static str {
     let k = (v.x.atan2(-v.y) * 4. / std::f32::consts::PI).round() as i32;
     [
         "utara",

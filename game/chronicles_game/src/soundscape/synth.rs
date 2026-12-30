@@ -304,8 +304,6 @@ impl Mixer {
             *level += (target - *level)
                 * if i == MASTER {
                     0.0028
-                } else if i == DREAD {
-                    0.0005
                 } else {
                     0.00014
                 };
@@ -315,13 +313,10 @@ impl Mixer {
         let a = self.birds[0].sing(&mut self.rand) * self.gains[BIRDS];
         let b = self.birds[1].sing(&mut self.rand) * self.gains[BIRDS];
         let step = self.step.sample(&mut self.rand);
-        let much = self.gains[DREAD];
-        let [near, wide] = self.dread.sample(&mut self.rand, much);
+        let near = self.dread.sample(&mut self.rand);
         let fauna_s = self.fauna.sample();
         let timber_s = self.timber.sample(&mut self.rand);
         let horses = self.horses.sample();
-        // The world goes dull in ears that ring.
-        let dull = 1. - 0.80 * much;
         let bass = self.rumble.low(self.rand.next(), 0.034);
         let thunder = (bass - self.sub.low(bass, 0.009)) * self.gains[THUNDER] * 1.04;
         let blaze = self.blaze.sample(&mut self.rand, self.gains[FIRE], t);
@@ -340,14 +335,17 @@ impl Mixer {
                 * (TAU * t * (3710. + 213. * side)).sin()
                 * (0.64 + 0.36 * (1.6 * t + side).cos())
                 * self.gains[INSECTS];
-            *sample = (((noise + birds + insects + thunder + fauna_s[i]) * dull
+            *sample = ((noise
+                + birds
+                + insects
+                + thunder
+                + fauna_s[i]
                 + timber_s[i]
                 + horses[i]
                 + blaze[i]
                 + crowd[i]
                 + step * (1. + side * self.step.pan)
-                + near
-                + side * wide)
+                + near)
                 * self.gains[MASTER])
                 .clamp(-0.98, 0.98);
         }

@@ -98,7 +98,14 @@ impl Place {
             self.goes(1);
         }
         let open = self.f.society.board.open.as_ref().unwrap();
-        assert!(open.finished(), "{calling:?}: {open:?}");
+        assert!(
+            open.finished(),
+            "{calling:?}: {open:?} alive {} {:?} {:?} {}",
+            identity::alive(&self.eng, &direct::actor(0)),
+            self.at(0),
+            self.chores.prompt(0, self.at(0), &self.c).map(|p| (p.to, p.near, p.bears)),
+            self.chores.trace(0)
+        );
         self.f.society.pay_out(&boss).unwrap();
     }
 }
@@ -129,9 +136,9 @@ fn a_day(era: Era) {
     let id = direct::actor(keeper);
     let ware = RAW.into_iter().find(|w| p.eng.world().wares(&id, *w) > 0);
     let ware = ware.unwrap();
-    assert!(deal(&mut p.eng, 0, keeper, ware));
+    assert!(deal(&mut p.eng, 0, keeper, ware, ware.price()));
     assert!(purse(&p) < had);
-    assert!(deal(&mut p.eng, keeper, 0, ware));
+    assert!(deal(&mut p.eng, keeper, 0, ware, ware.price()));
     assert_eq!(purse(&p), had);
     // Night: nobody trades, and everybody is home.
     p.skips_to(18);
@@ -162,4 +169,41 @@ fn a_market_day_in_a_classical_town() {
 #[test]
 fn a_market_day_in_a_medieval_town() {
     a_day(Era::Medieval);
+}
+
+/// What was taken from a bandit is sold at a stall, one piece after another,
+/// and the best of it comes first.
+#[test]
+fn loot_is_sold_at_a_stall_for_what_it_is_worth() {
+    let mut p = place(Era::Medieval);
+    let id = direct::actor(0);
+    let bandit = direct::actor(3);
+    let origin = profile::Origin { lineage: 0, region: 0 };
+    let mut look = profile::Profile::from_origin(profile::SEED, &bandit, origin);
+    look.era = Era::Medieval;
+    look.born_dressed();
+    p.f.gear.outfits(&bandit, look);
+    let slots: Vec<_> = p.f.gear.rack(&bandit).unwrap().worn.keys().copied().collect();
+    for slot in slots {
+        p.f.gear.takes(&bandit, slot, &id);
+    }
+    let count = p.f.gear.bag(&id).len();
+    assert!(count >= 2);
+    p.bazaar.list(&p.eng, (&p.chores, &p.f), 0, 0);
+    let mut last = u64::MAX;
+    for left in (0..count).rev() {
+        let offer = p.bazaar.offers[BUYS];
+        let Good::Piece(k) = offer.good else {
+            panic!("{offer:?}");
+        };
+        assert!(offer.price <= last && offer.price > 0);
+        last = offer.price;
+        let had = p.eng.world().resources.balance(&id).unwrap_or(0);
+        assert_eq!(sell(&mut p.eng, &mut p.f, 0, k, offer.price + 1), "Harga berubah. Periksa tawaran terbaru.");
+        assert_eq!(sell(&mut p.eng, &mut p.f, 0, k, offer.price), "");
+        let has = p.eng.world().resources.balance(&id).unwrap();
+        assert_eq!(has, had + offer.price);
+        assert_eq!(p.f.gear.bag(&id).len(), left);
+        p.bazaar.list(&p.eng, (&p.chores, &p.f), 0, 0);
+    }
 }

@@ -931,11 +931,10 @@ impl Timber {
             });
         }
         let by_hand = |node: NodeId, at: Vec3, item: ItemKind| {
-            let axes = engine.world().harvest.goods(&direct::actor(player)).axes;
             let action = &control.action;
             Aim {
                 done: if action.target() == Some(node) {
-                    action.share(axes)
+                    action.share()
                 } else {
                     0.
                 },
@@ -966,18 +965,13 @@ impl Timber {
         let (node, _) = Self::nearest_standing_tree(control, at, TREE_REACH)?;
         let top = above(control.local(node.position()), 2.1);
         let hits = self.tree_hits.get(&node).copied().unwrap_or(0);
-        let hand = self.night.is_none();
-        if hand && control.action.target() == Some(node) {
-            Some(by_hand(node, top, ItemKind::Wood))
-        } else if has_axe {
+        if has_axe {
             Some(Aim {
                 done: f32::from(hits) / f32::from(TREE_HITS),
                 ..aim(top, ItemKind::Axe)
             })
-        } else if hand {
-            (!control.water.ecology.sprouted(node)).then(|| by_hand(node, top, ItemKind::Wood))
         } else {
-            (!bare).then(|| Aim {
+            (!bare && !control.water.ecology.sprouted(node)).then(|| Aim {
                 lacks: true,
                 ..aim(top, ItemKind::Axe)
             })

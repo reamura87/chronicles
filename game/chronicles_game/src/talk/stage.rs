@@ -729,7 +729,7 @@ pub(super) fn play(
                 t if t < 0. => (Cue::Surprised, 1.3),
                 _ => (Cue::Afraid, 1.4),
             });
-            let own = blade::killer(person, blade.armed(i), blade.haunted.filter(|_| i == me));
+            let own = blade::killer(person, blade.armed(i));
             let frets = own.map(|(cue, k)| (cue, k / 0.7)).or(flees).or(frets);
             // A load shows, and so does having run.
             let strains = |a: Gesture| a.afoot() || matches!(a, Gesture::Lift | Gesture::PutDown);
@@ -850,6 +850,17 @@ pub(super) fn play(
             } else {
                 let suffers = pains(&ailing, i);
                 let worst = suffers.into_iter().fold(0., f32::max);
+                // Idle gestures may occupy both hands for several seconds.
+                // When the cold dominates, reserve them for the rig's
+                // warming pose. Work, conversation and urgent reactions
+                // have their own paths and can still take the hands.
+                let warming = !lives && frets.is_none() && share.is_none()
+                    && person.zip(folk).is_some_and(|(p, f)| {
+                        let cold = p.body.cold;
+                        let rules = &f.society.rules.nature;
+                        cold.load >= rules.shelter_danger
+                            && cold.hypothermia(rules) >= worst
+                    });
                 let show = Showing {
                     stiff,
                     walking: pose.walking(),
@@ -864,13 +875,13 @@ pub(super) fn play(
                         .as_ref()
                         .map_or(0., |w| (0.8 * w.rain() + w.snow()).min(1.)),
                     hair,
-                    taken: taken || pose.hurries(),
+                    taken: taken || pose.hurries() || warming,
                     ..Showing::plain(cue, amount * 0.9, spell % 3)
                 };
                 part.fuss -= dt;
                 let well = worst < 0.25 && !ailing.busy(i);
                 let free = i != me && well && !taken && !pose.walking() && part.gestures.idle();
-                if free && part.fuss < 0. && hair.tied.is_some() {
+                if free && !warming && part.fuss < 0. && hair.tied.is_some() {
                     // Not everybody at the same time, and seldom.
                     part.fuss = 8. + 14. * unit(who.seed, 985, part.clock as u64);
                     let at = pose.at();
@@ -1073,7 +1084,9 @@ pub(super) fn play(
                 // Keep dead face/pallor/fixed gaze, but let carry::borne drive the cradled body.
                 d.down = None;
             }
-            d.buried = i != me
+            // A child that is lost is not shown: they are simply gone.
+            d.buried = folk.is_some_and(|f| f.minor(i) && !f.lives(i))
+                || i != me
                 && folk.is_some_and(|f| {
                     let p = f.society.get(f.mind(i));
                     p.and_then(|p| p.death)

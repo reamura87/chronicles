@@ -32,10 +32,12 @@ use std::collections::BTreeMap;
 mod abroad;
 mod ai;
 pub(crate) mod aloft;
-mod bazaar;
+pub(crate) mod bazaar;
+mod campfire;
 pub(crate) mod carriage;
 pub(crate) mod chores;
 mod draft;
+pub(crate) mod farm;
 mod frame;
 pub(crate) mod hired;
 mod home;
@@ -487,7 +489,7 @@ impl Plugin for VillageBuild {
                     (bazaar::tend, hired::rings)
                         .after(chores::tend)
                         .run_if(resource_exists::<SimulationSession>),
-                    (bazaar::show, hired::camp).run_if(resource_exists::<Assets<Mesh>>),
+                    (bazaar::show, hired::camp, campfire::show.after(planet::rebase)).run_if(resource_exists::<Assets<Mesh>>),
                     hired::draw.after(materials::work),
                     bazaar::draw,
                 )
@@ -502,7 +504,22 @@ impl Plugin for VillageBuild {
                     .run_if(resource_exists::<direct::Control>),
             )
             .init_resource::<bazaar::Bazaar>()
-            .add_systems(Startup, (ui::spawn, hired::spawn, bazaar::spawn))
+            .init_resource::<farm::Farm>()
+            .add_systems(
+                Update,
+                (
+                    farm::input
+                        .after(hired::input)
+                        .before(direct::input)
+                        .before(materials::work),
+                    farm::tend.before(chores::tend),
+                    farm::panel,
+                    farm::show.run_if(resource_exists::<Assets<Mesh>>),
+                )
+                    .run_if(resource_exists::<SimulationSession>)
+                    .run_if(resource_exists::<direct::Control>),
+            )
+            .add_systems(Startup, (ui::spawn, hired::spawn, bazaar::spawn, farm::spawn))
             .add_systems(
                 Update,
                 (
@@ -992,6 +1009,10 @@ pub(super) fn rebuild_walk_area(control: &mut direct::Control, village: &Village
         &control.water,
         &control.building_obstacles,
     );
+    let lanes = town::lanes(village.town.as_ref());
+    if !std::sync::Arc::ptr_eq(&lanes, &control.lanes) {
+        control.lanes = lanes;
+    }
 }
 
 fn advance_construction(

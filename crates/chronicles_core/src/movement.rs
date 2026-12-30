@@ -1,7 +1,9 @@
 //! Fixed-step movement in the same integer plane used by perception.
 
 mod visits;
+mod lanes;
 mod navigation;
+pub use lanes::{Lanes, Tread};
 pub use visits::{NeedSite, NeedVisit, VisitOutcome, VisitPhase, choose_need_site};
 
 use chronicles_ids::CharacterId;
@@ -224,6 +226,55 @@ impl WorldState {
         state.stop();
         state.position = to;
         Ok(Some(WalkingStep { from, to, finished: true }))
+    }
+
+    /// Move along a surveyed road. In open country this is a single integer
+    /// interpolation independent of distance. In town each obstacle is checked
+    /// against the swept bounds of this short step (including both corners).
+    pub fn follow_road(
+        &mut self,
+        id: &CharacterId,
+        goal: GroundPoint,
+        pace: u32,
+        area: &WalkArea,
+    ) -> Result<Option<WalkingStep>, WorldError> {
+        self.require_walker(id)?;
+        let state = self
+            .spatial
+            .get_mut(id)
+            .ok_or_else(|| WorldError::CharacterNotPlaced(id.clone()))?;
+        let from = state.position;
+        if pace == 0 || goal == from || !area.bounds.contains(from) {
+            return Ok(None);
+        }
+        let length = (from.distance_squared(goal) - 1).isqrt() + 1;
+        let step = |a: i32, b: i32| {
+            let delta = i128::from(b) - i128::from(a);
+            let amount = (delta.abs() * i128::from(pace).min(length) + length / 2) / length;
+            (i128::from(a) + delta.signum() * amount) as i32
+        };
+        let to = GroundPoint {
+            x: step(from.x, goal.x),
+            z: step(from.z, goal.z),
+        };
+        if !area.bounds.contains(to)
+            || to == from
+            || area.obstacles.iter().any(|o| {
+                o.min.x <= from.x.max(to.x)
+                    && o.max.x >= from.x.min(to.x)
+                    && o.min.z <= from.z.max(to.z)
+                    && o.max.z >= from.z.min(to.z)
+            })
+        {
+            return Ok(None);
+        }
+        state.stop();
+        state.position = to;
+        Ok(Some(WalkingStep {
+            from,
+            to,
+            finished: to == goal,
+        }))
     }
 
     /// Explicit debug transport. Ordinary walking retains the one-step limit.

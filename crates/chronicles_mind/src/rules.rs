@@ -121,6 +121,10 @@ pub struct BodyRules {
     pub wounds: usize,
     /// How much sooner somebody mends who is looked after.
     pub care: f32,
+    /// How much sooner a wound closes under a clean dressing.
+    pub dressing: f32,
+    /// How many days of mending a whole night in a bed is worth.
+    pub night: f32,
     /// How much an illness eases in a day once it has turned.
     pub recover: f32,
     /// Chance in a day to fall ill for no reason that shows, from being out
@@ -166,6 +170,8 @@ impl Default for BodyRules {
             fester: 0.05,
             wounds: 6,
             care: 0.6,
+            dressing: 0.6,
+            night: 1.5,
             recover: 0.11,
             chill: 0.0025,
             soaked: 0.03,

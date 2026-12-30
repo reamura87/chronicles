@@ -64,7 +64,6 @@ fn a_stab_in_the_belly_kills_by_and_by_and_is_remembered() {
     frame(&mut app, 50);
     let down = ailing(&app).down(2).unwrap();
     assert!(down.gone && down.dead.is_some());
-    assert!(blade(&app).haunted.is_some());
     // The eyes stay open, and nothing brings them back.
     until(&mut app, 4, |_| false);
     let down = ailing(&app).down(2).unwrap();
@@ -235,7 +234,10 @@ fn killing_mid_conversation_via_y_closes_talk_and_stabs_partner() {
     keys(&mut app, &[KeyCode::Enter], 16);
     assert!(app.world().resource::<Talk>().session.is_some());
 
-    // Pressing Y with empty input opens the blade menu inside the conversation.
+    // Ctrl and Y open the blade menu inside the conversation.
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::ControlLeft);
     press(&mut app, Key::Character("y".into()), Some("y"));
     frame(&mut app, 16);
     assert_eq!(blade(&app).menu, Some(2));
@@ -259,20 +261,18 @@ fn killing_mid_conversation_via_y_closes_talk_and_stabs_partner() {
 }
 
 #[test]
-fn typing_word_starting_with_y_in_conversation_cancels_blade_menu_and_types_text() {
+fn a_y_that_is_typed_in_a_conversation_is_only_a_letter() {
     use super::super::tests::press;
     use bevy::input::keyboard::Key;
     let mut app = beside();
     keys(&mut app, &[KeyCode::Enter], 16);
     assert!(app.world().resource::<Talk>().session.is_some());
 
-    press(&mut app, Key::Character("y".into()), Some("y"));
-    frame(&mut app, 16);
-    assert_eq!(blade(&app).menu, Some(2));
-
-    press(&mut app, Key::Character("a".into()), Some("a"));
-    frame(&mut app, 16);
-    assert_eq!(blade(&app).menu, None);
+    for c in ["Y", "a", "y"] {
+        press(&mut app, Key::Character(c.into()), Some(c));
+        frame(&mut app, 16);
+        assert_eq!(blade(&app).menu, None, "after {c}");
+    }
     assert_eq!(
         app.world()
             .resource::<Talk>()
@@ -280,7 +280,7 @@ fn typing_word_starting_with_y_in_conversation_cancels_blade_menu_and_types_text
             .as_ref()
             .unwrap()
             .input,
-        "ya"
+        "Yay"
     );
 }
 

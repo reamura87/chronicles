@@ -162,6 +162,12 @@ pub struct Society {
     /// Those who keep watch over the place, and its wars.
     #[serde(default, skip_serializing_if = "crate::army::Army::is_empty")]
     pub army: crate::army::Army,
+    /// The towns around, and the war this one has begun.
+    #[serde(default, skip_serializing_if = "crate::foreign::Foreign::is_empty")]
+    pub foreign: crate::foreign::Foreign,
+    /// What the town holds against the player.
+    #[serde(default, skip_serializing_if = "crate::crime::Record::is_empty")]
+    pub record: crate::crime::Record,
     /// Current in-game time of day in minutes since midnight (`0..1440`),
     /// synced from the host simulation clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +261,8 @@ impl Society {
             favours: Vec::new(),
             board: Default::default(),
             army: Default::default(),
+            foreign: Default::default(),
+            record: Default::default(),
             clock_minutes: None,
             seat: None,
             fed: BTreeMap::new(),
@@ -438,6 +446,23 @@ impl Society {
         self.idx(id).map(move |i| &mut self.people[i])
     }
 
+    /// The words of a line but for the names of people in it: who is talked
+    /// to is not what is talked about.
+    pub fn without_names(&self, tokens: &[String]) -> Vec<String> {
+        let named = |t: &String| {
+            self.people
+                .iter()
+                .any(|p| p.name.split_whitespace().any(|n| n.to_lowercase() == *t))
+        };
+        tokens.iter().filter(|t| !named(t)).cloned().collect()
+    }
+
+    /// Whether this can be said in "we talked about ...".
+    pub fn speakable(&self, topic: &str) -> bool {
+        let tokens = self.without_names(&crate::lang::tokenize(topic));
+        crate::memory::extract_topic(&format!("about {topic}"), &tokens).is_some_and(|(label, _)| label == topic)
+    }
+
     pub fn name_of(&self, id: &CharacterId) -> String {
         self.get(id)
             .map_or_else(|| id.0.clone(), |p| p.name.clone())
@@ -584,8 +609,10 @@ impl Society {
             place: Place::Home,
             dispositions: Vec::new(),
             is_player: false,
+            rootless: false,
             psyche: Default::default(),
             body: crate::body::Body::of(crate::body::build(self.seed, key)),
+            bondage: None,
         };
         person.refresh_dispositions();
         person.psyche =
@@ -936,7 +963,7 @@ impl Society {
         }
         let spec = episode.deed.spec();
         let f = faith(self.people[li].faith);
-        let c = culture(self.people[li].culture);
+        let c = self.people[li].customs();
         let wrong = episode.deed.wrongness(f, c);
         // How much this touches me: myself, my kin, my friends, or a stranger.
         let touch = match &episode.target {

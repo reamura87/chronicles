@@ -14,7 +14,7 @@ fn vertex(@location(0) corner:vec3<f32>)->Varying {
     let p=centers[i];
     let right=view.world_from_view[0].xyz;
     let up=view.world_from_view[1].xyz;
-    let at=p.xyz+(right*corner.x+up*corner.y*0.84)*p.w;
+    let at=p.xyz+(right*corner.x*1.22+up*corner.y*0.84)*p.w;
     return Varying(view.clip_from_world*vec4<f32>(at,1.),corner.xy,wisps[i]);
 }
 
@@ -37,7 +37,9 @@ fn fragment(i:Varying)->@location(0) vec4<f32> {
     if r>=1. {discard;}
     let p=q*2.7+vec2<f32>(d.z*11.7,d.z*3.4-d.x*1.6);
     let swirl=0.66*turbulence(p)+0.34*turbulence(p*2.37+vec2<f32>(d.x,0.));
-    let fade=1.-smoothstep(0.02,0.84,r+0.36*(swirl-0.5));
-    let alpha=d.y*fade*(0.18+0.42*swirl)*(1.-smoothstep(0.67,1.,r));
-    return vec4<f32>(vec3<f32>(0.78,0.89,1.)*(0.18+0.89*d.w)*alpha,alpha);
+    // An uneven expanding fringe keeps successive wisps from
+    // resolving into separate round discs against the daylight sky.
+    let fade=1.-smoothstep(0.,0.83,r+0.68*(0.5-swirl));
+    let alpha=d.y*fade*(0.20+0.60*swirl)*(1.-smoothstep(0.67,1.,r));
+    return vec4<f32>(vec3<f32>(0.78,0.89,1.)*(0.18+1.45*d.w)*alpha,alpha);
 }

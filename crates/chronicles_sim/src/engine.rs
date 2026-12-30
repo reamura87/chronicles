@@ -146,6 +146,35 @@ impl SimulationEngine {
         Ok(receipt)
     }
 
+    /// See [`chronicles_core::WorldState::farm`].
+    pub fn farm(
+        &mut self,
+        actor: &chronicles_ids::CharacterId,
+        at: (i32, i32),
+        crop: chronicles_core::farm::Crop,
+    ) -> Result<chronicles_core::farm::Yield, chronicles_core::farm::FarmError> {
+        if self.is_paused() {
+            return Err(chronicles_core::farm::FarmError::Paused);
+        }
+        self.world.farm(actor, at, crop)
+    }
+
+    /// See [`chronicles_core::WorldState::abandon`].
+    pub fn abandon_bed(&mut self, actor: &chronicles_ids::CharacterId, at: (i32, i32)) -> bool {
+        !self.is_paused() && self.world.abandon(actor, at)
+    }
+
+    /// Whatever was planted grows up to this hour of the world.
+    pub fn grow_beds(&mut self, sky: impl FnOnce() -> (f32, bool)) {
+        let hour = self.tick() * 24 / u64::from(self.ticks_per_day()) + 1;
+        self.world.farm.grow(hour, sky);
+    }
+
+    /// See [`chronicles_core::WorldState::use_bandage`].
+    pub fn use_bandage(&mut self, actor: &chronicles_ids::CharacterId) -> bool {
+        !self.is_paused() && self.world.use_bandage(actor)
+    }
+
     pub fn mine_deposit(
         &mut self,
         actor: &chronicles_ids::CharacterId,
@@ -176,6 +205,11 @@ impl SimulationEngine {
         if self.is_paused() { return None; }
         let now = self.tick();
         self.world.pick(actor, patch, now, now.saturating_add(rest))
+    }
+
+    /// Spend one piece of carried wood, only on a running clock.
+    pub fn burn_firewood(&mut self, actor: &chronicles_ids::CharacterId) -> bool {
+        !self.is_paused() && self.world.burn_firewood(actor)
     }
 
     /// Give what somebody carries to a building, as far as it is wanted.
@@ -533,6 +567,25 @@ impl SimulationEngine {
         self.direct_steps.insert(actor.clone());
         self.events.push_back(WorldEvent::CharacterStepped { character: actor.clone(), step });
         Ok(true)
+    }
+
+    pub(crate) fn follow_road(
+        &mut self,
+        actor: &chronicles_ids::CharacterId,
+        goal: chronicles_core::GroundPoint,
+        pace: u32,
+        area: &chronicles_core::WalkArea,
+    ) -> Option<chronicles_core::WalkingStep> {
+        if self.is_paused() {
+            return None;
+        }
+        let step = self.world.follow_road(actor, goal, pace, area).ok()??;
+        self.direct_steps.insert(actor.clone());
+        self.events.push_back(WorldEvent::CharacterStepped {
+            character: actor.clone(),
+            step,
+        });
+        Some(step)
     }
 
     /// See [`chronicles_core::WorldState::begin_anew`].

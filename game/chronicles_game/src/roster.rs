@@ -590,56 +590,6 @@ pub(super) fn village_candidate_origins(seed: u64) -> Vec<(GroundPoint, HousePre
     out
 }
 
-/// Fast pure-math preview of up to 7 planned village hut centers (in metres)
-/// for the 2D World Seed Map in World Creation — zero global state mutation.
-pub(super) fn preview_village_spots(seed: u64) -> Vec<Vec2> {
-    let region = terrain::Region(seed);
-    let mut placed: Vec<Vec2> = Vec::with_capacity(7);
-    for (origin, _) in village_candidate_origins(seed) {
-        if placed.len() >= 7 {
-            break;
-        }
-        let cx = origin.x as f32 / 10.0;
-        let cz = origin.z as f32 / 10.0;
-        if cx.hypot(cz) < 12.0 {
-            continue;
-        }
-        if region.coast(cx, cz) < 8.0 {
-            continue;
-        }
-        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-        let mut wet = false;
-        for dx in [-3, 0, 3] {
-            for dz in [-3, 0, 3] {
-                let px = cx + dx as f32;
-                let pz = cz + dz as f32;
-                let h = region.procedural_height(px, pz);
-                if h <= terrain::WATER + 0.35
-                    || region.river_edge_dist(px, pz) < 1.4
-                    || region.lake_distance(px, pz) < 1.5
-                {
-                    wet = true;
-                    break;
-                }
-                min_y = min_y.min(h);
-                max_y = max_y.max(h);
-            }
-            if wet {
-                break;
-            }
-        }
-        if wet || max_y - min_y > 1.25 {
-            continue;
-        }
-        let pt = Vec2::new(cx, cz);
-        if placed.iter().any(|p| p.distance(pt) < 11.0) {
-            continue;
-        }
-        placed.push(pt);
-    }
-    placed
-}
-
 /// Customizable options passed from World Creation or CLI flags.
 #[derive(Clone, Debug)]
 pub(super) struct WorldOptions {
@@ -776,7 +726,65 @@ pub(super) fn build_procedural_world_with_options(
     if let Some(at) = candidates.iter().position(|&k| Some(society.people[k].sex) == sex) {
         candidates[..=at].rotate_right(1);
     }
-    candidates.truncate(target);
+    let spare = candidates.split_off(target.min(candidates.len()));
+    // At least two in five have nobody yet, men and women. Those who make
+    // room for them have a wife or a husband who does not live here either.
+    let single = |society: &Society, k: usize| {
+        let p = &society.people[k];
+        p.spouse.is_none() && p.age(today) <= 45
+    };
+    let mut free: Vec<usize> = spare.iter().copied().filter(|&k| single(&society, k)).collect();
+    let want = target * 2 / 5;
+    for sex in [chronicles_mind::soul::Sex::Female, chronicles_mind::soul::Sex::Male] {
+        loop {
+            let of = |k: usize| society.people[k].sex == sex;
+            let has = candidates.iter().skip(1).filter(|&&k| single(&society, k) && of(k)).count();
+            let Some(at) = free.iter().position(|&k| of(k)).filter(|_| has < want.div_ceil(2)) else {
+                break;
+            };
+            let here = |id: &CharacterId| candidates.iter().any(|&k| society.people[k].id == *id);
+            let gives = (1..candidates.len()).rev().find(|&i| {
+                let p = &society.people[candidates[i]];
+                p.spouse.as_ref().is_some_and(|s| !here(s))
+            });
+            let gives = gives.or_else(|| (1..candidates.len()).rev().find(|&i| !single(&society, candidates[i])));
+            let Some(i) = gives else { break };
+            candidates[i] = free.remove(at);
+        }
+        // A place with too few of them: some never married at all.
+        for i in 1..candidates.len() {
+            let k = candidates[i];
+            let of = |k: usize| society.people[k].sex == sex;
+            if candidates.iter().skip(1).filter(|&&k| single(&society, k) && of(k)).count() >= 2 {
+                break;
+            }
+            let p = &society.people[k];
+            let apart = p.spouse.as_ref().is_some_and(|s| !candidates.iter().any(|&k| society.people[k].id == *s));
+            if of(k) && apart && p.age(today) <= 45 {
+                let id = p.id.clone();
+                chronicles_mind::tie::unwed(&mut society, &id);
+            }
+        }
+        // Or somebody of the neighbourhood who never did moves in.
+        for &k in &spare {
+            let of = |k: usize| society.people[k].sex == sex;
+            let here = |id: &CharacterId| candidates.iter().any(|&k| society.people[k].id == *id);
+            if candidates.iter().skip(1).filter(|&&k| single(&society, k) && of(k)).count() >= 2 {
+                break;
+            }
+            let p = &society.people[k];
+            let fits = of(k) && p.age(today) <= 45 && !candidates.contains(&k);
+            if !fits || p.spouse.as_ref().is_some_and(here) {
+                continue;
+            }
+            let Some(i) = (1..candidates.len()).rev().find(|&i| !single(&society, candidates[i])) else {
+                break;
+            };
+            let id = p.id.clone();
+            chronicles_mind::tie::unwed(&mut society, &id);
+            candidates[i] = k;
+        }
+    }
 
     // A town has those who rule it, and they live in its castle.
     let ruled = opts.city && era > Era::Paleolithic;
@@ -1209,6 +1217,54 @@ pub(super) fn join(
     Ok(name)
 }
 
+/// A child of somebody who lives here goes about on their own feet from now
+/// on, and lives where their parent does.
+pub(super) fn raise(
+    roster: &mut Roster,
+    engine: &mut SimulationEngine,
+    folk: &mut folk::Folk,
+    control: &direct::Control,
+    mind: CharacterId,
+    parent: usize,
+) -> Result<usize, &'static str> {
+    let of = roster.entries.get(parent).cloned().ok_or("Tidak dikenal")?;
+    let person = folk.society.get(&mind).ok_or("Tidak dikenal")?;
+    let born = engine.date().year - i64::from(person.age(folk.society.date));
+    let at = engine
+        .world()
+        .spatial_state(&of.id)
+        .map_or(of.home, |s| s.position());
+    let idx = roster.entries.len();
+    join(roster, engine, folk, control, mind, at, of.hangout_spot)?;
+    let mut taken: BTreeSet<_> = roster.entries.iter().map(|e| (e.home.x, e.home.z)).collect();
+    let near = |p: GroundPoint, taken: &mut BTreeSet<(i32, i32)>| {
+        nearest_open_min(&control.area, p, taken, 10)
+    };
+    let home = near(of.home, &mut taken);
+    // Whoever is played may go on as their child one day.
+    let child = roster.entries[idx].id.clone();
+    let parents = folk.society.get(&folk.mind(idx).clone()).map(|p| p.parents.clone());
+    for k in (0..idx).filter(|&k| parents.iter().flatten().any(|p| p == folk.mind(k))) {
+        let parent = roster.entries[k].id.clone();
+        let kind = chronicles_core::KinshipKind::Biological;
+        let known = SimulationCommand::RecordParentage { parent, child: child.clone(), kind };
+        if let Err(e) = engine.execute(known) {
+            warn!("roster: {e}");
+        }
+    }
+    let entry = &mut roster.entries[idx];
+    entry.birth_year = born;
+    entry.role = LifeRole::Homemaker;
+    entry.home = home;
+    entry.home_building = of.home_building;
+    entry.yard_spot = of.yard_spot;
+    // Where the parent goes the child is not far.
+    entry.work_spot = near(of.yard_spot.unwrap_or(of.hangout_spot), &mut taken);
+    entry.routine_spots = of.routine_spots.iter().take(3).copied().collect();
+    roster.activate();
+    Ok(idx)
+}
+
 /// Whoever came last moves into one of the houses, and wakes and sleeps like
 /// everybody else.
 pub(super) fn settle(roster: &mut Roster, control: &direct::Control, village: &build::Village) {
@@ -1265,6 +1321,28 @@ fn sanitize_ascii(raw: &str, idx: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A place where everybody is married leaves nobody to get to know.
+    #[test]
+    fn some_of_every_place_have_nobody_yet() {
+        use chronicles_mind::soul::Sex;
+        let (mut all, mut free) = (0, 0);
+        for seed in 1..=6 {
+            let (.., folk) = super::build_procedural_world(seed, 20);
+            let today = folk.society.date;
+            let of = |sex: Sex| {
+                let minds = folk.minds_slice()[1..].iter();
+                let who = minds.filter_map(|id| folk.society.get(id));
+                who.filter(|p| p.sex == sex && p.spouse.is_none() && p.age(today) <= 45).count()
+            };
+            let (women, men) = (of(Sex::Female), of(Sex::Male));
+            println!("seed {seed}: {women} women and {men} men of 19 are single");
+            assert!(women >= 2 && men >= 2, "seed {seed}: {women} {men}");
+            all += 19;
+            free += women + men;
+        }
+        assert!((0.25..0.65).contains(&(free as f32 / all as f32)));
+    }
+
     use super::*;
 
     #[test]

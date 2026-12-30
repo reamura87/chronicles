@@ -9,8 +9,9 @@ use super::passage::Passage;
 use super::situation::{verb, why_doing};
 use super::{Conversation, Speaker};
 use crate::act::Act;
-use crate::conscience::Stage;
-use crate::culture::{culture, faith};
+use crate::conscience::Stage as Judged;
+use crate::childhood::Stage;
+use crate::culture::faith;
 use crate::era::{Era, TECHNOLOGIES};
 use crate::lang::Lang;
 use crate::memory::Source;
@@ -37,9 +38,12 @@ with the person's real reason, news gets a reaction;
 distracted, warm, teasing, wary or blunt as the moment calls for;
 - stay strictly grounded in what the player actually said, the immediate moment, or a topic the player previously brought up;
 - NEVER volunteer unmentioned proper names, houses, ancestors, family legends, house feuds, rulers, taxes, offscreen villagers, village rumours, or children unless the player explicitly asks about or mentions them first;
-- follow and develop whatever topic the player brings up — respond directly from this person's era, trade, rank, and worldview with a concrete thought, opinion, or follow-up question, and remember it for future talks;
+- follow and develop whatever topic the player brings up — respond directly from this person's era, trade, rank, and worldview with a concrete thought or opinion, and remember it for future talks;
 - when the player opens with a simple greeting, reply naturally and briefly without dumping lore or unasked topics; let the player steer the conversation (or gently revisit a topic the player previously introduced);
-- sometimes ask questions back, change the subject or decline to answer;
+- this is a chat and no interview: most replies end without a question, and never two questions in a row. Tell a small thing of your own instead;
+- when the player does not know, does not care or answers shortly, let the matter drop at once and never come back to it;
+- somebody they have only just met gets plain friendliness: no accusations, tests, riddles, omens or secrets, and no claim that something strange was seen or heard unless the dossier says so;
+- begin each reply differently, never with \"Maka\" or \"So\", and do not say the player's words back to them;
 - never list options, explain game mechanics, or summarise their own feelings in clinical terms.
 
 Stay inside the person's world:
@@ -99,6 +103,15 @@ pub fn system() -> &'static str {
             .replace("{ACTS}", &keys.join(", "))
             .replace("{CUES}", &faces.join(" "))
     })
+}
+
+fn noun(age: u32, female: bool) -> &'static str {
+    match (Stage::of(age), female) {
+        (Stage::Grown, true) => "woman",
+        (Stage::Grown, false) => "man",
+        (_, true) => "girl",
+        (_, false) => "boy",
+    }
 }
 
 fn level(x: f32) -> &'static str {
@@ -165,7 +178,7 @@ fn years(society: &Society, year: i64) -> String {
 /// Stable facts about the person for one conversation.
 pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     let era = society.era;
-    let c = culture(npc.culture);
+    let c = npc.customs();
     let f = faith(npc.faith);
     let today = society.date;
     let mut s = String::with_capacity(4096);
@@ -176,11 +189,35 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
         "{}, a {}-year-old {} of {}, in the {} (year {}).",
         npc.name,
         npc.age(today),
-        if female { "woman" } else { "man" },
+        noun(npc.age(today), female),
         c.people.en,
         era.name().en,
         today.year
     );
+    match Stage::of(npc.age(today)) {
+        Stage::Infant | Stage::Child => {
+            let _ = writeln!(
+                s,
+                "A small child: short simple words, curious, literal, easily distracted; plays, asks why, \
+                 looks up to grown ups. Never romantic, never worldly."
+            );
+        }
+        Stage::Teen => {
+            let _ = writeln!(
+                s,
+                "Half grown: wants to be taken seriously, sometimes sulky or bold, unsure underneath. \
+                 Still a child in the eyes of everybody. Never romantic with the player."
+            );
+        }
+        Stage::Grown => {}
+    }
+    if let Some(b) = &npc.bondage {
+        let _ = writeln!(
+            s,
+            "Held captive and made to work for the last {} days; wants to go home, is careful who hears it.",
+            (society.day - b.since).max(1)
+        );
+    }
     let title = society.title_of(npc).en;
     let _ = writeln!(s, "Standing: {title}.");
     if let Some(office) = society.realm.office_of(&npc.id) {
@@ -346,11 +383,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             "a stranger whose name they do not know"
         },
         player.age(today),
-        if player.sex == crate::soul::Sex::Female {
-            "woman"
-        } else {
-            "man"
-        },
+        noun(player.age(today), player.sex == crate::soul::Sex::Female),
         society
             .realm
             .office_of(&player.id)
@@ -359,6 +392,12 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
                 o.title(era).en
             ))
     );
+    if player.rootless {
+        s.push_str(
+            "The player was raised among no people and follows no faith. The customs, rites and \
+             sayings of this place are new to them; never assume that they know or share them.\n",
+        );
+    }
     let gap = status(society, player) - status(society, npc);
     let _ = writeln!(
         s,
@@ -454,15 +493,15 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             .map(|v| format!(" against {}", society.name_of(v)))
             .unwrap_or_default();
         let stage = match g.stage {
-            Stage::Shock => "still shaken by it".to_owned(),
-            Stage::Questioning => "questioning whether it is true and why it happened".to_owned(),
-            Stage::Brooding => "brooding over it".to_owned(),
-            Stage::Weighing => "weighing what to do about it".to_owned(),
-            Stage::Committed => format!(
+            Judged::Shock => "still shaken by it".to_owned(),
+            Judged::Questioning => "questioning whether it is true and why it happened".to_owned(),
+            Judged::Brooding => "brooding over it".to_owned(),
+            Judged::Weighing => "weighing what to do about it".to_owned(),
+            Judged::Committed => format!(
                 "has decided to {}",
                 g.response.map_or("act", |r| r.describe(Lang::En))
             ),
-            Stage::Resolved => "has put it behind them".to_owned(),
+            Judged::Resolved => "has put it behind them".to_owned(),
         };
         let _ = writeln!(
             s,
@@ -636,6 +675,20 @@ fn situation(
     let mood = npc.affect.dominant().map_or("calm".to_owned(), |(e, x)| {
         format!("{} {}", strength(x), e.name().en.to_lowercase())
     });
+    let name = &society.record;
+    if name.bounty > 0 || name.repute < 35 || name.repute > 75 {
+        let known = match name.repute {
+            ..15 => "is feared and shunned as a criminal",
+            15..35 => "has a bad name; people are wary and curt",
+            35..=75 => "is a face like others",
+            _ => "is well liked and praised",
+        };
+        let _ = write!(s, "In town {} {known}", player.name);
+        if name.bounty > 0 {
+            let _ = write!(s, " and is wanted by the watch, {} coins", name.bounty);
+        }
+        let _ = writeln!(s, ".");
+    }
     let (need, urgency) = npc.needs.most_urgent(&npc.need_weights());
     let _ = writeln!(
         s,
@@ -1469,7 +1522,20 @@ pub fn moment(
             && e.deed.spec().harm >= 0.6
             && e.certainty >= 0.7
     });
-    let extracted_topic = crate::memory::extract_topic(&a.text, &a.tokens);
+    let topical = society.without_names(&a.tokens);
+    let extracted_topic = crate::memory::extract_topic(&a.text, &topical);
+    let mine = |l: &&super::Line| l.speaker == Speaker::Npc;
+    let asked = conv
+        .lines
+        .iter()
+        .rev()
+        .find(mine)
+        .is_some_and(|l| l.text.contains('?'));
+    let just_met = npc
+        .bonds
+        .get(&player.id)
+        .is_none_or(|b| b.familiarity < 0.15 && b.regard() > -0.1)
+        && j.asks.is_none();
     let only_greet_or_bye = !a.acts.is_empty()
         && a.acts.iter().all(|(x, _)| {
             matches!(
@@ -1484,7 +1550,13 @@ pub fn moment(
             "- Fresh witnessed trauma dominates this conversation: react to what {} did; do NOT bring up casual topics or earlier small talk.",
             player.name
         );
-    } else if let Some(t) = npc.memory.matching_topic(&player.id, &a.tokens) {
+    } else if a.shrugs {
+        let _ = writeln!(
+            s,
+            "- The player does not know or does not care. DROP IT for good: no question, no second try, no hint. \
+             Say lightly that it does not matter, and at most add one small plain remark about something else."
+        );
+    } else if let Some(t) = npc.memory.matching_topic(&player.id, &topical) {
         let when = super::reply::ago(Some((society.day - t.last_day).max(0)), Lang::En);
         let earlier_npc = if t.npc_thought.is_empty() {
             String::new()
@@ -1493,13 +1565,13 @@ pub fn moment(
         };
         let _ = writeln!(
             s,
-            "- Continuing remembered topic \"{}\" ({when}): earlier {} said \"{}\"{earlier_npc}. Build on this naturally with a new thought, detail, or question.",
+            "- Continuing remembered topic \"{}\" ({when}): earlier {} said \"{}\"{earlier_npc}. Build on this naturally with a new thought or detail.",
             t.label, player.name, t.player_said
         );
     } else if let Some((label, _)) = extracted_topic {
         let _ = writeln!(
             s,
-            "- New topic from the player (\"{label}\"): engage directly with \"{label}\" from {}'s era and background, and develop it with a concrete opinion, detail, or follow-up question.",
+            "- New topic from the player (\"{label}\"): engage directly with \"{label}\" from {}'s era and background, and develop it with a concrete opinion or detail.",
             npc.name
         );
     } else if only_greet_or_bye {
@@ -1547,6 +1619,28 @@ pub fn moment(
             "- Stay directly on the player's line and the ongoing thread; do NOT pivot to unrelated topics or unmentioned people."
         );
     }
+    let dropped = conv
+        .lines
+        .iter()
+        .any(|l| l.speaker == Speaker::Player && super::analyze::shrugs(&l.text));
+    if dropped && !a.shrugs {
+        let _ = writeln!(
+            s,
+            "- Earlier in this talk the player had nothing to say to something they were asked: do not come back to that."
+        );
+    }
+    if asked && !j.ends {
+        let _ = writeln!(
+            s,
+            "- They asked something last time. This reply must NOT contain a question."
+        );
+    }
+    if just_met && !j.ends {
+        let _ = writeln!(
+            s,
+            "- The two hardly know each other: easy, friendly small talk, as with a new neighbour. No prying, no demands, nothing mysterious."
+        );
+    }
     let children_mentioned = conv
         .lines
         .iter()
@@ -1582,7 +1676,7 @@ pub fn moment(
             "- Do NOT mention rain, weather, rivers, or water metaphors unasked."
         );
     }
-    if !asks_work {
+    if !asks_work && !just_met {
         let _ = writeln!(
             s,
             "- Do NOT bring up jobs, trades, livestock, horses, farming, or chores unless it is a remembered shared topic."
@@ -1716,7 +1810,7 @@ pub fn moment(
             );
         }
         None if j.ends => {
-            let _ = writeln!(s, "They want to excuse themselves and leave now (pamit).");
+            let _ = writeln!(s, "They leave now. This is their last line: a short goodbye with a plain everyday reason (pamit). No question, no new subject.");
         }
         None => {}
     }
@@ -1735,7 +1829,7 @@ pub fn moment(
     if a.lang == Lang::Id {
         let _ = writeln!(
             s,
-            "CRITICAL LANGUAGE RULE: every spoken word (outside the English [face] tags) in natural, fluent Indonesian; NEVER mix in English."
+            "CRITICAL LANGUAGE RULE: every spoken word (outside the English [face] tags) in natural, fluent Indonesian; NEVER mix in English. Join the possessive as people do: \"namamu\", \"rumahmu\", never \"nama kau\"."
         );
     }
     s

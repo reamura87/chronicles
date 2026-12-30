@@ -27,10 +27,11 @@ impl Exhale {
         }
         // A resting breath displaces about half a rig unit. Rate and
         // depth already reflect speech, exertion, pain and body motion.
-        if self.released < 0.10 {
+        const PORTION: f32 = 0.075;
+        if self.released < PORTION {
             return false;
         }
-        self.released %= 0.10;
+        self.released %= PORTION;
         true
     }
 }
@@ -179,17 +180,14 @@ fn draw(
     let (handle, visible) = &mut *bank;
     let origin = control.as_deref().map_or(IVec2::ZERO, |c| c.origin);
     let hide = aerial.is_some() || view.portrait() || control.is_none();
-    if hide || pool.origin != origin {
+    if pool.origin != origin || hide && **visible != Visibility::Hidden {
         *pool = Pool {
             origin,
             ..default()
         };
         visible.set_if_neq(Visibility::Hidden);
-        if hide {
-            return;
-        }
     }
-    if session.0.is_paused() {
+    if hide || session.0.is_paused() {
         return;
     }
     let mut live = pool.advance(time.delta_secs());
@@ -226,7 +224,9 @@ fn draw(
         let flow = 1. - (-3.8 * t).exp();
         let at = p.at + p.jet * flow + p.air * (t * t);
         m.centers[i] = at.extend(p.size * (0.04 + 0.185 * t.sqrt()));
-        m.wisps[i] = Vec4::new(t, p.density * (1. - t).powi(2), i as f32, day.light);
+        // Fade in just beyond the lips, drift and thin into the wind.
+        let fade = terrain::smooth(t * 15.) * (1. - t).powi(2);
+        m.wisps[i] = Vec4::new(t, p.density * fade, i as f32, day.light);
     }
 }
 
@@ -240,7 +240,7 @@ mod tests {
             assert!(!breath.sample(full));
         }
         assert!(breath.sample(0.36));
-        assert!(!breath.sample(0.35));
+        assert!(!breath.sample(0.355));
         assert!(!breath.sample(0.5));
         let mut pool = Pool::default();
         pool.slots[0].density = 1.;

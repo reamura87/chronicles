@@ -140,6 +140,9 @@ pub struct Wound {
     /// Who did it, if somebody did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<CharacterId>,
+    /// It has a clean dressing ([`crate::mend`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bound: bool,
 }
 
 impl Wound {
@@ -217,11 +220,18 @@ pub struct Illness {
 pub struct Cold {
     pub load: f32,
     pub air: f32,
+    /// Once down, even a brief improvement must not put them on their feet.
+    pub collapsed: bool,
+    /// Game hours spent unconscious without getting warmer.
+    pub critical: f32,
 }
 
 impl Cold {
     pub fn valid(self) -> bool {
-        (0.0..=1.0).contains(&self.load) && (0.0..=1.0).contains(&self.air)
+        (0.0..=1.0).contains(&self.load)
+            && (0.0..=1.0).contains(&self.air)
+            && (0.0..=1.0).contains(&self.critical)
+            && (self.collapsed || self.critical == 0.0)
     }
 
     /// One game hour of full exposure fills one unit. At milder
@@ -245,9 +255,13 @@ impl Cold {
     }
 
     pub fn shiver(self, rules: &NatureRules) -> f32 {
+        if self.collapsed {
+            return 0.0;
+        }
         let onset = rules.shelter_danger.max(f32::EPSILON);
         let chilled = clamp01(self.load / onset);
-        chilled.sqrt() * (1.0 - self.hypothermia(rules).powi(2))
+        // A spent but conscious character still trembles at the limit.
+        chilled / (1.0 + self.hypothermia(rules).powi(2))
     }
 }
 
@@ -347,7 +361,7 @@ impl Body {
     }
 
     /// The strength they would have if nothing changed any more.
-    fn holds(&self, food: f32, years: f32, rules: &BodyRules) -> f32 {
+    pub(crate) fn holds(&self, food: f32, years: f32, rules: &BodyRules) -> f32 {
         let starved = clamp01((0.35 - food) / 0.35);
         let wasted = clamp01((-0.45 - self.weight) / 0.55);
         clamp01(
@@ -408,6 +422,8 @@ pub struct Condition {
     pub shock: f32,
     /// Whether their legs give way.
     pub faint: bool,
+    /// Unconscious until the heat deficit has fallen below onset.
+    pub freezing: bool,
     /// From −1 to 1, as [`Body::weight`].
     pub weight: f32,
     /// Years, with the part of the year that has passed.
@@ -462,6 +478,43 @@ impl Person {
 }
 
 impl Society {
+    /// Advance environmental cold on the world clock. At the ordinary faint
+    /// reserve the legs give way. The remaining share of one exposure hour
+    /// is the window for rescue, even in a storm or a pre-existing cold save.
+    /// Return true only on the transition to death.
+    pub fn chill(&mut self, who: &CharacterId, air: f32, exposure: f32, hours: f32) -> bool {
+        if hours <= 0.0 || !hours.is_finite() || !air.is_finite() || !exposure.is_finite() {
+            return false;
+        }
+        let reserve = clamp01(self.rules.body.faint);
+        let onset = self.rules.nature.disaster_severity;
+        let Some(person) = self.get_mut(who).filter(|p| p.alive()) else {
+            return false;
+        };
+        let cold = &mut person.body.cold;
+        let before = cold.load;
+        cold.advance(air, exposure, hours);
+        if cold.load <= onset {
+            cold.collapsed = false;
+            cold.critical = 0.0;
+        } else if cold.collapsed {
+            if cold.load < before {
+                cold.critical = (cold.critical - hours).max(0.0);
+            } else {
+                // Stalled above onset is still dangerous. A partially
+                // protected body must never remain unconscious indefinitely.
+                cold.critical = (cold.critical + hours).min(1.0);
+                if cold.critical >= reserve {
+                    self.die(who, None);
+                    return true;
+                }
+            }
+        } else if cold.load >= 1.0 - reserve {
+            cold.collapsed = true;
+        }
+        false
+    }
+
     /// How somebody's body shows from outside.
     pub fn condition(&self, who: &CharacterId) -> Condition {
         let Some(p) = self.get(who) else {
@@ -483,7 +536,8 @@ impl Society {
             worn: clamp01(0.95 * ill + 0.55 * pain + 0.7 * weak + 0.4 * b.shock),
             weak: weak.max(b.ash),
             shock: b.shock,
-            faint: b.faint(rules) && p.alive(),
+            faint: (b.faint(rules) || b.cold.collapsed) && p.alive(),
+            freezing: b.cold.collapsed && p.alive(),
             weight: b.weight,
             years: p.years(self.date),
         }
@@ -524,6 +578,7 @@ impl Society {
                         open: 1.0,
                         day: self.day,
                         by: None,
+                        bound: false,
                     },
                 );
                 break;
@@ -558,6 +613,7 @@ impl Society {
                 open: 1.0,
                 day: self.day,
                 by: by.cloned(),
+                bound: false,
             },
         );
         let doer = by.filter(|d| *d != who)?;
@@ -751,10 +807,11 @@ impl Society {
             let closes = rules.close * (0.6 + 0.4 * b.vigour) * (1.0 - 0.5 * frail) * (1.0 + care);
             let mut foul = 0.0f32;
             for w in &mut b.wounds {
-                w.open = (w.open - closes / (0.35 + w.depth)).max(0.0);
+                let dressed = if w.bound { rules.dressing } else { 0.0 };
+                w.open = (w.open - closes * (1.0 + dressed) / (0.35 + w.depth)).max(0.0);
                 let k = 10 + w.site as u64;
                 let chance = rules.fester * w.cause.dirty() * w.depth * w.open;
-                if draw(k) < chance * (1.0 - 0.5 * care) {
+                if draw(k) < chance * (1.0 - 0.5 * care) * (1.0 - 0.8 * dressed) {
                     foul = foul.max(0.45 + 0.5 * w.depth);
                 }
             }

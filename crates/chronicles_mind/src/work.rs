@@ -452,6 +452,22 @@ pub struct Spending {
     pub shortfall: f32,
 }
 
+/// A town's food counter for one settlement day. Work slots reuse the
+/// schedule's existing buffer and are indexed like Society::people.
+#[derive(Default)]
+pub struct MarketDay {
+    pub meals: f64,
+    pub price: i64,
+    pub repairs: u32,
+    pub worked: Vec<u8>,
+    pub away: Vec<usize>,
+    pub field_hands: Vec<usize>,
+}
+
+pub fn food_yield(wage: i64, effort: f32, harvest: f32) -> f32 {
+    wage as f32 * 1.6 * effort * harvest
+}
+
 /// Feed the household and spend by its values. `members` eat today;
 /// `thrift` in `[0, 1]` saves money; `pleasure` and `piety` spend it.
 pub fn spend_day(
@@ -462,14 +478,31 @@ pub fn spend_day(
     tithe_rate: f32,
     rite_day: bool,
 ) -> Spending {
+    spend_at(house, members, thrift, pleasure, tithe_rate, rite_day, None)
+}
+
+pub(crate) fn spend_at(
+    house: &mut Household,
+    members: usize,
+    thrift: f32,
+    pleasure: f32,
+    tithe_rate: f32,
+    rite_day: bool,
+    mut market: Option<&mut MarketDay>,
+) -> Spending {
+    let price = market.as_ref().map_or(FOOD_PRICE, |m| m.price.max(1));
     let mut out = Spending::default();
     let eaters = members.max(1) as f32;
     // Keep a few days of food in store, more for thrifty households.
     let wanted_store = eaters * (2.0 + thrift * 3.0);
     if house.food < wanted_store {
-        let affordable = (house.wallet.max(0) / FOOD_PRICE) as f32;
-        let buy = (wanted_store - house.food).min(affordable);
-        house.wallet -= (buy * FOOD_PRICE as f32).ceil() as i64;
+        let affordable = (house.wallet.max(0) / price) as f32;
+        let mut buy = (wanted_store - house.food).min(affordable);
+        if let Some(m) = market.as_deref_mut() {
+            buy = buy.min(m.meals as f32);
+            m.meals = (m.meals - f64::from(buy)).max(0.);
+        }
+        house.wallet -= (buy * price as f32).ceil() as i64;
         house.food += buy;
         out.food_bought = buy;
     }
@@ -477,7 +510,10 @@ pub fn spend_day(
     let surplus = house.food - eaters * 8.0;
     if surplus > 0.0 {
         house.food -= surplus;
-        house.wallet += (surplus * FOOD_PRICE as f32 * 0.75) as i64;
+        if let Some(m) = market.as_deref_mut() {
+            m.meals += f64::from(surplus);
+        }
+        house.wallet += (surplus * price as f32 * 0.75) as i64;
     }
     let eaten = eaters.min(house.food);
     house.food -= eaten;
@@ -494,6 +530,9 @@ pub fn spend_day(
         house.wallet -= out.upkeep + out.leisure;
         house.comfort = (house.comfort + out.upkeep as f32 * 0.01).min(1.0);
     }
+    if let Some(m) = market {
+        m.repairs += u32::from(out.upkeep > 0);
+    }
     house.comfort = (house.comfort - 0.001).max(0.0);
     out
 }
@@ -508,6 +547,32 @@ mod tests {
             assert!(jobs_in(era).count() >= 5, "{era:?} needs livelihoods");
         }
         assert!(job("banker").unwrap().wage > job("farmer").unwrap().wage);
+    }
+
+    #[test]
+    fn a_household_needs_physical_food_and_can_sell_surplus_back() {
+        let mut h = Household {
+            id: 0,
+            name: String::new(),
+            wallet: 10,
+            food: 0.,
+            comfort: 1.,
+        };
+        let mut m = MarketDay {
+            price: 4,
+            meals: 0.5,
+            ..Default::default()
+        };
+        let spend =
+            |h: &mut Household, m: &mut MarketDay| spend_at(h, 1, 0., 0., 0., false, Some(m));
+        assert_eq!(spend(&mut h, &mut m).shortfall, 0.5);
+        assert_eq!((h.wallet, m.meals), (8, 0.));
+        assert_eq!(spend(&mut h, &mut m).shortfall, 1.);
+        assert_eq!(h.wallet, 8);
+        h.food = 10.;
+        spend(&mut h, &mut m);
+        assert_eq!(m.meals, 2.);
+        assert_eq!(h.food, 7.);
     }
 
     #[test]

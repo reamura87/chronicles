@@ -85,6 +85,8 @@ pub enum ResourceAction {
     Earn { character: CharacterId, amount: u64 },
     /// Goods from outside, as [`ResourceAction::Restock`] is for sites.
     Supply { character: CharacterId, ware: Ware, quantity: u32 },
+    /// Deliver goods from the carrier's bag into the receiving settlement.
+    Deliver { character: CharacterId, ware: Ware, quantity: u32, gate: GroundPoint },
     /// Goods for coins, `price` for all of them, between two who stand
     /// together.
     Trade { buyer: CharacterId, seller: CharacterId, ware: Ware, quantity: u32, price: u64 },
@@ -231,6 +233,16 @@ impl ResourceLedger {
 
     pub fn stock(&self, at: GroundPoint) -> Inventory {
         self.sites.get(&at.x).and_then(|row| row.get(&at.z)).copied().unwrap_or_default()
+    }
+
+    /// Meals from the owner's own ground. False if their bag is full.
+    pub(crate) fn reap(&mut self, owner: &CharacterId, meals: u32) -> bool {
+        let mut bag = self.carried(owner);
+        let fits = bag.add(ResourceKind::Food, meals).is_ok();
+        if fits {
+            self.bags.insert(owner.clone(), bag);
+        }
+        fits
     }
 
     pub fn carried(&self, character: &CharacterId) -> Inventory {
@@ -543,6 +555,25 @@ impl WorldState {
                     bag.add(ResourceKind::Food, *quantity)?;
                     self.resources.bags.insert(character.clone(), bag);
                 } else if !self.harvest.bring(character, *ware, *quantity) {
+                    return Err(ResourceError::Overflow);
+                }
+            }
+            ResourceAction::Deliver { character, ware, quantity, gate } => {
+                self.require_resource_owner(character)?;
+                if self.spatial_state(character).is_none_or(|s| s.position() != *gate) {
+                    return Err(ResourceError::WrongPosition);
+                }
+                if *quantity == 0 {
+                    return Err(ResourceError::EmptyQuantity);
+                }
+                if self.wares(character, *ware) < *quantity {
+                    return Err(ResourceError::Insufficient);
+                }
+                if *ware == Ware::Food {
+                    let mut bag = self.resources.carried(character);
+                    bag.take(ResourceKind::Food, *quantity)?;
+                    self.resources.bags.insert(character.clone(), bag);
+                } else if !self.harvest.ship(character, *ware, *quantity) {
                     return Err(ResourceError::Overflow);
                 }
             }

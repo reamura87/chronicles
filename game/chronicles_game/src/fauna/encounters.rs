@@ -92,7 +92,7 @@ pub(super) fn interact(
         && !settings.is_some_and(|v| v.open)
         && !planner.is_some_and(|v| v.open)
         && !creation.is_some_and(|v| v.open)
-        && !inventory.is_some_and(|v| v.open)
+        && !inventory.is_some_and(|v| v.busy())
         && keys.is_some_and(|k| k.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]))
         && mouse.is_some_and(|m| m.just_pressed(MouseButton::Left))
         && ui.iter().all(|i| *i == Interaction::None);

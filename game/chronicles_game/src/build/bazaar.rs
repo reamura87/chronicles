@@ -13,17 +13,34 @@ use chronicles_core::ResourceAction;
 use chronicles_core::harvest::stall::Ware;
 use inventory::ItemKind;
 
-/// What each stall has in the morning. The first is the one with the food.
-const TABLES: [[(Ware, u32); 3]; 4] = [
-    [(Ware::Food, 6), (Ware::Fibre, 4), (Ware::Clay, 4)],
-    [(Ware::Wood, 9), (Ware::Stone, 6), (Ware::Axe, 1)],
-    [(Ware::Food, 4), (Ware::Wood, 6), (Ware::Clay, 6)],
-    [(Ware::Pick, 1), (Ware::Stone, 6), (Ware::Fibre, 6)],
-];
+use chronicles_sim::caravan::commerce::{self, HOME, TABLES};
+
+fn price(folk: &folk::Folk, today: u64, ware: Ware) -> u64 {
+    folk.commerce
+        .depot(HOME)
+        .map_or_else(|| ware.price(), |d| d.price(ware, today))
+}
+
+fn player_price(folk: &folk::Folk, today: u64, ware: Ware, buys: bool) -> u64 {
+    let local = price(folk, today, ware);
+    let ask = folk.society.record.asks(local);
+    if buys {
+        ask
+    } else {
+        let bid = folk
+            .commerce
+            .depot(HOME)
+            .map_or(local, |d| d.bid(ware, today, 1));
+        bid.min(folk.society.record.asks(bid))
+    }
+}
+
 /// What somebody carries about for the day.
 const POCKET: u64 = 5;
-/// Cards on the board: three to buy, four to sell.
+/// Cards on the board: three to buy, four to sell. More to sell than that
+/// goes on another page.
 const CARDS: usize = 7;
+const BUYS: usize = 3;
 const RAW: [Ware; 4] = [Ware::Wood, Ware::Stone, Ware::Clay, Ware::Fibre];
 
 fn table(chores: &Chores, stall: usize) -> [(Ware, u32); 3] {
@@ -43,7 +60,33 @@ pub(super) fn item(ware: Ware) -> ItemKind {
         Ware::Fibre => ItemKind::Fibre,
         Ware::Axe => ItemKind::Axe,
         Ware::Pick => ItemKind::Pick,
+        Ware::Sword => ItemKind::Sword,
     }
+}
+
+const TOOLS: [Ware; 3] = [Ware::Axe, Ware::Pick, Ware::Sword];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Good {
+    Ware(Ware),
+    /// Something to wear or to fight with, by its place in the player's bag.
+    Piece(usize),
+}
+
+/// One card on the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Offer {
+    /// Whether the player buys it, or sells it.
+    buys: bool,
+    good: Good,
+    item: ItemKind,
+    price: u64,
+}
+
+/// What a stall gives for something out of the bag of whoever plays.
+fn piece_price(folk: &folk::Folk, piece: &gear::Piece) -> u64 {
+    let worth = piece.worth();
+    worth.min(folk.society.record.asks(worth))
 }
 
 #[derive(Resource, Default)]
@@ -53,8 +96,10 @@ pub(crate) struct Bazaar {
     stocked: std::collections::BTreeMap<usize, u64>,
     /// The stall the player deals at.
     pub shop: Option<usize>,
-    /// What the board offers: whether it is bought, what, for how much.
-    offers: Vec<(bool, Ware, u64)>,
+    /// What the board offers on the page that is up.
+    offers: Vec<Offer>,
+    page: usize,
+    pages: usize,
     /// How many things residents bought, for the tests.
     pub trades: u32,
 }
@@ -71,6 +116,13 @@ impl Bazaar {
     ) {
         let today = engine.tick() / u64::from(engine.ticks_per_day().max(1));
         if self.day != Some(today) {
+            if roster::is_procedural() && realm::folded(roster::world_seed()) {
+                planet::atlas::journal::caravan::register(
+                    &mut folk.commerce,
+                    roster::world_seed(),
+                    HOME,
+                );
+            }
             // On the first day everybody has what they were given.
             if self.day.is_some() {
                 for i in (0..roster::len()).filter(|&i| i != me) {
@@ -99,24 +151,16 @@ impl Bazaar {
             let character = direct::actor(keeper);
             for (ware, full) in table(chores, stall) {
                 let quantity = full.saturating_sub(engine.world().wares(&character, ware));
-                let character = character.clone();
                 if quantity > 0 {
-                    needs::tries(
-                        engine,
-                        ResourceAction::Supply {
-                            character,
-                            ware,
-                            quantity,
-                        },
-                    );
+                    folk.commerce.issue(engine, &character, ware, quantity);
                 }
             }
             // Those who only want to eat are served from the listing.
             if market::vendor_id().as_ref() == Some(&character) {
                 let action = ResourceAction::ListFood {
+                    quantity: engine.world().wares(&character, Ware::Food).min(3),
                     seller: character,
-                    quantity: 3,
-                    price: Ware::MEAL,
+                    price: price(folk, today, Ware::Food),
                     radius: 100,
                 };
                 needs::tries(engine, action);
@@ -133,38 +177,79 @@ impl Bazaar {
             let first = (engine.tick() as usize + buyer) % wares.len();
             let coins = world.resources.balance(&id).unwrap_or(0);
             // Tools are for those who go to work with them.
-            let wants = |w: Ware| !matches!(w, Ware::Axe | Ware::Pick) && w.price() <= coins;
+            let wants = |w: Ware| {
+                !matches!(w, Ware::Axe | Ware::Pick | Ware::Sword) && price(folk, today, w) <= coins
+            };
             let some = (0..wares.len())
                 .map(|k| wares[(first + k) % wares.len()].0)
                 .filter(|w| wants(*w) && world.wares(&direct::actor(keeper), *w) > 0)
                 .min_by_key(|w| hungry && *w != Ware::Food);
             if let Some(ware) = some
-                && deal(engine, buyer, keeper, ware)
+                && deal(engine, buyer, keeper, ware, price(folk, today, ware))
             {
                 self.trades += 1;
             }
         }
     }
 
-    fn list(&mut self, engine: &SimulationEngine, chores: &Chores, stall: usize, me: usize) {
-        let buys = table(chores, stall).map(|(w, _)| (true, w, w.price()));
+    fn list(
+        &mut self,
+        engine: &SimulationEngine,
+        (chores, folk): (&Chores, &folk::Folk),
+        stall: usize,
+        me: usize,
+    ) {
+        // A bad name costs something at every stall.
+        let today = commerce::day(engine);
+        let ware = |buys: bool, w: Ware| Offer {
+            buys,
+            good: Good::Ware(w),
+            item: item(w),
+            price: player_price(folk, today, w, buys),
+        };
         let id = direct::actor(me);
-        let has = RAW
-            .into_iter()
-            .filter(|w| engine.world().wares(&id, *w) > 0);
-        self.offers = buys.into_iter().collect();
-        self.offers.extend(has.map(|w| (false, w, w.price())));
+        let has = |w: &Ware| engine.world().wares(&id, *w) > 0;
+        // The best of what was taken from others first, then what was made
+        // and what was gathered.
+        let mut sells: Vec<Offer> = folk
+            .gear
+            .bag(&id)
+            .iter()
+            .enumerate()
+            .map(|(k, p)| Offer {
+                buys: false,
+                good: Good::Piece(k),
+                item: gear::picture(p),
+                price: piece_price(folk, p),
+            })
+            .collect();
+        sells.sort_by_key(|o| std::cmp::Reverse(o.price));
+        let own = TOOLS.into_iter().chain(RAW).filter(has);
+        sells.extend(own.map(|w| ware(false, w)));
+        let most = CARDS - BUYS;
+        self.pages = sells.len().div_ceil(most).max(1);
+        self.page = self.page.min(self.pages - 1);
+        self.offers.clear();
+        self.offers.extend(table(chores, stall).map(|(w, _)| ware(true, w)));
+        self.offers
+            .extend(sells.into_iter().skip(self.page * most).take(most));
     }
 }
 
 /// One of it for what it costs.
-fn deal(engine: &mut SimulationEngine, buyer: usize, seller: usize, ware: Ware) -> bool {
+fn deal(
+    engine: &mut SimulationEngine,
+    buyer: usize,
+    seller: usize,
+    ware: Ware,
+    price: u64,
+) -> bool {
     let action = ResourceAction::Trade {
         buyer: direct::actor(buyer),
         seller: direct::actor(seller),
         ware,
         quantity: 1,
-        price: ware.price(),
+        price,
     };
     needs::tries(engine, action)
 }
@@ -283,6 +368,9 @@ pub(super) enum Bit {
     Left(usize),
     Right(usize),
     Price(usize),
+    /// Turns to what else there is to sell.
+    More,
+    Page,
 }
 
 /// The board at the side of the picture while the player is at a stall.
@@ -357,6 +445,39 @@ pub(super) fn spawn(mut commands: Commands) {
                         card.spawn((Bit::Price(k), text(16., Ink::Main)));
                     });
             }
+            board
+                .spawn((
+                    Bit::More,
+                    Card(CARDS),
+                    Button,
+                    Node {
+                        padding: UiRect::axes(Val::Px(12.), Val::Px(4.)),
+                        display: Display::None,
+                        ..row(8.)
+                    },
+                    BorderRadius::all(Val::Px(6.)),
+                    Tone::Button,
+                ))
+                .with_children(|card| {
+                    card.spawn((
+                        Node {
+                            justify_content: JustifyContent::Center,
+                            ..square(24.)
+                        },
+                        Tone::Cap,
+                    ))
+                    .with_child((
+                        Text::new(format!("{}", CARDS + 1)),
+                        TextFont {
+                            font_size: 15.,
+                            ..default()
+                        },
+                        Ink::Main,
+                    ));
+                    card.spawn((skin::Drawn(skin::Sign::Bag, Ink::Main), square(30.)));
+                    card.spawn((skin::Drawn(skin::Sign::Arrow, Ink::Accent), square(20.)));
+                    card.spawn((Bit::Page, text(16., Ink::Main)));
+                });
         });
 }
 
@@ -369,12 +490,16 @@ pub(super) fn input(
     chores: Res<Chores>,
     mut session: ResMut<SimulationSession>,
     mut player: ResMut<market::Player>,
+    folk: Option<ResMut<folk::Folk>>,
     busy: hired::Busy,
     cards: Query<(&Interaction, &Card), Changed<Interaction>>,
 ) {
+    let Some(mut folk) = folk else { return };
     let me = player.index;
-    let id = direct::actor(me);
-    let at = session.0.world().spatial_state(&id).map(|s| s.position());
+    let at = roster::with_active(|r| {
+        let actor = &r.entries.get(me)?.id;
+        session.0.world().spatial_state(actor).map(|s| s.position())
+    });
     let here = at.filter(|_| !busy.is() && !session.0.is_paused());
     let Some((stall, keeper)) = here.and_then(|at| chores.stall_at(at)) else {
         if bazaar.shop.is_some() {
@@ -389,7 +514,8 @@ pub(super) fn input(
             keys.clear_just_pressed(KeyCode::KeyE);
             keys.release(KeyCode::KeyE);
             bazaar.shop = Some(stall);
-            bazaar.list(&session.0, &chores, stall, me);
+            bazaar.page = 0;
+            bazaar.list(&session.0, (&chores, &folk), stall, me);
         }
         return;
     }
@@ -400,7 +526,7 @@ pub(super) fn input(
         bazaar.shop = None;
         return;
     }
-    const DIGITS: [KeyCode; CARDS] = [
+    const DIGITS: [KeyCode; CARDS + 1] = [
         KeyCode::Digit1,
         KeyCode::Digit2,
         KeyCode::Digit3,
@@ -408,6 +534,7 @@ pub(super) fn input(
         KeyCode::Digit5,
         KeyCode::Digit6,
         KeyCode::Digit7,
+        KeyCode::Digit8,
     ];
     let typed = DIGITS.iter().position(|k| keys.just_pressed(*k));
     for k in DIGITS {
@@ -417,13 +544,50 @@ pub(super) fn input(
         .iter()
         .find(|(i, _)| **i == Interaction::Pressed)
         .map(|(_, c)| c.0);
-    let Some(&(buys, ware, price)) = typed.or(clicked).and_then(|k| bazaar.offers.get(k)) else {
+    let press = typed.or(clicked);
+    if press == Some(CARDS) {
+        bazaar.page = (bazaar.page + 1) % bazaar.pages.max(1);
+        bazaar.list(&session.0, (&chores, &folk), stall, me);
+        return;
+    }
+    let Some(&offer) = press.and_then(|k| bazaar.offers.get(k)) else {
         return;
     };
+    let Offer { buys, price, .. } = offer;
+    let ware = match offer.good {
+        Good::Ware(ware) => ware,
+        Good::Piece(k) => {
+            player.feedback = sell(&mut session.0, &mut folk, me, k, price).into();
+            bazaar.list(&session.0, (&chores, &folk), stall, me);
+            return;
+        }
+    };
+    let today = commerce::day(&session.0);
+    let current = player_price(&folk, today, ware, buys);
+    if current != price {
+        player.feedback = "Harga berubah. Periksa tawaran terbaru.".into();
+        bazaar.list(&session.0, (&chores, &folk), stall, me);
+        return;
+    }
     let (buyer, seller) = if buys { (me, keeper) } else { (keeper, me) };
+    if !buys && TOOLS.contains(&ware) {
+        // For a tool a trader goes to what the household has put by.
+        let character = direct::actor(keeper);
+        let has = session.0.world().resources.balance(&character).unwrap_or(0);
+        if let Some(want) = price.checked_sub(has).filter(|w| *w > 0) {
+            let mind = folk.mind(keeper).clone();
+            let amount = folk.society.allowance(&mind, want as i64) as u64;
+            if amount > 0 {
+                needs::tries(&mut session.0, ResourceAction::Earn { character, amount });
+            }
+        }
+    }
     let coins = session.0.world().resources.balance(&direct::actor(buyer));
     let stock = session.0.world().wares(&direct::actor(seller), ware);
-    player.feedback = if deal(&mut session.0, buyer, seller, ware) {
+    player.feedback = if deal(&mut session.0, buyer, seller, ware, price) {
+        if !buys {
+            folk.commerce.consign(&mut session.0, &direct::actor(keeper), ware);
+        }
         String::new()
     } else if stock == 0 {
         "Sudah habis".into()
@@ -432,7 +596,32 @@ pub(super) fn input(
     } else {
         "Pedagang kehabisan koin".into()
     };
-    bazaar.list(&session.0, &chores, stall, me);
+    bazaar.list(&session.0, (&chores, &folk), stall, me);
+}
+
+/// A piece out of the bag for what it is worth. It goes on to other towns,
+/// and what is paid for it comes from there.
+fn sell(
+    engine: &mut SimulationEngine,
+    folk: &mut folk::Folk,
+    me: usize,
+    k: usize,
+    price: u64,
+) -> &'static str {
+    let character = direct::actor(me);
+    let same = |p: &gear::Piece| piece_price(folk, p) == price;
+    if !folk.gear.bag(&character).get(k).is_some_and(same) {
+        return "Harga berubah. Periksa tawaran terbaru.";
+    }
+    let pays = ResourceAction::Earn {
+        character: character.clone(),
+        amount: price,
+    };
+    if !needs::tries(engine, pays) {
+        return "Tidak bisa dijual sekarang";
+    }
+    folk.gear.drops(&character, k);
+    ""
 }
 
 #[allow(clippy::type_complexity)] // Bevy system parameters
@@ -441,6 +630,7 @@ pub(super) fn draw(
     chores: Res<Chores>,
     session: Option<Res<SimulationSession>>,
     player: Res<market::Player>,
+    mut previous: Local<Option<(u64, [bool; CARDS])>>,
     mut bits: Query<(
         &Bit,
         &mut Node,
@@ -452,15 +642,31 @@ pub(super) fn draw(
 ) {
     let Some(session) = session else { return };
     let world = session.0.world();
-    let open = bazaar.shop.is_some();
-    let purse = world
-        .resources
-        .balance(&direct::actor(player.index))
-        .unwrap_or(0);
-    let keeper = bazaar
-        .shop
-        .and_then(|k| chores.keeper(k))
-        .map(direct::actor);
+    // No mirror lookup with a closed stall. Borrow IDs and retain the
+    // visible counts, so an idle board needs no strings or component writes.
+    let now = bazaar.shop.map(|stall| {
+        roster::with_active(|r| {
+            let purse = r
+                .entries
+                .get(player.index)
+                .and_then(|p| world.resources.balance(&p.id))
+                .unwrap_or(0);
+            let mut empty = [false; CARDS];
+            if let Some(shop) = chores.keeper(stall).and_then(|i| r.entries.get(i)) {
+                for (out, o) in empty.iter_mut().zip(&bazaar.offers) {
+                    let Good::Ware(w) = o.good else { continue };
+                    *out = o.buys && world.wares(&shop.id, w) == 0;
+                }
+            }
+            (purse, empty)
+        })
+    });
+    if *previous == now && (now.is_none() || !bazaar.is_changed()) {
+        return;
+    }
+    *previous = now;
+    let open = now.is_some();
+    let (purse, empty) = now.unwrap_or_default();
     for (bit, mut node, seen, shows, text, ink) in &mut bits {
         if !open && !matches!(bit, Bit::Board) {
             continue;
@@ -482,6 +688,13 @@ pub(super) fn draw(
                     });
                 }
             }
+            Bit::More => {
+                let more = if bazaar.pages > 1 { Display::Flex } else { Display::None };
+                if node.display != more {
+                    node.display = more;
+                }
+            }
+            Bit::Page => write(text, format!("{}/{}", bazaar.page + 1, bazaar.pages)),
             Bit::Purse => write(text, purse.to_string()),
             Bit::Card(k) => {
                 let display = if k < bazaar.offers.len() {
@@ -494,23 +707,23 @@ pub(super) fn draw(
                 }
             }
             Bit::Left(k) | Bit::Right(k) => {
-                let Some(&(buys, ware, price)) = bazaar.offers.get(k) else {
+                let Some(&Offer { buys, item, price, .. }) = bazaar.offers.get(k) else {
                     continue;
                 };
                 let goods = buys == matches!(bit, Bit::Right(_));
-                let gone = keeper.as_ref().is_some_and(|s| world.wares(s, ware) == 0);
+                let gone = empty[k];
                 let pale = if goods {
                     buys && gone
                 } else {
                     buys && purse < price
                 };
-                let item = if goods { item(ware) } else { ItemKind::Coin };
+                let item = if goods { item } else { ItemKind::Coin };
                 if let Some(mut shows) = shows {
                     shows.set_if_neq(Shows { item, pale });
                 }
             }
             Bit::Price(k) => {
-                let Some(&(buys, _, price)) = bazaar.offers.get(k) else {
+                let Some(&Offer { buys, price, .. }) = bazaar.offers.get(k) else {
                     continue;
                 };
                 write(text, price.to_string());

@@ -50,7 +50,16 @@ pub(super) fn start(engine: &mut SimulationEngine) {
         let kind = ResourceKind::Food;
         needs::order(engine, ResourceAction::Restock { position, kind, quantity: 4 });
         needs::order(engine, ResourceAction::Collect { character: vendor.clone(), position, kind, quantity: 4 });
-        needs::order(engine, ResourceAction::ListFood { seller: vendor, quantity: 3, price: 3, radius: 100 });
+        use chronicles_core::harvest::stall::Ware;
+        use chronicles_sim::caravan::commerce::HOME;
+        let seed = roster::world_seed();
+        let price = if roster::is_procedural() && crate::realm::folded(seed) {
+            crate::planet::atlas::journal::caravan::opening_market(seed, HOME)
+                .map_or(Ware::MEAL, |depot| depot.price(Ware::Food, 0))
+        } else {
+            Ware::MEAL
+        };
+        needs::order(engine, ResourceAction::ListFood { seller: vendor, quantity: 3, price, radius: 100 });
     }
 }
 

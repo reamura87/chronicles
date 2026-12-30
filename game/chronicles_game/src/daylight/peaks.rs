@@ -184,9 +184,16 @@ impl Layer {
         if a.min(b).min(prev).min(next) <= highlands::FOOT {
             return None;
         }
-        let rise = ((a - prev) + (b - next)) / 16.;
-        let bound = (a - b).abs() * 0.5;
-        let rise = rise.clamp(-bound, bound);
+        // Monotone Hermite slopes. A crest has a horizontal tangent on
+        // both adjoining segments, even if one flank is much steeper.
+        let tangent = |l: f32, r: f32| {
+            if l * r <= 0. {
+                0.
+            } else {
+                2. * l * r / (l + r)
+            }
+        };
+        let rise = (tangent(a - prev, b - a) - tangent(b - a, next - b)) / 8.;
         // The ring is at least sixteen pitches from the eye. Leave
         // subpixel bends, planar slopes and shorelines as two triangles.
         (rise.abs() > pitch as f32 * (EDGE / 2) as f32 / 1080.)
@@ -210,7 +217,9 @@ fn layer(c: &direct::Control, at: IVec2, pitch: i32) -> Layer {
             grid[index(x, z)] = out.vertex(c, at, IVec2::new(x, z) * pitch);
         }
     }
-    if pitch > SIDE {
+    {
+        // The innermost layer exists only for aerial shots. Its summit
+        // also needs filtering, including the centre sample.
         // Filter in place with a rolling window of three scanlines.
         // No extra landscape samples are needed.
         let row = |mesh: &Layer, z| -> [f32; N] {
@@ -228,7 +237,7 @@ fn layer(c: &direct::Control, at: IVec2, pitch: i32) -> Layer {
         for z in -EDGE + 1..EDGE {
             let south = row(&out, z + 1);
             for x in -EDGE + 1..EDGE {
-                if x.abs().max(z.abs()) > inner {
+                if inner == 0 || x.abs().max(z.abs()) > inner {
                     let k = (x + EDGE) as usize;
                     out.vertices[grid[index(x, z)] as usize][1] = {
                         let around = [here[k - 1], here[k + 1], north[k], south[k]];
@@ -337,19 +346,86 @@ fn layer(c: &direct::Control, at: IVec2, pitch: i32) -> Layer {
     out
 }
 
+const RIM: usize = (8 * EDGE) as usize;
+
+/// Walk clockwise around a ring in units of the finer grid's spacing.
+/// Corners have just one index, including at negative world coordinates.
+fn rim_slot(x: i32, z: i32) -> usize {
+    let slot = if z == -EDGE {
+        EDGE + x
+    } else if x == EDGE {
+        3 * EDGE + z
+    } else if z == EDGE {
+        5 * EDGE - x
+    } else {
+        7 * EDGE - z
+    };
+    slot as usize
+}
+
+/// Weld adjoining meshes before computing normals. Coincident vertices
+/// with independent normals used to leave a hard line across the snow.
+fn join(parts: Vec<Layer>, at: IVec2, pitches: &[i32]) -> Layer {
+    let count = parts.iter().map(|p| p.vertices.len()).sum::<usize>();
+    let count = count - RIM * parts.len().saturating_sub(1);
+    let mut all = Layer {
+        vertices: Vec::with_capacity(count),
+        colors: Vec::with_capacity(count),
+        indices: Vec::with_capacity(parts.iter().map(|p| p.indices.len()).sum()),
+    };
+    let mut previous = [u32::MAX; RIM];
+    let mut remap = Vec::new();
+    for (level, (p, &pitch)) in parts.into_iter().zip(pitches).enumerate() {
+        let mut outer = [u32::MAX; RIM];
+        remap.clear();
+        remap.reserve(p.vertices.len());
+        let radius = EDGE * pitch;
+        for (pos, color) in p.vertices.into_iter().zip(p.colors) {
+            let x = pos[0] as i32 - at.x;
+            let z = pos[2] as i32 - at.y;
+            let r = x.abs().max(z.abs());
+            if level > 0 && r == radius / 2 {
+                let slot = rim_slot(2 * x / pitch, 2 * z / pitch);
+                remap.push(previous[slot]);
+                continue;
+            }
+            let id = all.vertices.len() as u32;
+            if r == radius {
+                outer[rim_slot(x / pitch, z / pitch)] = id;
+            }
+            remap.push(id);
+            all.vertices.push(pos);
+            all.colors.push(color);
+        }
+        all.indices
+            .extend(p.indices.into_iter().map(|i| remap[i as usize]));
+        if level + 1 < pitches.len() {
+            // The shared row was excluded from both per-ring filters. Ease
+            // bends along each side once, leaving corners, planes and coasts
+            // intact. The boundary with the walkable mesh never enters here.
+            let heights = outer.map(|id| all.vertices[id as usize][1]);
+            for i in 1..RIM {
+                if i % (2 * EDGE as usize) == 0 {
+                    continue;
+                }
+                let [a, h, b] = [heights[i - 1], heights[i], heights[(i + 1) % RIM]];
+                if a.min(h).min(b) > highlands::FOOT {
+                    all.vertices[outer[i] as usize][1] = h + ((a - h) + (b - h)) * 0.25;
+                }
+            }
+        }
+        previous = outer;
+    }
+    debug_assert_eq!(all.vertices.len(), count);
+    all
+}
+
 fn build(c: &direct::Control, center: (i32, i32), aerial: bool) -> Mesh {
     let at = IVec2::new(center.0, center.1) * SIDE;
     let pitches = [SIDE, 32, 64, 128, 256, 512];
-    let parts = landscape::parallel(&pitches[usize::from(!aerial)..], |&pitch| {
-        layer(c, at, pitch)
-    });
-    let mut all = Layer::default();
-    for p in parts {
-        let base = all.vertices.len() as u32;
-        all.vertices.extend(p.vertices);
-        all.colors.extend(p.colors);
-        all.indices.extend(p.indices.into_iter().map(|i| base + i));
-    }
+    let pitches = &pitches[usize::from(!aerial)..];
+    let parts = landscape::parallel(pitches, |&pitch| layer(c, at, pitch));
+    let mut all = join(parts, at, pitches);
     if aerial {
         // No adjoining near mesh, so apply the distant haze continuously.
         for rgba in &mut all.colors {
@@ -383,7 +459,8 @@ fn projected_crest_curves_without_adding_planar_or_coastal_geometry() {
     let [x, y, _] = layer.vertices[id as usize];
     assert_eq!(x, 48.);
     assert!(y > 430. && y < 460.);
-    layer.vertices[3][1] = 560.;
+    layer.vertices[0][1] = 340.;
+    layer.vertices[3][1] = 520.;
     assert!(layer.curve([0, 1, 2, 3], 32).is_none());
     layer.vertices[3][1] = 0.;
     assert!(layer.curve([0, 1, 2, 3], 32).is_none());
@@ -397,9 +474,14 @@ fn adaptive_highland_edges_are_shared_and_only_the_two_rims_are_open() {
         ..default()
     };
     let pitch = 64;
-    let mountain = layer(&c, IVec2::ZERO, pitch);
+    let at = IVec2::new(-64, 64);
+    let fine = layer(&c, at, pitch / 2);
+    let coarse = layer(&c, at, pitch);
+    let raw = fine.vertices.len() + coarse.vertices.len();
+    let mountain = join(vec![fine, coarse], at, &[pitch / 2, pitch]);
+    assert_eq!(mountain.vertices.len() + RIM, raw);
     terrain::elsewhere(None);
-    let cells = (3 * EDGE * EDGE) as usize;
+    let cells = (6 * EDGE * EDGE) as usize;
     let triangles = mountain.indices.len() / 3;
     // Four triangles for a centre fan plus at most four extra half-edges.
     assert!((2 * cells..=8 * cells).contains(&triangles));
@@ -417,13 +499,13 @@ fn adaptive_highland_edges_are_shared_and_only_the_two_rims_are_open() {
         }
         assert_eq!(count, 1);
         let [p, q] = [a, b].map(|v| Vec3::from(mountain.vertices[v as usize]).xz());
-        let r = ((p + q) * 0.5).abs().max_element();
-        assert!(r == (EDGE * pitch) as f32 || r == (EDGE * pitch / 2) as f32);
+        let r = ((p + q) * 0.5 - at.as_vec2()).abs().max_element();
+        assert!(r == (EDGE * pitch) as f32 || r == (EDGE * pitch / 4) as f32);
         open += 1;
     }
     assert_eq!(open, 16 * EDGE);
     // A plain mesh with only the necessary seam splits has fewer faces.
-    assert!(triangles > 2 * cells + 3 * (4 * EDGE) as usize);
+    assert!(triangles > 2 * cells + 3 * (8 * EDGE) as usize);
 }
 
 #[test]

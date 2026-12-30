@@ -866,7 +866,7 @@ fn animate_and_ai(
         return;
     };
     *frame = frame.wrapping_add(1);
-    let overlay_open = inventory.is_some_and(|v| v.open)
+    let overlay_open = inventory.is_some_and(|v| v.busy())
         || control.lies
         || control.pending.is_some()
         || view.portrait()

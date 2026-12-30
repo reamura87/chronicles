@@ -1,3 +1,4 @@
+pub mod caravan;
 pub mod metabolism;
 pub mod food;
 pub mod command;

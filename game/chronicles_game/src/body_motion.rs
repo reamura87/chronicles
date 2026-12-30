@@ -371,6 +371,7 @@ fn skeleton(p: Profile) -> Skeleton {
         v
     })
     .lived(build.fat - build.thin, build.old, build.limbs())
+    .headed(p.head())
 }
 
 /// The joints of somebody and where hands can lie on them. This takes long.

@@ -536,6 +536,56 @@ act ::= {}
     })
 }
 
+/// Three lines the player might say, as [`chronicles_mind::dialogue::options`]
+/// asks for them.
+const OPTIONS_GRAMMAR: &str = r#"root ::= "{\"options\":[\"" char{4,80} "\",\"" char{4,80} "\",\"" char{4,80} "\"]}"
+char ::= [^"\\\x00-\x1F\x7F\[\]()*]
+"#;
+
+fn options_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"options": {
+            "type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3
+        }},
+        "required": ["options"],
+        "additionalProperties": false
+    })
+}
+
+/// The lines in a model's answer to that, without what does not belong there.
+pub fn parse_options(content: &str) -> Vec<String> {
+    let text = strip_reasoning(content);
+    let value: Option<Value> = json_object(text.trim()).and_then(|o| serde_json::from_str(o).ok());
+    let mut lines: Vec<String> = Vec::new();
+    let found = value.as_ref().and_then(|v| v["options"].as_array());
+    for line in found.into_iter().flatten().filter_map(Value::as_str) {
+        let mut open = 0;
+        let bare: String = line
+            .chars()
+            .filter(|c| {
+                match c {
+                    '[' | '(' => open += 1,
+                    ']' | ')' => {
+                        open -= 1;
+                        return false;
+                    }
+                    '*' => return false,
+                    _ => {}
+                }
+                open <= 0
+            })
+            .collect();
+        let line = clean_reply(&bare);
+        let fits = (2..=120).contains(&line.chars().count());
+        if fits && line.chars().any(char::is_alphabetic) && !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines.truncate(chronicles_mind::dialogue::options::OPTIONS);
+    lines
+}
+
 /// Stands in a request body for the schema until [`encode`] writes it out.
 const SCHEMA_SLOT: &str = "@voice-turn-schema@";
 
@@ -544,6 +594,9 @@ pub fn encode(body: &Value) -> String {
     body.to_string()
         .replace(&format!("\"{SCHEMA_SLOT}\""), schema_text())
 }
+
+/// Three short lines are at most this long.
+const OPTIONS_TOKENS: u32 = 140;
 
 const ANSWER_FORMAT: &str = "Answer with one JSON object only, with the keys reply, gesture, body, acts, \
 register, sincerity, hostility, argument, sarcasm and denies, in that order.";
@@ -1205,6 +1258,49 @@ impl Client {
         let _ = post(&self.agent, &url, &body);
     }
 
+    /// Ask for what the player might say next. `wanted` is asked after every
+    /// piece of the answer and returns `false` to stop the model.
+    pub fn suggest(
+        &self,
+        system: &str,
+        dossier: &str,
+        moment: &str,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>, VoiceError> {
+        let (url, mut body) = self.request(system, dossier, "");
+        body["messages"][1]["content"] = json!(moment);
+        body["stream"] = json!(true);
+        match self.endpoint.api {
+            Api::Ollama => {
+                body["format"] = options_schema();
+                body["options"]["num_predict"] = json!(OPTIONS_TOKENS);
+            }
+            Api::OpenAi => {
+                body["max_tokens"] = json!(OPTIONS_TOKENS);
+                if body.get("grammar").is_some() {
+                    body["grammar"] = json!(OPTIONS_GRAMMAR);
+                } else if self.format == 0 {
+                    body["response_format"]["json_schema"] =
+                        json!({"name": "options", "strict": true, "schema": options_schema()});
+                }
+            }
+        }
+        match self.stream(&url, &body, &mut |_| wanted())? {
+            Streamed::Answer { content, .. } => {
+                let lines = parse_options(&content);
+                if lines.is_empty() {
+                    Err(VoiceError::BadAnswer("no lines to choose from".into()))
+                } else {
+                    Ok(lines)
+                }
+            }
+            Streamed::Refused { status, text } => Err(VoiceError::Failed(format!(
+                "HTTP {status}: {}",
+                error_message(&text)
+            ))),
+        }
+    }
+
     /// Ask the model for one line. Blocks until it answers.
     pub fn ask(&mut self, system: &str, dossier: &str, moment: &str) -> Result<Spoken, VoiceError> {
         self.ask_streaming(system, dossier, moment, &mut |_| true)
@@ -1353,6 +1449,8 @@ struct Job {
 
 enum Work {
     Line(Job),
+    /// What the player might say next. Any line goes before it.
+    Options(Job),
     Prime {
         system: String,
         dossier: String,
@@ -1365,6 +1463,7 @@ enum Note {
     Up(Result<(), VoiceError>),
     Heard(u64, Partial),
     Done(u64, Result<Spoken, VoiceError>),
+    Options(u64, Vec<String>),
 }
 
 /// A voice running on a background thread.
@@ -1373,6 +1472,10 @@ pub struct Voice {
     done: Receiver<Note>,
     ready: BTreeMap<u64, Result<Spoken, VoiceError>>,
     heard: BTreeMap<u64, Partial>,
+    /// The last lines written for the player, empty if none came of it.
+    options: Option<(u64, Vec<String>)>,
+    /// Only the last ones asked for are still wanted.
+    asked: Arc<AtomicU64>,
     /// Whether the model came up; `None` while it loads.
     up: Option<Result<(), VoiceError>>,
     /// Lines with a lower id are no longer wanted.
@@ -1492,6 +1595,8 @@ impl Voice {
         let dropped = cancelled.clone();
         let pending_lines = Arc::new(AtomicU64::new(0));
         let waiting_lines = pending_lines.clone();
+        let asked = Arc::new(AtomicU64::new(0));
+        let newest = asked.clone();
         let mut client = Client::new(endpoint.clone(), settings.clone());
         let worker = std::thread::Builder::new()
             .name("chronicles-voice".into())
@@ -1532,6 +1637,22 @@ impl Voice {
                             client.prime(&system, &dossier, &ahead);
                             continue;
                         }
+                        Work::Options(job) => {
+                            let wanted = || {
+                                waiting_lines.load(Ordering::SeqCst) == 0
+                                    && newest.load(Ordering::SeqCst) == job.id
+                            };
+                            let lines = if wanted() {
+                                client.suggest(&job.system, &job.dossier, &job.moment, &wanted)
+                            } else {
+                                Err(VoiceError::Cancelled)
+                            };
+                            let lines = lines.unwrap_or_default();
+                            if outbox.send(Note::Options(job.id, lines)).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         Work::Line(job) => {
                             waiting_lines.fetch_sub(1, Ordering::SeqCst);
                             job
@@ -1569,6 +1690,8 @@ impl Voice {
             done,
             ready: BTreeMap::new(),
             heard: BTreeMap::new(),
+            options: None,
+            asked,
             up: None,
             cancelled,
             pending_lines,
@@ -1601,6 +1724,35 @@ impl Voice {
             self.ready.insert(id, Err(VoiceError::Closed));
         }
         Ticket(id)
+    }
+
+    /// Have three lines written that the player might say next, once no line
+    /// waits for an answer. `moment` is what
+    /// [`chronicles_mind::dialogue::Conversation::options`] asks for; reading
+    /// it also reads ahead for the next line. Returns at once.
+    pub fn suggest(&mut self, system: &str, dossier: &str, moment: &str) -> Ticket {
+        let id = self.next;
+        self.next += 1;
+        self.asked.store(id, Ordering::SeqCst);
+        self.options = None;
+        let job = Job {
+            id,
+            system: system.to_owned(),
+            dossier: dossier.to_owned(),
+            moment: moment.to_owned(),
+        };
+        let sent = self.jobs.as_ref().map(|tx| tx.send(Work::Options(job)));
+        if !matches!(sent, Some(Ok(()))) {
+            self.options = Some((id, Vec::new()));
+        }
+        Ticket(id)
+    }
+
+    /// Those lines, once they are written; none if it came to nothing.
+    /// Never blocks.
+    pub fn suggested(&mut self, ticket: Ticket) -> Option<Vec<String>> {
+        self.drain();
+        self.options.take_if(|(id, _)| *id == ticket.0).map(|o| o.1)
     }
 
     /// Read the instructions and a dossier into the model's prompt cache
@@ -1638,6 +1790,7 @@ impl Voice {
             Note::Done(id, result) => {
                 self.ready.insert(id, result);
             }
+            Note::Options(id, lines) => self.options = Some((id, lines)),
         }
     }
 
@@ -1773,6 +1926,18 @@ mod tests {
         assert_eq!(nested.acts, vec!["greet"]);
         assert!(parse_answer("{\"reply\": \"\"}").is_err());
         assert!(parse_answer("").is_err());
+    }
+
+    #[test]
+    fn lines_to_choose_from_are_cleaned() {
+        let lines = parse_options(
+            r#"{"options":["[smile] Halo, apa kabar?","Player: Kenapa begitu?","(pergi) Aku pamit.","Lebih"]}"#,
+        );
+        assert_eq!(lines, ["Halo, apa kabar?", "Kenapa begitu?", "Aku pamit."]);
+        assert_eq!(parse_options(r#"{"options":["Ya.","Ya.",""," ... "]}"#), ["Ya."]);
+        assert!(parse_options("Ya, tentu.").is_empty());
+        assert!(OPTIONS_GRAMMAR.contains(r#""{\"options\":[\"" char{4,80}"#));
+        assert!(OPTIONS_GRAMMAR.contains(r#"[^"\\\x00-\x1F"#));
     }
 
     #[test]

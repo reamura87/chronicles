@@ -36,6 +36,9 @@ struct Silhouette {
     ground: Vec4,
     #[uniform(106)]
     foehn: f32,
+    /// How high the water is that shows it. Below this nothing is mirrored.
+    #[uniform(107)]
+    level: f32,
 }
 type Scenery = ExtendedMaterial<StandardMaterial, Silhouette>;
 impl MaterialExtension for Silhouette {
@@ -166,6 +169,7 @@ fn instances(
                     sag: source.extension.sag,
                     ground: source.extension.ground,
                     foehn: source.extension.foehn,
+                    level: STEPPED,
                 },
             })
         });
@@ -190,6 +194,34 @@ fn mirrored(t: &Transform, plane: f32) -> Transform {
     // compensates by reversing the texture's vertical coordinate.
     Transform::from_translation(t.translation * flip + 2. * plane * Vec3::Y)
         .looking_to(*t.forward() * flip, -*t.up() * flip)
+}
+
+/// Instead of a height: the levels of the test basin.
+const STEPPED: f32 = -1e6;
+
+/// How high the water is that is nearest to this place.
+fn level(control: &direct::Control, center: Vec3) -> f32 {
+    let z = center.z.round() as i32;
+    let x = terrain::land().river(center.z).round() as i32;
+    if !planet::home(center.x as i32, z) {
+        let g = control.global(center.x.round() as i32, z);
+        // Ring after ring, as far as a river can still be seen well.
+        for r in [0., 2., 4., 7., 11., 16., 23., 32.] {
+            let n = if r == 0. { 1 } else { 12 };
+            for k in 0..n {
+                let to = Vec2::from_angle(std::f32::consts::TAU * k as f32 / n as f32) * r;
+                let sample = control.surface(g + to.round().as_ivec2()).site;
+                if sample.water > 0.02 {
+                    return sample.surface();
+                }
+            }
+        }
+        terrain::WATER
+    } else if (center.x - x as f32).abs() < 40. && control.water.depth(x, z) > 0. {
+        control.earth.vertex(x, z) + control.water.depth(x, z)
+    } else {
+        terrain::land().stage(center.z)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -256,7 +288,7 @@ fn sync(
     let max_dim = match quality {
         settings::LodQuality::Low => 384.0,
         settings::LodQuality::Medium => 560.0,
-        settings::LodQuality::High => 800.0,
+        settings::LodQuality::High | settings::LodQuality::Max => 800.0,
     };
     let size = extent(&window, max_dim);
     if images
@@ -266,30 +298,21 @@ fn sync(
         images.get_mut(&target.0).unwrap().resize(size);
     }
     let center = view.landmark().unwrap_or(rig.target);
-    let z = center.z.round() as i32;
-    let x = terrain::land().river(center.z).round() as i32;
-    let plane = if !planet::home(center.x as i32, z) {
-        let g = control.global(center.x.round() as i32, z);
-        let mut plane = terrain::WATER;
-        let mut closest = i32::MAX;
-        for i in -4..=4 {
-            for j in -4..=4 {
-                if i * i + j * j >= closest {
-                    continue;
-                }
-                let sample = control.surface(g + IVec2::new(i, j) * 2).site;
-                if sample.water > 0.02 {
-                    plane = sample.surface();
-                    closest = i * i + j * j;
-                }
-            }
-        }
-        plane
-    } else if (center.x - x as f32).abs() < 18. && control.water.depth(x, z) > 0. {
-        control.earth.vertex(x, z) + control.water.depth(x, z)
+    let plane = level(&control, center);
+    // The test basin has two levels and a fall between them.
+    let floor = if terrain::land().is_classic() && planet::home(center.x as i32, center.z as i32) {
+        STEPPED
     } else {
-        terrain::land().stage(center.z)
+        plane
     };
+    if scenery
+        .iter()
+        .any(|(_, s)| (s.extension.level - floor).abs() > 0.004)
+    {
+        for (_, s) in scenery.iter_mut() {
+            s.extension.level = floor;
+        }
+    }
     if let Ok(handle) = surface.single() {
         if materials
             .get(&handle.0)
@@ -309,10 +332,14 @@ const SOURCE: &str = r#"
     forward_io::VertexOutput,
     pbr_bindings::{base_color_texture, base_color_sampler},
 }
+@group(2) @binding(107) var<uniform> mirror_level:f32;
 @fragment
 fn fragment(in:VertexOutput)->@location(0) vec4<f32> {
     let p=in.world_position.xyz;
-    let level=WATER_LEVEL + FALL_DROP*smoothstep(0.,1.,FALL_Z - p.z) + 0.013*max(-p.z-42.,0.);
+    var level=mirror_level;
+    if level<=-1.0e5 {
+        level=WATER_LEVEL + FALL_DROP*smoothstep(0.,1.,FALL_Z - p.z) + 0.013*max(-p.z-42.,0.);
+    }
     let albedo=textureSample(base_color_texture,base_color_sampler,in.uv)*in.color;
     if p.y<level-0.012 || albedo.a<0.38 {discard;}
     let sun=normalize(vec3<f32>(-0.34,0.72,0.61));

@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const LOADS: u32 = 3;
 const PIECES: u32 = 2;
 const BAND: u32 = 3;
+/// Days without outlaws after the last of them is gone.
+pub const QUIET: i64 = 2;
 /// Nobody gives work to somebody they resent or fear this much.
 const SOUR: f32 = 0.45;
 
@@ -129,6 +131,9 @@ pub struct Board {
     /// Where the outlaws come from.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pasts: BTreeMap<CharacterId, crate::outlaw::Past>,
+    /// Until this day no new ones come.
+    #[serde(default, skip_serializing_if = "no_day")]
+    pub quiet: i64,
     /// What there is no place for here: no stalls to carry to, no forge.
     #[serde(skip)]
     pub lacks: BTreeSet<Calling>,
@@ -136,6 +141,10 @@ pub struct Board {
 
 /// Not worth writing down.
 fn is_none(n: &u32) -> bool {
+    *n == 0
+}
+
+fn no_day(n: &i64) -> bool {
     *n == 0
 }
 
@@ -147,6 +156,7 @@ impl Board {
             && self.paid == 0
             && self.nerve == 0
             && self.pasts.is_empty()
+            && self.quiet == 0
     }
 
     /// Whether there is a place for this kind of work here.
@@ -358,7 +368,8 @@ impl Society {
         let Some(p) = self.get(npc) else {
             return Reply::Nothing;
         };
-        if self.shuns(p, worker) || self.board.outlaws.contains(npc) {
+        let shunned = self.outcast() && self.is_player(worker);
+        if shunned || self.shuns(p, worker) || self.board.outlaws.contains(npc) {
             return Reply::Wary;
         }
         if let Some(open) = &self.board.open {
@@ -569,6 +580,12 @@ impl Society {
         }
         let counts = self.lawful(by, of);
         self.die(of, None);
+        if self.is_player(by) || self.player.is_none() {
+            self.earns_praise(2);
+        }
+        if self.at_large() == 0 {
+            self.board.quiet = self.day + QUIET;
+        }
         if counts {
             self.work_done(Calling::Hunter, 1);
         }
@@ -577,12 +594,7 @@ impl Society {
     /// People from elsewhere who live off others, enough for the contract
     /// with those still at large. Returns the new ones.
     pub fn band(&mut self) -> Vec<CharacterId> {
-        let at_large = self
-            .board
-            .outlaws
-            .iter()
-            .filter(|id| self.get(id).is_some_and(Person::alive))
-            .count() as u32;
+        let at_large = self.at_large();
         let want = self
             .board
             .open
@@ -593,6 +605,25 @@ impl Society {
             return Vec::new();
         }
         let out = self.fall_out((want - at_large) as usize);
+        self.board.outlaws.extend(out.iter().cloned());
+        self.reindex();
+        out
+    }
+
+    /// How many outlaws there are.
+    fn at_large(&self) -> u32 {
+        let all = self.board.outlaws.iter();
+        all.filter(|id| self.get(id).is_some_and(Person::alive))
+            .count() as u32
+    }
+
+    /// Nobody has sent for them, and yet they are there: `n` who live in the
+    /// open country, some days after the last ones are gone.
+    pub fn prowl(&mut self, n: usize) -> Vec<CharacterId> {
+        if self.at_large() > 0 || self.day < self.board.quiet {
+            return Vec::new();
+        }
+        let out = self.fall_out(n);
         self.board.outlaws.extend(out.iter().cloned());
         self.reindex();
         out

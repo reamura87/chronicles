@@ -212,6 +212,28 @@ fn the_player_can_look_after_somebody_who_has_fallen() {
 }
 
 #[test]
+fn cold_collapse_cannot_be_roused_by_the_normal_faint_timer() {
+    let mut case = Case {
+        holds: 100.,
+        ..default()
+    };
+    case.now.faint = true;
+    case.now.freezing = true;
+    let step = |c: &mut Case, alive, dt| c.goes(7, (alive, true), WAITS, |_| 4, dt);
+    assert_eq!(step(&mut case, true, 0.), Some(News::Falls));
+    case.until = 0.;
+    assert_eq!(step(&mut case, true, 50.), None);
+    assert!(case.down.unwrap().lies());
+    let mut lost = case.clone();
+    assert_eq!(step(&mut lost, false, 0.), Some(News::Dies));
+    assert!(lost.down.unwrap().gone);
+    assert_eq!(step(&mut lost, false, 50.), None);
+    case.now = default();
+    assert_eq!(step(&mut case, true, 0.), Some(News::Stirs));
+    assert_eq!(step(&mut case, true, 50.), Some(News::Stands));
+}
+
+#[test]
 fn the_player_who_falls_does_nothing_until_they_are_up_again() {
     let mut app = square((50, 0), (30, 20));
     // The played body is spared by the mind, and may still faint.

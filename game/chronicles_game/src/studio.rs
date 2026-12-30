@@ -874,6 +874,13 @@ pub fn input(
     if !editor.open {
         return;
     }
+    // Nobody who is not of age stands here.
+    if let Some(f) = &folk {
+        let grown = f.grown_from(selection.0, count);
+        if grown != selection.0 {
+            selection.0 = grown;
+        }
+    }
     let here = cast.profiles.get(&direct::actor(selection.0));
     let woman = here.is_some_and(|p| !p.broad);
     if woman != editor.woman {
@@ -890,6 +897,9 @@ pub fn input(
     if keys.just_pressed(KeyCode::Tab) {
         editor.anatomy = None;
         selection.0 = (selection.0 + 1) % count;
+        if let Some(f) = &folk {
+            selection.0 = f.grown_from(selection.0, count);
+        }
         editor.drag = None;
         return;
     }

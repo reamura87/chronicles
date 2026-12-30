@@ -158,8 +158,6 @@ pub struct Geo {
     pub coast_dir: Vec2,
     pub coast_dist: f32,
     pub mtn1_center: Vec2,
-    pub temp_bias: f32,
-    pub moisture_bias: f32,
 }
 
 impl Geo {
@@ -224,16 +222,11 @@ impl Region {
         let mtn1_dist = 48.0 + 36.0 * h(19);
         let mtn1_center = Vec2::new(mtn1_angle.cos(), mtn1_angle.sin()) * mtn1_dist;
 
-        let temp_bias = (h(31) - 0.45) * 16.0;
-        let moisture_bias = (h(32) - 0.48) * 0.46;
-
         Geo {
             river_base_x,
             coast_dir,
             coast_dist,
             mtn1_center,
-            temp_bias,
-            moisture_bias,
         }
     }
 

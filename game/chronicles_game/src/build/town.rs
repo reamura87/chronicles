@@ -11,6 +11,7 @@ use super::{
 };
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use chronicles_build::town::{Clime, Pattern, Stretch, Thing, ThingKind, Town, Way, plan};
+use chronicles_core::{Lanes, Tread};
 use chronicles_mind::standing::Standing;
 use std::collections::BTreeSet;
 use std::f32::consts::{PI, TAU};
@@ -27,6 +28,39 @@ pub(crate) fn wanted() -> bool {
         && std::env::args()
             .skip(1)
             .any(|a| a == "--debug-005" || a == "--debug-006" || a == "--debug-007" || a == "--debug-008")
+}
+
+/// Where people walk in the town and on the roads out of it. They are drawn
+/// once for as long as the town stands.
+pub(super) fn lanes(town: Option<&Arc<Town>>) -> Arc<Lanes> {
+    type Kept = Option<(Arc<Town>, u64, Arc<Lanes>)>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
+    static NONE: std::sync::LazyLock<Arc<Lanes>> = std::sync::LazyLock::new(Default::default);
+    let Some(town) = town else {
+        return NONE.clone();
+    };
+    let seed = terrain::land().0;
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, s, lanes)) = &*kept
+        && Arc::ptr_eq(t, town)
+        && *s == seed
+    {
+        return lanes.clone();
+    }
+    let land = country::now();
+    let lanes = Arc::new(Lanes::new(terrain::LIMIT / 10, |x, z| {
+        let road = |c: &Arc<country::Country>| {
+            c.road(Vec2::new(x as f32 + 0.5, z as f32 + 0.5)) < country::ROAD - 0.3
+        };
+        match town.way_at(x, z) {
+            Some(Way::Yard) => Tread::Trodden,
+            Some(_) => Tread::Laid,
+            None if land.as_ref().is_some_and(road) => Tread::Laid,
+            None => Tread::Grass,
+        }
+    }));
+    *kept = Some((town.clone(), seed, lanes.clone()));
+    lanes
 }
 
 /// Ground that is dry and level enough, and how high it lies.
@@ -522,6 +556,47 @@ fn standing(
         }
         k.mesh()
     })
+}
+
+pub(super) fn fire_ring(seed: u64) -> Mesh {
+    let mut k = Kit::new(1., false, true);
+    ring(&mut k, seed);
+    k.mesh()
+}
+
+fn ring(k: &mut Kit, seed: u64) {
+    let roll = |a: i32, b: i32| kit::roll(seed, a, b);
+    for i in 0..9 {
+        let a = (i as f32 + 0.3 * roll(i, 1)) * TAU / 9.;
+        let at = v(a.cos() * 0.52, 0.04, a.sin() * 0.52);
+        k.stone(
+            at,
+            v(0.15 + 0.05 * roll(i, 2), 0.12, 0.13),
+            seed + i as u64,
+            Stone,
+            Vec3::splat(0.7 + 0.3 * roll(i, 3)),
+        );
+    }
+    k.stone(
+        v(0., 0.02, 0.),
+        v(0.42, 0.05, 0.42),
+        1,
+        Earth,
+        Vec3::splat(0.18),
+    );
+    for i in 0..5 {
+        let a = i as f32 * TAU / 5. + roll(i, 4);
+        let d = v(a.cos(), 0., a.sin());
+        k.rod(
+            d * 0.44 + Vec3::Y * 0.06,
+            d * 0.05 + Vec3::Y * 0.34,
+            [0.055, 0.040],
+            6,
+            Pole,
+            Vec3::splat(0.35),
+        );
+    }
+    flame(k, v(0., 0.10, 0.), 0.42, seed);
 }
 
 /// A fire and two seats round it, for a camp outside.
@@ -1289,37 +1364,7 @@ pub(super) fn thing(k: &mut Kit, t: &Thing, pattern: Pattern) {
     let wood = |i: i32| Vec3::splat(0.62 + 0.36 * roll(i, 40));
     match t.kind {
         ThingKind::Fire => {
-            for i in 0..9 {
-                let a = (i as f32 + 0.3 * roll(i, 1)) * TAU / 9.;
-                let at = v(a.cos() * 0.52, 0.04, a.sin() * 0.52);
-                k.stone(
-                    at,
-                    v(0.15 + 0.05 * roll(i, 2), 0.12, 0.13),
-                    t.seed + i as u64,
-                    Stone,
-                    Vec3::splat(0.7 + 0.3 * roll(i, 3)),
-                );
-            }
-            k.stone(
-                v(0., 0.02, 0.),
-                v(0.42, 0.05, 0.42),
-                1,
-                Earth,
-                Vec3::splat(0.18),
-            );
-            for i in 0..5 {
-                let a = i as f32 * TAU / 5. + roll(i, 4);
-                let d = v(a.cos(), 0., a.sin());
-                k.rod(
-                    d * 0.44 + Vec3::Y * 0.06,
-                    d * 0.05 + Vec3::Y * 0.34,
-                    [0.055, 0.040],
-                    6,
-                    Pole,
-                    Vec3::splat(0.35),
-                );
-            }
-            flame(k, v(0., 0.10, 0.), 0.42, t.seed);
+            ring(k, t.seed);
             for i in 0..3 {
                 let a = i as f32 * TAU / 3. + roll(i, 5) * 1.2;
                 let (d, u) = (v(a.cos(), 0., a.sin()), v(-a.sin(), 0., a.cos()));
@@ -2106,6 +2151,21 @@ pub(super) fn hammer(pattern: Pattern) -> Mesh {
             Metal,
             Vec3::splat(0.42),
         );
+    }
+    k.mesh()
+}
+
+/// A blade across a long stick, held where an axe would be.
+pub(super) fn hoe(pattern: Pattern) -> Mesh {
+    let mut k = Kit::new(1., false, true);
+    let (low, high) = (v(0., -0.55, 0.), v(0., 0.62, 0.));
+    k.rod(low, high, [0.017, 0.015], 7, Timber, Vec3::splat(0.75));
+    if pattern == Pattern::Camp {
+        k.stone(high, v(0.05, 0.03, 0.12), 5, Stone, Vec3::splat(0.6));
+    } else {
+        let iron = Vec3::splat(0.42);
+        k.block(v(-0.075, 0.595, -0.17), v(0.075, 0.61, 0.02), Metal, iron);
+        k.block(v(-0.022, 0.58, -0.02), v(0.022, 0.63, 0.03), Metal, iron);
     }
     k.mesh()
 }

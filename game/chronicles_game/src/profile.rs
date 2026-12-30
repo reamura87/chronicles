@@ -166,7 +166,7 @@ impl Profile {
         Self::founder_with_sex(seed, id, None)
     }
 
-    fn founder_with_sex(seed: u64, id: &CharacterId, broad_override: Option<bool>) -> Self {
+    pub(super) fn founder_with_sex(seed: u64, id: &CharacterId, broad_override: Option<bool>) -> Self {
         let origin=Origin {lineage:(draw(seed,id,22)%2) as u32,region:draw(seed,id,23) as u32%3};
         Self::from_origin_sex(seed,id,origin,broad_override)
     }
@@ -280,8 +280,62 @@ impl Profile {
     }
 
     pub fn scale(self) -> f32 {
+        if self.young() {
+            // Boys and girls are of a height for most of the way.
+            return (1.+self.value(9)*0.07)*chronicles_mind::childhood::stature(f32::from(self.years));
+        }
         (if self.broad {1.03} else {0.975}) + self.value(9)*0.115
     }
+
+    /// Not grown up yet.
+    pub fn young(self)->bool {u32::from(self.years)<chronicles_mind::childhood::GROWN}
+
+    /// How large the head is against the body.
+    pub fn head(self)->f32 {
+        if self.young() {chronicles_mind::childhood::head(f32::from(self.years))} else {1.}
+    }
+
+    /// The same person while they are not grown up: narrow and flat, without
+    /// anything that tells a grown body, with the round face and the large
+    /// eyes of their age, and dressed from neck to calf.
+    pub fn childlike(mut self)->Self {
+        if !self.young() {return self;}
+        let girl=!self.broad;
+        // How much of a child there still is, 1 up to four and 0 at eighteen.
+        let t=((18.-f32::from(self.years))/14.).clamp(0.,1.);
+        let s=&mut self.sliders;
+        let mut to=|at:usize,v:f32,by:f32|s[at]=(f32::from(s[at])+(v-f32::from(s[at]))*by).round().clamp(0.,100.) as u8;
+        for (at,v) in [(SHOULDERS,0.),(MUSCLE,0.),(CHEST,8.),(BREAST,0.),(ARMS,6.),(LEGS,14.),(HIPS,22.),(WAIST,52.),(NECK_WIDTH,8.)] {
+            // All of it up to eighteen. Only shoulders and limbs fill out.
+            let by=if matches!(at,SHOULDERS|ARMS|LEGS|NECK_WIDTH) {0.55+0.45*t} else {1.};
+            to(at,v,by);
+        }
+        for (at,v) in [(10,92.),(13,78.),(IRIS_SIZE,84.),(11,24.),(CHEEK_FULL,92.),(CHEEK_HEIGHT,38.),(JAW_HEIGHT,28.),(JAW_CORNER,14.),(JAW_LINE,10.),
+            (CHIN_WIDTH,34.),(CHIN_LENGTH,14.),(CHIN_REACH,34.),(CHIN_CLEFT,0.),(BROW_RIDGE,0.),(BROW_WEIGHT,18.),(BRIDGE,30.),(NOSE_LENGTH,14.),(NOSE_SIZE,18.),
+            (NOSE_HUMP,16.),(TIP_TILT,74.),(4,72.),(UNDER_EYE,30.),(FLUSH,72.),(MOUTH_WIDTH,34.),(WRINKLES,0.),(SMILE_FOLD,10.)] {to(at,v,0.25+0.6*t);}
+        // Neither paint nor jewels, nor anything of war or of rank.
+        for at in [LIP_COLOUR,GLOSS,JEWEL,OVER,CLOAK,SLEEVES,SKIRT,OUTFIT,HEADWEAR,BELT] {s[at]=50;}
+        (s[BEARD],s[SCAR],s[TEXTURE])=(0,0,20);
+        self.noble=0;
+        self.arms=0;
+        // The build of a child is neither a man's nor a woman's. This one is
+        // the flatter of the two.
+        self.broad=true;
+        let long=if girl {58+(self.seed>>9)%26} else {6+(self.seed>>9)%22} as u8;
+        s_hair(&mut self.sliders,long,girl,self.seed);
+        self.style=style(&self.sliders);
+        self
+    }
+}
+
+/// Loose and short, or long and mostly in braids.
+fn s_hair(s:&mut Values,long:u8,girl:bool,seed:u64) {
+    s[MADE]=0;
+    s[BACK]=long;
+    s[SIDES]=if girl {40} else {long.max(14)};
+    s[FRINGE]=48;
+    s[TRIM].fill(0);
+    s[TIE]=slot(if girl {[6,6,4,3,0][((seed>>17)%5) as usize]} else {0},TIES.len());
 }
 
 // Process ancestors before children, independent of roster or map insertion order.

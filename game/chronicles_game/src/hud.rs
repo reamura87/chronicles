@@ -462,7 +462,7 @@ impl Busy<'_> {
             || self.planner.as_ref().is_some_and(|p| p.open)
             || self.settings.as_ref().is_some_and(|s| s.open)
             || self.creation.as_ref().is_some_and(|c| c.open)
-            || self.inventory.as_ref().is_some_and(|i| i.open)
+            || self.inventory.as_ref().is_some_and(|i| i.busy())
     }
 
     /// The panel says the same in words.
@@ -575,7 +575,7 @@ fn follow(
     mut hang: Local<Hang>,
     yard: Option<Res<build::Yard>>,
     control: Res<direct::Control>,
-    timber: Option<Res<timber::Timber>>,
+    (timber, gear): (Option<Res<timber::Timber>>, Option<Res<gear::Gear>>),
     player: Res<market::Player>,
     session: Res<SimulationSession>,
     camera: Query<(&Camera, &GlobalTransform), water_view::mirror::MainCamera>,
@@ -606,15 +606,20 @@ fn follow(
     };
     // A terrain survey can be kilometres from the player. Don't project
     // a pickup prompt from underfoot onto the mountaintop.
-    if highlands::filming() && highlands::preview().aerial {
+    if control.lies
+        || control.wind.cold.collapsed
+        || highlands::filming() && highlands::preview().aerial
+    {
         seen.set_if_neq(Visibility::Hidden);
         return;
     }
+    // Beside the dead `E` opens their bag, and nothing else.
+    let robs = gear.is_some_and(|g| g.near.is_some());
     let dt = time.delta_secs().min(0.1);
     let id = direct::actor(player.index);
     let at = session.0.world().spatial_state(&id).map(|s| s.position());
     let aim = match (&timber, at) {
-        (Some(t), Some(at)) if !busy.is() && !t.laid_by && control.rides.is_none() => t
+        (Some(t), Some(at)) if !busy.is() && !robs && !t.laid_by && control.rides.is_none() => t
             .aim(&session.0, &control, player.index, at)
             .or_else(|| site(&session.0, &control, player.index))
             .or_else(|| yard.as_ref().and_then(|y| y.aim)),
@@ -1047,7 +1052,8 @@ fn tell(
         said.0.clear();
         said.0.push_str(message);
         // A gain has its picture, and the wheel shows the blows.
-        let plain = !said.0.is_empty() && !said.0.contains('+') && !said.0.contains('/');
+        let plain = warning.is_some()
+            || !said.0.is_empty() && !said.0.contains('+') && !said.0.contains('/');
         said.1 = if plain { 3. } else { 0. };
         if plain && let Ok(mut t) = text.single_mut() {
             t.0.clone_from(&said.0);

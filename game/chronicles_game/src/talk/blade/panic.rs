@@ -231,6 +231,16 @@ pub(super) fn shake(
             continue;
         }
         let mind = folk.mind(i).clone();
+        if folk.minor(i) {
+            // A child is thrown off their feet, or is gone in the dust from
+            // one moment to the next. No wound and no body is ever shown.
+            blade.nerves.jolts.push((i, 0.));
+            if harm == Harm::Kill {
+                folk.society.die(&mind, None);
+                let _ = engine.execute(SimulationCommand::KillCharacter(direct::actor(i)));
+            }
+            continue;
+        }
         if let Some(p) = folk.society.get(&mind) {
             blade.tempers[i] = Some(Temper::of(p, &mind, own));
             blade.said[i] = false;

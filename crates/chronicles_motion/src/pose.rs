@@ -182,7 +182,7 @@ impl Pose {
                 scale: Vec3::ONE,
             };
         }
-        out[HEAD].scale = Vec3::splat(HEAD_SIZE);
+        out[HEAD].scale = Vec3::splat(HEAD_SIZE * s.head);
         out
     }
 

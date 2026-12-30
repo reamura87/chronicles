@@ -72,6 +72,8 @@ impl Mood {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ask {
     pub mood: Mood,
+    /// Seek warmth with free hands. Fear can cause a tremor without this.
+    pub chilled: bool,
     /// Something to do, how strongly and by which seed, and how long ago it
     /// began. `None` lets the person just stand or walk.
     pub act: Option<Doing>,
@@ -481,12 +483,33 @@ impl Person {
         let free = free && with.is_none() && down.is_none() && seat.is_none();
         let free = free && !speaking && self.rest > 1.5;
         let free = free && ail.pain.max(ail.weak) < 0.3 && ask.weeping.is_none();
-        let bored = if free { 1. } else { 0. };
+        let bored = if free && !ask.chilled { 1. } else { 0. };
         self.bored += (bored - self.bored) * (1. - (-2.5 * dt).exp());
         if self.bored > 0.003 {
             let looks = ask.look.is_none();
             self.habit
                 .whims(self.clock, self.bored, looks, &mood, &mut a, &mut sh);
+        }
+        // Let the normal pose interpolator wrap each hand around the
+        // opposite arm and release both hands when a task or a step begins.
+        // Keep a separate idle identity, so a weight shift cannot restart it.
+        if ask.chilled
+            && !ask.still
+            && !walking
+            && !held
+            && doing.is_none()
+            && with.is_none()
+            && down.is_none()
+            && seat.is_none()
+            && ask.reach.is_none()
+            && ask.cough.is_none()
+            && ask.weeping.is_none()
+            && self.rest > 0.0
+        {
+            act::arms_folded(&mut a, &marks, self.habit.hand);
+            a.chest.x += 0.09 * mood.closed;
+            a.neck.x += 0.07 * mood.closed;
+            about.1 = u32::MAX;
         }
         let mut pace = Pace::of(if walking || self.body.walker.amount > 0.3 {
             0.55
@@ -1096,8 +1119,16 @@ impl Person {
             sh.arms[0][1] += 0.014 * shake(262);
             sh.arms[1][1] += 0.014 * shake(263);
         }
-        let s = m.shiver * wander(self.habit.seed, 260, self.clock, 9.5);
+        // Brief uneven bouts through the shoulder girdle. Keep hips,
+        // planted feet and the target of the gaze out of the tremor.
+        let s = if m.shiver > 0. {
+            let burst = wander(self.habit.seed, 264, self.clock, 1.4);
+            m.shiver * wander(self.habit.seed, 260, self.clock, 9.5) * (1. + burst)
+        } else {
+            0.
+        };
         sh.head.y += 0.008 * s;
+        sh.chest.x += 0.012 * s;
         sh.girdle[0][0] += 0.014 * s;
         sh.girdle[1][0] += 0.013 * s;
         sh.arms[0][1] += 0.02 * s;

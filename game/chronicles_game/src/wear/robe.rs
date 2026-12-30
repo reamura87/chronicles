@@ -35,6 +35,30 @@ enum Over {
     Shawl,
     /// Iron or bronze over the chest.
     Plate,
+    /// Rings of iron: to the elbows, or to the wrists and down the thighs.
+    Mail {
+        long: bool,
+    },
+    /// Many layers of linen, sewn through in rows.
+    Quilt,
+    /// Small plates under cloth, held by rows of rivets.
+    Brigandine,
+    /// Leaves of metal, one over the other.
+    Scale,
+    /// Upright strips that are laced together.
+    Lamellar,
+    /// Leather with studs in it.
+    Studs,
+    /// Of glued linen, white, with a dyed edge.
+    Linen,
+    /// The thickest hide there is.
+    Hide,
+    /// Ribs and long bones on a hide.
+    Bone,
+    /// Hoops of iron round the trunk and over the shoulders.
+    Bands,
+    /// The breastplate with all that belongs to it.
+    Harness,
     /// A band from the right shoulder to the left hip.
     Sash,
 }
@@ -790,16 +814,28 @@ impl Robe {
         if let Some(over) = p.piece(profile::OVER) {
             robe.over = [
                 Over::Nothing,
+                Over::Mail { long: false },
                 Over::Mantle(0.070),
+                Over::Quilt,
                 Over::Cape { hood: false },
+                Over::Mail { long: true },
                 Over::Cape { hood: true },
+                Over::Brigandine,
                 Over::Surcoat,
+                Over::Scale,
                 Over::Jerkin,
+                Over::Lamellar,
+                Over::Studs,
                 Over::Apron,
+                Over::Linen,
                 Over::Overfold,
+                Over::Hide,
                 Over::Fur,
+                Over::Bone,
                 Over::Shawl,
+                Over::Bands,
                 Over::Plate,
+                Over::Harness,
                 Over::Sash,
             ][over];
         }
@@ -962,6 +998,17 @@ impl Robe {
         self.hose
     }
 
+    pub(super) fn insulation(&self) -> f32 {
+        match self.over {
+            Over::Cape { .. } | Over::Surcoat | Over::Jerkin | Over::Fur => 1.,
+            Over::Quilt | Over::Hide | Over::Studs | Over::Brigandine => 1.,
+            Over::Mantle(_) if self.sleeve == PALLA.sleeve => 1.,
+            Over::Mantle(_) | Over::Overfold | Over::Shawl => 0.5,
+            _ if self.wool() || self.hide() => 0.5,
+            _ => 0.,
+        }
+    }
+
     fn wool(&self) -> bool {
         self.wool
     }
@@ -991,7 +1038,12 @@ impl Robe {
             Over::Fur if self.rich => Fabric::Wool.woven(Motif::Ermine, 0.),
             Over::Fur => Fabric::Wool.code(Fabric::Wool, 0.),
             // Metal is dark in the shade; this has to shine there too.
-            Over::Plate => Fabric::Satin.code(Fabric::Satin, 0.),
+            Over::Plate | Over::Scale | Over::Lamellar | Over::Bands | Over::Harness => {
+                Fabric::Satin.code(Fabric::Satin, 0.)
+            }
+            Over::Mail { .. } => Fabric::Knit.code(Fabric::Knit, 0.),
+            Over::Quilt | Over::Linen | Over::Brigandine => Fabric::Cotton.code(Fabric::Cotton, 0.),
+            Over::Studs | Over::Hide | Over::Bone => Fabric::Leather.code(Fabric::Leather, 0.),
             Over::Shawl if self.cloth.is_some() && !self.hide() => {
                 Fabric::Knit.code(Fabric::Knit, 0.)
             }
@@ -1012,8 +1064,16 @@ impl Robe {
             Over::Apron => d.light,
             Over::Overfold => d.main,
             Over::Fur if !self.rich => d.leather * 0.45 + tone(0x5a422c) * 0.6,
-            Over::Plate if self.wool() => tone(0x6b737d),
-            Over::Plate => tone(0x9a6c34),
+            Over::Plate | Over::Lamellar | Over::Harness if self.wool() => tone(0x6b737d),
+            Over::Scale if self.wool() => tone(0x5c636c),
+            Over::Bands => tone(0x767d86),
+            Over::Plate | Over::Scale | Over::Lamellar | Over::Harness => tone(0x9a6c34),
+            Over::Mail { .. } => tone(0x737a82),
+            Over::Quilt => d.light * 0.80,
+            Over::Linen => d.light,
+            Over::Brigandine => d.dark,
+            Over::Studs => d.leather * 0.62,
+            Over::Hide | Over::Bone => d.leather * 0.55 + tone(0x5a422c) * 0.35,
             Over::Shawl | Over::Sash if self.pale => d.main,
             Over::Shawl | Over::Sash if self.wool() => d.dark,
             // Ermine round the shoulders.
@@ -1122,8 +1182,162 @@ impl Robe {
             };
             s.sew(m, &cut);
         };
+        // Armour lies over sleeves and all, and has them of its own.
+        let full = |a: &At, ease: f32| ease.max(0.9 * loose(a, end) + 0.0045);
+        let to = |a: &At, sleeve: f32| {
+            let hem = if a.arm > 0.5 { a.y - sleeve } else { a.y - low };
+            neckline(a, 0.068, 1.408, 1.436).min(hem)
+        };
+        // Rows round the trunk, `n` to a metre, each half a step on from the
+        // one before: how far along one is, and how far down.
+        let leaves = |a: &At, n: f32, wide: f32| {
+            let row = a.y * n;
+            let round = if a.arm > 0.5 {
+                a.p.z / 0.050
+            } else {
+                a.p.x.atan2(a.p.z + 0.02) * 2.6
+            };
+            let half = 0.5 * row.floor().rem_euclid(2.);
+            let across = (round / wide + half).fract().abs() * 2. - 1.;
+            (across, row.rem_euclid(1.))
+        };
         match self.over {
             Over::Nothing | Over::Apron => {}
+            Over::Mail { long } => {
+                let sleeve = if long { 0.915 } else { 1.130 };
+                lay(
+                    &|a| to(a, sleeve),
+                    &|a| full(a, 0.0135 + 0.0012 * wave(a.p, 4.)),
+                    &|a| {
+                        let hem = bell((to(a, sleeve) - 0.006) / 0.006);
+                        let sag = 0.92 + 0.10 * wave(a.p * 1.4, 2.);
+                        dye.lerp(tone(0x9a7434), 0.45 * hem) * sag
+                    },
+                    code,
+                );
+            }
+            Over::Quilt => lay(
+                &|a| to(a, 0.900),
+                &|a| full(a, 0.0125) + 0.0050 * rows(a),
+                &|a| {
+                    let edge = bell((to(a, 0.900) - 0.007) / 0.005);
+                    let shut = bell(a.x / 0.004) * ramp(a.p.z / 0.04);
+                    dye.lerp(border, 0.8 * edge) * (0.74 + 0.28 * rows(a)) * (1. - 0.4 * shut)
+                },
+                code,
+            ),
+            Over::Brigandine | Over::Studs => {
+                let shell = |a: &At| {
+                    neckline(a, 0.080, 1.384, 1.424)
+                        .min(armhole(a, 0.34))
+                        .min(a.y - low)
+                };
+                let small = self.over == Over::Brigandine;
+                let step = if small { 24. } else { 17. };
+                lay(
+                    &shell,
+                    &|a| {
+                        let (_, down) = leaves(a, step, 1.);
+                        above(a, 0.0165) + if small { 0.0016 * down } else { 0. }
+                    },
+                    &|a| {
+                        let (across, down) = leaves(a, step, 0.62);
+                        let nail = bell(across / 0.42) * bell((down - 0.5) / 0.26);
+                        let shut = bell(a.x / 0.005) * ramp(a.p.z / 0.04);
+                        let edge = bell((shell(a) - 0.006) / 0.004);
+                        let metal = tone(if small { 0xc7a867 } else { 0x9aa0a6 });
+                        dye.lerp(metal, 0.85 * nail) * (1. - 0.45 * shut.max(edge))
+                    },
+                    code,
+                );
+            }
+            Over::Scale | Over::Lamellar => {
+                let leaf = self.over == Over::Scale;
+                let (n, wide) = if leaf { (30., 0.52) } else { (19., 0.36) };
+                lay(
+                    &|a| to(a, 1.225),
+                    &|a| {
+                        let (across, down) = leaves(a, n, wide);
+                        // Thick at its lower end, where it lies on the next.
+                        full(a, 0.0150) + 0.0042 * (1. - down) * (1. - 0.35 * across * across)
+                    },
+                    &|a| {
+                        let (across, down) = leaves(a, n, wide);
+                        let round = if leaf { 0.34 * across * across } else { 0. };
+                        let gap = bell((down - round) / 0.16);
+                        let side = bell((1. - across.abs()) / 0.16);
+                        let lace = if leaf { 0. } else { bell((down - 0.72) / 0.10) };
+                        (dye * (0.82 + 0.34 * down)).lerp(tone(0x5b2a22), 0.8 * lace)
+                            * (1. - 0.62 * gap.max(0.7 * side))
+                    },
+                    code,
+                );
+            }
+            Over::Linen => {
+                let shell = |a: &At| {
+                    neckline(a, 0.080, 1.380, 1.424)
+                        .min(armhole(a, 0.30))
+                        .min(a.y - low)
+                };
+                lay(
+                    &shell,
+                    &|a| above(a, 0.0190),
+                    &|a| {
+                        let edge = bell((shell(a) - 0.009) / 0.006);
+                        let band = bell((a.y - 1.185) / 0.010);
+                        // Two flaps that are tied down over the shoulders.
+                        let flap = bell((a.x - 0.092) / 0.003) * ramp((a.y - 1.27) / 0.02);
+                        dye.lerp(border, 0.9 * edge.max(band)) * (1. - 0.4 * flap)
+                    },
+                    code,
+                );
+            }
+            Over::Hide | Over::Bone => {
+                let shell = |a: &At| {
+                    neckline(a, 0.078, 1.378, 1.424)
+                        .min(armhole(a, 0.42))
+                        .min(a.y - low)
+                };
+                let bone = self.over == Over::Bone;
+                // Ribs laid across the chest, two and two.
+                let rib = |a: &At| {
+                    if !bone || a.p.z < 0.01 {
+                        return 0.;
+                    }
+                    let y = a.y + 0.22 * a.x;
+                    let on = ramp((0.120 - a.x) / 0.012) * ramp((a.x - 0.008) / 0.006);
+                    let there = ramp((1.340 - y) / 0.01) * ramp((y - 1.130) / 0.01);
+                    bell(((y * 33.).fract() - 0.5) / 0.25) * on * there
+                };
+                lay(
+                    &shell,
+                    &|a| above(a, 0.0205 + 0.0022 * wave(a.p, 8.)) + 0.0075 * rib(a),
+                    &|a| {
+                        let edge = bell((shell(a) - 0.010) / 0.008);
+                        let hide = dye * (0.86 + 0.20 * wave(a.p * 1.6, 3.)) * (1. - 0.30 * edge);
+                        hide.lerp(tone(0xd9cba8), rib(a).min(1.))
+                    },
+                    code,
+                );
+            }
+            Over::Bands => {
+                let hoops = |a: &At| (a.y * 25.).rem_euclid(1.);
+                lay(
+                    &|a| {
+                        neckline(a, 0.076, 1.392, 1.428)
+                            .min(if a.arm > 0.5 { a.y - 1.240 } else { a.y - low })
+                    },
+                    &|a| full(a, 0.0160) + 0.0045 * (1. - hoops(a)),
+                    &|a| {
+                        let gap = bell((hoops(a) - 0.04) / 0.10);
+                        let shut = bell(a.x / 0.0035) * ramp(a.p.z / 0.04);
+                        let hook = bell((a.x - 0.016) / 0.006) * bell((hoops(a) - 0.5) / 0.2);
+                        let hook = hook * ramp(a.p.z / 0.04);
+                        dye.lerp(tone(0xa87e38), hook) * (1. - 0.55 * gap.max(shut))
+                    },
+                    code,
+                );
+            }
             Over::Mantle(half) => {
                 let off = |a: &At| 0.844 * a.p.x - 0.535 * (a.y - 1.255);
                 // Its folds gather towards the shoulder.
@@ -1198,8 +1412,9 @@ impl Robe {
                     code,
                 );
             }
-            Over::Plate => {
+            Over::Plate | Over::Harness => {
                 let steel = self.wool();
+                let whole = self.over == Over::Harness;
                 lay(
                     &|a| {
                         neckline(a, 0.080, 1.376, 1.420)
@@ -1229,6 +1444,32 @@ impl Robe {
                     },
                     code,
                 );
+                if whole {
+                    // Shells over the shoulders, in three that slide, and
+                    // round the forearms and the elbows.
+                    let lame = |a: &At| ((1.44 - a.y) * 17.).rem_euclid(1.);
+                    lay(
+                        &|a| {
+                            let out = (a.arm - 0.16) * 0.105;
+                            out.min(a.y - 1.232).min(neckline(a, 0.105, 1.400, 1.430))
+                        },
+                        &|a| 0.0250 + 0.0050 * lame(a),
+                        &|a| dye * 1.05 * (1. - 0.55 * bell((lame(a) - 0.96) / 0.09)),
+                        code,
+                    );
+                    lay(
+                        &|a| {
+                            let on = (a.arm - 0.6) * 0.1;
+                            on.min(1.115 - a.y).min(a.y - 0.905)
+                        },
+                        &|a| {
+                            let elbow = bell((a.y - 1.074) / 0.026);
+                            0.0165 + 0.0085 * elbow + 0.0025 * bell((a.y - 0.912) / 0.006)
+                        },
+                        &|a| dye * (1. - 0.5 * bell((a.y - 1.036) / 0.004)),
+                        code,
+                    );
+                }
             }
             Over::Sash => {
                 let off = |a: &At| 0.844 * a.p.x + 0.535 * (a.y - 1.255);
@@ -1318,6 +1559,26 @@ impl Robe {
         let [body, over, border] = self.colours(d);
         let whole = matches!(self.over, Over::Surcoat) || !self.rich && self.over == TOGA.over;
         let main = if whole { over } else { body };
+        // What comes down over the thighs below the belt.
+        let far = match self.over {
+            Over::Mail { long: true } => 0.52,
+            Over::Quilt => 0.40,
+            Over::Mail { .. } | Over::Scale | Over::Lamellar => 0.24,
+            Over::Linen | Over::Hide | Over::Studs | Over::Brigandine => 0.22,
+            _ => 0.,
+        };
+        if down < far {
+            let edge = bell((far - down) / 0.03);
+            let flaps = (a * 9.).sin().abs();
+            let flaps = if matches!(self.over, Over::Linen | Over::Studs) {
+                0.55 + 0.45 * ramp(flaps / 0.25)
+            } else if self.over == Over::Quilt {
+                0.76 + 0.26 * flaps
+            } else {
+                1.
+            };
+            return over * flaps * (1. - 0.45 * edge);
+        }
         let front = (a + PI).rem_euclid(TAU) - PI;
         if self.over == Over::Apron && front.abs() < 0.78 && high > 0.085 {
             let edge = bell((front.abs() - 0.75) / 0.02).max(bell((high - 0.092) / 0.006));

@@ -1396,7 +1396,7 @@ Indexed geometry shares the existing chunk mesh with the original triangles. Res
 
 The foliage atlas has eight additional procedural silhouettes on its last two rows. Folded blades carry a midrib, branching veins and small colour variations. Oak lobes, maple points, narrow willow leaves and five-petalled cherry blossoms share the same two-triangle layout. Both canopy detail levels use the same profiles. Pine and spruce keep their existing sprays.
 
-The landscape samples the local bank slope and long-term waterline for patches of silt, sedges, stone shelves and gravel. Water cells that straddle wet and dry samples receive a finer visual mesh following the original terrain diagonal. Shallow colours respond to the local depth. Bank scatter is decorative, and shoreline rendering leaves the simulation grid, save format and collision data unchanged.
+The landscape samples the local bank slope and long-term waterline for patches of silt, sedges (the stone shelves and gravel went in stage 68). Water cells that straddle wet and dry samples receive a finer visual mesh following the original terrain diagonal. Shallow colours respond to the local depth. Bank scatter is decorative, and shoreline rendering leaves the simulation grid, save format and collision data unchanged.
 
 ## Stage 32.11 — Open tree crowns and woodland lighting
 
@@ -1522,3 +1522,59 @@ a later portrait task following the Godot NPCPortraitGenerator reference.
 - `profile/paint.rs` adds six settings, 140 to 145: the shade of the brows, streaks, the ends of the hair, paint round the eyes, paint on the face and its colour. The middle of each is what they were born with. `daub` in `portrait.rs` draws the paint. It costs nothing on bare skin.
 - Some residents of the oldest ages are painted from birth (`Profile::born_painted`).
 - `--capture-sculpt` with `CHRONICLES_SHOTS=hue-,lid-,daub-,tint-` photographs all of it.
+
+## Stage 65 — Riding through woods, a stranger's start, a sword and clear water
+
+- **The horse finds its way out.** `ride/drive.rs` knows the trunks round the horse (`Thicket`). When it gets no further for 0.3 s it plans a way for the whole length of the body, with steps on, back, to the side and turning (`Thicket::plan`), and follows it as long as the rider wants to go. A ridden horse is also no longer left behind when the world is loaded far from where the camera was.
+- **Trees have to be felled.** `E` at a standing tree gives no wood.
+- **A new world begins in the woods**, with nothing owned and nobody known. Such a person has no people and no faith (`Person::rootless`, `customs()`). Whoever goes on after death as another resident keeps what that resident has.
+- **A sword of one's own.** `Goods::swords`, `Ware::Sword`, and a recipe with flint for the stone age and with ore for later ages. It hangs at the hip, `1` draws it, and the buttons of the mouse cut and thrust anywhere. It strikes bandits and enemies of the town only.
+- **Nothing follows a killing any more:** no shot of the dead, no grey, blurred or doubled picture. Blood stays.
+- **Water.** The mirror takes the height of the nearest water, a river far above or below that height shows no picture that is not its own, and only the sea blends into the ring of sea outside. The waterline follows a rounded bank instead of the metre-wide triangles of the ground (`SMOOTH` in `water_view.rs`).
+
+## Stage 66 — Bandits, loot, justice and war between towns
+
+- **Bandits without an errand** (`talk/bandits.rs`). Bands stay in the country round the town and in the woods, whether or not anybody pays for their heads.
+- **Gear** (`gear.rs`, `gear/panel.rs`). A `Piece` keeps the settings of the body it changes, so what was taken from somebody looks on the player as it did on them. Guard against edge and point, weight and wear belong to the piece. The dead keep their shirt. Saved in `Folk::gear`. Nobody buys looted gear yet.
+- **Justice** (`talk/guard/justice.rs`, `talk/cell.rs`, `talk/cards.rs`, `chronicles_mind::crime`). Only what somebody saw is a crime. The watch comes with cards: pay, persuade, cell or resist. Bounty and reputation change prices, talk and who runs away.
+- **War** (`chronicles_mind::foreign`, `talk/guard/campaign.rs`). `Foreign` keeps the tie to every neighbour; a quarrel with the worst of them becomes a `Campaign`. Phases: Cries, Calls, Speaks, Marches, Field, Falls, Ram, Storm, Spoils, or Flight and Taken. It is fought at a fort of stakes (`campaign/fort.rs`) that the enemy leader puts up within the walking range of the home town, because residents cannot walk to another town. Leaders are taken, not killed. A saved war begins again with the call. If the player is far away it is decided by numbers.
+- **Banners** (`campaign/banner.rs`). Two colours and a figure from the name of each town, one mesh for a small and one for a large banner on each side.
+
+## Stage 67 — Trees at LOD MAX and a picture with depth
+
+- **`LodQuality::Max`** gives every tile within the render distance its full detail, the vista crowns of leaf sprays (`far_crown`) and the far woods rounder crowns. It is the dearest setting; the others are as they were.
+- **The film pass works in play** (`cinema/film.rs`, setting `Shader`: off, soft, rich). It reads the depth prepass for shade in corners and on the ground, draws shafts of a low sun, and parts light and shade into warm and cool. Portraits and the studio keep their neutral light.
+
+## Stage 68 — The edge of the town and stones for the taking
+
+- **Walking in over the edge of the town's land** (`direct.rs`, `Control::step`). The corner check asked whether the place one comes from lies within the bounds of the town, which it never does from outside, so nobody could enter on foot on any side. A step over the edge now checks only the corners that lie within. Test: `the_town_can_be_entered_from_every_side`.
+- **No stone for the looks alone.** The loose stones of river banks, cliffs, meadows, scree, mountain paths and outcrops are no longer drawn. `planet::rocks` puts real boulders into the open country instead, few in meadows and most on the heights. They block the way, are broken with a pick or by hand, stay away once taken and are valid in saves. Test: `every_stone_in_sight_can_be_taken`. Cliff faces and cave walls are ground and stay.
+
+## Stage 69 — Rivers in their beds, calm weather, friendlier talk and bandits who fight
+
+- **Rivers keep to the land** (`hydro/world.rs`, `Reach::settle`). A stream was the straight line between two nodes of the drainage 128 m apart, and stood as a dam over every hollow between them. It now looks at the ground at 17 places along its way and never runs much above it. Worlds from before the drainage was changed (`validating_old_sites`, `original`) keep the old line. Test: `no_river_stands_over_the_land_it_runs_through`.
+- **Weather** (`weather.rs`, `weather/front.rs`). One field of pressure serves the town and the land outside (`front::pressure`), and passes from one state to the next in 20 minutes instead of jumping every 90 seconds. The sky follows a change after 45 seconds and slowly. Fog comes between 4:30 and 8 only, by the clock people have (`Water::day`) and not by that of the water, is grey and leaves about 100 m of sight. The erosion of long ago keeps its own forcing (`bygone`).
+- **Talk.** "I don't know" and its like are read as `Analysis::shrugs`: the matter is dropped, and after a few of them, or when the patience is gone, the other one says goodbye. After `STAYS` seconds without a word from the player they go (`Session::departs`); whoever writes holds them back as before. The voice asks less, does not begin every line alike (`Conversation::freshly`) and always says goodbye (`reply::goodbye`). Villagers pass on only what can be called a topic (`Society::speakable`), and a greeting gets the answer that belongs to it.
+- **Bandits** (`talk/bandits.rs`). How far the player had run was measured from the place the band was walking to, so that a fight on their way ended in the same frame, with a jeer, again and again. It is measured from where they met. A drawn sword within 8 m is answered with swords.
+- **`Y`** in a conversation is a letter. `Ctrl+Y` or the button draws the knife there; outside of conversations it is still `Y`.
+- **Large towns have bandits too.** `camp` found no place that was 17 m from every house of a town with 200 of them, and no band ever came. It now looks as far as the corners of the land, and at last 8 m from the houses.
+- **Nobody is seen through.** The film pass read the depth of the prepass, which has no people in it, and laid the shade of the grass and walls behind them on them. It now reads the depth of the finished picture (`cinema/film.rs`). The blue shape of the player behind things (`silhouette.rs`) is drawn only from high above. The depth pass of skin and hair (`portrait.rs`) writes how they move, so that TAA no longer mixes them with what was behind them.
+
+## Stage 70 — Healing, loot for sale, singles, carts outside the gate and lines to choose from
+
+- **Bandages** (`harvest/craft.rs`, `Recipe::Bandage`). Two bundles of fibre make one, by hand, in every era. "Balut luka" in the inventory winds it about the wound that bleeds or hurts most (`Society::bind`). A bound wound closes faster and festers less (`BodyRules::dressing`).
+- **The healer** (`chronicles_mind::mend`, `talk/healer.rs`). Every place has one. "Obati lukaku" is answered with a treatment for coins, with the price if there are too few, or with who does it and where they are. **Sleep** in a bed heals as much as it rests (`Society::slept`, `BodyRules::night`).
+- **Loot** lies in the inventory as pictures, below the rest (the wheel turns the page), and is sold at the stalls for what it guards or cuts, less what is torn (`Piece::worth`).
+- **Singles.** Nobody under 24 begins a new world married, and about two fifths of the residents have nobody yet. Saved worlds keep their marriages.
+- **Carts wait outside of the gate** (`ride/caravan.rs`, `Berth`). They followed the merchant, who goes on foot, through streets a person fits through. The cart now stands beside the road outside of the town, follows the merchant from there and is left there again. At most two merchants of a town are under way (`ABROAD`) and nobody in the first two hours of a world. Test: `carts_keep_out_of_houses`.
+- **Three lines to choose from** (`talk/quick.rs`, `dialogue/options.rs`). While the answer is being spoken the language model writes three things the player might say next (`Voice::suggest`); it stops as soon as somebody types. `1` to `3` or a click says one. Without a model, or after 2.5 seconds, the mind has its own. A healer's first line is the treatment and its price.
+
+## Stage 71 — Streets that are walked, fields, children and people who notice
+
+- **Streets** (`chronicles_core::movement::lanes`, `Lanes`). Every square of the town is street, path or grass, and a way across the grass costs more than one along the street. Residents, porters and workers take the streets where they are not far out of the way (`life.rs`, `whole_way`). Test: `people_walk_in_the_streets`.
+- **Farming** (`chronicles_core::farm`, `build/farm.rs`). `K` takes the hoe and goes through grain, cabbage, flax and beans, `E` does what the bed before the player wants next (till, sow, water, weed, harvest), and `Delete` gives it up. Growth depends on water, weeds and weather. Harvest is food, fibre and seed. Up to three residents have fields of their own. The hours of growth and the yields are proposals, not measurements.
+- **Children** (`chronicles_mind::childhood`, `talk/brood.rs`). Up to three they are carried in a sling, up to ten they are children and until eighteen teenagers, with the stature and the head of their age (`Profile::childlike`, `Skeleton::head`). Residents' children come along by themselves once they are four, and a place whose people have none gets some, once (`Folk::raised`), in old saves as well.
+- **What does not happen to anybody under eighteen:** no romance, no marriage, no studio, no undressing and no sword or knife drawn on them. The body of a child has no grown build.
+- **Captivity** (`Bondage`). Bandits carry children off, and the player too if they are a child. Seven chapters with three ways each (defy, learn, care) shape will, craft and ties, and these the traits, values and memories of the grown up. It ends by escape, by ransom or when the band falls. It is told in words and nothing done to anybody is shown.
+- **War.** A child struck by falling stone is gone at once. No wound and no body is drawn (`blade/panic.rs`).
+- **People notice who passes** (`chronicles_mind::regard`, `talk/regard.rs`): a greeting by how they know the player, or a word about a wound, a drawn sword, work in the field, rain or the late hour. Children come over with questions (`Overture::Curious`). None of it needs a language model.

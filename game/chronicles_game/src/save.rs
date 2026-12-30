@@ -69,6 +69,8 @@ struct Session<E, V> {
     market_day: bool,
     engine: E,
     vision: V,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    maps: Option<planet::atlas::journal::Journal>,
     selected: CharacterId,
     player: CharacterId,
     trip: Option<travel::Trip>,
@@ -173,6 +175,8 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         market_day: market::enabled(engine),
         engine,
         vision: world.resource::<PreviewVision>(),
+        maps: world.get_resource::<planet::atlas::journal::Journal>()
+            .filter(|maps| direct.is_some() && !maps.is_empty()).cloned(),
         selected: actor(world.resource::<ResidentSelection>().0)?,
         player: actor(world.resource::<market::Player>().index)?,
         history: world.get_resource::<direct::Control>().map(|c| c.history),
@@ -322,6 +326,11 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
             .position(|r| &r.id == id)
             .ok_or("Unknown resident")
     };
+    if let Some(maps) = &data.maps
+        && (!direct_mode || !maps.valid(&active_roster))
+    {
+        return Err("Invalid map journal");
+    }
     let player = index(&data.player)?;
     let selected = index(&data.selected)?;
     if let Some(edits)=&data.looks
@@ -366,7 +375,10 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
     if !buildings_ledger.valid() {return Err("Invalid buildings");}
     let mut building_obstacles = buildings_ledger.walk_obstacles();
     let village = match data.folk {
-        Some(village) => Some(village.restored(active_roster.entries.len())?),
+        Some(village) => {
+            planet::atlas::journal::caravan::validate(&village, &active_roster, &data.engine)?;
+            Some(village.restored(active_roster.entries.len())?)
+        }
         None if world.contains_resource::<folk::Folk>() && !active_roster.procedural => {
             Some(folk::Folk::new(&data.engine))
         }
@@ -453,7 +465,19 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
         control.building_obstacles=building_obstacles;
         control.building_floors.clear();
         control.roofs.rebuild(&buildings_ledger);
+        // Mirror the saved resident now. The first movement slice can
+        // happen before the next environment tick, even after a long pause.
         control.wind=default();
+        if let Some(f)=&village
+            && let Some(p)=f.society.get(f.mind(player)) {
+            if p.alive() {
+                control.wind.ash=p.body.ash;
+                control.wind.cold=p.body.cold;
+                control.wind.hypothermia=p.body.cold.hypothermia(&f.society.rules.nature);
+            } else {
+                control.wind.froze=p.body.cold.collapsed && p.body.cold.critical>=f.society.rules.body.faint;
+            }
+        }
         control.aloft=None;
         control.cave=underground;
         control.origin=planet::origin(state.spatial_state(&data.player).expect("validated player").position());
@@ -507,6 +531,7 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
     ride::replace(world, data.rides);
     world.insert_resource(SimulationSession(data.engine));
     world.insert_resource(data.vision);
+    world.insert_resource(data.maps.unwrap_or_default());
     world.insert_resource(ResidentSelection(selected));
     world.insert_resource(market::Player { index: player, trip, feedback: String::new(), closed: false });
     world.insert_resource(SimulationSpeed(data.speed));

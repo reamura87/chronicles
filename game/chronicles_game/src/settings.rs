@@ -4,7 +4,7 @@
 
 use super::*;
 mod graphics;
-pub(crate) use graphics::{AntiAliasing, Blur, Glow, PlayerCamera};
+pub(crate) use graphics::{AntiAliasing, Blur, Glow, PlayerCamera, Shader};
 use skin::{Ink, Tone};
 use bevy::window::PrimaryWindow;
 use serde::{Deserialize, Serialize};
@@ -14,22 +14,30 @@ use std::path::Path;
 const SETTINGS_PATH: &str = "saves/settings.json";
 const TRACK_WIDTH: f32 = 210.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Serialize, Deserialize)]
 pub enum LodQuality {
     Low,
     #[default]
     Medium,
     High,
+    /// Every tree within sight has its branches and leaves, whatever it costs.
+    Max,
 }
 
 impl LodQuality {
-    pub const ALL: [LodQuality; 3] = [LodQuality::Low, LodQuality::Medium, LodQuality::High];
+    pub const ALL: [LodQuality; 4] = [
+        LodQuality::Low,
+        LodQuality::Medium,
+        LodQuality::High,
+        LodQuality::Max,
+    ];
 
     pub fn label_id(self) -> &'static str {
         match self {
             LodQuality::Low => "Performa",
             LodQuality::Medium => "Seimbang",
             LodQuality::High => "Tinggi",
+            LodQuality::Max => "LOD MAX",
         }
     }
 
@@ -38,6 +46,7 @@ impl LodQuality {
             LodQuality::Low => 1,
             LodQuality::Medium => 2,
             LodQuality::High => 3,
+            LodQuality::Max => 4,
         }
     }
 
@@ -45,7 +54,7 @@ impl LodQuality {
         match self {
             LodQuality::Low => 2,
             LodQuality::Medium => 2,
-            LodQuality::High => 4,
+            LodQuality::High | LodQuality::Max => 4,
         }
     }
 
@@ -53,7 +62,7 @@ impl LodQuality {
         match self {
             LodQuality::Low => 0,
             LodQuality::Medium => 1,
-            LodQuality::High => 2,
+            LodQuality::High | LodQuality::Max => 2,
         }
     }
 
@@ -61,7 +70,7 @@ impl LodQuality {
         match self {
             LodQuality::Low => 1,
             LodQuality::Medium => 1,
-            LodQuality::High => 2,
+            LodQuality::High | LodQuality::Max => 2,
         }
     }
 
@@ -71,6 +80,7 @@ impl LodQuality {
             LodQuality::Low => [9.0, 20.0, 38.0],
             LodQuality::Medium => [12.0, 26.0, 52.0],
             LodQuality::High => [20.0, 42.0, 85.0],
+            LodQuality::Max => [26.0, 56.0, 110.0],
         }
     }
 }
@@ -85,6 +95,7 @@ pub struct Settings {
     pub anti_aliasing: AntiAliasing,
     pub motion_blur: Blur,
     pub bloom: Glow,
+    pub shader: Shader,
     pub fog_clarity: f32,
     pub lod_quality: LodQuality,
     pub npc_chat_active: bool,
@@ -100,6 +111,7 @@ impl Default for Settings {
             anti_aliasing: default(),
             motion_blur: default(),
             bloom: default(),
+            shader: default(),
             fog_clarity: 0.85,
             lod_quality: LodQuality::Medium,
             npc_chat_active: true,
@@ -133,7 +145,8 @@ impl Settings {
     // A quadratic ramp leaves more adjustment near the inexpensive end.
     pub fn detail_radius(&self) -> i32 {
         let limit = (self.render_distance / terrain::SIDE as f32).ceil();
-        let t = f32::from(self.world_detail) / 100.;
+        let most = self.lod_quality == LodQuality::Max;
+        let t = if most {1.} else {f32::from(self.world_detail) / 100.};
         2 + ((limit - 2.) * t * t).round() as i32
     }
 
@@ -247,6 +260,7 @@ enum ActionBtn {
     SetAa(AntiAliasing),
     SetBlur(Blur),
     SetGlow(Glow),
+    SetShader(Shader),
     ToggleNpcChat,
     ToggleNeuralAnim,
     /// Begin anew. The first press asks, the second does it.
@@ -773,6 +787,10 @@ fn handle_input(
                 settings.motion_blur = mode;
                 dirty = true;
             }
+            ActionBtn::SetShader(mode) => {
+                settings.shader = mode;
+                dirty = true;
+            }
             ActionBtn::SetGlow(mode) => {
                 settings.bloom = mode;
                 dirty = true;
@@ -952,6 +970,7 @@ fn sync_ui(
             ActionBtn::SetAa(mode) => Some(mode == settings.anti_aliasing),
             ActionBtn::SetBlur(mode) => Some(mode == settings.motion_blur),
             ActionBtn::SetGlow(mode) => Some(mode == settings.bloom),
+            ActionBtn::SetShader(mode) => Some(mode == settings.shader),
             _ => None,
         };
         if let Some(active) = active && let Ok(mut bg) = chat_btn.get_mut(entity) {
@@ -1057,5 +1076,14 @@ mod tests {
 
         assert!(LodQuality::Low.npc_tiers()[2] < LodQuality::Medium.npc_tiers()[2]);
         assert!(LodQuality::Medium.npc_tiers()[2] < LodQuality::High.npc_tiers()[2]);
+
+        // At the most every tile that is there is there in full.
+        for far in [64., 120., 320.] {
+            let mut s = Settings { render_distance: far, ..default() };
+            assert_eq!(s.detail_radius(), 2);
+            s.lod_quality = LodQuality::Max;
+            assert_eq!(s.detail_radius(), (far / 16.).ceil() as i32);
+            assert_eq!(s.chunk_radius(), s.detail_radius());
+        }
     }
 }

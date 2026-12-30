@@ -9,10 +9,37 @@ use chronicles_motion::act::Act;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 mod art;
-mod forage;
+pub(crate) mod forage;
 pub(crate) use forage::{stream, wild};
 #[cfg(test)]
 mod tests;
+
+/// Exercise the actual shortcuts and fuel ledger in capture mode only.
+pub(crate) fn warm_preview(
+    mut frame: Local<u32>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut timber: ResMut<timber::Timber>,
+) {
+    *frame += 1;
+    let mode = highlands::preview();
+    if *frame == 16 && mode.fire {
+        let camp = timber.night.as_mut().unwrap();
+        let branch = camp.finds.iter_mut().find(|f| !f.taken && f.kind == Branch).unwrap();
+        branch.taken = true;
+        camp.kit.take(Branch);
+        keys.press(KeyCode::ControlLeft);
+        keys.press(KeyCode::Digit8);
+    }
+    if *frame == 20 && mode.coat {
+        keys.press(KeyCode::ControlLeft);
+        keys.press(KeyCode::Digit9);
+    }
+    if matches!(*frame, 17 | 21) {
+        keys.release(KeyCode::ControlLeft);
+        keys.release(KeyCode::Digit8);
+        keys.release(KeyCode::Digit9);
+    }
+}
 
 pub(crate) fn capture(
     mut commands: Commands,
@@ -36,9 +63,14 @@ pub(crate) fn capture(
                 Some(f.society.get(f.mind(0))?.body.cold)
             };
             let before=cold(world);
+            let fire=world.resource::<folk::Folk>().warmth.fire;
             let bytes = save::encode(world).expect("encode solo session");
             save::restore(world, &bytes).expect("restore solo session");
+            assert_eq!(fire,world.resource::<folk::Folk>().warmth.fire);
             assert_eq!(before,cold(world),"thermal state changed on reload");
+            if let Some(saved)=before {
+                assert_eq!(world.resource::<direct::Control>().wind.cold,saved);
+            }
             println!("Debug 004 save roundtrip OK");
         });
     }
@@ -66,6 +98,7 @@ pub(crate) fn capture(
             let f=world.resource::<folk::Folk>();
             let (shiver,air)=f.frost(0);
             println!("Cold | load {:.3} | hypothermia {:.3} | shiver {shiver:.3} | air {air:.3} | weakness {:.3}",c.wind.cold.load,c.wind.hypothermia,f.condition(0).weak);
+            println!("Survival | down {} | critical {:.3} | fire {} | coat {} | warming {}",c.lies,c.wind.cold.critical,c.wind.fire,c.wind.thick,c.wind.warming);
             if highlands::preview().snow && depth>0. {
                 assert!((floor-c.floor(local.x,local.y,false)).abs()<0.01);
             }
@@ -81,8 +114,14 @@ pub(crate) fn capture(
     }
     // Optional fixed-step series after the distant terrain has streamed in.
     // Adjacent frames let us measure isolated flashes separately from wind.
-    let series = std::env::args().any(|a| a == "--stability-004");
-    if series && highlands::preview().cold && (60..180).contains(&*frame) && *frame % 8 == 0 {
+    // Full-rate capture is opt-in. Ordinary stability runs sample 15 frames.
+    static FILM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let film = *FILM.get_or_init(|| {
+        highlands::preview().cold && std::env::args().any(|a| a == "--breath-film-004")
+    });
+    let series = film || std::env::args().any(|a| a == "--stability-004");
+    if series && highlands::preview().cold && (64..184).contains(&*frame)
+        && (film || *frame % 8 == 0) {
         std::fs::create_dir_all("target").expect("cold preview");
         commands.spawn(Screenshot::primary_window())
             .observe(save_to_disk(format!("target/breath-{}.png", *frame)));
@@ -148,6 +187,9 @@ impl Find {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Kit {
     pub branch: u32,
+    /// Branches already used for fires still count as harvested on reload.
+    #[serde(default)]
+    pub firewood: u32,
     pub stone: u32,
     pub fibre: u32,
     pub fruit: u32,
@@ -222,9 +264,9 @@ impl Kit {
     fn needed(&self, k: Kind) -> bool {
         match k {
             Fruit => false,
+            Branch => self.branch == 0,
             // The pick comes after the axe and starts from scratch.
             _ if self.axe && self.pick => false,
-            Branch => self.branch == 0,
             Stone => (self.axe || !self.head) && self.stone < 2,
             Fibre => (self.axe || !self.cord) && self.fibre < 2,
         }
@@ -304,7 +346,7 @@ impl Saved {
         self.wood.valid()
             && h <= 1
             && c <= 1
-            && count.branch.checked_sub(a + b) == Some(k.branch)
+            && count.branch.checked_sub(a + b).and_then(|n| n.checked_sub(k.firewood)) == Some(k.branch)
             && count.stone.checked_sub(h + b) == Some(k.stone)
             && (h == 0 || k.stone > 0)
             && count.fibre.checked_sub(2 * (c + b)) == Some(k.fibre)
@@ -486,7 +528,8 @@ pub(crate) fn spawn(c: &mut direct::Control, seed: u64) -> GroundPoint {
     c.arrival = Some(Camp {
         window: forage::Window::from_save(finds.len(), Vec::new()),
         finds,
-        motion: Some(Motion {
+        // The cold preview starts half an hour into the expedition.
+        motion: (!highlands::preview().cold).then_some(Motion {
             work: Work::Wake,
             target: None,
             age: 0.,
@@ -498,6 +541,11 @@ pub(crate) fn spawn(c: &mut direct::Control, seed: u64) -> GroundPoint {
 }
 
 impl Camp {
+    /// Keep a metre free for the stone ring and anything still to gather.
+    pub(crate) fn clear_for_fire(&self, at: GroundPoint) -> bool {
+        self.finds.iter().all(|f| f.taken || forage::distance(at, f.point) >= 10 * 10)
+    }
+
     fn nearest(&self, p: GroundPoint, needed: bool) -> Option<(usize, &Find)> {
         self.finds
             .iter()
@@ -777,6 +825,26 @@ impl Camp {
             ));
         }
         let g = IVec2::new(p.x.div_euclid(10), p.z.div_euclid(10));
+        if c.wind.froze {
+            s.push_str("\nMeninggal karena hipotermia");
+        }
+        if c.wind.cold.air > 0. || c.wind.cold.load > 0. || c.wind.fire {
+            s.push_str(if c.wind.fire { "\nDekat api unggun" } else { "\n[Ctrl+8] Api unggun (1 dahan)" });
+            s.push_str(if c.wind.thick { "    Pakaian tebal   [Ctrl+9] Jubah" } else { "    [Ctrl+9] Jubah bulu" });
+        }
+        // Cold persists while the resident warms up, including in caves.
+        if c.wind.cold.load > 0. {
+            use std::fmt::Write;
+            let state = if c.wind.cold.collapsed {
+                if c.wind.warming { "Pingsan, mulai menghangat" } else { "Pingsan akibat hipotermia" }
+            } else { match (c.wind.hypothermia > 0., c.wind.warming || c.wind.cold.air == 0.) {
+                (true, true) => "Hipotermia, mulai menghangat",
+                (true, false) => "Hipotermia",
+                (false, true) => "Mulai menghangat",
+                (false, false) => "Kedinginan",
+            }};
+            let _ = write!(s, "\n{state}   Paparan dingin {:.0}%", c.wind.cold.load * 100.);
+        }
         if c.cave.is_none() && !planet::home(g.x, g.y) {
             use crate::highlands;
             use std::fmt::Write;
@@ -805,10 +873,6 @@ impl Camp {
                     if depth > 0. {
                         let _ = write!(s, "   Salju {:.0} cm", depth * 100.);
                     }
-                }
-                if c.wind.cold.load > 0. {
-                    let state = if c.wind.hypothermia > 0. { "Hipotermia" } else { "Dingin" };
-                    let _ = write!(s, "   {state} {:.0}%", c.wind.cold.load * 100.);
                 }
                 if surface.trail > 0.22 {
                     s.push_str("   Jalur pendakian");

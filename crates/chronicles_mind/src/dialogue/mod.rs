@@ -22,6 +22,7 @@ pub mod judge;
 pub mod lexicon;
 pub mod manipulate;
 pub mod news;
+pub mod options;
 pub mod passage;
 pub mod perform;
 pub mod reply;
@@ -668,7 +669,22 @@ impl Conversation {
         let said = spoken
             .as_ref()
             .map(|s| {
-                let raw = clip(&s.reply, MAX_LINE);
+                let mut raw = clip(&s.reply, MAX_LINE);
+                if self.hushed(stance, &passage) {
+                    raw = reply::unasking(&raw, false);
+                }
+                // The voice does not always say that they are going.
+                if judgement.ends
+                    && let (Some(npc), Some(player)) =
+                        (society.get(&self.npc), society.get(&self.player))
+                    && !raw.trim().is_empty()
+                {
+                    let addr = reply::address(society, npc, player, analysis.lang);
+                    let seed = self.line_seed(society);
+                    if let Some(bye) = reply::goodbye(&raw, &addr, analysis.lang, seed) {
+                        raw = format!("{} {bye}", raw.trim_end());
+                    }
+                }
                 (
                     self.perform(society, stance, &passage, &raw, false),
                     clip(&s.gesture, 160),
@@ -731,14 +747,18 @@ impl Conversation {
         if let Some(i) = society.idx(&self.npc) {
             let is_player = society.player.as_ref() == Some(&self.player);
             let partner_name = player_name(society, &self.player);
+            let topical = society.without_names(&analysis.tokens);
             let p = &mut society.people[i];
-            if !judgement.stance.is_hostile()
+            // Small talk among the villagers is not worth telling others.
+            if is_player
+                && !analysis.shrugs
+                && !judgement.stance.is_hostile()
                 && judgement.felt() > -0.35
                 && let Some((label, depth)) = p.memory.develop_topic(
                     &self.player,
                     day,
                     &analysis.text,
-                    &analysis.tokens,
+                    &topical,
                     &reply,
                     is_player,
                 )
@@ -902,7 +922,76 @@ impl Conversation {
             stance,
             passage,
         };
+        let raw = &self.freshly(raw, open);
+        // What is still being said is the voice's; the whole of it went
+        // through the same in [`Conversation::commit`].
+        let raw = &if open && self.hushed(stance, passage) {
+            reply::unasking(raw, true)
+        } else {
+            raw.clone()
+        };
         perform::plan(&who, raw, self.line_seed(society) ^ 0x5CE4_E5EE, open)
+    }
+
+    /// Whether they ask nothing now: they did so just before, the other one
+    /// has nothing to say to it, or they are going. A talk is no interview,
+    /// and a small voice does not keep to that by itself. In a quarrel, or
+    /// where somebody needs help, people do ask again.
+    fn hushed(&self, stance: Stance, passage: &Passage) -> bool {
+        let presses = stance.is_hostile()
+            || matches!(
+                stance,
+                Stance::Suspicious | Stance::Shaken | Stance::Caring | Stance::Afraid
+            );
+        if passage.hurry || presses {
+            return false;
+        }
+        let last = |who: fn(&Speaker) -> bool| self.lines.iter().rev().find(|l| who(&l.speaker));
+        stance == Stance::Leaving
+            || last(|s| *s == Speaker::Npc).is_some_and(|l| reply::asks(&l.text))
+            || last(|s| *s != Speaker::Npc).is_some_and(|l| analyze::shrugs(&l.text))
+    }
+
+    /// A small voice begins every reply with the same little word. Nobody
+    /// talks like that, so it is left out.
+    fn freshly(&self, raw: &str, open: bool) -> String {
+        const LITTLE: &[&str] = &["maka", "jadi", "nah", "lalu", "so", "then", "well"];
+        // Behind the faces it begins with.
+        let mut at = 0;
+        loop {
+            let rest = &raw[at..];
+            let skipped = rest.len() - rest.trim_start().len();
+            at += skipped;
+            match (raw[at..].starts_with('['), raw[at..].find(']')) {
+                (true, Some(end)) => at += end + 1,
+                (true, None) => return raw.to_owned(),
+                _ => break,
+            }
+        }
+        let rest = &raw[at..];
+        let len = rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len());
+        let word = rest[..len].to_lowercase();
+        if open && len == rest.len() && !word.is_empty() {
+            // It may still become one of them.
+            let may = LITTLE.iter().any(|w| w.starts_with(&word));
+            return raw[..if may { at } else { raw.len() }].to_owned();
+        }
+        let last = self.lines.iter().rev().find(|l| l.speaker == Speaker::Npc);
+        let again = last.is_some_and(|l| {
+            crate::lang::tokenize(&l.text).first().is_some_and(|w| *w == word)
+        });
+        if !LITTLE.contains(&word.as_str()) || !(again || word == "maka") {
+            return raw.to_owned();
+        }
+        let after = rest[len..].trim_start_matches([',', ' ']);
+        let mut left = after.chars();
+        match left.next() {
+            Some(c) if c.is_alphabetic() => {
+                format!("{}{}{}", &raw[..at], c.to_uppercase(), left.as_str())
+            }
+            Some(_) => format!("{}{after}", &raw[..at]),
+            None => raw[..at].to_owned(),
+        }
     }
 
     /// The player's line may answer what the listener asked, and may keep a

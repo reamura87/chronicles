@@ -1033,7 +1033,7 @@ pub(super) fn words(a: &Answer) -> &'static [Pair] {
             &[("All right, {a}.", "Baiklah, {a}.")]
         }
         (Handshake, _) => &[
-            ("Well met, {a}.", "Salam kenal, {a}."),
+            ("Well met, {a}.", "Senang bertemu, {a}."),
             ("Your hand is warm, {a}.", "Tanganmu hangat, {a}."),
             ("Good. Let us get along.", "Baik. Semoga kita akur."),
         ],

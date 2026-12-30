@@ -1,4 +1,5 @@
 use super::*;
+use chronicles_core::ResourceAction;
 
 fn stands(act: Act, age: f32) -> Fencer {
     Fencer {
@@ -106,4 +107,42 @@ fn bandits_attack_by_themselves_and_ward_off_some_of_it() {
     // Half a minute each, eight of them, 17 cuts against every one.
     assert!((40..140).contains(&struck), "{struck}");
     assert!((20..100).contains(&wards), "{wards} of 136");
+}
+
+#[test]
+fn a_sword_of_ones_own_is_drawn_and_put_away_with_a_key() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut world = World::new();
+    world.insert_resource(Duel::default());
+    world.insert_resource(ButtonInput::<KeyCode>::default());
+    world.insert_resource(Talk::default());
+    world.insert_resource(Blade::default());
+    world.insert_resource(direct::Control::default());
+    world.insert_resource(market::Player {
+        index: 0,
+        trip: travel::Trip::Hold,
+        feedback: String::new(),
+        closed: false,
+    });
+    let engine = crate::preview_engine(false);
+    world.insert_resource(folk::Folk::new(&engine));
+    world.insert_resource(SimulationSession(engine));
+    let press = |world: &mut World| {
+        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Digit1);
+        world.run_system_once(read).unwrap();
+        world.resource::<Duel>().out
+    };
+    assert!(!press(&mut world), "with nothing at the hip");
+    let id = direct::actor(0);
+    let engine = &mut world.resource_mut::<SimulationSession>().0;
+    let supply = ResourceAction::Supply {
+        character: id,
+        ware: Ware::Sword,
+        quantity: 1,
+    };
+    assert!(needs::tries(engine, supply));
+    assert!(press(&mut world) && world.resource::<Duel>().fencer(0).is_some());
+    assert!(!press(&mut world));
 }

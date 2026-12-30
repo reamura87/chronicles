@@ -158,6 +158,38 @@ fn ollama_is_found_and_asked_for_structured_json() {
 }
 
 #[test]
+fn lines_for_the_player_come_beside_the_answers() {
+    let three = json!({"options": ["Ya, tentu.", "Kenapa begitu?", "Aku pamit dulu."]});
+    let (base, log) = serve(vec![
+        route("GET", "/api/tags", 200, tags()),
+        route("POST", "/api/chat", 200, ollama_chat(&three.to_string())),
+        route("POST", "/api/chat", 200, ollama_chat(&answer())),
+        route("POST", "/api/chat", 200, ollama_chat("no idea")),
+    ]);
+    let mut voice = Voice::start(discover(&settings(&base)).unwrap(), Settings::default());
+    let wait = |voice: &mut Voice, t| {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(lines) = voice.suggested(t) {
+                return lines;
+            }
+            assert!(start.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let t = voice.suggest("SYSTEM", "DOSSIER", "AHEAD three lines");
+    assert_eq!(wait(&mut voice, t), ["Ya, tentu.", "Kenapa begitu?", "Aku pamit dulu."]);
+    let spoken = voice.speak("SYSTEM", "DOSSIER", "MOMENT").unwrap();
+    assert!(spoken.reply.starts_with("Anak-anak"));
+    let t = voice.suggest("SYSTEM", "DOSSIER", "AHEAD three lines");
+    assert!(wait(&mut voice, t).is_empty(), "the mind has its own then");
+    let log = log.lock().unwrap();
+    let (_, _, body) = log.iter().find(|(_, p, _)| p == "/api/chat").unwrap();
+    assert_eq!(body["messages"][1]["content"], "AHEAD three lines");
+    assert_eq!(body["format"]["properties"]["options"]["type"], "array");
+}
+
+#[test]
 fn a_missing_model_is_named_with_what_is_installed() {
     let (base, _) = serve(vec![route(
         "GET",

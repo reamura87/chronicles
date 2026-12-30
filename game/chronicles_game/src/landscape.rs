@@ -237,30 +237,33 @@ impl Batch {
         }
     }
 
+    /// A block of stone with its splinters. All of it goes with the blow of
+    /// a pick, or into the hand.
+    fn boulder(&mut self,prop:terrain::Prop,p:Vec3,region:Zone,height:&dyn Fn(f32,f32)->f32) {
+        let (s,t)=(prop.size,prop.tint);
+        let stone=match region {
+            Zone::Polar=>Vec3::new(0.51,0.73,0.89),
+            Zone::Badlands=>Vec3::new(0.59,0.21,0.088),
+            Zone::Desert=>Vec3::new(0.62,0.39,0.17),
+            Zone::Rainforest=>Vec3::new(0.134,0.21,0.089),
+            _=>Vec3::new(0.24,0.24,0.21),
+        }*(0.75+0.4*t);
+        rock(self,p,Vec3::new(0.59,0.43+0.38*t,0.48)*s,stone,t*TAU,region);
+        for k in 0..4 {
+            let a=t*TAU+k as f32*2.4;
+            let d=Vec3::new(a.cos(),0.,a.sin());
+            let mut root=p+d*s*0.54;
+            root.y=height(root.x,root.z);
+            rock(self,root,Vec3::new(0.26,0.19,0.22)*s*(1.-0.18*k as f32),stone*1.09,a,region);
+        }
+    }
+
     fn feature(&mut self,prop:terrain::Prop,earth:&terrain::Earth,zone:Option<Zone>) {
         let x=scene_units(prop.x);
         let z=scene_units(prop.z);
         let p=Vec3::new(x,earth.height(x,z),z);
-        let s=prop.size;
-        let t=prop.tint;
         if prop.rock {
-            let region=biome::at(zone,x,z);
-            let stone=match region {
-                Zone::Polar=>Vec3::new(0.51,0.73,0.89),
-                Zone::Badlands=>Vec3::new(0.59,0.21,0.088),
-                Zone::Desert=>Vec3::new(0.62,0.39,0.17),
-                Zone::Rainforest=>Vec3::new(0.134,0.21,0.089),
-                _=>Vec3::new(0.24,0.24,0.21),
-            }*(0.75+0.4*t);
-            rock(self,p,Vec3::new(0.59,0.43+0.38*t,0.48)*s,stone,t*TAU,region);
-            for k in 0..4 {
-                let a=t*TAU+k as f32*2.4;
-                let d=Vec3::new(a.cos(),0.,a.sin());
-                let mut root=p+d*s*0.54;
-                root.y=earth.height(root.x,root.z);
-                rock(self,root,Vec3::new(0.26,0.19,0.22)*s*(1.-0.18*k as f32),stone*1.09,a,region);
-            }
-
+            self.boulder(prop,p,biome::at(zone,x,z),&|x,z|earth.height(x,z));
             return;
         }
         vegetation::trunk(self,prop,earth,zone);
@@ -641,10 +644,8 @@ fn frontier(c:&direct::Control,key:(i32,i32),mut plants:Option<&mut [Batch]>,gal
         m.indices.extend([a,a+1,a+2,a+2,a+1,a+3]);
         m.end_patch();
         if c.rushing() || root.y<WATER || site.summit.ice>0.2 || site.summit.lava>0.1 || site.summit.scorch>0.5 || site.summit.ash>0.48 {continue;}
+        // No stone lies about that nobody can take: see `planet::rocks`.
         if site.summit.trail>0.12 {
-            if !channel && !buried && !cave.is_some_and(|v|v.mouth_clear(c.point(root))) {
-                upland::tread(&mut m,g,root,n,site.summit.trail);
-            }
             continue;
         }
         if let Some(l)=&country && !channel && !buried && n.y>0.84 {
@@ -660,13 +661,7 @@ fn frontier(c:&direct::Control,key:(i32,i32),mut plants:Option<&mut [Batch]>,gal
             let b=land().hash(g.x,g.y,9631);
             let [p,q,u,s]=[0,1,17,18].map(|i|grid[k+i].0);
             let foot=if a+b<=1. {p+(q-p)*a+(u-p)*b} else {s+(u-s)*(1.-a)+(q-s)*(1.-b)};
-            if r < 0.018 + h.rock * 0.21 {
-                if !cave.is_some_and(|v|v.mouth_clear(c.point(foot))) {
-                    upland::outcrop(&mut m,g,foot,n,h,r);
-                }
-            } else if !buried && h.scree>0.3 && r<0.62*h.scree {
-                upland::gravel(&mut m,g,foot,n,h.scree);
-            } else if !buried && n.y>0.72 && h.grass>0.08 && r<0.27+0.78*h.grass {
+            if !buried && n.y>0.72 && h.grass>0.08 && r<0.27+0.78*h.grass {
                 let detail=land().hash(g.x,g.y,9838);
                 let t=land().hash(g.x,g.y,9839);
                 for low in plants.as_deref_mut().map_or(std::slice::from_mut(&mut m),|p|&mut p[..]) {
@@ -675,10 +670,7 @@ fn frontier(c:&direct::Control,key:(i32,i32),mut plants:Option<&mut [Batch]>,gal
             }
             continue;
         }
-        if r<0.06 {
-            let a=0.11+0.26*land().hash(g.x,g.y,9624);
-            rock(&mut m,root,Vec3::new(a,a*0.74,a*1.14),Vec3::new(0.34,0.32,0.26),r*80.,zone);
-        } else if !channel && !buried && !zone.bare() && root.y>0.32 && n.y>0.65 && r<zone.flora().1+(1.-zone.flora().1)*zone.hillside(n.y) {
+        if !channel && !buried && !zone.bare() && root.y>0.32 && n.y>0.65 && r<zone.flora().1+(1.-zone.flora().1)*zone.hillside(n.y) {
             // Jitter inside the meter cell and root on the same diagonal as
             // the walkable terrain. Keep riparian openings clear.
             let a=land().hash(g.x,g.y,9630);
@@ -695,6 +687,16 @@ fn frontier(c:&direct::Control,key:(i32,i32),mut plants:Option<&mut [Batch]>,gal
         }
         m.uv.resize(m.positions.len(),ground_art::NEUTRAL);
     }}
+    if !c.rushing() {
+        for prop in c.rocks(c.global(x0,z0)) {
+            if c.removed.contains(&prop.id()) {continue;}
+            let at=c.local(prop.id().position());
+            let height=|x:f32,z:f32|c.floor(x,z,false);
+            let zone=c.zone().unwrap_or_else(||planet::site(prop.x.div_euclid(10),prop.z.div_euclid(10)).zone());
+            m.boulder(prop,Vec3::new(at.x,height(at.x,at.y),at.y),zone,&height);
+        }
+        m.uv.resize(m.positions.len(),ground_art::NEUTRAL);
+    }
     m
 }
 
@@ -918,6 +920,8 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
         chunks.origin=control.origin;
         chunks.fast=control.rushing();
         chunks.wood_radius=wood_radius;
+        chunks.vista.invalidate();
+        chunks.loading.invalidate();
         for entity in chunks.live.values() {commands.entity(*entity).despawn();}
         chunks.live.clear();
         chunks.limited.clear();
@@ -1420,6 +1424,52 @@ mod tests {
         assert_eq!(m.positions.len(),m.normals.len());
     }
 
+    /// No stone is there for the looks alone: each belongs to a boulder that
+    /// can be broken or picked up, and goes with it.
+    #[test]
+    fn every_stone_in_sight_can_be_taken() {
+        let near=|stones:&[water_view::Stone],rocks:&[Vec2]|for s in stones {
+            let d=rocks.iter().map(|r|r.distance(s.base.xz())).fold(f32::MAX,f32::min);
+            assert!(d<1.1,"a stone of nobody at {:?}",s.base);
+        };
+        let mut seen=0;
+        for (i,j) in (-4..4).flat_map(|i|(-4..4).map(move |j|(i,j))) {
+            let m=build(i,j,&default(),&default(),&default(),None,&default());
+            let rocks:Vec<_>=land().props(i,j).into_iter().filter(|p|p.rock)
+                .map(|p|Vec2::new(scene_units(p.x),scene_units(p.z))).collect();
+            near(&m.stones,&rocks);
+            seen+=rocks.len();
+        }
+        assert!(seen>5,"{seen}");
+        // The same outside the land of the town, where all are in reach.
+        let mut c=direct::Control::default();
+        let mut far=0;
+        let ring=(-24_i32..24).flat_map(|x|(-24_i32..24).map(move |z|(x,z)))
+            .filter(|(x,z)|x.abs().max(z.abs())>9);
+        let (mut land,mut all)=(0,0);
+        for key in ring {
+            let corner=IVec2::new(key.0,key.1)*16;
+            let middle=planet::site(corner.x+8,corner.y+8);
+            land+=usize::from(!middle.ocean);
+            let rocks=c.rocks(corner);
+            all+=rocks.len();
+            if far>=12 {continue;}
+            let at:Vec<_>=rocks.iter().map(|r|c.local(r.id().position())).collect();
+            near(&frontier(&c,key,None,None).stones,&at);
+            let Some(rock)=rocks.first() else {continue};
+            let id=rock.id();
+            assert!(planet::saved_tree(id) && planet::boulder(id).is_some());
+            c.refresh_trees(id.position());
+            assert!(c.sites.contains(&id));
+            let before=frontier(&c,key,None,None).positions.len();
+            c.removed.insert(id);
+            assert!(frontier(&c,key,None,None).positions.len()<before);
+            far+=1;
+        }
+        println!("{all} boulders on {land} tiles of land");
+        assert!(far>=12 && all*12>land,"{far} {all} {land}");
+    }
+
     #[test]
     fn rebuilding_after_eviction_preserves_geometry_and_colours() {
         let a=build(-1,0,&default(),&default(),&default(),None,&default());
@@ -1625,8 +1675,8 @@ fn understory(out:&mut Batch,zone:Zone,p:Vec3,t:f32,earth:&terrain::Earth){
     detail::rosette(out,p,height,width,pigment,t,count);
 }
 
-// Deposition runs along the local contour. Leave gaps between exposed
-// shelves, loose gravel and sedges. These details are purely visual.
+// Sedges along the local contour, with gaps between them. Whatever stone
+// lies there can be picked up, and is not drawn here.
 fn riverbank(m:&mut Batch,x:i32,z:i32,earth:&terrain::Earth,zone:Zone,h:[f32;4]) {
     let rand=|i:u64| land().hash(x,z,4700+i);
     let slope=Vec2::new(h[1]+h[3]-h[0]-h[2],h[2]+h[3]-h[0]-h[1])*0.5;
@@ -1638,43 +1688,7 @@ fn riverbank(m:&mut Batch,x:i32,z:i32,earth:&terrain::Earth,zone:Zone,h:[f32;4])
     let foot=center-inland*(drop/slope.length().max(0.1)).clamp(-0.46,0.46);
     let patch=land().noise(foot.x,foot.y,2.35,472);
     let bare=matches!(zone,Zone::Polar|Zone::Badlands|Zone::Desert|Zone::Tundra);
-    let slab=patch>0.54 && rand(0)>0.41;
-    let centerline=foot+along*(rand(1)-0.5)*0.42;
     let place=|q:Vec2|Vec3::new(q.x,earth.height(q.x,q.y),q.y);
-    if slab {
-        let p=place(centerline+inland*0.12);
-        let size=0.43+0.43*rand(2);
-        let axes=Vec3::new(0.61+0.36*along.x.abs(),0.32+0.27*rand(3),0.61+0.36*along.y.abs());
-        rock(m,p-Vec3::Y*0.043,axes*size,Vec3::new(0.163,0.174,0.152),rand(4)*TAU,zone);
-    }
-    // Broken stones below the shelf interrupt the waterline. Their height
-    // comes from the bed, so receding water uncovers the whole stone.
-    if (slab || rand(82)>0.73) && slope.length()>0.09 {
-        let toe=foot-inland*(0.19+0.34*rand(83))+along*(rand(84)-0.5)*0.54;
-        for i in 0..3 {
-            let offset=if i==0 {0.} else if i==1 {-0.37} else {0.32};
-            let q=toe+along*offset+inland*(rand(85+i)-0.5)*0.24;
-            let p=place(q);
-            let depth=land().stage(q.y)-p.y;
-            if !(0.013..0.32).contains(&depth) {continue;}
-            let size=if i==0 {0.22+0.21*rand(88)} else {0.085+0.125*rand(89+i)};
-            let axes=Vec3::new(size,depth+size*(0.13+0.48*rand(92+i)),size*0.83);
-            let tint=Vec3::new(0.147,0.171,0.147)*(0.54+0.51*rand(95+i));
-            rock(m,p,axes,tint,TAU*rand(98+i),zone);
-        }
-    }
-    let gravel=if slab {12} else if rand(5)<0.59 {7} else {2};
-    for i in 0..gravel {
-        let key=10+i*5;
-        let q=centerline+along*(rand(key)-0.5)*1.18+inland*(rand(key+1)-0.53)*0.89;
-        let p=place(q);
-        let r=0.034+0.16*rand(key+2).powi(3);
-        let level=p.y-land().stage(p.z);
-        if level+r*0.68<0. || level>0.31 || earth.steps(q.x.floor() as i32,q.y.floor() as i32)!=0 {continue;}
-        let grey=Vec3::new(0.196,0.211,0.19).lerp(Vec3::new(0.29,0.217,0.139),rand(key+3));
-        let stone=grey*(0.46+0.63*smooth((level+0.05)*7.)+0.23*rand(key+4));
-        rock(m,p,Vec3::new(1.,0.48+0.3*rand(key),0.81)*r,stone,rand(key+1)*TAU,zone);
-    }
     if bare || rand(101)>0.76-0.29*patch {return;}
     for i in 0..4 {
         let key=102+i*4;
@@ -1751,14 +1765,6 @@ fn cliff(m:&mut Batch,x:i32,z:i32,h:[f32;4],zone:Zone) {
                     zone,downhill*0.64+Vec3::Y*0.14);
             }
         }
-    }
-    if seed<0.41 {
-        let root=center+downhill*0.47;
-        rock(m,root,Vec3::new(0.52,0.19+0.66*seed,0.43),stone,seed*TAU,zone);
-    }
-    if hi-lo>2. && seed>0.63 {
-        rock(m,center.lerp(center+Vec3::Y*(hi-lo),seed)-downhill*0.24,
-            Vec3::new(0.67,0.43,0.56),stone*1.16,seed*TAU,zone);
     }
 }
 

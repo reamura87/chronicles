@@ -50,6 +50,22 @@ pub struct Front {
     pub ocean: climate::Ocean,
     day: daylight::Day,
 }
+
+/// So many ticks lie between one state of the air and the next: twenty
+/// minutes, in which it passes from the one into the other.
+const SPELL: u64 = DAY as u64 / 3;
+
+/// The air over a whole region, low where it rains. It is the same on both
+/// sides of the town's edge, and nothing in it jumps.
+pub fn pressure(x: i32, z: i32, tick: u64) -> f32 {
+    pressure_by(x, z, tick, SPELL)
+}
+pub(crate) fn pressure_by(x: i32, z: i32, tick: u64, spell: u64) -> f32 {
+    let slot = tick / spell;
+    let at = |k: u64| planet::field(x, z, 370, k.wrapping_add(8244));
+    at(slot).lerp(at(slot + 1), smooth((tick % spell) as f32 / spell as f32))
+}
+
 impl Front {
     pub fn pulse(self) -> u64 {
         self.tick / if self.pattern == Pattern::Auto { 60 } else { 1 }
@@ -90,7 +106,7 @@ impl Front {
             pattern,
             storm,
             ocean,
-            day: daylight::Day::sample(tick, DAY, 0.),
+            day: w.day(),
         }
     }
     pub fn kind(&self, p: Vec2, c: biome::Climate, zone: biome::Zone) -> Kind {
@@ -100,12 +116,9 @@ impl Front {
         let c = self.ocean.local(p, c);
         let lat = climate::latitude(p.y);
         let itcz = climate::convergence(lat, self.ocean.axis);
-        let slot = self.tick / 180;
-        let x = terrain::longitude(p.x - climate::wind_at(p).x * (self.tick % 180) as f32 * 0.032);
-        let pressure = land().noise(x, p.y, 48., slot.wrapping_add(8244));
-        let blend = smooth((x.abs() - 100.) / 28.) * 0.5;
-        let seam = land().noise(x - x.signum() * 256., p.y, 48., slot.wrapping_add(8244));
-        let mut front = pressure.lerp(seam, blend) + 0.27 * climate::horse(lat) - 0.31 * itcz;
+        let q = p.round().as_ivec2();
+        let mut front =
+            pressure(q.x, q.y, self.tick) + 0.27 * climate::horse(lat) - 0.31 * itcz;
         front -= 0.24 * self.ocean.anomaly(p);
         if self.pattern == Pattern::Monsoon {
             front *= 0.25;

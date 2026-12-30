@@ -30,7 +30,7 @@ pub const ROAD: f32 = 1.9;
 /// The way from one place to the next is sought in steps of this length.
 const STEP: i32 = 8;
 /// How far a place may move from where the map has it, to lie on good land.
-const STRAY: i32 = 1400;
+pub(super) const STRAY: i32 = 1400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Crop {
@@ -112,6 +112,8 @@ pub struct Neighbour {
     pub town: Town,
 }
 
+type MarketRoads = BTreeMap<[i32; 2], Option<Arc<chronicles_sim::caravan::Passage>>>;
+
 pub struct Country {
     seed: u64,
     /// Which one of the places on the map, if it is not the first.
@@ -127,6 +129,14 @@ pub struct Country {
     /// Which pieces of which road come near a square of 32 metres.
     near: BTreeMap<(i32, i32), Vec<(Vec2, Vec2)>>,
     pub neighbours: Vec<Neighbour>,
+    /// Connected market roads only, in the same order as the home gates.
+    pub trade_roads: Vec<chronicles_sim::caravan::Passage>,
+    pub exits: Vec<Vec2>,
+    /// Metres from the middle of the town at home to its farthest wall.
+    pub reach: f32,
+    // Reuse the remote gate and sampled route, including impassable routes.
+    // Each country's lifetime already follows the seed, era and culture.
+    far_roads: Mutex<MarketRoads>,
     pub things: Vec<Thing>,
     /// What one can not walk through, by squares of eight metres.
     solid: BTreeMap<(i32, i32), Vec<WalkRect>>,
@@ -265,6 +275,23 @@ pub fn soon(g: IVec2) -> Option<Arc<Country>> {
 }
 static WANTED: Mutex<Option<(u64, usize)>> = Mutex::new(None);
 
+// Resolve the same entrance as gate() without building the distant town,
+// its meshes, all its farms and its roads. Only used when planning a journey.
+pub(super) fn trade_gate(k: usize, city: &City) -> Option<GroundPoint> {
+    let era = age().0;
+    let centre = seat(city.at, Pattern::of(era).reach(city.standing) as f32);
+    let gates = chronicles_build::town::gates(town_region(land().0, k).0, era, city.standing);
+    let g = (Vec2::from(*gates.first()?) * 1.12).round().as_ivec2() + centre;
+    Some(GroundPoint {
+        x: planet::wrap(g.x) * 10,
+        z: g.y * 10,
+    })
+}
+
+fn town_region(seed: u64, k: usize) -> Region {
+    Region(seed ^ (k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 16)
+}
+
 /// Where one stands before the gate of a place on the map.
 pub fn gate(city: usize) -> Option<GroundPoint> {
     let c = get(Some(city).filter(|k| *k < plates().map_or(0, |p| p.cities().len())))?;
@@ -365,6 +392,21 @@ fn to_line(p: Vec2, a: Vec2, b: Vec2) -> f32 {
 }
 
 impl Country {
+    pub(super) fn market_road(
+        &self,
+        at: [i32; 2],
+        plan: impl FnOnce() -> Option<chronicles_sim::caravan::Passage>,
+    ) -> Option<Arc<chronicles_sim::caravan::Passage>> {
+        let mut roads = self
+            .far_roads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        roads
+            .entry(at)
+            .or_insert_with(|| plan().map(Arc::new))
+            .clone()
+    }
+
     fn new(
         seed: u64,
         era: Era,
@@ -376,9 +418,7 @@ impl Country {
         let standing = realm.standing;
         let reach = pattern.reach(standing) as f32;
         let middle = city.map_or(IVec2::ZERO, |(_, c)| seat(c.at, reach));
-        let own = city.map_or(land(), |(k, _)| {
-            Region(seed ^ (k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 16)
-        });
+        let own = city.map_or(land(), |(k, _)| town_region(seed, k));
         let ground = |x: i32, z: i32| ground(planet::wrap(middle.x + x), middle.y + z);
         // Heights by the step, for the ways and the fields.
         let n = FAR / STEP;
@@ -485,19 +525,20 @@ impl Country {
                 d < q.town.reach as f32 + 2.
             })
         };
+        let mut connections = Vec::new();
         for g in &gates {
             let ahead = |q: &&Neighbour| {
                 let d = q.at.as_vec2() - *g;
                 d.length() * (1.6 - d.normalize_or_zero().dot(g.normalize_or_zero()))
             };
-            let goal = neighbours
+            let neighbour = neighbours
                 .iter()
-                .min_by(|a, b| ahead(a).total_cmp(&ahead(b)))
-                .and_then(|q| {
-                    entries(q)
-                        .into_iter()
-                        .min_by(|a, b| a.distance(*g).total_cmp(&b.distance(*g)))
-                });
+                .min_by(|a, b| ahead(a).total_cmp(&ahead(b)));
+            let goal = neighbour.and_then(|q| {
+                entries(q)
+                    .into_iter()
+                    .min_by(|a, b| a.distance(*g).total_cmp(&b.distance(*g)))
+            });
             let start = (*g / STEP as f32).round().as_ivec2();
             // Out to the land beyond, if there is nobody.
             let to = goal.map(|g| (g / STEP as f32).round().as_ivec2());
@@ -508,6 +549,11 @@ impl Country {
                 way[0] = *g;
                 if let Some(g) = goal {
                     *way.last_mut().unwrap() = g;
+                    if city.is_none()
+                        && let Some(q) = neighbour
+                    {
+                        connections.push((roads.len(), q.at));
+                    }
                 }
                 roads.push(way);
             }
@@ -550,7 +596,42 @@ impl Country {
             }
         }
 
+        // Keep the centre lines that were actually laid down. The extra
+        // smoothing samples are for the renderer, not extra movement ticks.
+        let trade_roads = connections
+            .into_iter()
+            .filter_map(|(k, town)| {
+                let line = &roads[k];
+                let mut road = Vec::new();
+                for &p in line {
+                    let d = (p * 10.).round().as_ivec2();
+                    let at = GroundPoint { x: d.x, z: d.y };
+                    if road
+                        .last()
+                        .is_none_or(|prev: &GroundPoint| prev.distance_squared(at) >= 100)
+                    {
+                        road.push(at);
+                    }
+                }
+                let end = (*line.last()? * 10.).round().as_ivec2();
+                let end = GroundPoint { x: end.x, z: end.y };
+                if road.last() != Some(&end) {
+                    road.push(end);
+                }
+                (road.len() > 1).then_some(chronicles_sim::caravan::Passage {
+                    market: GroundPoint {
+                        x: town.x * 10,
+                        z: town.y * 10,
+                    },
+                    road,
+                })
+            })
+            .collect();
         let mut c = Self {
+            far_roads: Mutex::default(),
+            trade_roads,
+            exits: gates,
+            reach,
             seed,
             city: city.map(|c| c.0),
             middle,

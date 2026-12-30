@@ -4,13 +4,12 @@ use super::{
     POLE, WIDTH,
     continents::{Globe, Province},
     latitude_in, longitude, parallel_of,
-    plates::City,
+    plates::{City, Plates},
     wrap,
 };
 use crate::{
-    CameraRig,
     biome::Zone,
-    creation, direct,
+    creation, realm,
     terrain::{self, Region, smooth},
 };
 use bevy::{
@@ -19,6 +18,8 @@ use bevy::{
     tasks::{AsyncComputeTaskPool, Task, block_on, poll_once},
 };
 use chronicles_mind::standing::Standing;
+
+pub(crate) mod journal;
 
 fn palette(zone: Zone) -> Vec3 {
     use Zone::*;
@@ -40,9 +41,32 @@ fn palette(zone: Zone) -> Vec3 {
     })
 }
 
+/// The small map uses the same sampling, projection and relief as the atlas.
+/// A draft does not settle cities or change the region under the player.
+pub(crate) struct Preview {
+    pub image: Image,
+    pub climate: crate::biome::Climate,
+}
+
+pub(crate) fn preview(seed: u64, width: usize) -> Preview {
+    let globe = Globe::bare(Region(seed));
+    let plates = Plates::draft(globe.region, globe.coast);
+    let sample = |x, z| globe.province_on(plates.as_ref(), x, z);
+    Preview {
+        image: chart(width, relief(globe.region, width, sample)),
+        climate: sample(0, 0).climate(),
+    }
+}
+
 fn raster(region: Region, width: usize) -> Image {
-    let height = width / 2;
     let globe = Globe::new(region);
+    let mut rgba = relief(region, width, |x, z| globe.province(x, z));
+    mark(&globe, &mut rgba, width);
+    chart(width, rgba)
+}
+
+fn relief(region: Region, width: usize, sample: impl Fn(i32, i32) -> Province + Sync) -> Vec<u8> {
+    let height = width / 2;
     // Global cell centres avoid counting the wrapping meridian twice.
     let rows: Vec<usize> = (0..height).collect();
     let pixels = crate::landscape::parallel(&rows, |&j| {
@@ -52,7 +76,7 @@ fn raster(region: Region, width: usize) -> Image {
             .map(|i| {
                 let x =
                     ((2 * i + 1) as i64 * i64::from(WIDTH) / (2 * width) as i64) as i32 - WIDTH / 2;
-                globe.province(x, v)
+                sample(x, v)
             })
             .collect::<Vec<_>>()
     });
@@ -91,11 +115,14 @@ fn raster(region: Region, width: usize) -> Image {
             rgba.extend([color.x as u8, color.y as u8, color.z as u8, 255]);
         }
     }
-    mark(&globe, &mut rgba, width);
+    rgba
+}
+
+fn chart(width: usize, rgba: Vec<u8>) -> Image {
     Image::new(
         Extent3d {
             width: width as u32,
-            height: height as u32,
+            height: (width / 2) as u32,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
@@ -141,16 +168,59 @@ fn mark(globe: &Globe, rgba: &mut [u8], width: usize) {
 }
 
 /// Where a place is on the map, from nought to one.
-fn spot(region: Region, p: IVec2) -> (f32, f32) {
+pub(crate) fn spot(region: Region, p: IVec2) -> (f32, f32) {
     (
         0.5 + wrap(p.x) as f32 / WIDTH as f32,
         0.5 - latitude_in(region, p.y) / 180.,
     )
 }
 
+pub(crate) fn pin_style(size: f32) -> Node {
+    Node {
+        position_type: PositionType::Absolute,
+        width: Val::Px(size),
+        height: Val::Px(size),
+        margin: UiRect::all(Val::Px(-0.5 * size)),
+        border: UiRect::all(Val::Px(2.)),
+        ..default()
+    }
+}
+
+fn zone_name(zone: Zone) -> &'static str {
+    use Zone::*;
+    match zone {
+        Polar => "Kutub",
+        Tundra => "Tundra",
+        Taiga => "Taiga",
+        Alpine => "Alpin",
+        Plains => "Dataran",
+        WestEurope => "Eropa Barat",
+        Cherry => "Hutan sakura",
+        Temperate => "Hutan iklim sedang",
+        Grassland => "Padang rumput",
+        Mediterranean => "Mediterania",
+        Tropical => "Tropis",
+        Rainforest => "Hutan hujan",
+        Badlands => "Lahan tandus",
+        Desert => "Gurun",
+        Savanna => "Sabana",
+        Wetland => "Lahan basah",
+    }
+}
+
+pub(crate) fn starting_climate(c: crate::biome::Climate) -> String {
+    format!(
+        "Titik awal   |   {}   |   Rerata {:.1} C",
+        zone_name(c.zone()),
+        c.temp
+    )
+}
+
 // Offline diagnostic also works on a machine without a GPU.
 pub(crate) fn export(path: String) {
-    let region = terrain::land();
+    // Export runs before main() resolves a new realm.
+    let (rank, belt) = realm::asked();
+    let region = Region(realm::begin(terrain::land().0, rank, belt));
     raster(region, 2048)
         .try_into_dynamic()
         .expect("RGBA atlas")
@@ -211,69 +281,83 @@ pub(crate) struct Panel {
     open: Option<u64>,
     image: Option<(u64, Handle<Image>)>,
     worker: Option<(u64, Task<Image>)>,
-    here: Option<(u64, i32, i32)>,
+    here: Option<u64>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show(
     mut commands: Commands,
-    keys: Res<ButtonInput<KeyCode>>,
     mut state: Local<Panel>,
     mut images: ResMut<Assets<Image>>,
-    mut root: Query<(Entity, &mut Visibility), With<Frame>>,
+    root: Query<Entity, With<Frame>>,
     mut pin: Query<&mut Node, With<Pin>>,
     mut caption: Query<&mut Text, With<Caption>>,
-    control: Option<Res<direct::Control>>,
-    rig: Option<Res<CameraRig>>,
     creation: Res<creation::Creation>,
 ) {
-    static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let capture = *PREVIEW.get_or_init(|| {
-        terrain::solo()
-            && std::env::args().any(|a| a == "--capture-004")
-            && std::env::args().any(|a| a == "--atlas-004")
-    });
-    let toggle = keys.just_pressed(KeyCode::Slash) || (capture && state.open.is_none());
-    if !toggle && state.open.is_none() {
-        return;
-    }
-    let seed = if creation.open {
-        creation::parse_seed_text(&creation.seed_text)
-    } else {
-        terrain::land().0
-    };
-    if let Some(active) = state.open {
-        if toggle || active != seed || keys.just_pressed(KeyCode::Escape) {
-            if let Ok((id, _)) = root.single_mut() {
+    // Only the editor may display a complete chart. Gameplay uses a separate
+    // set of entities and textures, with no access to this cached handle.
+    if !creation.open || !creation.atlas_open {
+        if state.open.take().is_some() {
+            if let Ok(id) = root.single() {
                 commands.entity(id).try_despawn();
             }
-            state.open = None;
             state.here = None;
-            state.worker = None;
-            return;
         }
-    } else if toggle {
-        state.open = Some(seed);
+        return;
     }
+    let seed = creation.world();
+    if state.open.is_some_and(|old| old != seed) {
+        if let Ok(id) = root.single() {
+            commands.entity(id).try_despawn();
+        }
+        state.here = None;
+        state.open = None;
+        return;
+    }
+    state.open = Some(seed);
     if !state.image.as_ref().is_some_and(|(s, _)| *s == seed) {
-        if state.worker.is_none() {
+        if root.is_empty() {
+            commands
+                .spawn((
+                    Frame,
+                    GlobalZIndex(1500),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        width: Val::Percent(100.),
+                        height: Val::Percent(100.),
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.016, 0.038, 0.052, 0.90)),
+                ))
+                .with_child((
+                    Text::new("Memetakan benua dan kota...     [Esc]  Kembali"),
+                    TextFont {
+                        font_size: 16.,
+                        ..default()
+                    },
+                ));
+        }
+        if let Some((key, task)) = state.worker.as_mut() {
+            let Some(img) = block_on(poll_once(task)) else {
+                return;
+            };
+            let current = *key == seed;
+            state.worker = None;
+            if current {
+                state.image = Some((seed, images.add(img)));
+                if let Ok(id) = root.single() {
+                    commands.entity(id).try_despawn();
+                }
+            }
+        } else {
             state.worker = Some((
                 seed,
                 AsyncComputeTaskPool::get().spawn(async move { raster(Region(seed), 1024) }),
             ));
         }
-        let Some((s, task)) = state.worker.as_mut() else {
-            return;
-        };
-        if *s != seed {
-            state.worker = None;
-            return;
-        }
-        let Some(img) = block_on(poll_once(task)) else {
-            return;
-        };
-        state.image = Some((seed, images.add(img)));
-        state.worker = None;
+        return;
     }
     if root.is_empty() {
         let handle = state.image.as_ref().unwrap().1.clone();
@@ -291,11 +375,14 @@ pub(crate) fn show(
                     row_gap: Val::Px(12.),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.016, 0.038, 0.052, 0.95)),
+                BackgroundColor(Color::srgba(0.010, 0.025, 0.037, 0.985)),
             ))
             .with_children(|panel| {
                 panel.spawn((
-                    Text::new(format!("ATLAS DUNIA   |   {seed}   |   40.075 km")),
+                    Text::new(format!(
+                        "ATLAS DUNIA   |   Seed {}   |   40.075 km",
+                        realm::plain(seed)
+                    )),
                     TextFont {
                         font_size: 18.,
                         ..default()
@@ -307,7 +394,7 @@ pub(crate) fn show(
                         ImageNode::new(handle),
                         Node {
                             width: Val::Vw(88.),
-                            max_width: Val::Vh(142.),
+                            max_width: Val::Vh(138.),
                             aspect_ratio: Some(2.),
                             ..default()
                         },
@@ -316,8 +403,22 @@ pub(crate) fn show(
                         // The seats of the emperors, by name.
                         let region = Region(seed);
                         let all = Globe::new(region).plates.map_or(&[][..], |p| p.cities());
+                        // Reserve space for labels in projection coordinates.
+                        // Cities that lose the label still have their painted dot.
+                        let mut names: Vec<Rect> = Vec::new();
                         for c in all.iter().filter(|c| c.standing == Standing::Capital) {
                             let (x, y) = spot(region, c.at);
+                            let width = 0.008 * c.name.chars().count() as f32;
+                            let left = if x + width + 0.006 > 1. {
+                                x - width - 0.006
+                            } else {
+                                x + 0.006
+                            };
+                            let area = Rect::new(left, y - 0.019, left + width, y + 0.019);
+                            if names.iter().any(|n| !n.intersect(area).is_empty()) {
+                                continue;
+                            }
+                            names.push(area);
                             map.spawn((
                                 Text::new(c.name.clone()),
                                 TextFont {
@@ -331,7 +432,7 @@ pub(crate) fn show(
                                 },
                                 Node {
                                     position_type: PositionType::Absolute,
-                                    left: Val::Percent(100. * x + 0.6),
+                                    left: Val::Percent(100. * left),
                                     top: Val::Percent(100. * y - 1.2),
                                     ..default()
                                 },
@@ -339,16 +440,7 @@ pub(crate) fn show(
                         }
                         map.spawn((
                             Pin,
-                            Node {
-                                position_type: PositionType::Absolute,
-                                width: Val::Px(13.),
-                                height: Val::Px(13.),
-                                left: Val::Percent(50.),
-                                top: Val::Percent(50.),
-                                margin: UiRect::all(Val::Px(-6.5)),
-                                border: UiRect::all(Val::Px(2.)),
-                                ..default()
-                            },
+                            pin_style(13.),
                             BorderRadius::MAX,
                             BorderColor(Color::WHITE),
                             BackgroundColor(Color::srgb(0.93, 0.22, 0.09)),
@@ -363,7 +455,7 @@ pub(crate) fn show(
                     },
                 ));
                 panel.spawn((
-                    Text::new("Utara di atas   |   [.]  Petunjuk gua   |   /  Tutup atlas"),
+                    Text::new("Utara di atas   |   Klik peta, tekan / atau Esc untuk kembali"),
                     TextFont {
                         font_size: 14.,
                         ..default()
@@ -373,18 +465,11 @@ pub(crate) fn show(
             });
         return;
     }
-    let p = if creation.open {
-        IVec2::ZERO
-    } else if let (Some(c), Some(r)) = (control, rig) {
-        c.global(r.target.x.round() as i32, r.target.z.round() as i32)
-    } else {
-        IVec2::ZERO
-    };
-    let stamp = (seed, p.x.div_euclid(32), p.y.div_euclid(32));
-    if state.here == Some(stamp) {
+    if state.here.is_some() {
         return;
     }
-    state.here = Some(stamp);
+    state.here = Some(seed);
+    let p = IVec2::ZERO;
     if let Ok(mut style) = pin.single_mut() {
         let (x, y) = spot(Region(seed), p);
         style.left = Val::Percent(100. * x);
@@ -393,18 +478,16 @@ pub(crate) fn show(
     if let Ok(mut caption) = caption.single_mut() {
         let g = Globe::new(Region(seed));
         let s = g.sample(p.x, p.y);
-        let title = if creation.open {
-            "Titik awal"
-        } else {
-            "Posisi pemain"
-        };
-        let biome = if !creation.open && super::site(p.x, p.y).ocean {
-            "Samudra"
-        } else {
-            s.climate().zone().name()
-        };
+        let geo = g.region.geo();
+        let title = format!(
+            "Sungai di {}   |   Pegunungan di {}   |   Pesisir di {}\n{}",
+            geo.river_side_id(),
+            geo.mountain_dir_id(),
+            geo.coast_dir_id(),
+            starting_climate(s.climate()),
+        );
         let arch = if s.islands > 0.45 {
-            "Kepulauan   |   "
+            "   |   Kepulauan"
         } else {
             ""
         };
@@ -431,11 +514,70 @@ pub(crate) fn show(
             ))
         });
         caption.0 = format!(
-            "{title}    lat {:.4}    lon {:.4}   |   {arch}{biome}{near}",
+            "{title}{arch}   |   lat {:.4}    lon {:.4}{near}",
             latitude_in(Region(seed), p.y),
             longitude(p.x),
             near = near.unwrap_or_default()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::realm::{Belt, begin};
+
+    #[test]
+    fn drafts_match_the_atlas_and_the_playable_climate_in_every_belt() {
+        let old = terrain::land();
+        for belt in Belt::ALL {
+            let seed = begin(4217, Some(Standing::Village), Some(belt));
+            let draft = preview(seed, 64);
+            assert_eq!(terrain::land().0, old.0);
+            let region = Region(seed);
+            let g = Globe::new(region);
+            let layer = relief(region, 64, |x, z| g.province(x, z));
+            assert_eq!(draft.image.width(), 64);
+            assert_eq!(draft.image.height(), 32);
+            assert_eq!(draft.image.data.as_ref().unwrap(), &layer);
+            let (x, y) = spot(region, IVec2::ZERO);
+            assert_eq!(x, 0.5);
+            assert!((90. - y * 180. - belt.sky().0).abs() < 0.001);
+            terrain::elsewhere(Some(seed));
+            let start = crate::planet::site(0, 0);
+            terrain::elsewhere(Some(old.0));
+            assert!(!start.ocean);
+            assert_eq!(start.region, draft.climate.zone());
+            assert_eq!(start.climate.temp, draft.climate.temp);
+            assert_eq!(start.climate.moisture, draft.climate.moisture);
+        }
+        terrain::elsewhere(None);
+    }
+
+    #[test]
+    fn projection_round_trips_the_world_and_seed_changes_the_coast() {
+        let a = Region(begin(4217, None, Some(Belt::Boreal)));
+        let b = Region(begin(19775, None, Some(Belt::Boreal)));
+        for lat in [-89., -35., 0., 60., 89.] {
+            for x in [-WIDTH / 2, -WIDTH / 4, 0, WIDTH / 4, WIDTH / 2 - 50] {
+                let p = IVec2::new(x, parallel_of(a, lat));
+                let (u, v) = spot(a, p);
+                assert!(((u - 0.5) * WIDTH as f32 - x as f32).abs() < 4.);
+                assert!((90. - v * 180. - lat).abs() < 0.001);
+                assert_eq!(spot(a, p + IVec2::X * WIDTH), (u, v));
+            }
+        }
+        let water = |seed| {
+            let img = preview(seed, 96).image;
+            img.data
+                .unwrap()
+                .chunks_exact(4)
+                .map(|p| p[2] > p[1] && p[2] > p[0])
+                .collect::<Vec<_>>()
+        };
+        let first = water(a.0);
+        assert!(first.contains(&false) && first.contains(&true));
+        assert_ne!(first, water(b.0));
     }
 }
 

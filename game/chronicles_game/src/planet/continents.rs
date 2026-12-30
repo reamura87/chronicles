@@ -136,8 +136,12 @@ impl Globe {
     }
 
     pub(crate) fn province(&self, x: i32, z: i32) -> Province {
+        self.province_on(self.plates, x, z)
+    }
+
+    pub(super) fn province_on(&self, plates: Option<&plates::Plates>, x: i32, z: i32) -> Province {
         let x = wrap(x);
-        if let Some(p) = self.plates {
+        if let Some(p) = plates {
             return self.folded(p, x, z);
         }
         let lat = latitude_in(self.region, z).abs();

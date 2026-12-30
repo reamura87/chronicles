@@ -9,6 +9,7 @@
 //! 0.0  keys F11 6            the same key six times
 //! 1.0  click                 the left button of the mouse, or `click right`
 //! 0.0  at 120 -40           the player stands there, in tenths of a metre
+//! 0.0  bank 3                the player goes to the third river from here
 //! 0.0  rock                  the player stands beside the nearest boulder
 //! 0.0  bring 1 9 5          resident 1 stands so far from the player
 //! 0.0  join 2 13 0          the player stands so far from resident 2
@@ -255,7 +256,9 @@ fn key(name: &str) -> KeyCode {
         KeyG,
         KeyH,
         KeyI,
+        KeyJ,
         KeyK,
+        KeyL,
         KeyM,
         KeyN,
         KeyO,
@@ -289,6 +292,7 @@ fn key(name: &str) -> KeyCode {
         F6,
         F7,
         F8,
+        F9,
         F10,
         F11,
         F12,
@@ -369,9 +373,13 @@ struct Stage<'w, 's> {
     chores: Res<'w, build::chores::Chores>,
     stable: ResMut<'w, ride::Stable>,
     duel: ResMut<'w, super::duel::Duel>,
+    band: ResMut<'w, super::bandits::Band>,
     watch: Res<'w, super::guard::Watch>,
+    host: ResMut<'w, super::guard::campaign::Host>,
+    cards: ResMut<'w, super::cards::Cards>,
     war: ResMut<'w, build::war::War>,
     bodies: Query<'w, 's, (&'static ResidentVisual, &'static GlobalTransform)>,
+    poses: Query<'w, 's, (&'static ResidentVisual, &'static figure::Pose)>,
     speech: Res<'w, Speech>,
     windows: Query<'w, 's, Entity, With<PrimaryWindow>>,
     events: EventWriter<'w, KeyboardInput>,
@@ -410,6 +418,7 @@ impl Stage<'_, '_> {
                 .session
                 .as_ref()
                 .is_some_and(|s| s.log.iter().filter(|e| e.npc).count() >= n()),
+            "phase" => self.host.scene().0 == what[1],
             "chat" => self.chats.side(n()).is_some(),
             "looks" => self.alarm.looks(n()).is_some(),
             "hurt" => !self.blade.cuts(n()).is_empty(),
@@ -680,6 +689,52 @@ fn direct(mut film: ResMut<Film>, mut s: Stage, mut exit: EventWriter<AppExit>) 
                 });
                 info!("trailer: at {to:?} {done:?}");
             }
+            // bank 1: to the water of the nearest river, wherever that is;
+            // bank 2 goes on to one at least ninety metres from there.
+            "bank" => {
+                let here = s.session.0.world().spatial_state(&direct::actor(s.player.index));
+                let here = here.map(|s| s.position()).unwrap_or(GroundPoint { x: 0, z: 0 });
+                let mut found: Vec<IVec2> = Vec::new();
+                for r in (3..700).step_by(3) {
+                    for k in 0..(r * 2) {
+                        let (y, x) = (k as f32 / (r * 2) as f32 * std::f32::consts::TAU).sin_cos();
+                        let q = IVec2::new(here.x / 10, here.z / 10)
+                            + IVec2::new((x * r as f32) as i32, (y * r as f32) as i32);
+                        let there = s.control.surface(q);
+                        if there.channel
+                            && there.site.water > 0.15
+                            && found.iter().all(|f| f.distance_squared(q) > 90 * 90)
+                        {
+                            found.push(q);
+                        }
+                    }
+                    if found.len() >= number(1) as usize {
+                        break;
+                    }
+                }
+                let to = found.last().map(|q| GroundPoint { x: q.x * 10, z: q.y * 10 });
+                let done = to.and_then(|to| {
+                    (0..160).step_by(10).find_map(|r: i32| {
+                        (-r..=r)
+                            .step_by(10)
+                            .flat_map(|x| (-r..=r).step_by(10).map(move |z| (x, z)))
+                            .filter(|(x, z)| x.abs().max(z.abs()) == r)
+                            .map(|(x, z)| GroundPoint { x: to.x + x, z: to.z + z })
+                            .filter(|p| {
+                                let g = IVec2::new(p.x.div_euclid(10), p.z.div_euclid(10));
+                                s.control.surface(g).site.water <= 0.
+                            })
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .find(|&p| {
+                                let id = direct::actor(me);
+                                let engine = &mut s.session.0;
+                                engine.relocate_debug(&id, p, &planet::bounds()).unwrap_or(false)
+                            })
+                    })
+                });
+                info!("trailer: bank {to:?} {done:?}");
+            }
             // To the bank of the river, so many metres north or south.
             "river" => {
                 let z = number(1);
@@ -757,6 +812,95 @@ fn direct(mut film: ResMut<Film>, mut s: Stage, mut exit: EventWriter<AppExit>) 
             "war" => {
                 s.folk.society.declare(0);
             }
+            // The ruler begins one. answer 0: the first of the cards.
+            "campaign" => s.host.begins = true,
+            // young 1 1.4 0: beside the second child, so far away. sling: with
+            // somebody who carries one. held 0: the player is that child, and
+            // the nearest bandit has them.
+            "young" | "sling" | "held" => {
+                let minds = s.folk.minds_slice();
+                let carries = |i: usize| s.folk.society.minds_infant(&minds[i], minds).is_some();
+                let of = |i: &usize| if words[0] == "sling" { carries(*i) } else { s.folk.minor(*i) };
+                let who = (0..minds.len()).filter(|&i| i != me).filter(of).nth(number(1) as usize);
+                let taker = (0..minds.len()).find(|&i| s.folk.society.bandit(&minds[i]));
+                info!("trailer: {} {who:?} {:?}, bandit {taker:?}", words[0], who.map(roster::name));
+                if let Some(i) = who {
+                    if words[0] == "held" {
+                        s.selection.0 = i;
+                        s.band.takes = taker;
+                    } else {
+                        let p = s.at(i);
+                        let far = Vec2::new(number(2), number(3)) * 10.;
+                        let free = (0..24).any(|k| {
+                            let d = Vec2::from_angle(k as f32 * 0.7).rotate(far) * (1. + 0.08 * k as f32);
+                            let to = GroundPoint { x: p.x + d.x as i32, z: p.z + d.y as i32 };
+                            s.put(me, to)
+                        });
+                        info!("trailer: beside them {free}");
+                    }
+                }
+            }
+            // slay: the nearest bandit falls. victim: before somebody who
+            // has done nothing.
+            "slay" | "victim" => {
+                let prey = words[0] == "slay";
+                let here = spot(&s.session.0, me).unwrap_or_default();
+                let far = |i: usize| spot(&s.session.0, i).map_or(9e9, |p| p.distance(here));
+                let whom = (0..roster::len())
+                    .filter(|&i| i != me && s.folk.society.outlaw(s.folk.mind(i)) == prey)
+                    .filter(|&i| identity::alive(&s.session.0, &direct::actor(i)))
+                    .filter(|&i| prey || s.folk.nobility(i) == 0)
+                    .min_by(|a, b| far(*a).total_cmp(&far(*b)));
+                if let (Some(i), true) = (whom, prey) {
+                    super::blade::dies(&mut s.folk, &mut s.session.0, me, i);
+                } else if let Some(p) = whom.and_then(|i| spot(&s.session.0, i)) {
+                    // Behind them, as they look now, if there is room.
+                    let actor = direct::actor(me);
+                    let body = s.poses.iter().find(|b| b.0.0 == actor);
+                    let way = body.map_or(Vec3::Z, |b| b.1.turned() * Vec3::Z);
+                    let back = -way.xz().normalize_or(Vec2::Y);
+                    for k in 0..12 {
+                        let to = p + Vec2::from_angle(k as f32 * 0.52).rotate(back) * 1.2;
+                        let to = GroundPoint {
+                            x: (to.x * 10.) as i32,
+                            z: (to.y * 10.) as i32,
+                        };
+                        if s.put(me, to) {
+                            break;
+                        }
+                    }
+                }
+                info!("trailer: {} {whom:?}", words[0]);
+            }
+            // The player puts on whatever they have taken.
+            "wears" => {
+                let mine = direct::actor(me);
+                for _ in 0..8 {
+                    if s.folk.gear.rack(&mine).is_some_and(|r| !r.bag.is_empty()) {
+                        s.folk.gear.wear(&mine, 0);
+                    }
+                }
+            }
+            // Beside the nearest who fell.
+            "fallen" => {
+                let here = spot(&s.session.0, me).unwrap_or_default();
+                let whom = (0..roster::len())
+                    .filter(|&i| i != me && !identity::alive(&s.session.0, &direct::actor(i)))
+                    .filter_map(|i| spot(&s.session.0, i))
+                    .min_by(|a, b| a.distance(here).total_cmp(&b.distance(here)));
+                let done = whom.is_some_and(|p| {
+                    (0..12).any(|k| {
+                        let to = p + Vec2::from_angle(k as f32 * 0.52) * 0.9;
+                        let to = GroundPoint {
+                            x: (to.x * 10.) as i32,
+                            z: (to.y * 10.) as i32,
+                        };
+                        s.put(me, to)
+                    })
+                });
+                info!("trailer: beside {whom:?} {done}");
+            }
+            "answer" => s.cards.answers(number(1) as usize),
             // arms 1: the player serves. post 0: at one of the posts.
             "arms" => {
                 let who = s.folk.mind(me).clone();
@@ -950,6 +1094,22 @@ fn direct(mut film: ResMut<Film>, mut s: Stage, mut exit: EventWriter<AppExit>) 
             }
             "select" => s.selection.0 = number(1) as usize,
             "wear" => s.editor.wear(number(1) as usize),
+            // With the king, or so many metres before the fort.
+            "beside" => {
+                let near = s.host.scene().1.and_then(|k| spot(&s.session.0, k));
+                if let Some(p) = near {
+                    let far = Vec2::new(number(1), number(2));
+                    let _ = (0..12).any(|k| {
+                        let to = p + far + Vec2::from_angle(k as f32 * 0.52) * 0.2 * k as f32;
+                        let to = GroundPoint {
+                            x: (to.x * 10.) as i32,
+                            z: (to.y * 10.) as i32,
+                        };
+                        s.put(me, to)
+                    });
+                }
+                info!("trailer: beside the king {near:?}");
+            }
             "wait" => {
                 f.waited += dt;
                 if !s.is(&words[1..]) && f.waited < 60. {

@@ -48,12 +48,7 @@ fn boulder(c: &direct::Control, at: GroundPoint) -> Option<(NodeId, f32)> {
         .copied()
         .filter(|n| n.source == Source::Boulder && n.in_reach(at) && !c.removed.contains(n))
         .min_by_key(|n| at.distance_squared(n.position()))?;
-    let span = 10 * terrain::SIDE;
-    let size = terrain::land()
-        .props(node.x.div_euclid(span), node.z.div_euclid(span))
-        .into_iter()
-        .find(|p| p.id() == node)
-        .map_or(1., |p| p.size);
+    let size = planet::boulder(node).map_or(1., |p| p.size);
     Some((node, size))
 }
 

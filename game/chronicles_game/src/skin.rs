@@ -553,6 +553,12 @@ fn wear(
         };
         wardrobe.order(key, age, what);
         let Some(handle) = wardrobe.have.get(&key) else {
+            // Still being painted: nothing is better than the thing before it.
+            if let Some(mut image) = image
+                && image.color != Color::NONE
+            {
+                image.color = Color::NONE;
+            }
             continue;
         };
         match image {

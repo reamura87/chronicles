@@ -293,6 +293,19 @@ impl Person {
     }
 }
 
+/// `who` never married. Whoever they were married to keeps an old friend.
+pub fn unwed(society: &mut Society, who: &CharacterId) {
+    let Some(other) = society.get(who).and_then(|p| p.spouse.clone()) else {
+        return;
+    };
+    for (a, b) in [(who, &other), (&other, who)] {
+        if let Some(p) = society.get_mut(a) {
+            p.spouse = None;
+            p.friends_only(b);
+        }
+    }
+}
+
 /// Everybody is unmarried and promised to nobody. What a couple felt for each
 /// other is left as the affection of old friends.
 pub fn unattach(society: &mut Society) {
@@ -359,6 +372,8 @@ pub enum Overture {
     Quarrel,
     /// They are sorry it is so.
     Peace,
+    /// A child who wants to know something.
+    Curious,
     /// They ask for the next step themselves.
     Asks(Touch),
 }
@@ -369,7 +384,7 @@ impl Overture {
         match self {
             Overture::Meet => Stance::Polite,
             Overture::Greet | Overture::Missed | Overture::Compliment => Stance::Warm,
-            Overture::Joke => Stance::Pleased,
+            Overture::Joke | Overture::Curious => Stance::Pleased,
             Overture::Worry => Stance::Engaged,
             Overture::Quarrel => Stance::Cold,
             Overture::Peace => Stance::Softening,
@@ -383,6 +398,9 @@ impl Overture {
         let why = match self {
             Overture::Meet => {
                 "they have not really met the player yet and want to know who they are"
+            }
+            Overture::Curious => {
+                "they are a child, full of questions, and want to know what the player is doing"
             }
             Overture::Greet => "they saw the player and simply feel like a chat",
             Overture::Missed => "they have not seen the player for days, missed them, and say so",
@@ -445,6 +463,20 @@ impl Overture {
                 (
                     "{a}, wait! [curious] Where are you off to?",
                     "{a}, tunggu! [curious] Kau mau ke mana?",
+                ),
+            ],
+            Overture::Curious => &[
+                (
+                    "Hello! [curious] What are you doing? Can I watch?",
+                    "Halo! [curious] Kau sedang apa? Aku boleh lihat?",
+                ),
+                (
+                    "Hey! [smile] Do you know any stories? Mine are all finished.",
+                    "Hei! [smile] Kau punya cerita? Ceritaku sudah habis semua.",
+                ),
+                (
+                    "Look what I found! [laugh] It is a beetle. He is called Chief.",
+                    "Lihat yang kutemukan! [laugh] Kumbang. Namanya Pak Kepala.",
                 ),
             ],
             Overture::Missed => &[
@@ -536,6 +568,13 @@ pub fn overture(
 ) -> Option<(Overture, f32)> {
     let (p, other) = (society.get(npc)?, society.get(player)?);
     let grown = society.rules.adult_age.max(18);
+    if p.alive() && other.alive() && (4..grown).contains(&p.age(society.date)) {
+        // A child comes with a question, and to nobody it is afraid of.
+        let b = p.bonds.get(player);
+        let bold = 0.30 + 0.4 * p.traits.extraversion + 0.3 * p.traits.openness;
+        return (!b.is_some_and(|b| b.fear > 0.3 || b.affection < -0.2) && p.bondage.is_none())
+            .then_some((Overture::Curious, bold));
+    }
     if !p.alive()
         || !other.alive()
         || p.age(society.date) < grown

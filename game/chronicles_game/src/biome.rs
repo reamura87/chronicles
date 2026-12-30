@@ -4,7 +4,7 @@ use super::{direct, terrain::land};
 use Zone::*;
 use bevy::prelude::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Zone {
     Polar,
     Tundra,

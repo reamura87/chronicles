@@ -310,6 +310,7 @@ pub(super) fn call(
     control: Res<direct::Control>,
     player: Res<market::Player>,
     (editor, together): (Res<studio::Editor>, Res<Together>),
+    (watch, duel): (Option<Res<guard::Watch>>, Option<Res<duel::Duel>>),
     time: Res<Time>,
     real: Option<Res<Time<Real>>>,
     clock: Option<Res<Time<Virtual>>>,
@@ -343,13 +344,22 @@ pub(super) fn call(
     };
     deeds(hail, &mut talk, folk, engine, me, here, dt);
 
+    // Nobody comes for a chat while blades are out or a war calls.
+    let stirs = watch.is_some_and(|w| w.stirs()) || duel.is_some_and(|d| d.fights());
+    if stirs && hail.caller.is_none() {
+        hail.calm = 0.;
+        hail.alone = 0.;
+        return;
+    }
+
     if let Some(mut c) = hail.caller.take() {
         let i = c.index;
         let at = engine
             .world()
             .spatial_state(&direct::actor(i))
             .map(|s| s.position());
-        let gone = i == me
+        let gone = stirs
+            || i == me
             || !folk.seeking(i)
             || at.is_none()
             || !identity::alive(engine, &direct::actor(i));

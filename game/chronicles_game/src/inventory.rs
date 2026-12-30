@@ -4,6 +4,7 @@
 //! Everything owned across `timber`, `harvest` and `resources` lies on one
 //! sheet: tiles above, recipes below, and the thing picked out at the side.
 //! How it all looks is up to [`skin`].
+use chronicles_core::farm::Crop;
 use chronicles_core::harvest::minerals::Mineral;
 use chronicles_mind::era::Age;
 use skin::{Drawn, Ink, Shows, Sign, Spring, Tone};
@@ -32,6 +33,7 @@ pub enum ItemKind {
     #[default]
     Axe,
     Pick,
+    Sword,
     Plank,
     Wood,
     Stone,
@@ -39,6 +41,7 @@ pub enum ItemKind {
     Handle,
     WallFrame,
     Meal,
+    Bandage,
     Coin,
     Branch,
     Fibre,
@@ -46,11 +49,15 @@ pub enum ItemKind {
     Head,
     Cord,
     Fruit,
+    /// Seed for the fields.
+    Seed(chronicles_core::farm::Crop),
+    /// Something to wear or to fight with, that is kept in [`gear`].
+    Gear(item_art::Look),
 }
 
 impl ItemKind {
     /// Everything there is, in either way of playing.
-    pub const EVERY: [Self; 21] = [
+    pub const EVERY: [Self; 27] = [
         Self::Ore(Mineral::Iron),
         Self::Ore(Mineral::Copper),
         Self::Ore(Mineral::Gold),
@@ -59,6 +66,7 @@ impl ItemKind {
         Self::Ore(Mineral::Quartz),
         Self::Axe,
         Self::Pick,
+        Self::Sword,
         Self::Handle,
         Self::Head,
         Self::Branch,
@@ -70,13 +78,19 @@ impl ItemKind {
         Self::Cord,
         Self::WallFrame,
         Self::Meal,
+        Self::Bandage,
         Self::Fruit,
         Self::Coin,
+        Self::Seed(Crop::Grain),
+        Self::Seed(Crop::Cabbage),
+        Self::Seed(Crop::Flax),
+        Self::Seed(Crop::Beans),
     ];
 
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 23] = [
         Self::Axe,
         Self::Pick,
+        Self::Sword,
         Self::Plank,
         Self::Wood,
         Self::Stone,
@@ -85,6 +99,7 @@ impl ItemKind {
         Self::Handle,
         Self::WallFrame,
         Self::Meal,
+        Self::Bandage,
         Self::Coin,
         Self::Ore(Mineral::Iron),
         Self::Ore(Mineral::Copper),
@@ -92,6 +107,10 @@ impl ItemKind {
         Self::Ore(Mineral::Silver),
         Self::Ore(Mineral::Coal),
         Self::Ore(Mineral::Quartz),
+        Self::Seed(Crop::Grain),
+        Self::Seed(Crop::Cabbage),
+        Self::Seed(Crop::Flax),
+        Self::Seed(Crop::Beans),
     ];
 
     fn items() -> &'static [Self] {
@@ -127,8 +146,14 @@ impl ItemKind {
             Self::Head => "Mata batu",
             Self::Cord => "Tali pilin",
             Self::Fruit => "Buah liar",
+            Self::Gear(_) => "Perlengkapan",
+            Self::Seed(Crop::Grain) => "Benih Gandum",
+            Self::Seed(Crop::Cabbage) => "Benih Kubis",
+            Self::Seed(Crop::Flax) => "Benih Rami",
+            Self::Seed(Crop::Beans) => "Benih Kacang",
             Self::Axe => "Kapak",
             Self::Pick => "Beliung",
+            Self::Sword => "Pedang",
             Self::Plank => "Papan Kayu",
             Self::Wood => "Kayu",
             Self::Stone => "Batu",
@@ -136,6 +161,7 @@ impl ItemKind {
             Self::Handle => "Gagang Kayu",
             Self::WallFrame => "Rangka Dinding",
             Self::Meal => "Makanan",
+            Self::Bandage => "Perban",
             Self::Coin => match skin::age() {
                 Age::Stone => "Kerang Tukar",
                 Age::Classical => "Koin Perak",
@@ -146,8 +172,9 @@ impl ItemKind {
 
     pub fn category(self) -> Category {
         match self {
-            Self::Axe | Self::Pick => Category::Tools,
-            Self::Fibre
+            Self::Axe | Self::Pick | Self::Sword | Self::Gear(_) => Category::Tools,
+            Self::Seed(_)
+            | Self::Fibre
             | Self::Clay
             | Self::Head
             | Self::Cord
@@ -158,7 +185,7 @@ impl ItemKind {
             | Self::Stone
             | Self::Handle
             | Self::WallFrame => Category::Materials,
-            Self::Fruit | Self::Meal | Self::Coin => Category::Consumables,
+            Self::Fruit | Self::Meal | Self::Bandage | Self::Coin => Category::Consumables,
         }
     }
 
@@ -167,13 +194,19 @@ impl ItemKind {
             Self::Axe if terrain::solo() => "Klik kiri di dekat pohon.",
             Self::Axe => "Klik kiri di dekat pohon. Y untuk menebas.",
             Self::Pick => "Klik kiri di dekat batu atau urat mineral di gua.",
+            Self::Sword => "Tombol 1 untuk menghunus. Klik kiri menebas, klik kanan menusuk, F menangkis.",
             Self::Ore(Mineral::Copper) => "Urat hijau kebiruan. Sering ditemukan di batuan daerah kering.",
-            Self::Ore(Mineral::Iron) => "Bijih merah karat yang umum di lorong dangkal.",
+            Self::Ore(Mineral::Iron) => "Bijih merah karat yang umum di lorong dangkal. Untuk pedang.",
             Self::Ore(Mineral::Silver) => "Kilap putih keperakan. Cari di lapisan dalam pegunungan.",
             Self::Ore(Mineral::Gold) => "Butiran kuning dalam urat batu. Cari di bawah 24 meter.",
             Self::Ore(Mineral::Coal) => "Batu hitam berlapis. Lebih umum di bawah hutan beriklim sedang.",
             Self::Ore(Mineral::Quartz) => "Kristal bersisi enam. Banyak tumbuh di celah batuan pegunungan.",
+            Self::Gear(_) => "Tekan U untuk memakai.",
             Self::Branch => "Untuk gagang.",
+            Self::Seed(Crop::Grain) => "K untuk mengeluarkan cangkul. Panen terbanyak, tetapi menguras tanah.",
+            Self::Seed(Crop::Cabbage) => "K untuk mengeluarkan cangkul. Paling cepat dipanen.",
+            Self::Seed(Crop::Flax) => "K untuk mengeluarkan cangkul. Menghasilkan serat.",
+            Self::Seed(Crop::Beans) => "K untuk mengeluarkan cangkul. Menyuburkan tanah.",
             Self::Fibre if terrain::solo() => "Dipilin menjadi tali.",
             Self::Fibre => "Untuk atap dan pengikat. Tumbuh di padang rumput.",
             Self::Clay => "Untuk dinding dan genting. Ada di tepi air.",
@@ -182,9 +215,10 @@ impl ItemKind {
             Self::Plank => "Untuk membangun.",
             Self::Wood => "Dari pohon atau pasar.",
             Self::Stone => "Dari batu besar atau tepi sungai.",
-            Self::Handle => "Untuk kapak dan beliung.",
+            Self::Handle => "Untuk kapak, beliung dan pedang.",
             Self::WallFrame => "Untuk mendirikan dinding.",
             Self::Fruit | Self::Meal => "Mengurangi rasa lapar.",
+            Self::Bandage => "Menutup satu luka, agar bersih dan lebih cepat sembuh.",
             Self::Coin => "Alat tukar di pasar.",
         }
     }
@@ -199,6 +233,7 @@ impl ItemKind {
         let kit = timber.and_then(|t| t.night.as_ref()).map(|n| &n.kit);
         let world = engine.world();
         match self {
+            Self::Seed(crop) => world.farm.seeds(&id, crop),
             Self::Axe => timber.map_or_else(
                 || world.harvest.goods(&id).axes,
                 |t| t.axe_count(engine, player_index),
@@ -207,6 +242,8 @@ impl ItemKind {
                 || world.harvest.goods(&id).picks,
                 |t| t.pick_count(engine, player_index),
             ),
+            Self::Sword => world.harvest.goods(&id).swords,
+            Self::Gear(_) => 0,
             Self::Branch => kit.map_or(0, |k| k.branch),
             Self::Ore(m) => world.harvest.mineral_count(&id, m),
             Self::Fibre => kit.map_or_else(|| world.harvest.load(&id).fibre, |k| k.fibre),
@@ -221,6 +258,7 @@ impl ItemKind {
             Self::Handle => world.harvest.goods(&id).handles,
             Self::WallFrame => world.harvest.goods(&id).frames,
             Self::Meal => world.resources.carried(&id).food,
+            Self::Bandage => world.harvest.goods(&id).bandages,
             Self::Coin => world
                 .resources
                 .balance(&id)
@@ -242,6 +280,10 @@ fn snapshot(
         .collect()
 }
 
+/// Whether a card is only for the age of stone, or only for those after it.
+#[derive(Component)]
+struct OfAge(Option<bool>);
+
 /// One thing that can be made, the key for it, and what goes into it.
 pub struct Recipe {
     pub makes: ItemKind,
@@ -249,7 +291,25 @@ pub struct Recipe {
     pub needs: &'static [(ItemKind, u32)],
 }
 
-const VILLAGE: [Recipe; 4] = [
+const FLINT_SWORD: Recipe = Recipe {
+    makes: ItemKind::Sword,
+    key: KeyCode::Digit3,
+    needs: &[(ItemKind::Handle, 1), (ItemKind::Stone, 2)],
+};
+const IRON_SWORD: Recipe = Recipe {
+    makes: ItemKind::Sword,
+    key: KeyCode::Digit3,
+    needs: &[
+        (ItemKind::Handle, 1),
+        (ItemKind::Stone, 1),
+        (ItemKind::Ore(Mineral::Iron), 2),
+    ],
+};
+/// A sword is another thing before there is iron.
+static VILLAGE: [[Recipe; 6]; 2] = [village(FLINT_SWORD), village(IRON_SWORD)];
+
+const fn village(sword: Recipe) -> [Recipe; 6] {
+    [
     Recipe {
         makes: ItemKind::Handle,
         key: KeyCode::Digit5,
@@ -274,7 +334,14 @@ const VILLAGE: [Recipe; 4] = [
             (ItemKind::Stone, 1),
         ],
     },
-];
+        sword,
+        Recipe {
+            makes: ItemKind::Bandage,
+            key: KeyCode::Minus,
+            needs: &[(ItemKind::Fibre, 2)],
+        },
+    ]
+}
 
 const SOLO: [Recipe; 4] = [
     Recipe {
@@ -307,21 +374,37 @@ const SOLO: [Recipe; 4] = [
     },
 ];
 
-pub fn recipes() -> &'static [Recipe; 4] {
-    if terrain::solo() { &SOLO } else { &VILLAGE }
+pub fn recipes() -> &'static [Recipe] {
+    if terrain::solo() {
+        &SOLO
+    } else {
+        &VILLAGE[usize::from(skin::age() != Age::Stone)]
+    }
 }
 
 #[derive(Resource, Debug, Default)]
 pub struct Inventory {
     pub open: bool,
+    /// The sheet of what is worn is open ([`gear`]).
+    pub beside: bool,
     pub category: Category,
     pub selected: ItemKind,
+    /// A piece of what was taken from others, by its place in the bag. It is
+    /// picked out instead of `selected`.
+    pub loot: Option<usize>,
     pub notice: String,
+}
+
+impl Inventory {
+    /// Whether one of the two sheets has the keys and the mouse.
+    pub fn busy(&self) -> bool {
+        self.open || self.beside
+    }
 }
 
 /// Run condition mirroring `settings::closed` and `creation::closed`.
 pub(super) fn closed(inv: Option<Res<Inventory>>) -> bool {
-    !inv.is_some_and(|i| i.open)
+    !inv.is_some_and(|i| i.busy())
 }
 
 pub struct InventoryPlugin;
@@ -330,7 +413,7 @@ impl Plugin for InventoryPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Inventory>()
             .add_systems(Startup, spawn_ui)
-            .add_systems(Update, (handle_input, sync_ui).chain());
+            .add_systems(Update, (handle_input, sync_ui, roll).chain());
     }
 }
 
@@ -355,6 +438,7 @@ enum ActionBtn {
     Close,
     SetCategory(Category),
     SelectItem(ItemKind),
+    SelectLoot(usize),
     UseOrEquip,
     Craft(ItemKind),
 }
@@ -362,6 +446,14 @@ enum ActionBtn {
 struct CategoryLabel(Category);
 #[derive(Component, Clone, Copy)]
 struct SlotCard(ItemKind);
+/// A tile for something from the bag of [`gear`].
+#[derive(Component, Clone, Copy)]
+struct LootCard(usize);
+/// How many there are at most. More than that is only in the other sheet.
+const LOOT: usize = 24;
+/// The tiles, which go up and down under the wheel.
+#[derive(Component)]
+struct Grid;
 #[derive(Component)]
 struct PrimaryBtnNode;
 /// The small hammer that lights up when everything is there.
@@ -448,7 +540,7 @@ fn column(gap: f32) -> Node {
 }
 
 fn spawn_ui(mut commands: Commands) {
-    if talk::films() {
+    if talk::bare() {
         return;
     }
     commands
@@ -546,15 +638,19 @@ fn spawn_goods(left: &mut ChildSpawnerCommands) {
             });
         }
     });
-    left.spawn(Node {
-        flex_wrap: FlexWrap::Wrap,
-        align_content: AlignContent::FlexStart,
-        // Three rows, including the six underground materials.
-        height: Val::Px(214.0),
-        column_gap: Val::Px(8.0),
-        row_gap: Val::Px(6.0),
-        ..default()
-    })
+    left.spawn((
+        Grid,
+        Node {
+            flex_wrap: FlexWrap::Wrap,
+            align_content: AlignContent::FlexStart,
+            // Three rows. What is below them comes up with the wheel.
+            height: Val::Px(214.0),
+            column_gap: Val::Px(8.0),
+            row_gap: Val::Px(6.0),
+            overflow: Overflow::scroll_y(),
+            ..default()
+        },
+    ))
     .with_children(|grid| {
         for &kind in ItemKind::items() {
             grid.spawn((
@@ -584,6 +680,24 @@ fn spawn_goods(left: &mut ChildSpawnerCommands) {
                 .with_child((InvText::SlotQty(kind), write("", 17.0, Ink::Main)));
             });
         }
+        // What was taken from others lies behind everything else.
+        for k in 0..if terrain::solo() { 0 } else { LOOT } {
+            grid.spawn((
+                LootCard(k),
+                ActionBtn::SelectLoot(k),
+                Button,
+                Node {
+                    width: Val::Px(80.0),
+                    height: Val::Px(67.0),
+                    justify_content: JustifyContent::Center,
+                    display: Display::None,
+                    ..row(0.0)
+                },
+                BorderRadius::all(Val::Px(10.0)),
+                Tone::Slot,
+            ))
+            .with_child((LootCard(k), picture(ItemKind::Coin, 56.0)));
+        }
     });
     left.spawn(sign(Sign::Hammer, Ink::Accent, 30.0));
     left.spawn(Node {
@@ -593,9 +707,15 @@ fn spawn_goods(left: &mut ChildSpawnerCommands) {
         ..default()
     })
     .with_children(|cards| {
-        for recipe in recipes() {
+        // Both ways to a sword are there, and only that of the age is shown.
+        let other = [&FLINT_SWORD, &IRON_SWORD].map(|r| (r, true));
+        let other = other.into_iter().filter(|_| !terrain::solo());
+        let same = recipes().iter().filter(|r| r.makes != ItemKind::Sword);
+        for (recipe, sword) in same.map(|r| (r, false)).chain(other) {
+            let flint = recipe.needs.len() == 2;
             cards
                 .spawn((
+                    OfAge(sword.then_some(flint)),
                     ActionBtn::Craft(recipe.makes),
                     Button,
                     Node {
@@ -705,7 +825,11 @@ fn handle_input(
     control: Option<Res<direct::Control>>,
     player: Res<market::Player>,
     mut session: ResMut<SimulationSession>,
-    mut timber: Option<ResMut<timber::Timber>>,
+    (mut timber, mut duel, mut folk): (
+        Option<ResMut<timber::Timber>>,
+        Option<ResMut<talk::duel::Duel>>,
+        Option<ResMut<folk::Folk>>,
+    ),
     (talk, editor, planner, settings, creation): (
         Option<Res<talk::Talk>>,
         Option<Res<studio::Editor>>,
@@ -720,7 +844,8 @@ fn handle_input(
         || editor.is_some_and(|e| e.open)
         || planner.is_some_and(|p| p.open)
         || settings.is_some_and(|s| s.open)
-        || creation.is_some_and(|c| c.open);
+        || creation.is_some_and(|c| c.open)
+        || inv.beside;
 
     if control.is_some()
         && !blocked_by_modal
@@ -758,10 +883,28 @@ fn handle_input(
                 {
                     inv.selected = first;
                 }
+                if !cat.matches(ItemKind::Sword) {
+                    inv.loot = None;
+                }
             }
             ActionBtn::SelectItem(kind) => {
                 inv.selected = kind;
+                inv.loot = None;
                 inv.notice.clear();
+            }
+            ActionBtn::SelectLoot(k) => {
+                inv.loot = Some(k);
+                inv.notice.clear();
+            }
+            ActionBtn::UseOrEquip if inv.loot.is_some() => {
+                let (Some(k), Some(folk)) = (inv.loot, folk.as_deref_mut()) else {
+                    continue;
+                };
+                let id = direct::actor(player.index);
+                let name = folk.gear.bag(&id).get(k).map(gear::Piece::name);
+                if let (Some(name), Some(_)) = (name, folk.gear.wear(&id, k)) {
+                    inv.notice = format!("{name} dipakai.");
+                }
             }
             ActionBtn::UseOrEquip => match inv.selected {
                 ItemKind::Axe => {
@@ -780,6 +923,14 @@ fn handle_input(
                         inv.notice = "Kapak tidak dapat dipasang pada mode ini.".into();
                     }
                 }
+                ItemKind::Sword => {
+                    if let Some(duel) = duel.as_deref_mut()
+                        && inv.selected.count(&session.0, None, player.index) > 0
+                    {
+                        duel.out = !duel.out;
+                        inv.open = false;
+                    }
+                }
                 ItemKind::Fruit => {
                     if let Some(n) = timber.as_deref_mut().and_then(|t| t.night.as_mut()) {
                         inv.notice = n.eat(&mut session.0).into();
@@ -795,6 +946,11 @@ fn handle_input(
                         Err(_) => inv.notice = "Tidak ada makanan untuk dimakan.".into(),
                     }
                 }
+                ItemKind::Bandage => {
+                    if let Some(folk) = folk.as_deref_mut() {
+                        inv.notice = folk.bandage(&mut session.0, player.index);
+                    }
+                }
                 _ => {}
             },
             ActionBtn::Craft(kind) => {
@@ -802,6 +958,7 @@ fn handle_input(
                     continue;
                 };
                 inv.selected = kind;
+                inv.loot = None;
                 if terrain::solo() {
                     if let Some(t) = timber.as_deref_mut()
                         && t.swing.is_none()
@@ -841,6 +998,9 @@ struct UiCache {
     axe_equipped: bool,
     has_timber: bool,
     counts: Vec<u32>,
+    loot: Vec<ItemKind>,
+    /// The one that is picked out: its name, how whole it is, and its worth.
+    chosen: Option<(&'static str, u32, u64, [i32; 4])>,
     notice: String,
 }
 
@@ -849,11 +1009,18 @@ fn sync_ui(
     inv: Res<Inventory>,
     player: Res<market::Player>,
     session: Res<SimulationSession>,
-    timber: Option<Res<timber::Timber>>,
+    (timber, folk): (Option<Res<timber::Timber>>, Option<Res<folk::Folk>>),
     mut cache: Local<UiCache>,
     mut root_vis: Query<&mut Visibility, With<InventoryRoot>>,
     mut tabs: Query<(&CategoryLabel, &mut Tone)>,
     mut slots: Query<(&SlotCard, &mut Node, &mut Tone, &mut Spring), Without<CategoryLabel>>,
+    (mut loots, mut found): (
+        Query<
+            (&LootCard, &mut Node, &mut Tone),
+            (Without<SlotCard>, Without<CategoryLabel>, Without<CraftMark>, Without<PrimaryBtnNode>, Without<OfAge>),
+        >,
+        Query<(&LootCard, &mut Shows), Without<Button>>,
+    ),
     mut crafts: Query<
         (&CraftMark, &mut Tone, &mut Spring),
         (Without<CategoryLabel>, Without<SlotCard>),
@@ -861,8 +1028,9 @@ fn sync_ui(
     mut frame: Query<&mut Spring, (With<PortraitFrame>, Without<SlotCard>, Without<CraftMark>)>,
     mut primary_sign: Query<&mut Drawn, With<PrimarySign>>,
     mut texts: Query<(&InvText, &mut Text, &mut Ink)>,
-    mut pictures: Query<(&mut Shows, Has<Portrait>, &ChildOf)>,
+    mut pictures: Query<(&mut Shows, Has<Portrait>, &ChildOf), Without<LootCard>>,
     mut primary_btn: Query<&mut Node, (With<PrimaryBtnNode>, Without<SlotCard>)>,
+    mut cards: Query<(&OfAge, &mut Node), (Without<PrimaryBtnNode>, Without<SlotCard>)>,
 ) {
     let target_vis = if inv.open {
         Visibility::Visible
@@ -877,6 +1045,8 @@ fn sync_ui(
     }
 
     let count = |k: ItemKind| k.count(&session.0, timber.as_deref(), player.index);
+    let bag = folk.as_deref().map_or(&[][..], |f| f.gear.bag(&direct::actor(player.index)));
+    let picked = inv.loot.and_then(|k| bag.get(k));
     let now = UiCache {
         initialized: true,
         age: Some(skin::age()),
@@ -886,6 +1056,11 @@ fn sync_ui(
         axe_equipped: timber.as_deref().is_some_and(|t| t.axe_equipped),
         has_timber: timber.is_some(),
         counts: ItemKind::items().iter().map(|&k| count(k)).collect(),
+        loot: bag.iter().take(LOOT).map(gear::picture).collect(),
+        chosen: picked.map(|p| {
+            let does = [p.harm(), p.guard()].map(|v| v.map(|v| v.round() as i32));
+            (p.name(), p.whole.round() as u32, p.worth(), [does[0][0], does[0][1], does[1][0], does[1][1]])
+        }),
         notice: inv.notice.clone(),
     };
     if *cache == now {
@@ -893,7 +1068,7 @@ fn sync_ui(
     }
     // Whatever is new or picked out gives a jump.
     let old = std::mem::replace(&mut *cache, now);
-    if old.selected != cache.selected {
+    if old.selected != cache.selected || old.chosen != cache.chosen {
         for mut s in &mut frame {
             s.knock();
         }
@@ -906,6 +1081,12 @@ fn sync_ui(
                 .position(|&i| i == k)
                 .is_some_and(|i| cache.counts[i] > old.counts[i])
     };
+    if old.age != cache.age {
+        for (of, mut node) in &mut cards {
+            let there = of.0.is_none_or(|stone| stone == (skin::age() == Age::Stone));
+            node.display = if there { Display::Flex } else { Display::None };
+        }
+    }
     let counts = cache.counts.clone();
     let count_of = |k: ItemKind| {
         ItemKind::items()
@@ -925,7 +1106,9 @@ fn sync_ui(
         if grew(card.0) || (card.0 == cache.selected && old.selected != card.0) {
             spring.knock();
         }
-        let display = if inv.category.matches(card.0) {
+        // Ore that was never found takes no room.
+        let there = !matches!(card.0, ItemKind::Ore(_)) || count_of(card.0) > 0;
+        let display = if inv.category.matches(card.0) && there {
             Display::Flex
         } else {
             Display::None
@@ -933,12 +1116,26 @@ fn sync_ui(
         if node.display != display {
             node.display = display;
         }
-        tone.set_if_neq(if card.0 == inv.selected {
+        tone.set_if_neq(if card.0 == inv.selected && cache.chosen.is_none() {
             Tone::Chosen
         } else {
             Tone::Slot
         });
     }
+    for (card, mut node, mut tone) in &mut loots {
+        let there = card.0 < cache.loot.len() && inv.category.matches(ItemKind::Sword);
+        let display = if there { Display::Flex } else { Display::None };
+        if node.display != display {
+            node.display = display;
+        }
+        tone.set_if_neq(if inv.loot == Some(card.0) { Tone::Chosen } else { Tone::Slot });
+    }
+    for (card, mut shows) in &mut found {
+        if let Some(&item) = cache.loot.get(card.0) {
+            shows.set_if_neq(Shows { item, pale: false });
+        }
+    }
+    let portrait = inv.loot.and_then(|k| cache.loot.get(k)).copied();
     for (&CraftMark(kind), mut tone, mut spring) in &mut crafts {
         let ready = recipes()
             .iter()
@@ -951,6 +1148,10 @@ fn sync_ui(
         }
     }
     for (mut shows, large, parent) in &mut pictures {
+        if let Some(item) = portrait.filter(|_| large) {
+            shows.set_if_neq(Shows { item, pale: false });
+            continue;
+        }
         let item = if large { inv.selected } else { shows.item };
         // Only the tiles go pale; a recipe shows what it is about.
         let tile = slots.contains(parent.parent());
@@ -963,12 +1164,15 @@ fn sync_ui(
     let sel = inv.selected;
     let sel_qty = count_of(sel);
     let primary_label = match sel {
+        _ if cache.chosen.is_some() => Some("Pakai"),
         ItemKind::Axe if cache.has_timber && sel_qty > 0 => Some(if cache.axe_equipped {
             "Simpan"
         } else {
             "Pakai"
         }),
+        ItemKind::Sword if sel_qty > 0 => Some("Hunus / sarungkan"),
         ItemKind::Meal | ItemKind::Fruit if sel_qty > 0 => Some("Makan"),
+        ItemKind::Bandage if sel_qty > 0 => Some("Balut luka"),
         _ => None,
     };
     for mut d in &mut primary_sign {
@@ -990,7 +1194,23 @@ fn sync_ui(
         }
     }
     for (tag, mut text, mut ink) in &mut texts {
-        let (want, tint) = match *tag {
+        let piece = cache.chosen.and_then(|(name, whole, worth, does)| {
+            let [cut, stab, off, back] = does;
+            Some(match *tag {
+                InvText::DetailTitle => (name.to_owned(), Ink::Main),
+                InvText::DetailQty => (format!("Utuh {whole}%   {worth} koin"), Ink::Accent),
+                InvText::DetailDesc if cut > 0 => (
+                    format!("Tebasan {cut}, tusukan {stab}. Bisa dijual di lapak pasar."),
+                    Ink::Main,
+                ),
+                InvText::DetailDesc => (
+                    format!("Menahan tebasan {off}, tusukan {back}. Bisa dijual di lapak pasar."),
+                    Ink::Main,
+                ),
+                _ => return None,
+            })
+        });
+        let (want, tint) = piece.unwrap_or_else(|| match *tag {
             InvText::HeaderTitle => (roster::name(player.index).to_string(), Ink::Main),
             InvText::HeaderCoins => (count_of(ItemKind::Coin).to_string(), Ink::Accent),
             InvText::SlotQty(kind) => match count_of(kind) {
@@ -1016,11 +1236,31 @@ fn sync_ui(
             InvText::DetailDesc => (sel.description_id().into(), Ink::Main),
             InvText::DetailPrimaryLabel => (primary_label.unwrap_or("").into(), Ink::Main),
             InvText::DetailNotice => (inv.notice.clone(), Ink::Accent),
-        };
+        });
         if text.0 != want {
             text.0 = want;
         }
         ink.set_if_neq(tint);
+    }
+}
+
+/// The wheel moves the tiles.
+fn roll(
+    inv: Res<Inventory>,
+    wheel: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
+    mut grid: Query<(&mut ScrollPosition, &ComputedNode), With<Grid>>,
+) {
+    use bevy::input::mouse::MouseScrollUnit;
+    let Some(wheel) = wheel.filter(|w| inv.open && w.delta.y != 0.) else {
+        return;
+    };
+    let step = match wheel.unit {
+        MouseScrollUnit::Line => 40.,
+        MouseScrollUnit::Pixel => 1.,
+    };
+    for (mut at, node) in &mut grid {
+        let most = (node.content_size().y - node.size().y) * node.inverse_scale_factor();
+        at.offset_y = (at.offset_y - wheel.delta.y * step).clamp(0., most.max(0.));
     }
 }
 
@@ -1085,7 +1325,7 @@ mod tests {
 
     #[test]
     fn category_filter_partitions_all_items_cleanly() {
-        assert_eq!(ItemKind::ALL.len(), 17);
+        assert_eq!(ItemKind::ALL.len(), 23);
         for item in ItemKind::ALL {
             assert!(Category::All.matches(item));
             let specific_matches = [Category::Tools, Category::Materials, Category::Consumables]
@@ -1169,7 +1409,7 @@ mod tests {
             .add_plugins(InventoryPlugin);
         app.update();
         app.world_mut().resource_mut::<Inventory>().open = true;
-        for recipe in &VILLAGE {
+        for recipe in recipes() {
             let count = |app: &App, k: ItemKind| {
                 let w = app.world();
                 k.count(

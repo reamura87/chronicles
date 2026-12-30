@@ -3,8 +3,10 @@
 //! gate of the town. Everybody else forgets them too.
 //!
 //! `--debug-009` begins in the woods and `--debug-010` in the town. Both are
-//! in the settings (`F1`) as well. This is a tool and no rebirth: age, looks,
-//! name and the world itself stay as they are.
+//! in the settings (`F1`) as well. Every new world begins in the woods like
+//! this. It is no rebirth: age, looks, name and the world itself stay as they
+//! are, but the customs and the faith of a people are gone. Only who goes on
+//! as somebody else after a death has theirs.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,13 +59,31 @@ fn begin(world: &mut World) {
     let Some(start) = world.get_resource_mut::<Anew>().and_then(|mut a| a.0.take()) else {
         return;
     };
-    let told = match apply(world, start) {
+    let told = match apply(world, start, true) {
         Ok(()) => match start {
-            Start::Woods => "Kau tersesat di hutan. Tak seorang pun mengenalmu.",
+            Start::Woods => LOST,
             Start::Town => "Kau orang asing di kota ini. Tak seorang pun mengenalmu.",
         },
         Err(why) => why,
     };
+    tell(world, told);
+}
+
+const LOST: &str = "Kau tersesat di hutan. Tak seorang pun mengenalmu.";
+
+/// A world that has just been made begins with a stranger in the woods.
+pub(super) fn arrive(world: &mut World) {
+    let told = match apply(world, Start::Woods, false) {
+        Ok(()) => LOST,
+        Err(why) => {
+            warn!("anew: the new world begins in the town ({why})");
+            why
+        }
+    };
+    tell(world, told);
+}
+
+fn tell(world: &mut World, told: &'static str) {
     if let Some(mut slot) = world.get_resource_mut::<save::Slot>() {
         slot.message = told.into();
     }
@@ -72,7 +92,7 @@ fn begin(world: &mut World) {
     }
 }
 
-fn apply(world: &mut World, start: Start) -> Result<(), &'static str> {
+fn apply(world: &mut World, start: Start, keep: bool) -> Result<(), &'static str> {
     let ready = world.contains_resource::<folk::Folk>()
         && world.contains_resource::<build::Village>()
         && world.get_resource::<roster::Roster>().is_some_and(|r| r.procedural);
@@ -93,7 +113,9 @@ fn apply(world: &mut World, start: Start) -> Result<(), &'static str> {
         }
     }
     .ok_or("Tidak ada tempat yang cocok")?;
-    save::set_aside(world);
+    if keep {
+        save::set_aside(world);
+    }
     // Off the horse first, for its reins hold the player.
     ride::replace(world, None);
     let mind = world.resource::<folk::Folk>().mind(me).clone();
@@ -285,7 +307,7 @@ mod tests {
         terrain::elsewhere(Some(seed));
         let mut app = town(seed);
         for start in [Start::Woods, Start::Town] {
-            apply(app.world_mut(), start).unwrap();
+            apply(app.world_mut(), start, false).unwrap();
             let w = app.world();
             let folk = w.resource::<folk::Folk>();
             let mind = folk.mind(0).clone();
@@ -295,6 +317,7 @@ mod tests {
             }
             let p = folk.society.get(&mind).unwrap();
             assert!(p.bonds.is_empty() && p.job.is_none() && p.rank == Rank::Commoner);
+            assert!(p.rootless && p.faith == chronicles_mind::culture::FaithKey::Unbelief);
             assert_eq!((p.name.as_str(), p.sex), ("Rin", chronicles_mind::soul::Sex::Female));
             let id = direct::actor(0);
             let engine = w.resource::<SimulationSession>().0.world();

@@ -160,7 +160,7 @@ pub enum Cause {
 }
 
 impl Cause {
-    const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Border,
         Self::Water,
         Self::Tribute,
@@ -322,7 +322,7 @@ impl Society {
 
     /// `n` people in arms. Those of the town come from its houses; those who
     /// come against it from a house of their own.
-    fn levy(&mut self, n: usize, foes: bool) -> Vec<CharacterId> {
+    pub(crate) fn levy(&mut self, n: usize, foes: bool) -> Vec<CharacterId> {
         let mut out = Vec::new();
         let Some((culture, faith)) = self.people.first().map(|p| (p.culture, p.faith)) else {
             return out;
@@ -534,13 +534,20 @@ impl Society {
         };
         let alive = |id: &CharacterId| self.get(id).is_some_and(Person::alive);
         let again = self.army.rival.clone();
+        // Of the towns people know, the one that hates them most.
+        let hates = self.worst().map(|k| &self.foreign.cities[k]);
+        let cause = hates.map_or_else(
+            || *pick(self.seed, &[0xA2C1, key], &Cause::ALL),
+            |c| c.quarrel,
+        );
         let town = again
             .filter(|_| self.army.foes.keys().any(alive))
+            .or_else(|| hates.map(|c| c.name.clone()))
             .unwrap_or(town);
         self.army.rival = Some(town.clone());
         let war = War {
             town,
-            cause: *pick(self.seed, &[0xA2C1, key], &Cause::ALL),
+            cause,
             said: self.day,
             comes: self.day + days,
             here: false,
@@ -559,7 +566,9 @@ impl Society {
             // The first days are quiet.
             self.army.quiet = self.day + QUIET / 2;
         }
-        if self.day >= self.army.quiet && roll(self.seed, &[0xA2C2, self.day as u64]) < RISK {
+        let calm = self.foreign.campaign.is_none();
+        let due = calm && self.day >= self.army.quiet;
+        if due && roll(self.seed, &[0xA2C2, self.day as u64]) < RISK {
             self.declare(WARNING);
         }
     }
@@ -577,6 +586,10 @@ impl Society {
     pub fn settle_war(&mut self, won: bool) -> Option<War> {
         let war = self.army.war.take()?;
         self.army.quiet = self.day + QUIET;
+        let mut all = self.foreign.cities.iter_mut();
+        if let Some(c) = all.find(|c| c.name == war.town) {
+            c.tie = c.tie.max(-25);
+        }
         let mut foes = std::mem::take(&mut self.army.foes);
         foes.retain(|id, _| self.get(id).is_some_and(Person::alive));
         self.army.foes = foes;
@@ -787,6 +800,9 @@ impl Society {
         let brave = self.army.men.contains_key(&npc.id);
         let Some(war) = &self.army.war else {
             let (w, l) = (self.army.won, self.army.lost);
+            if let Some(told) = self.tells_ties(lang) {
+                return told;
+            }
             return match (lang, w + l) {
                 (Lang::En, 0) => "No war, thank heaven. May it stay so.".to_owned(),
                 (Lang::Id, 0) => "Tidak ada perang, syukurlah. Semoga tetap begitu.".to_owned(),
@@ -900,6 +916,8 @@ mod tests {
         let mut days = 0;
         while s.army.war.is_none() && days < 200 {
             s.tick_day();
+            // This is about the wars that others begin.
+            s.foreign.campaign = None;
             days += 1;
         }
         let war = s.army.war.clone().expect("somebody comes in the end");

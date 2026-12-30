@@ -69,7 +69,7 @@ const FINE: [(f32, f32, usize, f32); 3] = [
     (4.6, 0.16, 8, f32::MAX),
 ];
 /// No horse is drawn farther away than this.
-const FAR: f32 = 130.;
+pub(super) const FAR: f32 = 130.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Piece {
@@ -188,6 +188,7 @@ type Stuff<'w> = (
 pub(super) fn show(
     mut commands: Commands,
     mut stable: ResMut<Stable>,
+    mut teams: ResMut<super::caravan::Teams>,
     mut stock: ResMut<Stock>,
     mut meshes: ResMut<Assets<Mesh>>,
     (mut hides, mut plain, mut binds): Stuff,
@@ -198,13 +199,14 @@ pub(super) fn show(
     mut worn: Query<&mut Mesh3d, With<Bone>>,
 ) {
     let (stable, stock) = (&mut *stable, &mut *stock);
-    if stable.beasts.is_empty() {
+    if stable.beasts.is_empty() && teams.0.is_empty() && stock.cords.is_empty() {
         return;
     }
     // What is needed and not there yet is grown in the background.
     let wanted: BTreeSet<Piece> = stable
         .beasts
         .iter()
+        .chain(teams.0.values().flat_map(|s| s.beasts.iter()))
         .flat_map(|b| {
             [
                 Some(Piece::Hide(b.coat)),
@@ -263,160 +265,162 @@ pub(super) fn show(
     let ahead = camera.map_or(Vec3::Z, |c| *c.forward());
 
     let mut cords: Vec<(Vec3, Vec3, f32)> = std::mem::take(&mut stable.cords);
-    for b in &mut stable.beasts {
-        let at = b.horse.world(Vec3::Y);
-        let far = at.distance(eye);
-        let lod = FINE.iter().position(|f| far < f.3).unwrap_or(2);
-        let pick = |stock: &Stock, piece: Piece| {
-            // The fineness it should have, or the nearest that is grown.
-            (lod..3)
-                .chain((0..lod).rev())
-                .find_map(|l| stock.pieces.get(&(piece, l)).cloned())
-        };
-        let Some(skin) = pick(stock, Piece::Hide(b.coat)) else {
-            continue;
-        };
-        let gear = b.gear.and_then(|g| pick(stock, Piece::Gear(number(g))));
-        let place = b.place();
-        let d = b.drawn.get_or_insert_with(|| {
-            let root = commands
-                .spawn((
-                    Bone,
-                    Transform::default(),
-                    Visibility::Hidden,
-                    Name::new("Horse"),
-                ))
-                .id();
-            let joints: Vec<_> = (0..rig::COUNT)
-                .map(|_| {
-                    commands
-                        .spawn((Bone, ChildOf(root), Transform::IDENTITY))
-                        .id()
-                })
-                .collect();
-            let hide = commands
-                .spawn(dressed(root, skin.clone(), &hide, &binds, &joints))
-                .id();
-            Drawn {
-                root,
-                joints,
-                hide,
-                gear: None,
-                lod: 9,
-            }
-        });
-        if d.gear.is_none()
-            && let Some(m) = gear
-        {
-            d.gear = Some(
-                commands
-                    .spawn((
-                        // What lies on the horse is in its shadow already.
-                        NotShadowCaster,
-                        dressed(d.root, m, &hide, &binds, &d.joints),
-                    ))
-                    .id(),
-            );
-        }
-        if let Ok(mut m) = worn.get_mut(d.hide)
-            && m.0 != skin
-        {
-            m.0 = skin;
-            d.lod = lod;
-        }
-        // Nobody sees what is far away or behind them, but for its shadow.
-        let seen = far < FAR && ((at - eye).dot(ahead) > -7. || far < 9.);
-        if let Ok((mut t, Some(mut v))) = moves.get_mut(d.root) {
-            v.set_if_neq(if seen {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
-            t.set_if_neq(place);
-        }
-        if let Some(Ok((_, Some(mut v)))) = d.gear.map(|g| moves.get_mut(g)) {
-            v.set_if_neq(if far < 45. {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
-        }
-        if !seen || !b.fresh {
-            continue;
-        }
-        b.fresh = false;
-        for (e, m) in d.joints.iter().zip(&b.horse.pose.0) {
-            if let Ok((mut t, _)) = moves.get_mut(*e) {
-                *t = Transform {
-                    translation: m.shift,
-                    rotation: m.turn,
-                    scale: m.size,
-                };
-            }
-        }
-    }
-
-    for c in &mut stable.carts {
-        let parts = stock
-            .carts
-            .entry(c.kind)
-            .or_insert_with(|| c.kind.parts().map(|m| meshes.add(m)))
-            .clone();
-        if c.drawn.is_none() && workshop.ready() {
-            let spawn = |k: usize| {
-                let mesh = parts[[0, 1, 2, 3, 3, 4, 4][k]].clone();
-                let mut e = commands.spawn((
-                    Bone,
-                    Mesh3d(mesh),
-                    Transform::default(),
-                    Visibility::Hidden,
-                    Name::new("Carriage"),
-                ));
-                workshop.paint(&mut e);
-                e.id()
+    for stable in std::iter::once(&mut *stable).chain(teams.0.values_mut()) {
+        cords.append(&mut stable.cords);
+        for b in &mut stable.beasts {
+            let at = b.horse.world(Vec3::Y);
+            let far = at.distance(eye);
+            let lod = FINE.iter().position(|f| far < f.3).unwrap_or(2);
+            let pick = |stock: &Stock, piece: Piece| {
+                // The fineness it should have, or the nearest that is grown.
+                (lod..3)
+                    .chain((0..lod).rev())
+                    .find_map(|l| stock.pieces.get(&(piece, l)).cloned())
             };
-            c.drawn = Some(Built(std::array::from_fn({
-                let mut spawn = spawn;
-                move |k| spawn(k)
-            })));
+            let Some(skin) = pick(stock, Piece::Hide(b.coat)) else {
+                continue;
+            };
+            let gear = b.gear.and_then(|g| pick(stock, Piece::Gear(number(g))));
+            let place = b.place();
+            let d = b.drawn.get_or_insert_with(|| {
+                let root = commands
+                    .spawn((
+                        Bone,
+                        Transform::default(),
+                        Visibility::Hidden,
+                        Name::new("Horse"),
+                    ))
+                    .id();
+                let joints: Vec<_> = (0..rig::COUNT)
+                    .map(|_| {
+                        commands
+                            .spawn((Bone, ChildOf(root), Transform::IDENTITY))
+                            .id()
+                    })
+                    .collect();
+                let hide = commands
+                    .spawn(dressed(root, skin.clone(), &hide, &binds, &joints))
+                    .id();
+                Drawn {
+                    root,
+                    joints,
+                    hide,
+                    gear: None,
+                    lod: 9,
+                }
+            });
+            if d.gear.is_none()
+                && let Some(m) = gear
+            {
+                d.gear = Some(
+                    commands
+                        .spawn((
+                            // What lies on the horse is in its shadow already.
+                            NotShadowCaster,
+                            dressed(d.root, m, &hide, &binds, &d.joints),
+                        ))
+                        .id(),
+                );
+            }
+            if let Ok(mut m) = worn.get_mut(d.hide)
+                && m.0 != skin
+            {
+                m.0 = skin;
+                d.lod = lod;
+            }
+            // Nobody sees what is far away or behind them, but for its shadow.
+            let seen = far < FAR && ((at - eye).dot(ahead) > -7. || far < 9.);
+            if let Ok((mut t, Some(mut v))) = moves.get_mut(d.root) {
+                v.set_if_neq(if seen {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                });
+                t.set_if_neq(place);
+            }
+            if let Some(Ok((_, Some(mut v)))) = d.gear.map(|g| moves.get_mut(g)) {
+                v.set_if_neq(if far < 45. {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                });
+            }
+            if !seen || !b.fresh {
+                continue;
+            }
+            b.fresh = false;
+            for (e, m) in d.joints.iter().zip(&b.horse.pose.0) {
+                if let Ok((mut t, _)) = moves.get_mut(*e) {
+                    *t = Transform {
+                        translation: m.shift,
+                        rotation: m.turn,
+                        scale: m.size,
+                    };
+                }
+            }
         }
-        let Some(d) = &c.drawn else { continue };
-        let far = c.frame.translation.distance(eye);
-        let seen = if far < FAR {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        let wheel = |k: usize| {
-            let (front, x) = (k < 2, if k % 2 == 0 { 1. } else { -1. });
-            let r = c.axles.wheels[usize::from(!front)];
-            let on = if front { c.gear } else { c.frame };
-            let at = Vec3::new(x * c.axles.track, r, if front { 0. } else { -c.axles.base });
-            // The wheel on the right is one from the left, turned about.
-            let turn = if x > 0. { 0. } else { std::f32::consts::PI };
-            let spin = c.team.rolled[usize::from(!front)] * x;
-            on * Transform::from_translation(at)
-                .with_rotation(Quat::from_rotation_y(turn) * Quat::from_rotation_x(spin))
-        };
-        let all = [
-            c.frame,
-            c.gear,
-            c.body,
-            wheel(0),
-            wheel(1),
-            wheel(2),
-            wheel(3),
-        ];
-        for (e, to) in d.0.iter().zip(all) {
-            if let Ok((mut t, v)) = moves.get_mut(*e) {
-                t.set_if_neq(to);
-                if let Some(mut v) = v {
-                    v.set_if_neq(seen);
+
+        for c in &mut stable.carts {
+            let parts = stock
+                .carts
+                .entry(c.kind)
+                .or_insert_with(|| c.kind.parts().map(|m| meshes.add(m)))
+                .clone();
+            if c.drawn.is_none() && workshop.ready() {
+                let spawn = |k: usize| {
+                    let mesh = parts[[0, 1, 2, 3, 3, 4, 4][k]].clone();
+                    let mut e = commands.spawn((
+                        Bone,
+                        Mesh3d(mesh),
+                        Transform::default(),
+                        Visibility::Hidden,
+                        Name::new("Carriage"),
+                    ));
+                    workshop.paint(&mut e);
+                    e.id()
+                };
+                c.drawn = Some(Built(std::array::from_fn({
+                    let mut spawn = spawn;
+                    move |k| spawn(k)
+                })));
+            }
+            let Some(d) = &c.drawn else { continue };
+            let far = c.frame.translation.distance(eye);
+            let seen = if far < FAR {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            let wheel = |k: usize| {
+                let (front, x) = (k < 2, if k % 2 == 0 { 1. } else { -1. });
+                let r = c.axles.wheels[usize::from(!front)];
+                let on = if front { c.gear } else { c.frame };
+                let at = Vec3::new(x * c.axles.track, r, if front { 0. } else { -c.axles.base });
+                // The wheel on the right is one from the left, turned about.
+                let turn = if x > 0. { 0. } else { std::f32::consts::PI };
+                let spin = c.team.rolled[usize::from(!front)] * x;
+                on * Transform::from_translation(at)
+                    .with_rotation(Quat::from_rotation_y(turn) * Quat::from_rotation_x(spin))
+            };
+            let all = [
+                c.frame,
+                c.gear,
+                c.body,
+                wheel(0),
+                wheel(1),
+                wheel(2),
+                wheel(3),
+            ];
+            for (e, to) in d.0.iter().zip(all) {
+                if let Ok((mut t, v)) = moves.get_mut(*e) {
+                    t.set_if_neq(to);
+                    if let Some(mut v) = v {
+                        v.set_if_neq(seen);
+                    }
                 }
             }
         }
     }
-
     // Reins, traces and straps are round pieces from place to place.
     cords.retain(|(a, _, _)| a.distance(eye) < 18.);
     let (rod, leather) = stock

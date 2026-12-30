@@ -247,7 +247,7 @@ impl Case {
                 let out = !d.gone && d.age > d.lands() + m.lives;
                 return out.then_some(News::Ends);
             }
-            if !d.gone && d.lies() && d.age > self.until {
+            if !d.gone && d.lies() && !self.now.freezing && d.age > self.until {
                 d.up = Some(0.);
                 return Some(News::Stirs);
             }
@@ -263,7 +263,7 @@ impl Case {
             return None;
         }
         self.holds -= dt;
-        if self.now.faint && self.holds <= 0. && firm && alive {
+        if self.now.faint && (self.holds <= 0. || self.now.freezing) && firm && alive {
             self.falls(seed, false, lies, room);
             return Some(News::Falls);
         }
@@ -468,6 +468,7 @@ pub(super) fn tend(
     (together, chats): (Res<Together>, Res<chat::Chats>),
     cast: Res<figure::Cast>,
     poses: Query<(&ResidentVisual, &figure::Pose)>,
+    mut scratch: Local<(Stands, Vec<Quat>)>,
 ) {
     let engine = &mut session.0;
     let (ailing, folk) = (&mut *ailing, &mut *folk);
@@ -479,7 +480,10 @@ pub(super) fn tend(
     let me = player.index;
     let count = roster::len();
     ailing.ensure(count);
-    let (mut stands, mut turned) = (vec![None; count], vec![Quat::IDENTITY; count]);
+    let (stands, turned) = &mut *scratch;
+    stands.clear();
+    stands.resize(count, None);
+    turned.resize(count, Quat::IDENTITY);
     for (resident, pose) in &poses {
         if let Some(i) = roster::index_of(&resident.0)
             && i < count
@@ -548,6 +552,8 @@ pub(super) fn tend(
             if i != me && !fought && far(i, me) < NOTICED {
                 let what = if alive && bled {
                     "roboh bersimbah darah"
+                } else if alive && case.now.freezing {
+                    "pingsan karena hipotermia"
                 } else if alive {
                     "jatuh pingsan"
                 } else {
@@ -582,7 +588,9 @@ pub(super) fn tend(
 
     let slow = f64::from(ailing.cases[me].now.slow());
     control.lies = ailing.lies(me);
-    control.pace *= if control.lies { 0. } else { 1. - 0.55 * slow };
+    let load = folk.gear.rack(&direct::actor(me));
+    let load = f64::from(load.map_or(1., gear::Rack::pace));
+    control.pace *= if control.lies { 0. } else { (1. - 0.55 * slow) * load };
     if editor.open || engine.is_paused() {
         return;
     }
@@ -594,7 +602,7 @@ pub(super) fn tend(
         &control,
         (&together, &chats),
         me,
-        &stands,
+        stands,
     );
 }
 

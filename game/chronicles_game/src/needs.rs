@@ -506,7 +506,7 @@ pub(super) fn sync_site_props(
     let linen = materials.add(Color::srgb(0.95, 0.89, 0.72));
 
     let is_paleo = era == Era::Paleolithic;
-    let is_early = matches!(era, Era::Paleolithic | Era::Neolithic | Era::BronzeAge | Era::IronAge);
+    let is_early = crate::cold::early(era);
 
     // 1. Communal campfire ring for early eras (Paleolithic..IronAge).
     if is_early {

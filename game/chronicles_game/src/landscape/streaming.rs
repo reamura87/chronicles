@@ -157,6 +157,7 @@ pub(crate) fn snapshot(c: &direct::Control) -> direct::Control {
         earth: c.earth.clone(),
         paving: c.paving.clone(),
         removed: c.removed.clone(),
+        lanes: c.lanes.clone(),
         area: chronicles_core::WalkArea {
             bounds: c.area.bounds,
             obstacles: vec![],

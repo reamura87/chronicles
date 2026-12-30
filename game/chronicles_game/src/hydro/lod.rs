@@ -419,7 +419,9 @@ impl Ledger {
             let pulse = mode != Pattern::Auto || tick % 60 == 0;
             let sky = if pulse {
                 let (x, z) = (origin.0 + 8, origin.1 + 8);
-                super::world::sky(x, z, planet::site(x, z), tick, mode)
+                // Whether it is foggy means nothing to the ground.
+                let day = crate::daylight::Day::sample(tick, crate::DAY, 0.);
+                super::world::sky(x, z, planet::site(x, z), tick, mode, day)
             } else {
                 Kind::Clear
             };

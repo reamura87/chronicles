@@ -10,13 +10,14 @@ mod kinship;
 mod memory_consolidation;
 mod movement;
 pub use movement::{
-    GroundPoint, NeedSite, NeedVisit, SpatialState, VisitOutcome, VisitPhase,
+    GroundPoint, Lanes, NeedSite, NeedVisit, SpatialState, Tread, VisitOutcome, VisitPhase,
     WalkArea, WalkRect, WalkingRoute, WalkingStep, choose_need_site,
 };
 mod needs;
 mod observation;
 mod relationship;
 mod resources;
+pub mod farm;
 pub mod harvest;
 pub use resources::{
     FoodPurchase, FoodStall, Inventory, ProvisionPlan, ResourceAction, ResourceError, ResourceKind, ResourceLedger, ResourceOrder,
@@ -117,6 +118,9 @@ pub struct WorldState {
     pub resources: ResourceLedger,
     #[serde(default)]
     pub harvest: harvest::HarvestLedger,
+    /// What people have planted.
+    #[serde(default, skip_serializing_if = "farm::FarmLedger::is_empty")]
+    pub farm: farm::FarmLedger,
     #[serde(default)]
     pub spatial: BTreeMap<CharacterId, SpatialState>,
     pub date: Option<GameDate>,
@@ -1049,6 +1053,7 @@ impl WorldState {
         self.social_relationships.retain(|_, targets| !targets.is_empty());
         self.resources.empty_hands(id);
         self.harvest.release(id);
+        self.farm.release(id);
         Ok(())
     }
 
@@ -1072,6 +1077,7 @@ impl WorldState {
         self.spatial.remove(id);
         self.resources.remove_owner(id);
         self.harvest.release(id);
+        self.farm.release(id);
         self.belief_revisions.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());

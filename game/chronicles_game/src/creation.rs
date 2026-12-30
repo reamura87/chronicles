@@ -3,7 +3,7 @@
 //!
 //! Lets the player:
 //! 1. Generate a world map from any numeric or text seed (with live deterministic
-//!    biome/height/culture preview).
+//!    atlas, starting climate and culture preview).
 //! 2. Pick the starting civilization **Era** (defaults to **Paleolitikum** with
 //!    authentic prehistoric huts and hide/fur clothing) plus Culture & NPC count.
 //! 3. Create their character (name, sex, skin tone, hair style/color, iris color,
@@ -18,13 +18,14 @@
 use super::*;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use chronicles_mind::culture::{CULTURES, CultureKey, culture as culture_info};
 use chronicles_mind::era::{Age, Era};
 use chronicles_mind::lang::Lang;
 use chronicles_mind::standing::Standing;
 use realm::Belt;
 use skin::{Ink, Tone};
+
+mod map;
 
 pub struct CreationPlugin;
 
@@ -40,7 +41,9 @@ impl Plugin for CreationPlugin {
                     sync_live_preview,
                     apply_new_world,
                     sync_land,
+                    fit_creation,
                     sync_ui,
+                    map::sync.before(planet::atlas::show),
                 )
                     .chain(),
             );
@@ -90,7 +93,7 @@ pub struct Creation {
     sculpting: bool,
     focus: InputFocus,
     preview_dirty: bool,
-    map_dirty: bool,
+    pub(crate) atlas_open: bool,
     launch_requested: bool,
     ui_dirty: bool,
     name_counter: u64,
@@ -141,7 +144,7 @@ impl Default for Creation {
             sculpting: false,
             focus: InputFocus::None,
             preview_dirty: false,
-            map_dirty: true,
+            atlas_open: false,
             launch_requested: false,
             ui_dirty: true,
             name_counter: 1,
@@ -286,7 +289,7 @@ impl Creation {
     }
 
     /// The seed with everything that was chosen written into it.
-    fn world(&self) -> u64 {
+    pub(crate) fn world(&self) -> u64 {
         realm::begin(parse_seed_text(&self.seed_text), self.standing, self.belt)
     }
 
@@ -418,238 +421,11 @@ fn era_summary_id(era: Era) -> &'static str {
 #[derive(Component)]
 struct CreationRoot;
 
-#[derive(Resource)]
-struct MapTexture(Handle<Image>);
-
-const MAP_SIZE: usize = 128;
-const MAP_HALF_M: f32 = 128.0;
-
-#[derive(Clone, Debug)]
-pub(super) struct MapStats {
-    pub river_side: &'static str,
-    pub mountain_dir: &'static str,
-    pub coast_dir: &'static str,
-    pub center_biome: &'static str,
-    pub center_h: f32,
-}
-
-/// Pure deterministic 2D topographic World Seed Map renderer (128x128 RGBA8, ~1.5 ms).
-/// Reads `Region(seed)` directly without mutating global terrain state.
-pub(super) fn render_seed_map(seed: u64) -> (Vec<u8>, MapStats) {
-    let region = terrain::Region(seed);
-    let classic = region.is_classic();
-    let mut heights = vec![0.0_f32; MAP_SIZE * MAP_SIZE];
-    let step = (MAP_HALF_M * 2.0) / MAP_SIZE as f32;
-
-    let sample_h = |wx: f32, wz: f32| -> f32 {
-        if classic {
-            region.height(wx, wz)
-        } else {
-            region.procedural_height(wx, wz)
-        }
-    };
-
-    for py in 0..MAP_SIZE {
-        let wz = -MAP_HALF_M + (py as f32 + 0.5) * step;
-        for px in 0..MAP_SIZE {
-            let wx = -MAP_HALF_M + (px as f32 + 0.5) * step;
-            heights[py * MAP_SIZE + px] = sample_h(wx, wz);
-        }
-    }
-
-    let gw = if classic {
-        None
-    } else {
-        Some(crate::geology::GeoWorld::for_seed(seed))
-    };
-    let g = if classic { None } else { Some(region.geo()) };
-    let mut rgba = vec![0_u8; MAP_SIZE * MAP_SIZE * 4];
-    for py in 0..MAP_SIZE {
-        let wz = -MAP_HALF_M + (py as f32 + 0.5) * step;
-        for px in 0..MAP_SIZE {
-            let wx = -MAP_HALF_M + (px as f32 + 0.5) * step;
-            let idx = py * MAP_SIZE + px;
-            let h = heights[idx];
-            let river_d = region.river_edge_dist(wx, wz);
-            let lake_d = region.lake_distance(wx, wz);
-            let coast_d = region.coast(wx, wz);
-            let is_ocean = coast_d <= 0.0 || (h < terrain::WATER - 0.05 && coast_d < 10.0);
-            let is_fresh = river_d <= 0.35 || lake_d <= 0.25;
-
-            // Directional NW hillshade.
-            let hx = heights[py * MAP_SIZE + (px + 1).min(MAP_SIZE - 1)]
-                - heights[py * MAP_SIZE + px.saturating_sub(1)];
-            let hz = heights[(py + 1).min(MAP_SIZE - 1) * MAP_SIZE + px]
-                - heights[py.saturating_sub(1) * MAP_SIZE + px];
-            let n = Vec3::new(-hx, 2.6, -hz).normalize_or(Vec3::Y);
-            let shade = (0.62 + 0.52 * n.dot(Vec3::new(-0.55, 0.72, -0.42)).max(0.0)).clamp(0.48, 1.24);
-
-            let base_rgb: [f32; 3] = if is_ocean {
-                // Oceanographic bathymetry: foreshore -> turquoise shelf -> shelf break -> deep slope.
-                let off = (-coast_d).max(0.0);
-                if off < 18.0 {
-                    let t = (off / 18.0).clamp(0.0, 1.0);
-                    [
-                        0.22 * (1.0 - t) + 0.11 * t,
-                        0.60 * (1.0 - t) + 0.44 * t,
-                        0.72 * (1.0 - t) + 0.62 * t,
-                    ]
-                } else if off < 44.0 {
-                    let t = ((off - 18.0) / 26.0).clamp(0.0, 1.0);
-                    [
-                        0.11 * (1.0 - t) + 0.06 * t,
-                        0.44 * (1.0 - t) + 0.26 * t,
-                        0.62 * (1.0 - t) + 0.46 * t,
-                    ]
-                } else {
-                    let t = ((off - 44.0) / 40.0).clamp(0.0, 1.0);
-                    [
-                        0.06 * (1.0 - t) + 0.03 * t,
-                        0.26 * (1.0 - t) + 0.13 * t,
-                        0.46 * (1.0 - t) + 0.29 * t,
-                    ]
-                }
-            } else if is_fresh {
-                if coast_d < 20.0 {
-                    [0.14, 0.58, 0.76]
-                } else {
-                    [0.13, 0.50, 0.72]
-                }
-            } else if let Some(world) = &gw {
-                use crate::geology::Landform;
-                let mut col = match world.landform(wx, wz) {
-                    Landform::Beach => [0.85, 0.76, 0.53],
-                    Landform::Floodplain => [0.27, 0.55, 0.24],
-                    Landform::RiverTerrace => [0.39, 0.60, 0.27],
-                    Landform::AlluvialPlain => [0.35, 0.57, 0.25],
-                    Landform::Piedmont => [0.44, 0.50, 0.28],
-                    Landform::HighlandRidge => [0.49, 0.44, 0.32],
-                    Landform::MountainPeak => {
-                        let snow = ((h - 11.5) / 5.0).clamp(0.0, 1.0);
-                        [
-                            0.46 + 0.44 * snow,
-                            0.44 + 0.46 * snow,
-                            0.41 + 0.50 * snow,
-                        ]
-                    }
-                    Landform::Ocean | Landform::Estuary | Landform::RiverChannel | Landform::OxbowLake => {
-                        [0.15, 0.50, 0.68]
-                    }
-                };
-                if let Some(geo) = g {
-                    if geo.temp_bias > 2.8 && geo.moisture_bias < -0.04 {
-                        col = [col[0] * 1.24, col[1] * 1.04, col[2] * 0.72];
-                    } else if geo.temp_bias < -2.8 {
-                        col = [col[0] * 0.88, col[1] * 0.96, col[2] * 1.12];
-                    }
-                }
-                col
-            } else if coast_d < 4.5 && h < terrain::WATER + 1.4 {
-                [0.82, 0.72, 0.49]
-            } else if h > 11.5 {
-                let snow = ((h - 11.5) / 5.0).clamp(0.0, 1.0);
-                [
-                    0.44 + 0.46 * snow,
-                    0.43 + 0.49 * snow,
-                    0.41 + 0.53 * snow,
-                ]
-            } else if h > 5.0 {
-                let t = ((h - 5.0) / 6.5).clamp(0.0, 1.0);
-                [
-                    0.48 * (1.0 - t) + 0.44 * t,
-                    0.44 * (1.0 - t) + 0.42 * t,
-                    0.29 * (1.0 - t) + 0.39 * t,
-                ]
-            } else {
-                match region.biome(wx, wz, h) {
-                    terrain::Biome::Bank => [0.46, 0.52, 0.28],
-                    terrain::Biome::Grass => [0.34, 0.56, 0.24],
-                    terrain::Biome::Grove => [0.18, 0.39, 0.18],
-                    terrain::Biome::Ridge => [0.47, 0.44, 0.34],
-                }
-            };
-
-            let mut rgb = if is_ocean || is_fresh {
-                base_rgb
-            } else {
-                let contour = ((h / 3.5).fract() - 0.5).abs();
-                let line = if contour > 0.465 && h > terrain::WATER + 0.4 { 0.83 } else { 1.0 };
-                [
-                    (base_rgb[0] * shade * line).clamp(0.0, 1.0),
-                    (base_rgb[1] * shade * line).clamp(0.0, 1.0),
-                    (base_rgb[2] * shade * line).clamp(0.0, 1.0),
-                ]
-            };
-
-            if !is_ocean && coast_d < 1.2 {
-                rgb = [0.90, 0.84, 0.66];
-            }
-            if px == 0 || py == 0 || px == MAP_SIZE - 1 || py == MAP_SIZE - 1 {
-                rgb = [0.62, 0.50, 0.32];
-            }
-
-            let o = idx * 4;
-            rgba[o] = (rgb[0] * 255.0) as u8;
-            rgba[o + 1] = (rgb[1] * 255.0) as u8;
-            rgba[o + 2] = (rgb[2] * 255.0) as u8;
-            rgba[o + 3] = 255;
-        }
-    }
-
-    let plot_px = |rgba: &mut [u8], mx: f32, mz: f32, r: i32, col: [u8; 3]| {
-        let cx = ((mx + MAP_HALF_M) / step) as i32;
-        let cy = ((mz + MAP_HALF_M) / step) as i32;
-        for dy in -r..=r {
-            for dx in -r..=r {
-                let x = cx + dx;
-                let y = cy + dy;
-                if (1..MAP_SIZE as i32 - 1).contains(&x) && (1..MAP_SIZE as i32 - 1).contains(&y) {
-                    let o = (y as usize * MAP_SIZE + x as usize) * 4;
-                    rgba[o] = col[0];
-                    rgba[o + 1] = col[1];
-                    rgba[o + 2] = col[2];
-                    rgba[o + 3] = 255;
-                }
-            }
-        }
-    };
-
-    let spots = roster::preview_village_spots(seed);
-    for pt in &spots {
-        plot_px(&mut rgba, pt.x, pt.y, 2, [42, 22, 12]);
-        plot_px(&mut rgba, pt.x, pt.y, 1, [242, 142, 58]);
-    }
-
-    let sx = (MAP_SIZE / 2) as i32;
-    let sy = (MAP_SIZE / 2) as i32;
-    for d in -4..=4_i32 {
-        for (x, y) in [(sx + d, sy), (sx, sy + d)] {
-            if (1..MAP_SIZE as i32 - 1).contains(&x) && (1..MAP_SIZE as i32 - 1).contains(&y) {
-                let o = (y as usize * MAP_SIZE + x as usize) * 4;
-                rgba[o] = 255;
-                rgba[o + 1] = 248;
-                rgba[o + 2] = 212;
-                rgba[o + 3] = 255;
-            }
-        }
-    }
-
-    let center_h = sample_h(0.0, 0.0);
-    let stats = MapStats {
-        river_side: g.as_ref().map_or("Timur", |geo| geo.river_side_id()),
-        mountain_dir: g.as_ref().map_or("Utara", |geo| geo.mountain_dir_id()),
-        coast_dir: g.as_ref().map_or("Selatan", |geo| geo.coast_dir_id()),
-        center_biome: planet::continents::Globe::new(region).sample(0,0).climate().zone().name(),
-        center_h,
-    };
-    (rgba, stats)
-}
-
 #[derive(Component, Clone, Copy)]
 enum Btn {
     FocusSeed,
     RandomSeed,
-    GenerateMap,
+    OpenAtlas,
     SelectEra(Era),
     /// The same again leaves it to the seed.
     SetStanding(Standing),
@@ -699,9 +475,6 @@ struct NameTextLabel;
 
 #[derive(Component)]
 struct NameBox;
-
-#[derive(Component)]
-struct MapSummaryLabel;
 
 #[derive(Component)]
 struct EraDescLabel;
@@ -765,28 +538,10 @@ const TEXT_GOLD: Ink = Ink::Accent;
 fn spawn_ui(
     mut commands: Commands,
     mut images: Option<ResMut<Assets<Image>>>,
-    creation: Res<Creation>,
 ) {
     if talk::films() {
         return;
     }
-    let map_handle = images.as_deref_mut().map(|imgs| {
-        let (bytes, _) = render_seed_map(creation.world());
-        let img = Image::new(
-            Extent3d {
-                width: MAP_SIZE as u32,
-                height: MAP_SIZE as u32,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            bytes,
-            TextureFormat::Rgba8UnormSrgb,
-            default(),
-        );
-        let h = imgs.add(img);
-        commands.insert_resource(MapTexture(h.clone()));
-        h
-    });
     commands
         .spawn((
             CreationRoot,
@@ -885,75 +640,10 @@ fn spawn_ui(
                             ));
                         });
                         spawn_btn(row, "Acak", Btn::RandomSeed, BTN_BG, 48.0, 28.0, 11.0);
-                        spawn_btn(row, "Generate", Btn::GenerateMap, BTN_ACTIVE, 70.0, 28.0, 10.5);
+                        spawn_btn(row, "Atlas  /", Btn::OpenAtlas, BTN_ACTIVE, 70.0, 28.0, 11.0);
                     });
 
-                    // Live 2D World Seed Map preview + geography legend
-                    left.spawn(Node {
-                        width: Val::Percent(100.0),
-                        column_gap: Val::Px(10.0),
-                        align_items: AlignItems::FlexStart,
-                        ..default()
-                    })
-                    .with_children(|map_row| {
-                        let mut frame = map_row.spawn((
-                            Node {
-                                width: Val::Px(156.0),
-                                height: Val::Px(156.0),
-                                border: UiRect::all(Val::Px(1.5)),
-                                overflow: Overflow::clip(),
-                                flex_shrink: 0.0,
-                                ..default()
-                            },
-                            BorderRadius::all(Val::Px(5.0)),
-                            BackgroundColor(Color::srgb(0.08, 0.14, 0.18)),
-                        ));
-                        if let Some(h) = map_handle.clone() {
-                            frame.with_children(|f| {
-                                f.spawn((
-                                    ImageNode::new(h),
-                                    Node {
-                                        width: Val::Px(153.0),
-                                        height: Val::Px(153.0),
-                                        ..default()
-                                    },
-                                ));
-                            });
-                        }
-                        map_row.spawn(Node {
-                            flex_grow: 1.0,
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(4.0),
-                            ..default()
-                        })
-                        .with_children(|info| {
-                            info.spawn((
-                                Text::new("LOKASI AWAL     /   Atlas dunia"),
-                                TextFont {
-                                    font_size: 10.5,
-                                    ..default()
-                                },
-                                TEXT_GOLD,
-                            ));
-                            info.spawn((
-                                MapSummaryLabel,
-                                Text::new(""),
-                                TextFont {
-                                    font_size: 10.5,
-                                    ..default()
-                                },
-                                TEXT_MAIN,
-                            ));
-                            info.spawn((
-                                Text::new("Arah: Atas=U  Kiri=B\nBawah=S  Kanan=T\n+ Spawn   Titik=Desa\nBiru=Air  Cokelat=Gn"),
-                                TextFont {
-                                    font_size: 9.8,
-                                    ..default()
-                                },
-                                TEXT_MUTED,
-                            ));
-                        });
-                    });
+                    map::spawn(left);
 
                     // The ages that are played. The other eras still load and
                     // can be asked for with --era.
@@ -1366,12 +1056,15 @@ fn spawn_ui(
                 });
             });
 
-            // Bottom center action bar
+            // Keep the actions under the wardrobe, independent of panel height.
             root.spawn(Node {
-                width: Val::Percent(100.0),
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(14.),
+                left: Val::Px(438.),
+                right: Val::Px(388.),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
-                column_gap: Val::Px(12.0),
+                column_gap: Val::Px(8.0),
                 ..default()
             })
             .with_children(|bar| {
@@ -1430,7 +1123,7 @@ fn spawn_ui(
                     Button,
                     Btn::StartWorld,
                     Node {
-                        width: Val::Px(220.0),
+                        width: Val::Px(188.0),
                         height: Val::Px(40.0),
                         justify_content: JustifyContent::Center,
                         align_items: AlignItems::Center,
@@ -1538,6 +1231,7 @@ fn spawn_selector_row(parent: &mut ChildSpawnerCommands, label: &str, field: Fie
 fn handle_input(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut kb: EventReader<KeyboardInput>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
     mut creation: ResMut<Creation>,
     control: Option<Res<direct::Control>>,
     (mut editor, mut selection, edits, player, cast): (
@@ -1581,6 +1275,24 @@ fn handle_input(
     }
 
     if terrain::solo() { return; }
+    // Consume the whole input frame so dismissing the map cannot also
+    // close the editor, change the seed or launch a new world underneath.
+    if creation.open && creation.atlas_open {
+        if keys.just_pressed(KeyCode::Escape)
+            || keys.just_pressed(KeyCode::Slash)
+            || mouse.is_some_and(|m| m.just_pressed(MouseButton::Left))
+        {
+            creation.atlas_open = false;
+        }
+        kb.clear();
+        return;
+    }
+    if creation.open && keys.just_pressed(KeyCode::Slash) {
+        creation.focus = InputFocus::None;
+        creation.atlas_open = true;
+        kb.clear();
+        return;
+    }
     // In the classic village F4 is for earthworks. Its button still opens this.
     let digs = !creation.open && roster.is_some_and(|r| !r.procedural);
     if keys.just_pressed(KeyCode::F4) && !digs && !talk::films() {
@@ -1612,7 +1324,6 @@ fn handle_input(
             }
             creation.open = true;
             creation.preview_dirty = true;
-            creation.map_dirty = true;
         }
         creation.ui_dirty = true;
         kb.clear();
@@ -1637,14 +1348,16 @@ fn handle_input(
         return;
     }
 
+    // Enter commits an edit. Only a separate press may launch the world.
+    let editing = creation.focus != InputFocus::None;
     // Handle typed characters for Seed / Name boxes.
     for ev in kb.read() {
         if ev.state != ButtonState::Pressed {
             continue;
         }
         match &ev.logical_key {
-            Key::Enter => {
-                if creation.focus != InputFocus::None {
+            Key::Enter if !ev.repeat => {
+                if editing {
                     creation.focus = InputFocus::None;
                 } else {
                     creation.launch_requested = true;
@@ -1655,7 +1368,6 @@ fn handle_input(
                 InputFocus::Seed => {
                     creation.seed_text.pop();
                     creation.seed = parse_seed_text(&creation.seed_text);
-                    creation.map_dirty = true;
                     creation.ui_dirty = true;
                 }
                 InputFocus::Name => {
@@ -1681,7 +1393,6 @@ fn handle_input(
                         }
                     }
                     creation.seed = parse_seed_text(&creation.seed_text);
-                    creation.map_dirty = true;
                     creation.ui_dirty = true;
                 }
                 InputFocus::Name => {
@@ -1699,7 +1410,7 @@ fn handle_input(
         }
     }
 
-    if keys.just_pressed(KeyCode::Enter) && creation.focus == InputFocus::None {
+    if keys.just_pressed(KeyCode::Enter) && !editing {
         creation.launch_requested = true;
         creation.ui_dirty = true;
     }
@@ -1715,11 +1426,14 @@ fn handle_input(
             Btn::FocusName => {
                 creation.focus = InputFocus::Name;
             }
-            Btn::RandomSeed | Btn::GenerateMap => {
+            Btn::OpenAtlas => {
+                creation.focus = InputFocus::None;
+                creation.atlas_open = true;
+            }
+            Btn::RandomSeed => {
                 let s = build::town::new_seed(creation.standing, creation.belt);
                 creation.seed = s;
                 creation.seed_text = realm::plain(s).to_string();
-                creation.map_dirty = true;
                 creation.focus = InputFocus::None;
             }
             Btn::RandomName => {
@@ -1734,16 +1448,13 @@ fn handle_input(
                 creation.era = era;
                 creation.focus = InputFocus::None;
                 creation.preview_dirty = true;
-                creation.map_dirty = true;
             }
             Btn::SetStanding(s) => {
                 creation.standing = Some(s).filter(|s| creation.standing != Some(*s));
-                creation.map_dirty = true;
                 creation.focus = InputFocus::None;
             }
             Btn::SetBelt(b) => {
                 creation.belt = Some(b).filter(|b| creation.belt != Some(*b));
-                creation.map_dirty = true;
                 creation.focus = InputFocus::None;
             }
             Btn::CulturePrev => {
@@ -1753,7 +1464,6 @@ fn handle_input(
                     .map_or(0, |i| i + 1);
                 let next = (cur + CULTURES.len()) % (CULTURES.len() + 1);
                 creation.culture = if next == 0 { None } else { Some(CULTURES[next - 1].key) };
-                creation.map_dirty = true;
                 creation.focus = InputFocus::None;
             }
             Btn::CultureNext => {
@@ -1763,7 +1473,6 @@ fn handle_input(
                     .map_or(0, |i| i + 1);
                 let next = (cur + 1) % (CULTURES.len() + 1);
                 creation.culture = if next == 0 { None } else { Some(CULTURES[next - 1].key) };
-                creation.map_dirty = true;
                 creation.focus = InputFocus::None;
             }
             Btn::SetNpcCount(n) => {
@@ -1964,6 +1673,9 @@ fn apply_new_world(world: &mut World) {
         world.insert_resource(new_village);
     }
 
+    // A new life starts with a blank map, even when reusing the same seed.
+    // A successful resume restores the original observer's journal below.
+    world.insert_resource(planet::atlas::journal::Journal::default());
     // What was felled in the old world stays there.
     timber::replace(world, None);
     new_roster.activate();
@@ -2027,6 +1739,36 @@ fn apply_new_world(world: &mut World) {
         c.focus = InputFocus::None;
         c.ui_dirty = true;
     }
+    if now.is_none() {
+        anew::arrive(world);
+    }
+}
+
+/// Keep the map and launch controls reachable on smaller windows and
+/// high-DPI displays. Return the previous UI scale when the editor closes.
+fn fit_creation(
+    creation: Res<Creation>,
+    window: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    ui: Option<ResMut<UiScale>>,
+    mut previous: Local<Option<f32>>,
+) {
+    let Some(mut ui) = ui else { return };
+    if !creation.open {
+        if let Some(old) = previous.take() {
+            ui.0 = old;
+        }
+        return;
+    }
+    let Ok(window) = window.single() else { return };
+    let size = window.size();
+    if size.min_element() <= 0. {
+        return;
+    }
+    let normal = *previous.get_or_insert(ui.0);
+    let fit = normal.min(size.x / 1280.).min(size.y / 720.);
+    if ui.0 != fit {
+        ui.0 = fit;
+    }
 }
 
 /// The town and the sky that are chosen light up.
@@ -2059,18 +1801,15 @@ fn sync_land(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_ui(
     mut creation: ResMut<Creation>,
-    mut images: Option<ResMut<Assets<Image>>>,
-    map_tex: Option<Res<MapTexture>>,
-    (mut root, mut resume, mut resume_lbl): (Query<&mut Visibility, With<CreationRoot>>, Query<(&mut Node, &Children), With<ResumeBtn>>, Query<&mut Text, (With<ResumeLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>),
-    mut cancel_vis: Query<&mut Visibility, (With<CancelBtn>, Without<CreationRoot>)>,
+    (mut root, mut resume, mut resume_lbl): (Query<&mut Visibility, With<CreationRoot>>, Query<(&mut Node, &Children), With<ResumeBtn>>, Query<&mut Text, (With<ResumeLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>),
+    mut cancel: Query<&mut Node, (With<CancelBtn>, Without<ResumeBtn>)>,
     mut seed_box: Query<&mut Tone, (With<SeedBox>, Without<NameBox>)>,
     mut name_box: Query<&mut Tone, (With<NameBox>, Without<SeedBox>)>,
-    mut seed_lbl: Query<&mut Text, (With<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
-    mut name_lbl: Query<&mut Text, (With<NameTextLabel>, Without<SeedTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
-    mut map_lbl: Query<&mut Text, (With<MapSummaryLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
-    mut era_desc: Query<&mut Text, (With<EraDescLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
-    mut cult_lbl: Query<&mut Text, (With<CultureLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<ValueLabel>)>,
-    mut val_lbls: Query<(&ValueLabel, &mut Text), (Without<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<CultureLabel>)>,
+    mut seed_lbl: Query<&mut Text, (With<SeedTextLabel>, Without<NameTextLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
+    mut name_lbl: Query<&mut Text, (With<NameTextLabel>, Without<SeedTextLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
+    mut era_desc: Query<&mut Text, (With<EraDescLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<CultureLabel>, Without<ValueLabel>)>,
+    mut cult_lbl: Query<&mut Text, (With<CultureLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<EraDescLabel>, Without<ValueLabel>)>,
+    mut val_lbls: Query<(&ValueLabel, &mut Text), (Without<SeedTextLabel>, Without<NameTextLabel>, Without<EraDescLabel>, Without<CultureLabel>)>,
     mut era_btns: Query<(&EraBtn, &mut Tone), (Without<NpcCountBtn>, Without<SexBtn>, Without<SeedBox>, Without<NameBox>)>,
     mut count_btns: Query<(&NpcCountBtn, &mut Tone), (Without<EraBtn>, Without<SexBtn>, Without<SeedBox>, Without<NameBox>)>,
     mut sex_btns: Query<(&SexBtn, &mut Tone), (Without<EraBtn>, Without<NpcCountBtn>, Without<SeedBox>, Without<NameBox>)>,
@@ -2078,7 +1817,7 @@ fn sync_ui(
     if !creation.ui_dirty && !creation.is_changed() {
         return;
     }
-    creation.ui_dirty = false;
+    creation.bypass_change_detection().ui_dirty = false;
 
     let vis = if creation.open {
         Visibility::Inherited
@@ -2088,12 +1827,8 @@ fn sync_ui(
     if let Ok(mut rv) = root.single_mut() {
         rv.set_if_neq(vis);
     }
-    if let Ok(mut cv) = cancel_vis.single_mut() {
-        cv.set_if_neq(if creation.open && creation.has_started {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
+    if let Ok(mut button) = cancel.single_mut() {
+        button.display = if creation.has_started { Display::Flex } else { Display::None };
     }
     if !creation.open {
         return;
@@ -2126,28 +1861,6 @@ fn sync_ui(
         } else {
             creation.player_name.clone()
         };
-    }
-    if creation.map_dirty {
-        creation.map_dirty = false;
-        let preview_seed = creation.world();
-        let (bytes, stats) = render_seed_map(preview_seed);
-        if let (Some(imgs), Some(tex)) = (images.as_deref_mut(), map_tex.as_deref())
-            && let Some(img) = imgs.get_mut(&tex.0)
-        {
-            img.data = Some(bytes);
-        }
-        if let Ok(mut t) = map_lbl.single_mut() {
-            let eff_c = culture_info(creation.effective_culture()).name.get(Lang::Id);
-            t.0 = format!(
-                "Seed: #{}\nBioma: {} ({:.1} m)\nSungai: {}\nGunung: {}\nPantai: {}\nBudaya: {eff_c}",
-                realm::plain(preview_seed),
-                stats.center_biome,
-                stats.center_h,
-                stats.river_side,
-                stats.mountain_dir,
-                stats.coast_dir,
-            );
-        }
     }
     if let Ok(mut t) = era_desc.single_mut() {
         t.0 = era_summary_id(creation.era).to_owned();
@@ -2373,31 +2086,40 @@ mod tests {
     }
 
     #[test]
-    fn seed_map_preview_varies_across_seeds_and_marks_water_and_land() {
-        let (img_a, stats_a) = render_seed_map(0x1234_ABCD_5678);
-        let (img_b, stats_b) = render_seed_map(0xFEDC_BA98_4321);
-        assert_eq!(img_a.len(), MAP_SIZE * MAP_SIZE * 4);
-        assert_eq!(img_b.len(), MAP_SIZE * MAP_SIZE * 4);
-        assert!(stats_a.center_h > terrain::WATER);
-        assert!(stats_b.center_h > terrain::WATER);
-
-        let diff_px = img_a
-            .chunks_exact(4)
-            .zip(img_b.chunks_exact(4))
-            .filter(|(a, b)| a != b)
-            .count();
-        assert!(
-            diff_px > MAP_SIZE * MAP_SIZE / 4,
-            "different seeds should yield distinctly different maps (diff_px={diff_px})"
-        );
-        let has_water = img_a
-            .chunks_exact(4)
-            .any(|p| p[2] > p[0].saturating_add(25) && p[2] > p[1]);
-        let has_land = img_a
-            .chunks_exact(4)
-            .any(|p| p[1] > p[2].saturating_add(15) && p[1] > 60);
-        assert!(has_water, "map preview should render water pixels");
-        assert!(has_land, "map preview should render land pixels");
+    fn opening_the_atlas_keeps_the_selected_world_and_consumes_input() {
+        let mut app = App::new();
+        app.add_event::<KeyboardInput>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<direct::Control>()
+            .insert_resource(Creation {
+                seed_text: "LembahApi".into(),
+                standing: Some(Standing::Village),
+                belt: Some(Belt::Monsoon),
+                open: true,
+                has_started: true,
+                focus: InputFocus::Seed,
+                ..default()
+            })
+            .add_systems(Update, handle_input);
+        let seed = app.world().resource::<Creation>().world();
+        let mut press = |key| {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+            app.update();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+            let c = app.world().resource::<Creation>();
+            assert!(c.open && !c.launch_requested);
+            assert_eq!(c.world(), seed);
+            c.atlas_open
+        };
+        assert!(press(KeyCode::Slash));
+        assert!(press(KeyCode::Enter));
+        assert!(!press(KeyCode::Escape));
+        app.world_mut().spawn((Btn::OpenAtlas, Interaction::Pressed));
+        app.update();
+        let c = app.world().resource::<Creation>();
+        assert!(c.atlas_open);
+        assert_eq!(c.world(), seed);
+        assert_eq!(c.seed_text, "LembahApi");
     }
 
     #[test]
@@ -2405,6 +2127,8 @@ mod tests {
         let mut app = crate::tests::direct_app();
         app.insert_resource(Creation {
             seed_text: "5150".into(),
+            belt: Some(Belt::Boreal),
+            standing: Some(Standing::Village),
             era: Era::Medieval,
             resident_count: 6,
             launch_requested: true,
@@ -2419,9 +2143,17 @@ mod tests {
             look,
             voice: None,
         });
+        let selected = app.world().resource::<Creation>().world();
+        let draft = planet::atlas::preview(selected, 32);
         apply_new_world(app.world_mut());
         let w = app.world();
+        assert_eq!(terrain::land().0, selected);
+        assert_eq!(w.resource::<roster::Roster>().world_seed, selected);
         let me = direct::actor(0);
+        let pos = w.resource::<SimulationSession>().0.world().spatial_state(&me).unwrap().position();
+        let site = planet::site(pos.x.div_euclid(10), pos.z.div_euclid(10));
+        assert_eq!(draft.climate.zone(), site.climate.zone());
+        assert!(!site.ocean);
         assert!(w.resource::<studio::Edits>().0[&me] == look);
         assert!(w.resource::<save::Slot>().dirty);
         let folk = w.resource::<folk::Folk>();

@@ -33,7 +33,7 @@ impl Busy<'_> {
             || self.planner.as_ref().is_some_and(|p| p.open)
             || self.settings.as_ref().is_some_and(|s| s.open)
             || self.creation.as_ref().is_some_and(|c| c.open)
-            || self.inventory.as_ref().is_some_and(|i| i.open)
+            || self.inventory.as_ref().is_some_and(|i| i.busy())
             || self.control.as_ref().is_none_or(|c| {
                 c.lies || c.aim.is_some() || c.cave.is_some() || c.pending.is_some()
             })
@@ -170,6 +170,19 @@ fn prey(folk: &folk::Folk, engine: &SimulationEngine, me: usize, at: GroundPoint
 #[derive(Component)]
 pub(super) struct Fire(GroundPoint);
 
+pub(crate) fn camp_site(folk: &folk::Folk, roster: &roster::Roster) -> Option<GroundPoint> {
+    if folk.society.board.outlaws.is_empty() {
+        return None;
+    }
+    roster
+        .entries
+        .iter()
+        .take(folk.minds_slice().len())
+        .enumerate()
+        .rev()
+        .find_map(|(i, r)| folk.society.bandit(folk.mind(i)).then_some(r.hangout_spot))
+}
+
 pub(super) fn camp(
     mut commands: Commands,
     folk: Option<Res<folk::Folk>>,
@@ -185,12 +198,7 @@ pub(super) fn camp(
     if folk.society.board.outlaws.is_empty() && fires.is_empty() {
         return;
     }
-    let of = |e: (usize, &roster::ResidentEntry)| {
-        folk.society
-            .bandit(folk.mind(e.0))
-            .then_some(e.1.hangout_spot)
-    };
-    let at = roster.entries.iter().enumerate().rev().find_map(of);
+    let at = camp_site(&folk, &roster);
     for (e, fire) in &fires {
         if Some(fire.0) == at {
             return;

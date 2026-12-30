@@ -66,14 +66,29 @@ fn confirm(engine: &mut SimulationEngine, player: &mut market::Player,
     let kind = classify(engine, &direct::actor(player.index), &next)?;
     if expected != kind { return Err("Situation changed. Press P again".into()); }
     let pos = engine.world().spatial_state(&next).ok_or("Not placed")?.position();
-    if !control.area.open(pos) { return Err("Path blocked. Try again later".into()); }
+    // Whoever sits at a table or leans on a wall stands where nobody can
+    // walk; they get up and take the nearest free ground.
+    let near = |k: i32| {
+        let far = 2.0 + 1.6 * f64::from(k);
+        let (s, c) = (f64::from(k) * 2.4).sin_cos();
+        GroundPoint { x: pos.x + (far * c) as i32, z: pos.z + (far * s) as i32 }
+    };
+    // The area is the home land; beyond it people stand where they stand.
+    let free = if !control.area.bounds.contains(pos) || control.area.open(pos) { Some(pos) }
+        else { (0..48).map(near).find(|p| control.area.open(*p)) };
+    let Some(free) = free else {
+        return Err("Path blocked. Try again later".into());
+    };
     // The incoming actor is alive and placed, so clearing its route has
     // no remaining route validation. Release the old patrol first.
     if kind == Transition::Voluntary {
         travel::release(engine, player)?;
     }
-    engine.execute(SimulationCommand::SetWalkingRoute { character: next, route: None })
+    engine.execute(SimulationCommand::SetWalkingRoute { character: next.clone(), route: None })
         .map_err(|e| e.to_string())?;
+    if free != pos {
+        engine.relocate_debug(&next, free, &planet::bounds()).map_err(|e| e.to_string())?;
+    }
     player.index = target;
     player.trip = travel::Trip::Hold;
     control.history.last = kind;
@@ -84,7 +99,7 @@ fn confirm(engine: &mut SimulationEngine, player: &mut market::Player,
 }
 
 pub(super) fn request(
-    keys: Res<ButtonInput<KeyCode>>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
     selection: Res<ResidentSelection>,
     mut session: ResMut<SimulationSession>,
     mut control: ResMut<direct::Control>,
@@ -98,7 +113,18 @@ pub(super) fn request(
         if control.pending.take().is_some() { player.feedback.clear(); }
         return;
     }
-    let target = selection.0;
+    // Pressed again it goes on to the next one, children too. The studio,
+    // where somebody can be picked as well, is for grown people only.
+    let target = match control.pending {
+        Some((last, _)) if keys.just_pressed(KeyCode::KeyP) => {
+            let count = roster::len().max(1);
+            let from = direct::actor(player.index);
+            let mut next = (1..count).map(|k| (last + k) % count);
+            next.find(|&i| classify(engine, &from, &direct::actor(i)).is_ok()).unwrap_or(last)
+        }
+        Some((last, _)) => last,
+        None => selection.0,
+    };
     if keys.just_pressed(KeyCode::KeyP) {
         control.pending = None;
         match classify(engine, &direct::actor(player.index), &direct::actor(target)) {
@@ -107,14 +133,20 @@ pub(super) fn request(
                 let warning = if kind == Transition::Voluntary {
                     "Switch disables achievements"
                 } else { "Continue after death" };
-                player.feedback = format!("{warning}\nEnter: {}   Esc: cancel", roster::name(target));
+                player.feedback = format!("{warning}\nEnter: {}   P: next   Esc: cancel", roster::name(target));
             }
-            Err(msg) => player.feedback = msg.into(),
+            Err(msg) => {
+                info!("identity: {}: {msg}", roster::name(target));
+                player.feedback = msg.into();
+            }
         }
     } else if keys.just_pressed(KeyCode::Enter) {
         let Some((index, kind)) = control.pending.take().filter(|(i, _)| *i == target) else { return };
+            // It said yes to this, not hello to whoever stands near.
+            keys.clear_just_pressed(KeyCode::Enter);
             player.feedback = confirm(engine, &mut player, &mut control, index, kind)
                 .map(|()| format!("Now playing {}", roster::name(index)))
                 .unwrap_or_else(|e| e);
+            info!("identity: {}", player.feedback);
     }
 }

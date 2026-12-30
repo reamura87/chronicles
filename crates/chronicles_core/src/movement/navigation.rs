@@ -20,7 +20,7 @@ impl SpatialState {
 }
 
 impl WalkArea {
-    fn clear_segment(&self,a:Point,b:Point)->bool {
+    pub(super) fn clear_segment(&self,a:Point,b:Point)->bool {
         !self.obstacles.iter().any(|r|r.min.x<=a.x.max(b.x) && r.max.x>=a.x.min(b.x)
             && r.min.z<=a.z.max(b.z) && r.max.z>=a.z.min(b.z))
     }
@@ -202,7 +202,7 @@ impl WalkArea {
                     x: start.x.max(end.x).saturating_add(pad).min(self.bounds.max.x),
                     z: start.z.max(end.z).saturating_add(pad).min(self.bounds.max.z),
                 };
-                self.flood_route(start, end, lo, hi, 2_097_152)
+                self.flood_route(start, end, lo, hi, 4_194_304)
             })
         })
     }

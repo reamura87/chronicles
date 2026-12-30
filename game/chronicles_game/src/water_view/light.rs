@@ -29,7 +29,10 @@ impl MaterialExtension for Reflection {
 pub fn setup(mut shaders: ResMut<Assets<Shader>>) {
     shaders.insert(
         LIGHT.id(),
-        Shader::from_wgsl(SOURCE, "chronicles_water.wgsl"),
+        Shader::from_wgsl(
+            SOURCE.replace("SEA_LEVEL", &format!("{:.5}", crate::terrain::WATER)),
+            "chronicles_water.wgsl",
+        ),
     );
 }
 
@@ -134,7 +137,10 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
     let image=textureSample(scene,scene_sampler,st);
     let face=smoothstep(0.48,0.94,in.world_normal.y);
     let foam=smoothstep(0.27,0.64,in.color.r);
-    let mask=image.a*face*edge*(1.-foam)*step(0.,clip.w);
+    // A river falls away from the one height that the mirror was drawn for.
+    // What lies well above or below it would show a picture that is not its own.
+    let level=1.-smoothstep(0.25,0.9,abs(p.y-plane));
+    let mask=image.a*face*edge*level*(1.-foam)*step(0.,clip.w);
     let reflected=image.rgb/max(0.15,image.a)*vec3<f32>(0.83,0.91,0.96);
     let scene_weight=mask*clamp(0.33+1.18*fresnel,0.,0.72)*(1.-0.62*red);
     let light=0.22+0.78*exposure;
@@ -150,7 +156,7 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
     // Blend in a broad circular band inside the 80 m simulation window.
     // Keep river cascades, splashes and elevated lakes independent.
     let fade=smoothstep(24.,39.,distance(p.xz,weather.zw))
-        *(1.-smoothstep(0.05,0.18,abs(p.y-plane)));
+        *(1.-smoothstep(0.05,0.18,abs(p.y-(SEA_LEVEL))));
     if fade>0. {
         out.color=vec4<f32>(mix(out.color.rgb,shelf_light(p.xz),fade),out.color.a);
     }

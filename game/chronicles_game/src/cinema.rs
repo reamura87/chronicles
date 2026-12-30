@@ -14,8 +14,7 @@
 //! side by itself, and time slows down while a blade goes in. The mouse can
 //! take it over there as well. A step takes the camera back.
 //!
-//! `film` is the look: one pass over the finished picture. After a killing
-//! that is also where the player's horror is seen (see `talk::blade`).
+//! `film` is the look: one pass over the finished picture.
 use super::*;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::window::{CursorGrabMode, PrimaryWindow};
@@ -25,10 +24,6 @@ use figure::Pose;
 use talk::{Together, ailing::Ailing, blade::Blade};
 
 pub mod film;
-
-/// Seconds a shot stays on somebody who is dying, and after they are dead.
-const LINGERS: f32 = 27.;
-const MOURNS: f32 = 7.;
 
 /// Radians for a count of the mouse, sideways and up.
 const TURNS: Vec2 = Vec2::new(0.0026, 0.0021);
@@ -90,10 +85,6 @@ struct Scene {
     age: f32,
     /// How long something has been in the way.
     blind: f32,
-    /// Since the blade came out, for one that is about a knife.
-    after: Option<f32>,
-    /// From where it looks at whoever was hurt, as an angle in the world.
-    from: Option<f32>,
     /// The player has taken it over, and the picture is theirs.
     hand: bool,
     /// How much further away than usual the wheel has put it.
@@ -332,7 +323,7 @@ fn hands(
         || planner.is_some_and(|p| p.open)
         || settings.is_some_and(|s| s.open)
         || creation.is_some_and(|cr| cr.open)
-        || inventory.is_some_and(|inv| inv.open);
+        || inventory.is_some_and(|inv| inv.busy());
     let was = std::mem::replace(&mut c.busy, busy);
     if keys.just_pressed(KeyCode::KeyK) && !busy {
         c.on = !c.on;
@@ -494,9 +485,6 @@ fn soft(t: f32) -> f32 {
 /// The two as the camera sees them: chests and the head of the second.
 struct Two {
     chests: [Vec3; 2],
-    head: Vec3,
-    /// The way the face looks.
-    face: Vec3,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
@@ -584,40 +572,28 @@ fn frame(
         )
     };
     let pair = together.pair(me).map(|(p, _)| p).filter(|p| p.begun());
-    let wants = if let Some(s) = strike {
-        Some((s.who, s.age > s.times.pulls + 0.25))
+    // Once the blade is out again the camera goes back to the player.
+    let wants = if let Some(s) = strike.filter(|s| s.age < s.times.pulls + 0.25) {
+        Some(s.who)
     } else if let Some(of) = blade.menu {
-        Some(([me, of], false))
+        Some([me, of])
     } else if let Some(p) = pair.filter(|p| near(p.common.deed)) {
-        Some((p.who(), false))
-    } else if let Some(s) = c.scene.filter(|s| {
-        // They still walk up to each other.
-        s.after.is_none() && !walks && together.with(s.who[0], s.who[1])
-    }) {
-        Some((s.who, false))
+        Some(p.who())
     } else {
-        c.scene
-            .filter(|s| s.after.is_some_and(|t| t < LINGERS) && !walks)
-            .filter(|_| blade.haunted.is_none_or(|t| t < MOURNS))
-            .filter(|s| ailing.lies(s.who[1]) || ailing.dying(s.who[1]))
-            .map(|s| (s.who, true))
+        // They still walk up to each other.
+        let goes_on = |s: &Scene| !walks && together.with(s.who[0], s.who[1]);
+        c.scene.filter(goes_on).map(|s| s.who)
     };
-    let two = wants.and_then(|(who, _)| {
+    let two = wants.and_then(|who| {
         let (_, _, a) = of(who[0])?;
         let (_, _, b) = of(who[1])?;
         Some(Two {
             chests: [a, b].map(|p| p.joint(bone::CHEST)),
-            head: b.eyes(),
-            face: {
-                let up = (b.joint(bone::HEAD) - b.joint(bone::NECK)).normalize_or(Vec3::Y);
-                (b.eyes() - b.joint(bone::HEAD)).reject_from_normalized(up)
-            }
-            .normalize_or_zero(),
         })
     });
     let eye_now = camera.iter().next().map_or(Vec3::ZERO, |t| t.translation);
     c.scene = match (wants, &two) {
-        (Some((who, after)), Some(two)) if c.on => {
+        (Some(who), Some(two)) if c.on => {
             let mut s = c.stays(who).unwrap_or_else(|| {
                 let line = (two.chests[1] - two.chests[0]).with_y(0.);
                 let side = Vec3::Y.cross(line).dot(eye_now - two.chests[0]);
@@ -626,18 +602,11 @@ fn frame(
                     side: if side < 0. { -1. } else { 1. },
                     age: 0.,
                     blind: 0.,
-                    after: None,
-                    from: None,
                     hand: false,
                     zoom: 1.,
                 }
             });
             s.age += dt;
-            s.after = if after {
-                Some(s.after.unwrap_or(0.) + dt)
-            } else {
-                None
-            };
             Some(s)
         }
         _ => None,
@@ -741,11 +710,7 @@ fn frame(
     // Somebody or something that stands before the lens: from the other side
     // it may be better, and the picture cuts there.
     if let (Some(mut s), Some(two)) = (c.scene.filter(|s| !s.hand), &two) {
-        let mid = if s.after.is_some() {
-            two.chests[1]
-        } else {
-            two.chests[0].lerp(two.chests[1], 0.5)
-        };
+        let mid = two.chests[0].lerp(two.chests[1], 0.5);
         let bad = |eye: Vec3| {
             let across = eye - mid;
             let long = across.length().max(0.1);
@@ -753,46 +718,15 @@ fn frame(
                 || roots.iter().any(|(r, _, pose)| {
                     let chest = pose.joint(bone::CHEST);
                     let along = (chest - mid).dot(across) / long;
-                    // Over one who lies there even the other one is in the way.
-                    let theirs = &s.who[usize::from(s.after.is_some())..];
-                    !theirs.iter().any(|i| r.0 == direct::actor(*i))
+                    !s.who.iter().any(|i| r.0 == direct::actor(*i))
                         && (0.3..long + 0.5).contains(&along)
                         && (chest - mid - across * (along / long)).length() < 0.55
                 })
         };
         let there = 2. * mid - c.eye.at;
         let there = there.with_y(c.eye.at.y);
-        if s.after.is_some() {
-            // What the face does is what matters now, so it goes to wherever
-            // most of that is seen. It would rather stay than cut again.
-            let face = two.face.with_y(0.);
-            let worth = |yaw: f32| {
-                let way = Quat::from_rotation_y(yaw) * Vec3::Z;
-                let sight = if bad(mid + way * 2. + Vec3::Y * 0.5) {
-                    2.
-                } else {
-                    0.
-                };
-                way.dot(face) - sight
-            };
-            let best = (0..12)
-                .map(|k| k as f32 * std::f32::consts::TAU / 12.)
-                .max_by(|a, b| worth(*a).total_cmp(&worth(*b)))
-                .unwrap_or(0.);
-            let now = s.from.map_or(-9., worth);
-            s.blind = if worth(best) > now + 0.6 {
-                s.blind + dt
-            } else {
-                0.
-            };
-            if s.from.is_none() || s.blind > 0.5 {
-                (s.from, s.blind) = (Some(best), 0.);
-                c.look.at = Vec3::INFINITY;
-            }
-        } else {
-            (s.from, s.blind) = (None, if bad(c.eye.at) { s.blind + dt } else { 0. });
-        }
-        if s.after.is_none() && s.blind > 0.5 && !bad(there) {
+        s.blind = if bad(c.eye.at) { s.blind + dt } else { 0. };
+        if s.blind > 0.5 && !bad(there) {
             (s.side, s.blind) = (-s.side, 0.);
             c.look.at = Vec3::INFINITY;
         }
@@ -802,11 +736,7 @@ fn frame(
     let hold = |key: u64, rate: f32| 0.5 * wander(0xf11, key, c.clock, rate);
     let (mut eye, look, fov, long, focus) = match (&c.scene, &two) {
         (Some(s), Some(two)) if s.hand => {
-            let at = if s.after.is_some() {
-                two.chests[1].lerp(two.head, 0.5)
-            } else {
-                two.chests[0].lerp(two.chests[1], 0.55)
-            };
+            let at = two.chests[0].lerp(two.chests[1], 0.55);
             (at, at, 36., 1., c.far)
         }
         (Some(s), Some(two)) => {
@@ -815,27 +745,11 @@ fn frame(
                 .normalize_or(Vec3::Z);
             let side = Vec3::Y.cross(line) * s.side;
             let mid = two.chests[0].lerp(two.chests[1], 0.55);
-            match s.after {
-                Some(t) => {
-                    // Down with them, and slowly nearer to the face.
-                    let near = soft(t / 14.);
-                    let at = two.chests[1].lerp(two.head, 0.35 + 0.35 * near);
-                    let far = (2.15 - 0.75 * near) * s.zoom;
-                    // Slowly round them, as long as it stays there.
-                    let yaw = s.from.unwrap_or(0.) + 0.10 * soft(t / 14.);
-                    let from = Quat::from_rotation_y(yaw) * Vec3::Z;
-                    let up = 0.42 + 0.30 * near;
-                    let eye = at + from * far + Vec3::Y * up;
-                    (eye, at, 34., 1.5, (two.head - eye).length())
-                }
-                None => {
-                    let slides = 0.35 * soft(s.age / 5.);
-                    let far = (2.35 - slides) * s.zoom;
-                    let eye = mid + side * far - line * (0.95 - 0.5 * slides) + Vec3::Y * 0.16;
-                    let look = mid + Vec3::Y * 0.05 + line * 0.06;
-                    (eye, look, 36., 1.0, (two.chests[1] - eye).length())
-                }
-            }
+            let slides = 0.35 * soft(s.age / 5.);
+            let far = (2.35 - slides) * s.zoom;
+            let eye = mid + side * far - line * (0.95 - 0.5 * slides) + Vec3::Y * 0.16;
+            let look = mid + Vec3::Y * 0.05 + line * 0.06;
+            (eye, look, 36., 1.0, (two.chests[1] - eye).length())
         }
         _ => {
             let t = ((c.far - 2.6) / 6.4).clamp(0., 1.);
@@ -962,9 +876,8 @@ fn frame(
     // It is carried by hand, and starts when the blade goes in.
     let hit = blade.struck.map_or(0., |t| (-t * 5.).exp());
     c.shake = hit;
-    let haunted = blade.haunted.map_or(0., film::horror);
-    let sways = 0.0035 + 0.030 * hit + 0.012 * haunted;
-    let quick = 0.45 + 7.5 * hit + 0.35 * haunted;
+    let sways = 0.0035 + 0.030 * hit;
+    let quick = 0.45 + 7.5 * hit;
     let sway = Vec3::new(hold(11, quick), hold(12, quick), 0.4 * hold(13, quick)) * 2. * sways;
     let aim_at = if mine && c.scene.is_none() && pitch_eff < 0. {
         let gaze = skyward_gaze(look, eye, yaw_eff, pitch_eff);
@@ -1138,16 +1051,6 @@ mod tests {
         assert_eq!(at(eyes, Vec3::new(4., 6., 0.)), None);
         assert_eq!(at(eyes, Vec3::new(0., 1.3, 4.)), None);
         assert_eq!(at(Vec3::new(2.5, 1., 0.), Vec3::X * 9.), None);
-    }
-
-    #[test]
-    fn horror_comes_at_once_and_leaves_slowly() {
-        use talk::blade::HAUNTS;
-        assert!(film::horror(0.) < 0.05 && film::horror(1.) > 0.8);
-        assert!(film::horror(10.) > film::horror(28.));
-        assert!(film::horror(HAUNTS) < 0.01);
-        let beats = (0..400).map(|k| film::beat(k as f32 * 0.02));
-        assert!(beats.fold(0., f32::max) <= 1.);
     }
 
     #[test]

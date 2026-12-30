@@ -8,15 +8,16 @@
 //!
 //! The rules are the same for the player and for bandits. `bandits` decides
 //! whether there is a fight at all; before it comes to that they ask for
-//! money. There are no last words here, no camera that lingers on the dead,
-//! and nobody is haunted by it.
+//! money. There are no last words here.
 use super::bandits::Band;
 use super::blade::{self, Blade, Cut};
 use super::style::unit;
 use super::voice::Cry;
 use super::*;
 use crate::soundscape::timber_audio::TimberSfx;
+use chronicles_core::harvest::stall::Ware;
 use chronicles_mind::body::{Cause, Site};
+use chronicles_mind::hire::Calling;
 use chronicles_mind::society::Witnesses;
 use chronicles_motion::act::Act;
 use chronicles_motion::ail::Place;
@@ -38,6 +39,8 @@ pub(super) const NEAR: f32 = 5.5;
 const DEPTH: [[f32; 2]; 3] = [[0.14, 0.19], [0.46, 0.58], [0.24, 0.32]];
 /// Of those who keep the watch so many are only knocked down for a while.
 const LUCKY: f32 = 0.6;
+/// How deep a blow goes into the armour of a king.
+const LEADERS: f32 = 0.35;
 /// Metres from which one still hears what somebody shouts in a fight.
 const HEARD: f32 = 26.;
 /// How far one looks for somebody of the other side, and how much nearer
@@ -298,6 +301,8 @@ pub(crate) struct Duel {
     pub(super) fray: [std::collections::BTreeSet<usize>; 2],
     /// Who of them may strike: those who are not one too many.
     leads: std::collections::BTreeSet<usize>,
+    /// The player goes about with the sword in the hand.
+    pub(crate) out: bool,
     /// For the films: the player fences like the best of them.
     pub(super) alone: bool,
 }
@@ -331,7 +336,7 @@ impl Duel {
 
     /// Whether the mouse and the keys for it belong to the sword.
     fn has_hands(&self) -> bool {
-        self.stage != Stage::Peace || self.prey.is_some()
+        self.stage != Stage::Peace || self.prey.is_some() || self.out
     }
 
     pub(super) fn say(&mut self, who: usize, text: impl Into<String>, cue: Cue) {
@@ -344,7 +349,7 @@ impl Duel {
         });
     }
 
-    fn cry(&mut self, who: usize, cry: Cry, cue: Cue, wait: f32) {
+    pub(super) fn cry(&mut self, who: usize, cry: Cry, cue: Cue, wait: f32) {
         self.lines.push(Line {
             who,
             text: cry.words().to_owned(),
@@ -380,7 +385,24 @@ impl Duel {
     }
 }
 
-/// The mouse cuts and thrusts, `F` wards off, and a number answers whoever
+/// Whether somebody has a sword of their own, or one that was lent to them
+/// for as long as they fight for others.
+pub(crate) fn owns(folk: &folk::Folk, engine: &SimulationEngine, i: usize, me: usize) -> bool {
+    // What was taken from others or by them, first of all.
+    if let Some(sword) = folk.gear.sword(&direct::actor(i)) {
+        return sword.is_some();
+    }
+    let mind = folk.mind(i);
+    let sent = || {
+        let open = folk.society.board.open.as_ref();
+        i == me && open.is_some_and(|c| c.calling == Calling::Hunter)
+    };
+    folk.society.serves(mind).is_some()
+        || sent()
+        || engine.world().wares(&direct::actor(i), Ware::Sword) > 0
+}
+
+/// `1` draws the sword and puts it away again. The mouse cuts and thrusts, `F` wards off, and a number answers whoever
 /// asks for money. While there is a fight they mean nothing else.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 pub(super) fn read(
@@ -394,11 +416,38 @@ pub(super) fn read(
     (control, player): (Option<Res<direct::Control>>, Option<Res<market::Player>>),
     cinema: Option<Res<cinema::Cinema>>,
     session: Option<Res<SimulationSession>>,
+    (folk, shop, bag, blade): (
+        Option<Res<folk::Folk>>,
+        Option<Res<build::bazaar::Bazaar>>,
+        Option<Res<inventory::Inventory>>,
+        Res<Blade>,
+    ),
 ) {
     let (Some(control), Some(player), Some(session)) = (control, player, session) else {
         return;
     };
     let duel = &mut *duel;
+    let owns = folk.is_some_and(|f| owns(&f, &session.0, player.index, player.index));
+    if !owns || control.rides.is_some() || control.lies {
+        // In the saddle both hands are on the reins.
+        duel.out = false;
+    }
+    if shop.is_some_and(|s| s.shop.is_some())
+        || bag.is_some_and(|b| b.busy())
+        || blade.menu.is_some()
+    {
+        return;
+    }
+    let asked = matches!(duel.stage, Stage::Asks { .. });
+    if owns
+        && !asked
+        && control.rides.is_none()
+        && talk.session.is_none()
+        && keys.just_pressed(KeyCode::Digit1)
+    {
+        keys.clear_just_pressed(KeyCode::Digit1);
+        duel.out = !duel.out;
+    }
     if !duel.has_hands()
         || talk.session.is_some()
         || editor.is_some_and(|e| e.open)
@@ -445,13 +494,13 @@ pub(super) fn read(
     let held = keys.pressed(KeyCode::KeyF);
     keys.clear_just_pressed(KeyCode::KeyF);
     if !duel.fights() {
-        if cuts || thrusts {
+        if (cuts || thrusts) && (duel.stage != Stage::Peace || duel.prey.is_some()) {
             answer = Some(Answer::Strikes);
         }
         if answer.is_some() {
             duel.answer = answer;
         }
-        if answer != Some(Answer::Strikes) {
+        if answer != Some(Answer::Strikes) && !duel.out {
             return;
         }
     }
@@ -478,6 +527,17 @@ struct Stands {
     tip: Vec3,
 }
 
+impl Stands {
+    fn of(pose: &figure::Pose) -> Self {
+        Self {
+            at: pose.at(),
+            faces: pose.turned() * Vec3::Z,
+            chest: pose.joint(chronicles_motion::bone::CHEST),
+            tip: pose.sword().transform_point(Vec3::Y * 0.55),
+        }
+    }
+}
+
 /// Goes on with the fight, once `bandits` has settled whether there is one.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 pub(super) fn tend(
@@ -488,7 +548,7 @@ pub(super) fn tend(
     mut ailing: ResMut<ailing::Ailing>,
     mut control: ResMut<direct::Control>,
     session: Res<SimulationSession>,
-    player: Res<market::Player>,
+    (player, cast): (Res<market::Player>, Res<figure::Cast>),
     sound: Option<Res<soundscape::Sound>>,
     poses: Query<(&ResidentVisual, &figure::Pose)>,
     time: Res<Time>,
@@ -514,7 +574,7 @@ pub(super) fn tend(
     duel.clash = duel.clash.filter(|c| c.age < 0.7);
     duel.shouts = duel.shouts.map(|t| t + dt).filter(|t| *t < 1.8);
     let frays = duel.fray.iter().any(|s| !s.is_empty());
-    if duel.fencers.is_empty() && !duel.fights() && !frays {
+    if duel.fencers.is_empty() && !duel.fights() && !frays && !duel.out {
         return;
     }
     let me = player.index;
@@ -526,16 +586,16 @@ pub(super) fn tend(
                 || duel.fencers.contains_key(&i)
                 || duel.fray.iter().any(|s| s.contains(&i)))
         {
-            let hilt = pose.sword();
-            stands.insert(
-                i,
-                Stands {
-                    at: pose.at(),
-                    faces: pose.turned() * Vec3::Z,
-                    chest: pose.joint(chronicles_motion::bone::CHEST),
-                    tip: hilt.transform_point(Vec3::Y * 0.55),
-                },
-            );
+            stands.insert(i, Stands::of(pose));
+        }
+    }
+    // Whoever goes about with a blade in the hand may hit anybody.
+    if let Some(at) = stands.get(&me).map(|s| s.at).filter(|_| duel.out) {
+        for (resident, pose) in &poses {
+            let near = pose.at().distance_squared(at) < 9.;
+            if let Some(i) = roster::index_of(&resident.0).filter(|_| near) {
+                stands.entry(i).or_insert_with(|| Stands::of(pose));
+            }
         }
     }
     let ear = stands.get(&me).map_or(Vec3::ZERO, |s| s.at);
@@ -557,12 +617,17 @@ pub(super) fn tend(
         armed.extend(band.roused.iter().copied().filter(|&i| up(&ailing, i)));
         armed.extend(Some(me).filter(|&i| up(&ailing, i)));
     }
+    if duel.out && !armed.contains(&me) && up(&ailing, me) {
+        armed.push(me);
+    }
     let fray = duel.fray.clone();
     armed.extend(fray.iter().flatten().copied().filter(|&i| up(&ailing, i)));
     // Swords come out, and go back when it is over.
     for &i in &armed {
         let tough = folk.society.get(folk.mind(i)).map_or(0.5, |p| p.stoic());
         let pace = if i == me { 1. } else { 0.80 + 0.10 * tough };
+        let arm = folk.gear.sword(&direct::actor(i)).flatten();
+        let pace = pace * arm.unwrap_or_default().quick();
         let f = duel.fencers.entry(i).or_insert_with(|| Fencer::draws(pace));
         if f.act == Act::Sheathe {
             f.begin(Act::DrawSword);
@@ -706,10 +771,21 @@ pub(super) fn tend(
         play(TimberSfx::SwordSwing, at, 0.55, i as u64);
     }
     for (by, of, act) in hits {
-        let Some(of) = of
-            .or(first.filter(|_| by == me))
-            .filter(|&of| up(&ailing, of))
-        else {
+        // Without a foe the blade meets whoever stands before it.
+        let bystander = || {
+            let a = stands.get(&me)?;
+            stands
+                .iter()
+                .filter(|(i, b)| {
+                    let to = (b.at - a.at).with_y(0.);
+                    **i != me && to.length() < 1.9 && a.faces.dot(to.normalize_or_zero()) > 0.6
+                })
+                .min_by(|x, y| x.1.at.distance(a.at).total_cmp(&y.1.at.distance(a.at)))
+                .map(|(i, _)| *i)
+        };
+        let of = of.or(first.filter(|_| by == me));
+        let of = of.or_else(|| if by == me && duel.out { bystander() } else { None });
+        let Some(of) = of.filter(|&of| up(&ailing, of)) else {
             continue;
         };
         let (Some(a), Some(b)) = (stands.get(&by).copied(), stands.get(&of).copied()) else {
@@ -717,9 +793,11 @@ pub(super) fn tend(
         };
         let to = (b.at - a.at).with_y(0.);
         let way = to.normalize_or(Vec3::Z);
+        let arm = folk.gear.sword(&direct::actor(by)).flatten();
+        let arm = arm.unwrap_or_default();
         let what = meets(
             act,
-            to.length(),
+            to.length() - arm.reach(),
             a.faces.dot(way),
             duel.fencers.get(&of),
             b.faces.dot(-way),
@@ -767,7 +845,48 @@ pub(super) fn tend(
                     f.next = None;
                 }
                 let place = place(act, unit(tick, key, 3));
-                let left = wound(&mut folk, &mut blade, [by, of], (act, place), me);
+                // The ranks of both sides are armoured alike, which [`DEPTH`]
+                // knows of. What the player wears is only what they took.
+                let ids = [by, of].map(direct::actor);
+                let looks = cast.profiles.get(&ids[1]).copied();
+                let looks = looks.filter(|_| by == me);
+                let mut deep = folk.gear.blow([&ids[0], &ids[1]], looks, (act, place));
+                // Whoever leads a side wears the best there is.
+                let leads = {
+                    let who = folk.mind(of);
+                    let c = folk.society.foreign.campaign.as_ref();
+                    c.is_some_and(|c| c.king.as_ref() == Some(who))
+                        || c.is_some() && folk.society.warlord().as_ref() == Some(who)
+                };
+                if leads {
+                    deep *= LEADERS;
+                }
+                folk.gear.wears_out([&ids[0], &ids[1]], 1.);
+                let lawful = fray[1].contains(&by) && of == me;
+                let left = wound(
+                    &mut folk,
+                    &mut blade,
+                    [by, of],
+                    (act, place, deep),
+                    (me, lawful),
+                );
+                if by == me {
+                    let who = folk.mind(me).clone();
+                    let calm = !fray.iter().any(|s| s.contains(&of));
+                    folk.wrongs(&who, of, false);
+                    if calm && !folk.society.outlaw(folk.mind(of)) {
+                        // They run, and so does whoever saw it.
+                        blade.sees(of, 0.);
+                        for i in (0..roster::len()).filter(|&i| i != me && i != of) {
+                            let far = spot(engine, i).zip(spot(engine, of));
+                            let far = far.map_or(99., |(a, b)| a.distance(b));
+                            if far < 14. && up(&ailing, i) && folk.society.serves(folk.mind(i)).is_none()
+                            {
+                                blade.sees(i, 0.3 + unit(i as u64, 0x5ee, tick));
+                            }
+                        }
+                    }
+                }
                 blade.jars(if of == me { 0.9 } else { 0.55 });
                 info!(
                     "duel: {} hits {} ({act:?}, {place:?}) from {:.2} m, {left:.0} left",
@@ -777,7 +896,9 @@ pub(super) fn tend(
                 );
                 let tough = folk.society.get(folk.mind(of)).map_or(0.5, |p| p.stoic());
                 let mut dies = of != me && left < FALLS;
-                if dies && fray[0].contains(&of) && unit(tick, key, 9) < LUCKY {
+                // Whoever leads a side is worth more alive.
+                let spared = fray[0].contains(&of) && unit(tick, key, 9) < LUCKY;
+                if dies && (leads || spared) {
                     // They are knocked down, and get up when it is over.
                     dies = false;
                     let faint = folk.society.rules.body.faint;
@@ -836,8 +957,9 @@ fn wound(
     folk: &mut folk::Folk,
     blade: &mut Blade,
     [by, of]: [usize; 2],
-    (act, place): (Act, Place),
-    me: usize,
+    (act, place, much): (Act, Place, f32),
+    // The player, and whether the law stands behind the blow.
+    (me, lawful): (usize, bool),
 ) -> f32 {
     let who = folk.mind(of).clone();
     let point = usize::from(act == Act::Thrust);
@@ -845,11 +967,12 @@ fn wound(
         (true, _) => DEPTH[0][point],
         (_, true) => DEPTH[1][point],
         _ => DEPTH[2][point],
-    };
+    } * much;
+    let deep = deep.min(0.95);
     let site = blade::site(place);
     // Nobody of the town is hurt by it, so nobody holds it against them.
     let war = folk.society.outlaw(&who) || folk.society.foe(folk.mind(by));
-    let doer = (!war).then(|| folk.mind(by).clone());
+    let doer = (!war && !lawful).then(|| folk.mind(by).clone());
     let near = Witnesses::Nearby;
     folk.society
         .hurt(&who, site, deep, Cause::Blade, doer.as_ref(), near);

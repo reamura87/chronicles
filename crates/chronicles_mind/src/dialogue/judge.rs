@@ -11,7 +11,7 @@ use super::touch;
 use super::{Reading, Stance};
 use crate::act::Act;
 use crate::bond::{Bond, Romance};
-use crate::culture::{TabooWhen, culture};
+use crate::culture::TabooWhen;
 use crate::deed::Deed;
 use crate::era::Era;
 use crate::family::attraction;
@@ -193,6 +193,18 @@ pub struct Scene<'a> {
     pub manners: crate::courtesy::Manners,
 }
 
+/// Whether a line lets somebody go who has just said goodbye.
+fn lets_go(a: &Analysis) -> bool {
+    const YES: &[&str] = &[
+        "ya", "iya", "ok", "oke", "okay", "baik", "baiklah", "silakan", "silahkan", "mari",
+        "pergilah", "sampai", "jumpa", "dadah", "yes", "sure", "alright", "fine", "bye", "go",
+    ];
+    !a.question
+        && !a.negated
+        && a.tokens.len() <= 5
+        && a.tokens.iter().any(|t| YES.contains(&t.as_str()))
+}
+
 /// Acts that butter someone up.
 pub fn flatters(act: Act) -> bool {
     matches!(act, Act::Compliment | Act::Flirt)
@@ -208,7 +220,7 @@ pub fn status(society: &Society, p: &Person) -> f32 {
 
 /// Topics this person warms to when asked about them.
 pub fn cares_about(society: &Society, p: &Person) -> Vec<Topic> {
-    let c = culture(p.culture);
+    let c = p.customs();
     let mut t = Vec::new();
     if c.collectivism > 0.6 || !p.children.is_empty() || p.spouse.is_some() {
         t.push(Topic::Family);
@@ -261,7 +273,7 @@ pub fn expected_register(
     bond: &Bond,
     audience: f32,
 ) -> f32 {
-    let c = culture(npc.culture);
+    let c = npc.customs();
     let gap = status(society, npc) - status(society, player);
     let intimacy = bond.familiarity * bond.affection.max(0.0);
     let age_gap = npc.age(society.date) as f32 - player.age(society.date) as f32;
@@ -289,7 +301,7 @@ pub fn judge(
 ) -> Judgement {
     let rules = &society.rules;
     let day = society.day;
-    let c = culture(npc.culture);
+    let c = npc.customs();
     let mut bond = npc.bonds.get(&player.id).cloned().unwrap_or_default();
     let mut notes = Vec::new();
     let mut effects = Vec::new();
@@ -474,7 +486,9 @@ pub fn judge(
 
     // Repetition and flattery.
     let shingles = crate::lang::shingles(&a.tokens);
+    // An honest "I don't know" may be said as often as one is asked.
     let repeated = a.tokens.len() > 1
+        && !a.shrugs
         && scene
             .recent
             .iter()
@@ -1479,8 +1493,27 @@ pub fn judge(
     if acts.contains(&Act::Farewell) {
         stance = Stance::Leaving;
     }
+    // Somebody who has nothing to say to it is not pressed, and after a few
+    // such answers they are left in peace.
+    let mut enough = false;
+    if a.shrugs {
+        patience_cost += 0.4;
+        let before = scene
+            .lines
+            .iter()
+            .filter(|l| l.speaker == super::Speaker::Player)
+            .filter(|l| super::analyze::shrugs(&l.text))
+            .count();
+        enough = before >= 2;
+        notes.push("the player has nothing to say to that, or does not care to".into());
+    }
+    // They have said goodbye, and the player lets them go.
+    let released = scene.reluctant && lets_go(a);
+    if released {
+        stance = Stance::Leaving;
+    }
     let mut patience_cost = patience_cost.max(0.2);
-    let mut ends = stance == Stance::Leaving || scene.patience - patience_cost <= 0.0;
+    let mut ends = enough || stance == Stance::Leaving || scene.patience - patience_cost <= 0.0;
     if ends && stance != Stance::Leaving {
         notes.push("has had enough of this conversation".into());
         stance = Stance::Leaving;
@@ -1488,7 +1521,7 @@ pub fn judge(
     // Terrible news leaves no room for anything else.
     let news = news::takes(society, npc, player, a, scene.news);
     let mut pressing = None;
-    if scene.reluctant && !acts.contains(&Act::Farewell) && news.is_none() {
+    if scene.reluctant && !released && !acts.contains(&Act::Farewell) && news.is_none() {
         let outcome = if manip_cancels_reluctant {
             super::PressOutcome::Persuaded
         } else if manipulation.as_ref().is_some_and(|m| {

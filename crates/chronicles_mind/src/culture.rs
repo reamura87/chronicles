@@ -415,6 +415,37 @@ pub const CULTURES: &[Culture] = &[
     },
 ];
 
+/// The customs of somebody who was raised in none: in the middle of all that
+/// people hold, with nothing that is sacred or forbidden.
+pub static NO_PEOPLE: Culture = Culture {
+    key: CultureKey::RiverCurrent,
+    name: Bi::new("no culture", "tanpa kebudayaan"),
+    people: Bi::new("a stranger of no people", "orang tanpa kebudayaan"),
+    about: Bi::new(
+        "Grew up among nobody, and has yet to learn how people live here.",
+        "Tidak tumbuh di tengah siapa pun, dan belum tahu cara orang hidup di sini.",
+    ),
+    base_register: 0.4,
+    deference: 0.4,
+    conservatism: 0.3,
+    expressiveness: 1.0,
+    mask_negative: 0.3,
+    honor: 0.4,
+    violence_legitimacy: 0.35,
+    collectivism: 0.4,
+    hospitality: 0.5,
+    arranged_marriage: 0.0,
+    residence: Residence::NewHome,
+    inheritance: Inheritance::Divided,
+    taboos: &[],
+    faiths: &[(FaithKey::Unbelief, 1)],
+    // Only for the elders they never knew.
+    male_names: &["Rowan", "Ash", "Finn", "Reed"],
+    female_names: &["Wren", "Hazel", "Ivy", "Fern"],
+    house_words: &["Nobody"],
+    material: Bi::new("whatever is at hand", "apa pun yang ada"),
+};
+
 pub fn culture(key: CultureKey) -> &'static Culture {
     CULTURES
         .iter()

@@ -29,11 +29,11 @@ pub(super) fn delta(a: GroundPoint, b: GroundPoint) -> (i32, i32) {
         a.z - b.z,
     )
 }
-pub(super) fn distance(a: GroundPoint, b: GroundPoint) -> i64 {
+pub(crate) fn distance(a: GroundPoint, b: GroundPoint) -> i64 {
     let (x, z) = delta(a, b);
     i64::from(x).pow(2) + i64::from(z).pow(2)
 }
-pub(super) fn depth(c: &direct::Control, p: GroundPoint) -> f32 {
+pub(crate) fn depth(c: &direct::Control, p: GroundPoint) -> f32 {
     let (x, z) = (p.x.div_euclid(10), p.z.div_euclid(10));
     if planet::home(x, z) {
         c.water.depth(x, z)

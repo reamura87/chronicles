@@ -37,9 +37,10 @@ const SLATE_ELEVATED: Color = Color::srgba(0.114, 0.178, 0.204, 0.95);
 const SLATE_RECESSED: Color = Color::srgba(0.056, 0.092, 0.108, 0.94);
 const SLATE_HAIRLINE: Color = Color::srgba(0.38, 0.52, 0.56, 0.36);
 const GOLD: Color = Color::srgb(0.98, 0.65, 0.54);
-const PAPER: Color = Color::srgb(0.93, 0.96, 0.97);
+pub(super) const PAPER: Color = Color::srgb(0.93, 0.96, 0.97);
 const DIM: Color = Color::srgb(0.58, 0.69, 0.72);
 const CORAL_ACCENT: Color = Color::srgb(1.00, 0.58, 0.49);
+pub(super) const ACCENT: Color = NEUTRAL_ACCENT;
 const NEUTRAL_ACCENT: Color = Color::srgb(0.45, 0.76, 0.84);
 /// The listener's face is framed with this vertical field of view.
 const FOV: f32 = 0.62;
@@ -146,7 +147,7 @@ pub(super) struct ParticipantPick(pub usize);
 #[derive(Component)]
 pub(super) struct TargetSwitch;
 
-/// The button in the Enemy section that draws the knife (`Y Tusuk`).
+/// The button in the Enemy section that draws the knife (`Ctrl+Y Tusuk`).
 #[derive(Component)]
 pub(super) struct KillButton;
 
@@ -649,7 +650,12 @@ impl Plugin for Scene {
                     spawn,
                     aim::spawn,
                     hire::spawn,
+                    maps::spawn,
+                    barter::spawn,
                     duel::board::spawn,
+                    cards::spawn,
+                    guard::campaign::spawn,
+                    guard::campaign::board::spawn,
                     tie::spawn,
                     lineage::spawn,
                     gift::spawn,
@@ -670,12 +676,24 @@ impl Plugin for Scene {
                         throttle,
                         aim::show,
                         hire::show,
+                        maps::show,
+                        barter::show,
                         tie::show,
                         lineage::show,
+                        super::quick::show,
                     )
                         .after(super::converse),
                     gift::follow.after(figure::animate),
-                    duel::board::show.after(super::converse),
+                    (
+                        duel::board::show,
+                        cards::show,
+                        cell::show,
+                        guard::campaign::show,
+                        guard::campaign::board::show,
+                        guard::campaign::fort::show,
+                    )
+                        .after(super::converse),
+                    guard::campaign::banner::show.after(figure::blood::bleed),
                     duel::steel::carry.after(figure::blood::bleed),
                 ),
             );
@@ -706,7 +724,7 @@ fn radial(size: u32, alpha: impl Fn(f32) -> f32) -> Image {
     )
 }
 
-fn ease(t: f32) -> f32 {
+pub(super) fn ease(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
@@ -715,7 +733,7 @@ fn alpha(c: Color, a: f32) -> Color {
     c.with_alpha(c.alpha() * a)
 }
 
-fn font(size: f32) -> TextFont {
+pub(super) fn font(size: f32) -> TextFont {
     TextFont {
         font_size: size,
         ..default()
@@ -1201,6 +1219,7 @@ fn spawn(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                             },
                             BackgroundColor(Color::NONE),
                         ));
+                        super::quick::rows(panel);
                         // Reference-style recessed input well with glowing active border.
                         panel
                             .spawn((
@@ -3046,6 +3065,15 @@ fn show(
                     (None, Some(i), Some(c)) if i == c => {
                         format!("{} ingin bicara denganmu", roster::name(i))
                     }
+                    (None, Some(i), _) if folk.as_deref().is_some_and(|f| f.on_road(i)) => {
+                        roster::with_active(|r| {
+                            let name = &r.entries[i].name;
+                            if text.0.strip_prefix("Karavan · ") != Some(name.as_str()) {
+                                text.0 = format!("Karavan · {name}");
+                            }
+                        });
+                        continue;
+                    }
                     (None, Some(i), _) => {
                         if let Some((_, other)) = chats.side(i) {
                             format!("{} & {}", roster::name(i), roster::name(other))
@@ -3236,7 +3264,7 @@ fn show(
                 } else {
                     ENEMY_ACCENT.mix(&PAPER, 0.25)
                 };
-                ("Y  Tusuk".to_owned(), tone)
+                ("Ctrl+Y  Tusuk".to_owned(), tone)
             }
             Bit::KillText => (String::new(), DIM),
             _ => continue,

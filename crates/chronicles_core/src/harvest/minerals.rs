@@ -28,6 +28,14 @@ impl HarvestLedger {
         }
     }
 
+    /// It has gone into something. The seam it came from stays empty.
+    pub(super) fn spend_mineral(&mut self, owner: &CharacterId, mineral: Mineral, count: u32) {
+        let theirs = |e: &&mut Extraction| e.mineral == mineral && e.owner.as_ref() == Some(owner);
+        for receipt in self.deposits.iter_mut().filter(theirs).take(count as usize) {
+            receipt.owner = None;
+        }
+    }
+
     pub fn exhausted(&self, node: NodeId) -> bool {
         self.deposits
             .binary_search_by_key(&node, |e| e.node)

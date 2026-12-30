@@ -257,7 +257,7 @@ mod tests {
         let mut thunder = 0;
         let mut subtropical = 0;
         for slot in 0..200 {
-            w.clock = slot * 180;
+            w.clock = slot * 2400;
             let f = weather::Front::new(&w);
             let p = Vec2::new(18., 78. - f.ocean.axis / 0.295);
             let q = Vec2::new(18., -13.);

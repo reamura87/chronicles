@@ -87,6 +87,53 @@ fn legacy_solo_save_defaults_to_empty_wood_and_picks() {
 }
 
 #[test]
+fn campfire_consumption_refuelling_and_solo_save_receipts_agree() {
+    let seed = terrain::land().0;
+    let (_, mut engine, mut c, _, mut folk) = roster::build_procedural_world(seed, 1);
+    let mut t = timber::Timber::default();
+    t.night = c.arrival.take();
+    let camp = t.night.as_mut().unwrap();
+    let w = &mut folk.warmth;
+    w.kindle(&c, &mut engine, 0, Some(camp));
+    assert!(w.fire.is_none());
+    let at = engine
+        .world()
+        .spatial_state(&direct::actor(0))
+        .unwrap()
+        .position();
+    let blocked = GroundPoint {
+        x: at.x,
+        z: at.z - 10,
+    };
+    camp.finds.push(super::Find {
+        point: blocked,
+        kind: Stone,
+        taken: false,
+    });
+    for n in 1..=2 {
+        let f = camp
+            .finds
+            .iter_mut()
+            .find(|f| f.kind == Branch && !f.taken)
+            .expect("starter branches");
+        f.taken = true;
+        camp.kit.take(Branch);
+        let msg = w.kindle(&c, &mut engine, 0, Some(camp));
+        assert_eq!(camp.kit.branch, 0, "{msg}");
+        assert_ne!(w.fire.unwrap().at, blocked);
+        assert_eq!(
+            w.fire.unwrap().until,
+            c.water.clock + n * u64::from(engine.ticks_per_day()) / 24
+        );
+    }
+    camp.finds.pop();
+    let mut saved = Saved::capture(&t).unwrap();
+    assert!(saved.valid());
+    saved.kit.firewood -= 1;
+    assert!(!saved.valid());
+}
+
+#[test]
 fn no_free_axe_and_intermediate_materials_are_conserved() {
     let mut k = Kit::default();
     for key in [Digit5, Digit6, Digit7] {

@@ -32,8 +32,6 @@ const STAYS: f32 = 3.0;
 /// Metres within which somebody sees it, and seconds they run from it.
 const SEES: f32 = 15.;
 const RUNS: f32 = 24.;
-/// Seconds the player is beside themselves after a killing.
-pub(crate) const HAUNTS: f32 = 34.;
 
 /// Where one can be stabbed, and what it is called on the screen.
 pub(super) const PLACES: [(Place, &str); 7] = [
@@ -260,8 +258,6 @@ pub(crate) struct Blade {
     said: Vec<bool>,
     flees: Vec<Flight>,
     nerves: panic::Nerves,
-    /// Seconds since the player has killed somebody.
-    pub haunted: Option<f32>,
     /// Seconds since a blade of the player's went in.
     pub struck: Option<f32>,
     tick: Option<u64>,
@@ -354,7 +350,7 @@ impl Blade {
         self.asked = Some((target, place_idx));
     }
 
-    fn sees(&mut self, who: usize, frozen: f32) {
+    pub(super) fn sees(&mut self, who: usize, frozen: f32) {
         if !self.flees.iter().any(|f| f.who == who) {
             self.flees.push(Flight {
                 who,
@@ -396,6 +392,7 @@ pub(super) fn dies(folk: &mut folk::Folk, engine: &mut SimulationEngine, by: usi
         let murder = chronicles_mind::deed::Deed::Murder;
         folk.society
             .deed(&a, murder, Some(&b), Witnesses::Nearby, "");
+        folk.wrongs(&a, of, true);
     }
     let _ = engine.execute(SimulationCommand::KillCharacter(direct::actor(of)));
 }
@@ -540,11 +537,13 @@ pub(super) fn tend(
     blade.with_axe = timber.as_deref().is_some_and(|t| t.has_axe(engine, me));
 
     if let Some(of) = blade.menu
-        && (far(engine, me, of) > STAYS || !alive(engine, of) || ailing.lies(of))
+        && (far(engine, me, of) > STAYS || !alive(engine, of) || ailing.lies(of) || folk.minor(of) || folk.minor(me))
     {
         blade.menu = None;
     }
     if let Some((of, k)) = blade.asked.take()
+        && !folk.minor(of)
+        && !folk.minor(me)
         && far(engine, me, of) < REACHES.max(STAYS)
         && alive(engine, of)
         && !ailing.busy(of)
@@ -712,18 +711,12 @@ pub(super) fn tend(
         let killed = !lives && blade.said[i] && blade.tempers[i].is_some();
         if killed {
             blade.tempers[i] = None;
-            let mine = blade.strike.is_none_or(|s| s.who[0] == me);
-            let just = folk.society.outlaw(folk.mind(i));
-            if i != me && mine && !just && !blade.nerves.stones.contains(&i) {
-                blade.haunted = Some(0.);
-            }
         }
         if lives {
             // A limb stops bleeding by itself.
             blade.cuts[i].retain(|c| c.inward || c.age < 90.);
         }
     }
-    blade.haunted = blade.haunted.map(|t| t + dt).filter(|t| *t < HAUNTS);
     blade.struck = blade.struck.map(|t| t + dt).filter(|t| *t < 4.);
 
     // Those who run.
@@ -889,6 +882,7 @@ fn wounds(
         (!folk.society.outlaw(&b)).then_some(&a),
         Witnesses::Nearby,
     );
+    folk.wrongs(&a, of, false);
     blade.cuts[of].push(Cut {
         place: s.place,
         age: 0.,
@@ -917,32 +911,20 @@ fn wounds(
     }
 }
 
-/// How the one with the knife looks: out for it, and afterwards aghast or
-/// cold, after who they are.
+/// How the one with the knife looks while they are at it.
 pub(super) fn killer(
     p: Option<&Person>,
     strike: Option<&Strike>,
-    haunted: Option<f32>,
 ) -> Option<(Cue, f32)> {
     let cold = p.is_some_and(|p| {
         p.traits.emotionality < 0.42 && p.traits.honesty < 0.5 || p.stoic() > 0.72
     });
-    match (strike, haunted) {
-        (Some(s), _) if s.age < s.times.free => {
+    match strike {
+        Some(s) if s.age < s.times.free => {
             let cue = if cold { Cue::Determined } else { Cue::Angry };
             Some((cue, 0.95))
         }
-        (_, Some(t)) if t < 24. => {
-            let left = 1. - 0.6 * (t / 24.);
-            Some(if cold {
-                (Cue::Smirk, 0.35 * left)
-            } else if t < 5. {
-                (Cue::Surprised, 0.75)
-            } else {
-                (Cue::Afraid, 0.9 * left)
-            })
-        }
-        (Some(_), None) => Some((Cue::Worried, if cold { 0.2 } else { 0.8 })),
+        Some(_) => Some((Cue::Worried, if cold { 0.2 } else { 0.8 })),
         _ => None,
     }
 }

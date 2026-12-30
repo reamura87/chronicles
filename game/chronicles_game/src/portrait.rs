@@ -338,6 +338,9 @@ fn lash(uv:vec2<f32>,own:f32,grain:f32)->f32 {
 /// casts its own without a shader.
 const CAST: &str = r#"
 #import bevy_pbr::prepass_io
+#ifdef MOTION_VECTOR_PREPASS
+#import bevy_pbr::pbr_prepass_functions::calculate_motion_vector
+#endif
 #import chronicles::strands::{lock_of,covered,lash,wide}
 @group(2) @binding(100) var<uniform> atlas:vec4<f32>;
 @group(2) @binding(101) var<uniform> skin:vec4<f32>;
@@ -360,6 +363,11 @@ fn blocks(in:prepass_io::VertexOutput)->bool {
 fn fragment(in:prepass_io::VertexOutput)->prepass_io::FragmentOutput {
     if !blocks(in) {discard;}
     var out:prepass_io::FragmentOutput;
+#ifdef MOTION_VECTOR_PREPASS
+    // Without it whoever moves is mixed with what stood there a moment ago
+    // (TAA) and can be seen through.
+    out.motion_vector=calculate_motion_vector(in.world_position,in.previous_world_position);
+#endif
 #ifdef UNCLIPPED_DEPTH_ORTHO_EMULATION
     out.frag_depth=in.unclipped_depth;
 #endif

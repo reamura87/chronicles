@@ -85,6 +85,9 @@ pub struct Analysis {
     /// Psychological manipulation tactic detected in this line, if any.
     #[serde(default)]
     pub tactic: Option<super::manipulate::Tactic>,
+    /// They know nothing of it, or do not want to talk about it.
+    #[serde(default)]
+    pub shrugs: bool,
     /// Human-readable cues, shown to the voice and in debugging.
     pub cues: Vec<String>,
 }
@@ -551,8 +554,66 @@ pub fn analyze(
         remembers,
         news,
         tactic,
+        shrugs: !question && shrugs(text),
         cues,
     }
+}
+
+/// Whether somebody has nothing to say to what they were asked, or would
+/// rather not go on about it.
+pub fn shrugs(text: &str) -> bool {
+    const SAID: &[&str] = &[
+        "tidak tahu",
+        "tidak tau",
+        "tak tahu",
+        "tak tau",
+        "gak tahu",
+        "gak tau",
+        "ga tau",
+        "nggak tahu",
+        "nggak tau",
+        "ngga tau",
+        "enggak tahu",
+        "kurang tahu",
+        "mana kutahu",
+        "mana aku tahu",
+        "entah",
+        "terserah",
+        "tidak peduli",
+        "tak peduli",
+        "tidak tertarik",
+        "bukan urusan",
+        "tidak mau bahas",
+        "jangan bahas",
+        "tidak ingin membahas",
+        "ganti topik",
+        "tidak mengerti",
+        "tidak paham",
+        "gak ngerti",
+        "gak paham",
+        "sudah kubilang",
+        "sudah saya bilang",
+        "don't know",
+        "dont know",
+        "do not know",
+        "no idea",
+        "dunno",
+        "whatever",
+        "don't care",
+        "do not care",
+        "not interested",
+        "none of my business",
+        "drop it",
+        "i already told you",
+    ];
+    const ALONE: &[&str] = &["hm", "hmm", "hmmm", "oh", "ok", "oke", "okay", "eh"];
+    let low = text.trim().to_lowercase().replace('\u{2019}', "'");
+    if low.ends_with('?') {
+        return false;
+    }
+    let words = low.split_whitespace().count();
+    let bare = low.trim_matches(|c: char| !c.is_alphanumeric());
+    words <= 14 && SAID.iter().any(|s| low.contains(s)) || ALONE.contains(&bare)
 }
 
 #[cfg(test)]

@@ -8,7 +8,6 @@
 //! house where one of them fits.
 use crate::Society;
 use crate::bond::{Kin, Romance};
-use crate::culture::culture;
 use crate::lang::{Bi, Lang, tokenize};
 use crate::person::Person;
 use crate::personality::Theme;
@@ -404,7 +403,7 @@ impl Society {
                 return [father, mother];
             }
         }
-        let c = culture(p.culture);
+        let c = p.customs();
         let draw = |k: u64| roll(self.seed, &[0x10E1, key, k]);
         let hers = born - 19 - (draw(1) * 14.) as i64;
         let his = hers - (draw(2) * 7.) as i64;
@@ -633,7 +632,7 @@ impl Society {
             .parents_of(p)
             .into_iter()
             .find(|r| r.job.as_deref() == Some(job.key));
-        let c = culture(p.culture);
+        let c = p.customs();
         let (teacher, inherited) = match parent {
             Some(r) => (r.name, (r.sex == Sex::Male).then_some(Kin::Parent)),
             None => {

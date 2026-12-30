@@ -141,7 +141,7 @@ impl super::HarvestLedger {
         self.picked.iter().filter(|p| p.1 > now).count()
     }
 
-    pub(super) fn keep(&mut self, owner: &CharacterId, load: Load) {
+    pub(crate) fn keep(&mut self, owner: &CharacterId, load: Load) {
         let bag = Materials {
             wood: load.wood,
             stone: load.stone,

@@ -55,10 +55,17 @@ Wood positions that older builds never recorded cannot be recovered.
 - **Building.** Draw a house room by room on the spot where it is to stand, stake it out, bring the wood, stone, clay and fibre it takes, and walk in when it is done.
 - **Towns of three ages.** Stone Age camps, classical cities with temples and medieval towns with churches, laid out anew from every seed. Climb the stairs of the houses, and watch people shop, carry loads and bring things to each other's doors.
 - **Six kinds of place.** From a baron's hamlet of ten houses to an emperor's walled capital of three hundred, amid fields, paddies, pastures and roads that suit the climate.
-- **A new map every time.** Continents, ranges, deserts and forests from the seed, with more than a hundred towns on each continent. Press `/` for the atlas. You can travel to every place on it, and climb the mountains.
+- **A new map every time.** Continents, ranges, deserts and forests from the seed, with more than a hundred towns on each continent. Click the map in World Creation for the complete atlas. In play, `/` opens your own travel map. Click to change scale. Explore to fill it in, or ask a resident “Tunjukkan peta” or “Show me your map” for free directions.
+- **Maps for sale.** Talk to a nearby resident and choose **Lihat tawaran peta** or **See map offer**. Once the seller has described the map, choose the buy button with the price or cancel. You can also type “Beli peta” or “Buy map” and then “Setuju beli peta” or “Confirm map purchase”. Local sheets cost the price of a meal. A sheet with intercity routes costs a scribe's daily wage. Click the travel map past the regional view to inspect each purchased route. The surrounding terrain stays hidden until you explore.
+- **Merchant caravans.** In a generated world, look along the roads outside the gates during daylight. From the Bronze Age onward a travelling trader leads two horses and a covered cart. Press **Enter** by the trader marked **Karavan** to talk. A merchant can sell a road once they reach the destination. You can meet them there, on the way home or on a later trip. The map keeps the bends and detours of the trip they sold you.
+- **Trade on the road.** Press **Enter** beside a caravan, choose **Berdagang** or type “Trade”. The panel shows the route, both purses, quantities, and unit prices in coins. The last column shows the destination price and flags low or exhausted reserves (**langka**, **habis**). Click a row to buy one, or switch to **Jual barang** to sell one. You can also type “Beli kayu” or “Sell wood” while viewing the corresponding offer. The destination receives only the remaining load. Its merchants may send different wares on the return journey.
+- **Local supplies.** Household purchases and stall restocks draw on the same town store as outgoing caravans. Work shifts, harvests, repairs and available materials affect supplies. If a route closes, demand can exhaust imports and raise prices. Opening the road allows deliveries to resume. The town receives stock when the carrier reaches its gate.
 - **Families, nobles and a guard.** Residents know their grandparents, parents and children, whom they learned their work from and what happened to them: ask, or press **F6** in a conversation. Nobles expect the right words and a bow (**F4**), and lose patience. Soldiers patrol the gates; join them, keep watch for pay, and hold the gate when another town comes.
 - **Work and a market.** Ask a resident for work: carry loads, gather, forge, or hunt the bandits outside with a mandate from the town. Spend the wage at a market with traders and shoppers. At night the stalls are covered and everybody goes home.
-- **Sword fights.** Bandits were somebody once: each has a family, a lost trade and a reason. They ask for money first. Pay (`1`), threaten (`2`), fight (`3`) or ask how it came to this (`4`). In a fight the left button cuts, the right button thrusts, and holding `F` wards off; a ward raised in time throws the other blade back.
+- **Sword fights.** Bandits were somebody once: each has a family, a lost trade and a reason. They ask for money first. Pay (`1`), threaten (`2`), fight (`3`) or ask how it came to this (`4`). In a fight the left button cuts, the right button thrusts, and holding `F` wards off; a ward raised in time throws the other blade back. A sword of your own hangs at your hip: buy one at the market or make one (`3`), and draw it or put it away with `1`.
+- **Armour and loot.** Take what a fallen bandit wore and carried (`E` beside them): mail, a breastplate, a helmet, a sword. Every piece has its own protection against edge and point, weight and wear, and once you put it on (`U`) you look as they did.
+- **Crime and its price.** Bandits roam the country without any errand. You can strike down anybody, but what is seen is not forgotten: the watch comes, and you pay, talk your way out, go to the cell or fight. Prices rise, people flee you, and your name in the town falls.
+- **War between towns.** Towns like or hate each other. When it comes to war the ruler names the cause on the square, soldiers call up the citizens one by one, you among them, and after a short speech everybody follows the banner to the enemy's fort: the open field, the ram at the gate, and the capture of their leader. Win, and you get your share and the spoils. Lose, and you run or sit in their cage.
 - **Character studio.** Shape eyes, nose, cheeks, jaw and forehead with numbered sliders, mix colours on a wheel, choose among 33 cuts or design one, grow one of nine beards, and change body, age and voice. Expressions and voices can be generated from a seed.
 - **Animals, trees and stone.** Pet the animals, gather wood and stone, make tools and trade at the market.
 
@@ -82,7 +89,7 @@ cargo run -p chronicles_game
 
 The first build takes a while. The game opens with the screen for a new world, where you choose the world and your character.
 
-Everything is in this one world: the town of your age with its people, work and market, the woods and boulders around it, and the caves beyond. Pick up branches, stones and fruit with `E`, make a handle (`5`), an axe (`6`) and a pick (`0`), fell trees and split them into boards for building, and press `.` for the way to the nearest cave. The debug modes below only show single parts of it.
+Everything is in this one world: the town of your age with its people, work and market, the woods and boulders around it, and the caves beyond. Pick up branches, stones and fruit with `E`, make a handle (`5`), an axe (`6`), a pick (`0`) and a sword (`3`), fell trees and split them into boards for building, and press `.` for the way to the nearest cave. The debug modes below only show single parts of it.
 
 | Option | What it does |
 |---|---|
@@ -97,6 +104,7 @@ Everything is in this one world: the town of your age with its people, work and 
 | `--debug-006 --era klasik\|pertengahan` | The same town under siege. `,` shoots the trebuchet at the house in view, Shift+`,` throws a burning stone, Ctrl+`,` turns the bombardment on and off |
 | `--debug-007` | A medieval village where everybody is single and can fall for the player. **F3** calls somebody over; in a conversation it makes them ready for the next step |
 | `--debug-008` | A medieval village at war: the player serves in its guard, and enemies come to the gate after 14 seconds |
+| `--debug-011` | The ruler of the town goes to war with a neighbour right away. Works with `--world` and an era |
 | `--debug-009` | Begin anew, lost in the woods: the character you designed last knows nobody, is known to nobody and owns nothing |
 | `--debug-010` | The same, as a stranger at the gate of the town. Both are in the settings (**F1**) of any world too |
 
@@ -144,6 +152,10 @@ The game starts the language model with the world, starts it again if it fails, 
 | **F6** in a conversation | Their family, work and life |
 | **F4** before a noble | Bow |
 | **0** with that menu open, or a click on the picture that beats | Ask for the next step: friend, best friend, flower, sweetheart, ring, wedding. If they asked for it, this says yes |
+| **L** | The towns round yours: who likes you, who hates you, and how many swords they have |
+| **U** | What you wear and carry: put on, take off, drop |
+| **E** beside a fallen bandit | Take their armour, helmet and sword |
+| **1**–**4** when cards are shown | Answer the watch, the recruiter or the gaoler |
 | **E** | Use what is near: drink, rest, buy food, hold to gather wood, stone, clay and fibre, or bring them to a staked plan |
 | **C** | Eat |
 | **E** at a stall | Buy and sell with the trader, **1**–**7** or a click |

@@ -15,7 +15,7 @@ fn every_gate_has_somebody_beside_the_road() {
 }
 
 /// A town with everything the watch needs, and the clock of the game.
-fn town() -> World {
+pub(super) fn town() -> World {
     let (roster, engine, control, village, folk) =
         roster::build_procedural_world_with_options(roster::WorldOptions {
             seed: 77,
@@ -44,6 +44,9 @@ fn town() -> World {
     world.init_resource::<ailing::Ailing>();
     world.init_resource::<blade::Blade>();
     world.init_resource::<Time>();
+    world.init_resource::<figure::Cast>();
+    world.init_resource::<cards::Cards>();
+    world.init_resource::<cell::Cell>();
     world
 }
 

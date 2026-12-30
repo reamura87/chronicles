@@ -6,7 +6,7 @@ use chronicles_core::harvest::{NodeId, Source, minerals::Mineral};
 use terrain::{land, smooth};
 
 mod deposits;
-mod guide;
+pub(crate) mod guide;
 mod network;
 mod ore;
 #[cfg(test)]

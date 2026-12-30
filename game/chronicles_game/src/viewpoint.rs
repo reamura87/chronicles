@@ -504,6 +504,7 @@ pub fn shade(view:Res<View>, selection:Res<ResidentSelection>, camera:Query<(&Tr
                 settings::LodQuality::Low => &[14.0, 48.0],
                 settings::LodQuality::Medium => &[12.0, 32.0, 72.0],
                 settings::LodQuality::High => &[14.0, 42.0, 105.0],
+                settings::LodQuality::Max => &[14.0, 46.0, 130.0],
             }};
             if config.bounds.as_slice() != desired {
                 config.minimum_distance = if iso { 10. } else { 0.1 };

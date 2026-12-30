@@ -354,7 +354,7 @@ pub(crate) fn show(
             Bit::Life => Some(free),
             Bit::Foe => Some(over.is_some()),
             Bit::Ask => Some(asks.is_some()),
-            Bit::Hands => Some(duel.fights() && free && !lies),
+            Bit::Hands => Some((duel.fights() || duel.out) && free && !lies),
             _ => None,
         };
         if let (Some(lit), Some(mut seen)) = (lit, seen) {
