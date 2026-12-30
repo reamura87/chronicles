@@ -419,6 +419,8 @@ impl Society {
                 );
             }
         }
+        // Couples from before there was a rule about them.
+        self.settle_couples();
     }
 
     pub fn idx(&self, id: &CharacterId) -> Option<usize> {
@@ -541,7 +543,7 @@ impl Society {
         } else {
             Sex::Female
         }];
-        if roll(self.seed, &[0xD4, key]) < 0.06 {
+        if self.rules.same_sex_couples && roll(self.seed, &[0xD4, key]) < 0.06 {
             attracted_to = vec![sex];
         }
         let mut person = Person {

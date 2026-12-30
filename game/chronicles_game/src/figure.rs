@@ -92,7 +92,10 @@ impl Paint {
 
     fn indexed_tangent(v:[f32;3])->[f32;4] {
         let n=Vec3::from(v);
-        let t=(Vec3::X-n*n.x).try_normalize().unwrap_or(Vec3::Z);
+        // Round the head from its left to its right, without a turn at the
+        // temples. Only under a chin, where that way ends, it is straight on.
+        let t=Vec3::Y.cross(n)+Vec3::X*(n.y*n.y);
+        let t=(t-n*n.dot(t)).try_normalize().unwrap_or(Vec3::X);
         t.extend(1.).to_array()
     }
 
@@ -330,6 +333,8 @@ impl Part {
     fn affected(self,old:Profile,new:Profile)->bool {
         if old.seed!=new.seed || old.broad!=new.broad || old.cloth!=new.cloth || old.era!=new.era || old.noble!=new.noble || old.arms!=new.arms
             || old.sliders[profile::OUTFIT]!=new.sliders[profile::OUTFIT] {return true;}
+        // The cut of them, and what lies under it.
+        if matches!(self,Self::Wear|Self::Waist|Self::Face) && (profile::SLEEVES..profile::DRESS_COUNT).any(|i|old.sliders[i]!=new.sliders[i]) {return true;}
         let changed=|i:usize|old.sliders[i]!=new.sliders[i];
         let dyed=|dye:Dye|old.dyed(dye)!=new.dyed(dye);
         // What life changes: the shape of nearly everything, and with the
@@ -341,16 +346,16 @@ impl Part {
             Self::Waist|Self::Wear|Self::Face|Self::Eyes=>grey || body::build(old)!=body::build(new),
         } {return true;}
         match self {
-            Self::Hair|Self::Locks=>[4,5,6,7,profile::NECK,profile::VOLUME,profile::LENGTH].into_iter()
+            Self::Hair|Self::Locks=>[4,5,6,7,profile::HEADWEAR,profile::NECK,profile::VOLUME,profile::LENGTH].into_iter()
                 .chain(profile::MADE..=profile::TONE).chain(profile::TRIM)
-                .chain([8,profile::HAIRLINE,profile::FOREHEAD_WIDTH]).any(changed) || dyed(Dye::Hair) || dyed(Dye::Skin),
+                .chain([8,profile::HAIRLINE,profile::FOREHEAD_WIDTH,profile::STREAKS,profile::ENDS]).any(changed) || dyed(Dye::Hair) || dyed(Dye::Skin),
             Self::Waist=>changed(profile::WAIST)||changed(profile::HIPS)||changed(profile::DYE_LOT)||dyed(Dye::Clothes),
             // Whatever changes the shape of the body under them.
             Self::Wear=>[profile::HIPS,profile::CHEST,profile::BREAST,profile::MUSCLE,profile::NECK,profile::SHOULDERS,
                 profile::WAIST,profile::LEGS,profile::ARMS,profile::NECK_WIDTH,profile::DYE_LOT,profile::HEADWEAR].into_iter().any(changed) || dyed(Dye::Clothes),
             Self::Face=>dyed(Dye::Skin) || [5,8,profile::HIPS,profile::CHEST,profile::BREAST,profile::MUSCLE,profile::NECK,
                 profile::TEXTURE,profile::SHOULDERS,profile::WAIST,profile::LEGS,profile::ARMS,
-                profile::NECK_WIDTH,profile::BEARD,profile::BEARD_LENGTH].into_iter().any(changed),
+                profile::NECK_WIDTH,profile::BEARD,profile::BEARD_LENGTH,profile::BROW_SHADE].into_iter().any(changed),
             Self::Eyes=>old.iris!=new.iris || dyed(Dye::Eyes) || dyed(Dye::Skin) || dyed(Dye::Hair)
                 || (profile::EYE_WIDTH..=profile::EAR_TURN).any(changed) || [2,3,5,7,8,10,13,profile::NECK,
                 profile::EYE_SHAPE,profile::EYE_DEPTH,profile::INNER_CORNER,profile::IRIS,profile::IRIS_SIZE,profile::LASHES,profile::LASH_LENGTH].into_iter().any(changed),
@@ -901,7 +906,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
     let (mut images,edits,editor,selection,folk)=art;
     let selected=editor.study(selection.0);
     let world=session.0.world();
-    let active_era=if roster::is_procedural() {roster::era()} else {chronicles_mind::era::Era::Medieval};
+    let active_era=roster::era();
     let roster_key=Some((roster::world_seed(),world.characters.len(),active_era));
     let has_folk=folk.is_some();
     if cast.cached.as_ref()==Some(&world.parentage) && cast.edits==*edits && cast.study==selected && cast.roster_key==roster_key && cast.has_folk==has_folk { return; }
@@ -934,6 +939,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
             if let Some(p)=cast.profiles.get_mut(&roster::id(i)) {
                 p.noble=folk.nobility(i);
                 p.arms=folk.arms(i);
+                if (p.noble>0 || p.arms>0) && !edits.0.contains_key(&roster::id(i)) {p.sliders[profile::HEADWEAR]=50;}
                 if p.arms>0 {
                     // Nothing hangs out from under a helmet.
                     p.sliders[profile::LENGTH]=p.sliders[profile::LENGTH].min(12);
@@ -943,7 +949,7 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         }
     }
     // Under a helmet that they chose no more hangs out than under one they serve in.
-    for p in cast.profiles.values_mut().filter(|p|p.headwear()==4) {
+    for p in cast.profiles.values_mut().filter(|p|p.headwear()==profile::Hat::Helmet) {
         p.sliders[profile::LENGTH]=p.sliders[profile::LENGTH].min(12);
         p.sliders[profile::VOLUME]=p.sliders[profile::VOLUME].min(8);
     }

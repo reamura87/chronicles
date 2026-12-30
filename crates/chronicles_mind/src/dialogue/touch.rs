@@ -651,6 +651,10 @@ pub fn welcome(
     if tender && !lovers && taken {
         return Refused(Refusal::Taken);
     }
+    let kiss = matches!(t, Touch::KissLips | Touch::KissCheek | Touch::KissBrow);
+    if kiss && !family && !rules.pairs(npc.sex, other.sex) {
+        return Refused(Refusal::Unwilling);
+    }
     let custom = npc.values.tradition;
     if t == Touch::KissLips && !spouse {
         let pull = attraction(society.seed, npc, other, today).max(b.attraction);

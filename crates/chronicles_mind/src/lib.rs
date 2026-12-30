@@ -10,6 +10,7 @@
 //! `chronicles_voice` crate) may phrase replies and propose readings of the
 //! player's words, but only this crate changes state.
 pub mod act;
+mod anew;
 pub mod army;
 pub mod body;
 pub mod bond;

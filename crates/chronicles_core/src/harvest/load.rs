@@ -250,6 +250,20 @@ mod tests {
     }
 
     #[test]
+    fn whoever_begins_anew_has_empty_hands_and_the_books_still_agree() {
+        let (mut world, id) = fixture();
+        for (x, kind) in [(1, Loose::Branch), (2, Loose::Stone), (3, Loose::Clay)] {
+            world.pick(&id, Patch { x, z: 0, kind }, 0, 9);
+        }
+        world.begin_anew(&id).unwrap();
+        assert!(world.harvest.load(&id).is_empty());
+        assert!(world.harvest_valid());
+        assert!(world.character_life(&id).unwrap().is_alive());
+        assert!(world.spatial_state(&id).is_some());
+        assert!(world.begin_anew(&CharacterId::from("nobody")).is_err());
+    }
+
+    #[test]
     fn a_patch_gives_once_until_it_has_grown_again() {
         let (mut world, id) = fixture();
         let near = Patch { x: 8, z: 3, kind: Loose::Clay };

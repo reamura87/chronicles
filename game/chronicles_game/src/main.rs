@@ -36,6 +36,7 @@ mod ground_art;
 mod hamlet;
 mod build;
 mod creation;
+mod anew;
 mod roster;
 mod life;
 mod settings;
@@ -300,6 +301,7 @@ fn main() {
     let debug_001 = terrain::is_debug_001();
     // Every procedural world has a town; only the first night is alone.
     let shown = build::town::wanted();
+    let fresh = anew::wanted();
     let city = !patrol && !legacy && !debug_001 && !terrain::solo();
     if city {
         let (rank, belt) = realm::asked();
@@ -315,7 +317,7 @@ fn main() {
     let (resident_count, start_era) = {
         let mut args = std::env::args().skip(1);
         let mut count = roster::DEFAULT_PROCEDURAL_NPCS;
-        let mut era = if talk::unwed() || talk::guarded() {
+        let mut era = if talk::unwed() || talk::guarded() || fresh.is_some() {
             chronicles_mind::era::Era::Medieval
         } else {
             chronicles_mind::era::Era::Paleolithic
@@ -337,7 +339,7 @@ fn main() {
     };
     let open_creation = !patrol
         && !legacy
-        && !debug_001 && !terrain::solo() && !shown
+        && !debug_001 && !terrain::solo() && !shown && fresh.is_none()
         && !talk::films()
         && !std::env::args().any(|a| {
             a == "--skip-creation" || a.starts_with("--capture") || a.starts_with("--profile")
@@ -355,15 +357,18 @@ fn main() {
     let mut app = App::new();
     let benchmark=(terrain::solo() || city) && std::env::args().any(|a|a=="--profile-gameplay")
         && !std::env::args().any(|a|a.starts_with("--capture"));
+    let wardrobe = studio::Wardrobe::found();
     if !patrol && !legacy && !debug_001 {
+        // Whoever was designed last goes into the woods or the town.
+        let last = wardrobe.last().filter(|_| fresh.is_some()).cloned();
         let (active_roster, proc_sim, mut proc_ctrl, mut proc_village, mut proc_folk) =
             roster::build_procedural_world_with_options(roster::WorldOptions {
                 seed: terrain::land().0,
                 era: start_era,
                 culture: None,
                 resident_count: if terrain::solo() { 1 } else { resident_count },
-                player_name: None,
-                player_male: None,
+                player_name: last.as_ref().map(|d| d.name.clone()),
+                player_male: last.as_ref().map(|d| d.male),
                 city,
             });
         println!(
@@ -474,10 +479,14 @@ fn main() {
         if highland && highlands::preview().snow && std::env::args().any(|arg|arg=="--snowfall-004") {
             initial_weather.preview_snow();
         }
+        if let Some(d) = last {
+            println!("Debug 009/010 | {} memulai tanpa kenalan dan tanpa harta", d.name);
+            app.insert_resource(studio::Edits([(direct::actor(0), d.look)].into()));
+        }
         app.insert_resource(active_roster)
             .insert_resource(save::Slot {
-                directory: if talk::guarded() { "saves/debug-008" } else if talk::unwed() { "saves/debug-007" } else if shown { "saves/debug-005" } else if terrain::solo() { "saves/debug-004" } else { "saves" }.into(),
-                autosave: !benchmark && !shown && !talk::films() && !std::env::args().any(|arg|arg=="--cave-004" || arg=="--mouth-004" || arg=="--highlands-004"),
+                directory: if let Some(start) = fresh { start.directory() } else if talk::guarded() { "saves/debug-008" } else if talk::unwed() { "saves/debug-007" } else if shown { "saves/debug-005" } else if terrain::solo() { "saves/debug-004" } else { "saves" }.into(),
+                autosave: !benchmark && fresh.is_none() && !shown && !talk::films() && !std::env::args().any(|arg|arg=="--cave-004" || arg=="--mouth-004" || arg=="--highlands-004" || arg=="--ui-pictures" || arg.starts_with("--capture")),
                 dirty: false,
                 message: String::new(),
             })
@@ -489,7 +498,7 @@ fn main() {
                 terrain::land().0,
                 start_era,
                 resident_count,
-            ))
+            ).with(wardrobe.last(), open_creation.then(|| save::newest(std::path::Path::new("saves"))).flatten()))
             .insert_resource(market::Player {
                 index: 0,
                 trip: travel::Trip::Hold,
@@ -497,8 +506,10 @@ fn main() {
             })
             .insert_resource(proc_ctrl);
     } else if !patrol && !legacy {
-        roster::Roster::classic().activate();
-        app.init_resource::<roster::Roster>();
+        let mut few = roster::Roster::classic();
+        if std::env::args().any(|a| a == "--era") {few.era = start_era;}
+        few.activate();
+        app.insert_resource(few);
         let pure_debug_002 = terrain::is_debug_002();
         let pure_debug_003 = terrain::is_debug_003();
         simulation.rescale_day(DAY).expect("valid world clock");
@@ -759,14 +770,16 @@ fn main() {
             target: Vec3::new(0.0, 0.0, 0.0),
             distance: if terrain::solo(){9.} else if legacy || patrol || std::env::args().any(|arg|arg=="--water-preview") {13.} else {19.},
         })
+        .insert_resource(wardrobe)
         .init_resource::<PreviewVision>()
-        .add_systems(Startup, (setup_scene, studio::spawn, studio::spawn_generator, studio::spawn_sound, studio::spawn_wheel, vision::spawn_screen, needs::sync_site_props))
+        .add_systems(Startup, (setup_scene, studio::spawn, studio::spawn_generator, studio::spawn_sound, studio::spawn_wheel, studio::spawn_wardrobe, vision::spawn_screen, needs::sync_site_props))
         .add_plugins(PreviewControls)
         .add_plugins(bevy::core_pipeline::experimental::taa::TemporalAntiAliasPlugin)
         .add_plugins(settings::SettingsPlugin)
         .add_plugins((skin::SkinPlugin, hud::HudPlugin))
         .add_plugins(inventory::InventoryPlugin)
-        .add_plugins(creation::CreationPlugin)
+        .add_plugins((creation::CreationPlugin, anew::AnewPlugin))
+        .add_systems(Last, save::leave.run_if(on_event::<AppExit>))
         .add_systems(Update,(planet::atlas::show,landscape::woods::show))
         .add_plugins(overlay::Overlay)
         .run();
@@ -788,7 +801,7 @@ impl Plugin for PreviewControls {
         app.init_resource::<roster::Roster>()
             .init_resource::<timber::Timber>()
             .init_resource::<Assets<bevy::render::mesh::skinning::SkinnedMeshInverseBindposes>>()
-            .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Generator>().init_resource::<studio::Desk>().init_resource::<studio::Mixer>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<figure::blood::Spilt>().init_resource::<Assets<portrait::Portrait>>().init_resource::<Assets<cloth::Cloth>>().init_resource::<Assets<figure::blood::liquid::Blood>>();
+            .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Wardrobe>().init_resource::<studio::Generator>().init_resource::<studio::Desk>().init_resource::<studio::Mixer>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<figure::blood::Spilt>().init_resource::<Assets<portrait::Portrait>>().init_resource::<Assets<cloth::Cloth>>().init_resource::<Assets<figure::blood::liquid::Blood>>();
         let reset = std::env::args().any(|a| a == "--reset");
         if reset {
             app.add_systems(Startup, save::reset_world_save);
@@ -803,7 +816,7 @@ impl Plugin for PreviewControls {
                     .run_if(resource_exists::<Assets<Mesh>>)
                     .run_if(resource_exists::<Assets<StandardMaterial>>),
                 save::handle,
-                (studio::input,studio::generate,studio::sound,studio::mix,gathering::cancel_on_overlay).chain().run_if(resource_exists::<direct::Control>),
+                (studio::input,studio::generate,studio::sound,studio::mix,studio::press,studio::keep,gathering::cancel_on_overlay).chain().run_if(resource_exists::<direct::Control>),
                 (
                     toggle_pause,
                     change_speed,
@@ -836,7 +849,7 @@ impl Plugin for PreviewControls {
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
-                (viewpoint::hint,studio::draw,studio::draw_generator,studio::draw_sound,studio::draw_wheel).chain().run_if(resource_exists::<direct::Control>),
+                (viewpoint::hint,studio::draw,studio::draw_generator,studio::draw_sound,studio::draw_wheel,studio::draw_wardrobe).chain().run_if(resource_exists::<direct::Control>),
             )
                 .chain(),
         );

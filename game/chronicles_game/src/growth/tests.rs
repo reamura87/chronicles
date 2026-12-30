@@ -199,7 +199,11 @@ fn belt_and_skirt_lie_over_every_body() {
                         let by = 1000. * (skin - worn) * out;
                         worst = (
                             by * 0.001,
-                            format!("{by:.1} mm, {what} at {y:.3} of {} {life:?}", p.broad),
+                            format!(
+                                "{by:.1} mm, {what} at {y:.3} of {} {life:?} in {}",
+                                p.broad,
+                                p.set_name()
+                            ),
                         );
                     }
                 };
@@ -338,7 +342,7 @@ fn no_clothes_hide_an_ear() {
         let all = head(&skin);
         wear::hide(&mut skin, p);
         assert!(all > 1000);
-        assert_eq!(head(&skin), all, "{:?}", p.outfit());
+        assert_eq!(head(&skin), all, "{}", p.set_name());
     }
 }
 

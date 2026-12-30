@@ -107,6 +107,13 @@ impl Face {
         let range = 0.33;
         let weight = 1. + range * self.p.value(profile::BROW_WEIGHT);
         let ink = c.hair * 0.36 + tone(0x2f1710) * if self.p.broad { 0.40 } else { 0.50 };
+        // Plucked and dyed, or as fair as the hair of the head and more.
+        let shade = self.p.value(profile::BROW_SHADE);
+        let ink = if shade < 0. {
+            ink.lerp(c.hair * 0.85 + tone(0x5c3c26) * 0.60, -shade)
+        } else {
+            ink * (1. - 0.72 * shade)
+        };
         // The strip stands off the skin enough to clear the ridge.
         let lift = 0.0017;
         for side in [-1., 1.] {

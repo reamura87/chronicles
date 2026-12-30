@@ -295,17 +295,17 @@ fn covered(uv:vec2<f32>,k:Lock)->bool {
     }
     // Locks are made of cords, and each cord ends in a blunt point of its own.
     // Only at its very edge single strands stand out.
-    if abs(at.y)>0.985-0.07*rnd.x || v<0.012*fract(rnd.x*5.+rnd.y) {return false;}
+    // Each strand grows in a place of its own.
+    let grows=fract(rnd.x*5.+rnd.y);
+    if abs(at.y)>0.985-0.07*rnd.x || v<0.075*grows*grows*grows {return false;}
     // Between its root and the tips it is whole, which is most of it.
-    if v>0.045 && v<0.625 {return true;}
+    if v<0.625 {return true;}
     let c=cord(uv,k);
     let end=0.995-0.17*c.z;
     let e=max((v-end+0.20)/0.20,0.);
     if e>=1. {return false;}
     let half=sqrt(1.-e*e)-0.22*rnd.y*smoothstep(0.,0.35,e);
-    // Where it grows it is as round.
-    let r=max((0.045-v)/0.045,0.);
-    return (e<=0. || abs(c.x)<half) && abs(c.x)<=sqrt(1.-r*r);
+    return e<=0. || abs(c.x)<half;
 }
 
 // Brows and lashes keep to the middle of their strip of the atlas.
@@ -969,6 +969,23 @@ fn sunlight(i:u32,n:vec3<f32>,position:vec4<f32>)->f32 {
     return shadows::fetch_directional_shadow(i,position,n,(view.view_from_world*position).z);
 }
 
+// How light the hair is by itself, 0 for black and brown to 1 for white.
+fn paleness(c:vec3<f32>)->f32 {
+    return smoothstep(0.10,0.50,max(c.r,max(c.g,c.b)));
+}
+// Light goes through fair hair and comes out deeper in colour the more of it
+// it has passed. Its shades are honey and ash, where those of dark hair are
+// black. `much` is how much more or less hair it has passed than usual.
+fn steeped(c:vec3<f32>,much:f32)->vec3<f32> {
+    let top=max(max(c.r,max(c.g,c.b)),0.02);
+    let hue=c/top;
+    // Even white hair is a little yellow inside.
+    let deep=pow(min(hue,vec3<f32>(1.,0.985,0.95)),vec3<f32>(0.62));
+    // What has little colour to deepen has the more grey instead.
+    let plain=smoothstep(0.55,0.95,min(hue.g,hue.b));
+    return c*pow(deep*mix(0.80,0.60,plain),vec3<f32>(max(much,-0.5)))*mix(1.,0.92,plain);
+}
+
 // Light glances off a strand all round it, in a band across the lock: once
 // off its surface, white and towards the root, and once from inside, in the
 // colour of the hair and towards the tip.
@@ -980,7 +997,12 @@ fn hair_light(n:vec3<f32>,v:vec3<f32>,t:vec3<f32>,position:vec4<f32>,albedo:vec3
     let first=normalize(t+n*(0.10+0.11*shade));
     let second=normalize(t-n*(0.13-0.11*shade));
     let tint=albedo/max(max(albedo.r,max(albedo.g,albedo.b)),0.02);
-    let depth=sqrt(max(albedo.r,max(albedo.g,albedo.b)));
+    // What is fair already shines by itself. Its bands are narrower, and
+    // broken up from strand to strand.
+    let pale=paleness(albedo);
+    let depth=sqrt(max(albedo.r,max(albedo.g,albedo.b)))*(1.-0.12*pale);
+    let own=clamp(1.+(0.7+0.9*pale)*shade,0.25,2.);
+    let narrow=mix(34.,52.,pale);
     var sum=vec3<f32>(0.);
     for (var i=0u; i<lights.n_directional_lights; i++) {
         let l=lights.directional_lights[i].direction_to_light;
@@ -988,7 +1010,7 @@ fn hair_light(n:vec3<f32>,v:vec3<f32>,t:vec3<f32>,position:vec4<f32>,albedo:vec3
         let h=normalize(l+v);
         let facing=clamp(dot(n,l)*0.8+0.2,0.,1.);
         let through=pow(clamp(-dot(v,l),0.,1.),5.);
-        let lobes=facing*(mix(vec3<f32>(1.),tint,0.35)*0.016*band(first,h,170.)+tint*depth*0.105*band(second,h,34.))
+        let lobes=facing*own*(mix(vec3<f32>(1.),tint,0.35)*(0.018+0.022*pale)*band(first,h,170.)+tint*depth*(0.125+0.150*pale)*band(second,h,narrow))
             +tint*albedo*0.5*through;
         if max(lobes.r,lobes.g)>0.0004 {sum+=c*lobes*sunlight(i,n,position);}
     }
@@ -1212,6 +1234,15 @@ fn scar(p:vec2<f32>,kind:f32,grain:f32)->vec4<f32> {
     let rim=hump((abs(d)-1.9*shown)/(0.8*shown))*ends;
     return vec4<f32>(on,rim,side*(-0.55*on*d/shown));
 }
+// The skin of a face laid flat, in millimetres: `p` is what is seen of it from
+// the front, where all from the temple to the ear lies on one line, and `u`
+// goes on round the side at two fifths of the pace. Without it whatever is
+// fine on the skin would be drawn out into long streaks there.
+fn unrolled(p:vec2<f32>,u:f32)->vec2<f32> {
+    let x=(u-0.5)*190.;
+    return vec2<f32>(p.x+2.5*(x-p.x),p.y);
+}
+
 // Where hair grows out of the forehead: how much of its colour the skin has
 // there, and how much light the hair over it takes. `p` as for `orbit`.
 fn growth(p:vec2<f32>,grain:f32)->vec2<f32> {
@@ -1236,11 +1267,98 @@ fn growth(p:vec2<f32>,grain:f32)->vec2<f32> {
     let full=1.-smoothstep(-2.5,1.8,d);
     return vec2<f32>(max(full,0.75*hair*step(d,end)),shade)*above;
 }
-fn marks(p:vec2<f32>,grain:f32,light:f32)->Marks {
+// What is painted on the skin, `p` in millimetres of the face at rest: its
+// colour, and how much of it there is.
+fn daub(p:vec2<f32>,grain:f32)->vec4<f32> {
+    let all=i32(living.born[1].w+0.5);
+    let kind=all%10;
+    let dye=(all/10)%10;
+    let lids=all/100;
+    let x=abs(p.x);
+    let y=p.y;
+    // Drawn by hand: no edge is straight, and the skin shows through it.
+    let hand=cloud(p*0.23+living.lids.w*31.);
+    let dry=cloud(p*vec2<f32>(0.9,1.3)+4.).x*(1.-smoothstep(0.5,1.5,grain));
+    let soft=0.30+0.7*grain;
+    var out=vec4<f32>(0.);
+    if kind>0 {
+        // How far inside what is painted a point lies.
+        var d=-9.;
+        let w=1.3*hand.x;
+        if kind==1 {
+            let s=y+19.-0.26*(x-46.);
+            let ends=min(x-33.-2.*hand.y,67.-x);
+            d=min(max(2.5-abs(s+2.),2.5-abs(s+11.5)),ends);
+        } else if kind==2 {
+            d=min(9.5+0.05*x-abs(y-1.5),72.-x);
+        } else if kind==3 {
+            let s=min(x,abs(x-8.5));
+            d=min(1.35-s,min(-78.5-y,y+112.-0.4*x));
+        } else if kind==4 {
+            // Over the brows, and down the cheeks from the corner of the eye.
+            for (var i=0;i<5;i++) {
+                let k=f32(i);
+                let brow=vec2<f32>(9.+9.5*k,25.5+4.2*sin(0.62*k+0.5)-0.45*k*k);
+                let cheek=vec2<f32>(39.+3.2*k,-17.-7.2*k);
+                d=max(d,1.75-distance(vec2<f32>(x,y),brow));
+                if i<3 {d=max(d,1.75-distance(vec2<f32>(x,y),cheek));}
+            }
+        } else if kind==5 {
+            d=max(3.3-distance(p,vec2<f32>(0.,33.)),min(1.15-x,min(26.-y,y-3.)));
+        } else {
+            d=min(-15.+0.10*x-y+1.5*hand.y,y+122.);
+        }
+        let much=smoothstep(-soft,soft,d+w*0.6);
+        var tint=vec3<f32>(0.72,0.69,0.62);
+        if dye==1 {tint=vec3<f32>(0.36,0.205,0.070);}
+        if dye==2 {tint=vec3<f32>(0.205,0.040,0.022);}
+        if dye==3 {tint=vec3<f32>(0.035,0.085,0.21);}
+        if dye==4 {tint=vec3<f32>(0.020,0.018,0.017);}
+        out=vec4<f32>(tint,much*clamp(select(0.80,0.66,kind==6||kind==2)+0.6*dry+0.35*hand.x+0.25*cloud(p*0.09+7.).x,0.,0.94));
+    }
+    if lids>0 && x>10. && x<58. && y>-16. && y<20. {
+        let t=(x-31.)/13.5;
+        let c=clamp(t,-1.,1.);
+        let arc=sqrt(max(1.-c*c,0.));
+        let u=y-1.35*c-4.7*arc;
+        let v=1.35*c-4.3*arc-y;
+        let inside=smoothstep(-1.12,-0.80,t)*(1.-smoothstep(0.96,1.14,t));
+        let upper=step(1.35*c,y);
+        var much=0.;
+        var tint=vec3<f32>(0.012,0.011,0.012);
+        if lids<4 {
+            // Powder on the lid, as far as a little over its fold.
+            let fold=living.lids.x+1.28*c-3.52*c*c-living.lids.y*(1.38+0.76*c);
+            much=0.72*upper*smoothstep(-1.10,-0.5,t)*(1.-smoothstep(0.85,1.30,t))*(1.-smoothstep(-1.,4.2,y-fold));
+            tint=vec3<f32>(0.33,0.085,0.030);
+            if lids==2 {tint=vec3<f32>(0.030,0.150,0.105);}
+            if lids==3 {tint=vec3<f32>(0.130,0.025,0.070);}
+            much*=0.90+0.4*dry;
+        } else {
+            let thick=select(select(1.5,1.9,lids==5),2.3,lids==6)*(0.62+0.38*smoothstep(-0.8,0.7,t));
+            much=0.92*inside*max(upper*(1.-smoothstep(thick-soft,thick+soft,u)),
+                (1.-upper)*(1.-smoothstep(0.7-soft,0.9+soft,v))*0.85);
+            if lids==5 {
+                // The line goes on past the corner, and up.
+                let s=x-43.;
+                let way=abs(y-1.6-0.42*s);
+                much=max(much,0.92*smoothstep(-1.5,0.5,s)*(1.-smoothstep(8.,9.,s))
+                    *(1.-smoothstep(-soft,soft,way-1.25*(1.-s/9.))));
+            }
+            if lids==6 {
+                let haze=exp(-max(u,0.)/3.2)*upper+exp(-max(v,0.)/2.6)*(1.-upper);
+                much=max(much,0.74*haze*smoothstep(-1.25,-0.6,t)*(1.-smoothstep(0.9,1.5,t)));
+            }
+        }
+        out=vec4<f32>(mix(out.rgb,tint,much/max(max(much,out.a),1e-4)),max(much,out.a));
+    }
+    return out;
+}
+fn marks(p:vec2<f32>,flat:vec2<f32>,grain:f32,light:f32)->Marks {
     let x=abs(p.x);
     let y=p.y;
     let own=living.lids.w;
-    let at=p+vec2<f32>(own*71.,own*37.);
+    let at=flat+vec2<f32>(own*71.,own*37.);
     let wide=cloud(at*0.10).x;
     let mid=cloud(at*0.31).x;
     let near=1.-smoothstep(0.55,1.3,grain);
@@ -1264,7 +1382,7 @@ fn marks(p:vec2<f32>,grain:f32,light:f32)->Marks {
     // Whoever wants them has them on darker skin too.
     let fair=max(smoothstep(0.07,0.24,light),0.7*max(living.born[0].x,0.));
     if grain<1.6 && fair>0. {
-        let f=min(freckles(p,4.6,0.75*much,grain)+freckles(p+31.,2.9,0.95*much,grain),1.);
+        let f=min(freckles(flat,4.6,0.75*much,grain)+freckles(flat+31.,2.9,0.95*much,grain),1.);
         out.tint*=vec3<f32>(1.)-vec3<f32>(0.25,0.45,0.55)*f*fair;
     }
     let count=u32(moved(1.+4.99*fract(own*3.7),living.born[0].y,11.));
@@ -1442,8 +1560,18 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
     var mask=15u;
     let dx=dpdx(uv);
     let dy=dpdy(uv);
-    let wx=dpdx(in.world_position.xyz);
-    let wy=dpdy(in.world_position.xyz);
+    // The ways to the left and up on the skin. They come from its rounded
+    // normal and not from the triangle a pixel lies in: those are flat, and
+    // where two of them met all fine relief would break along a line.
+    var level=array<vec3<f32>,2>(vec3<f32>(1.,0.,0.),vec3<f32>(0.,1.,0.));
+#ifdef VERTEX_TANGENTS
+    {
+        let n=normalize(in.world_normal);
+        let t=in.world_tangent.xyz;
+        level[0]=normalize(t-n*dot(t,n)+vec3<f32>(1e-6,0.,0.));
+        level[1]=cross(n,level[0]);
+    }
+#endif
     var tear=Water(vec2<f32>(0.),0.,0.,0.);
     var film=pbr;
     var bare=1.;
@@ -1554,22 +1682,43 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
                 if apart>0. {
                 let c=cord(uv,k);
                 let deep=smoothstep(0.45,1.,abs(c.x));
-                shade+=apart*(0.85*(c.z-0.5)+0.75*(1.-c.x*c.x)-0.10);
-                pit=select(0.74,0.34,whole)*apart*deep*deep;
-                pbr.N=normalize(pbr.N+0.85*apart*c.x*cross(pbr.N,along));
-                // And finer ones within, as long as those can be seen.
-                let g=c.x*3.4+c.y*11.+0.5*sin(uv.y*3.+c.y);
-                let fine=1.-smoothstep(0.22,0.45,10.*k.grain/k.count);
+                shade+=apart*(0.85*(c.z-0.5)+0.62*(1.-c.x*c.x)-0.06);
+                pit=select(0.66,0.34,whole)*apart*deep*deep;
+                pbr.N=normalize(pbr.N+0.62*apart*c.x*cross(pbr.N,along));
+                // Wisps lie in each cord, and thinner ones in those, as long as
+                // they can be seen. They wind, so that no line runs all along.
                 let own=k.tile*7.;
-                let d=hash3(vec2<f32>(floor(g)+91.,own)).x;
-                let e=hash3(vec2<f32>(floor(g)+92.,own)).x;
-                shade+=0.45*fine*(mix(d,e,smoothstep(0.2,0.8,fract(g)))-0.5);
+                var way=c.x*2.6+c.y*11.+0.45*sin(uv.y*3.4+c.y)+0.16*sin(uv.y*8.3+c.y*2.7);
+                var many=2.6;
+                var much=0.95;
+                for (var i=0;i<3;i++) {
+                    let fine=1.-smoothstep(0.20,0.50,many*k.grain/k.count*k.cords);
+                    if fine>0. {
+                        let id=floor(way);
+                        let h=fract(way);
+                        let d=hash3(vec2<f32>(id+91.+37.*f32(i),own)).x;
+                        let e=hash3(vec2<f32>(id+92.+37.*f32(i),own)).x;
+                        shade+=much*fine*(mix(d,e,smoothstep(0.25,0.75,h))-0.5);
+                        // A thin dark line where one goes under the next.
+                        shade-=0.30*much*fine*(hump((h-0.5)/0.16)*step(0.5,d)-0.14);
+                    }
+                    way=way*2.7+0.35*sin(uv.y*(5.+3.*f32(i))+way);
+                    many*=2.7;
+                    much*=0.86;
+                }
                 }
             }
             pbr.N=normalize(pbr.N+0.30*seen*(fract(at)-0.5)*cross(pbr.N,along));
         }
-        pbr.material.base_color*=vec4<f32>(vec3<f32>(1.)+clamp(shade,-1.4,1.4)*vec3<f32>(0.42,0.39,0.35),1.);
-        pbr.material.base_color*=vec4<f32>(vec3<f32>(1.)-pit*vec3<f32>(0.94,1.,1.),1.);
+        let pale=paleness(pbr.material.base_color.rgb);
+        // Fair hair shows its shape by its shades alone, for it has no dark
+        // of its own: deep at the root, in the gaps and on the strands below.
+        let root=select(1.-smoothstep(0.02,0.42,uv.y),0.35,in.color.a>1.5);
+        let steep=0.55+1.25*root-1.8*clamp(shade,-1.2,0.9)+2.4*pit;
+        let fair=steeped(pbr.material.base_color.rgb*0.53,steep);
+        let dark=pbr.material.base_color.rgb*(vec3<f32>(1.)+clamp(shade,-1.4,1.4)*vec3<f32>(0.42,0.39,0.35));
+        pbr.material.base_color=vec4<f32>(mix(dark,fair*(1.+0.44*clamp(shade,-1.4,1.4)),pale),1.);
+        pbr.material.base_color*=vec4<f32>(vec3<f32>(1.)-pit*mix(vec3<f32>(0.94,1.,1.),vec3<f32>(0.62,0.72,0.82),pale),1.);
         pbr.material.perceptual_roughness=0.72;
         reflection=hair_light(pbr.N,pbr.V,along,in.world_position,pbr.material.base_color.rgb,shade)*(1.-pit);
     } else {
@@ -1620,7 +1769,10 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
             // derivative. Subpixel pores fade out before any hashing.
             let slope=tan(clamp((uv.y-0.5)/0.3,-1.44,1.44));
             let scale=select(vec2<f32>(658.,275.),vec2<f32>(190.,73.333*(1.+slope*slope)),face);
-            let size=footprint*scale;
+            var size=footprint*scale;
+#ifdef VERTEX_UVS_B
+            if face && in.uv_b.y>-150. {size.x=fwidth(unrolled(in.uv_b,uv.x).x);}
+#endif
             // Skip the detail outside the lip rings and below pixel resolution.
             if lip>0.01 && size.x<0.45 {
                 let mm=vec2<f32>((uv.x-0.5)*190.,22.*slope+44.);
@@ -1642,7 +1794,10 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
             let resolve=(1.-smoothstep(0.115,0.465,max(size.x,size.y)))
                 *select(1.,smoothstep(0.045,0.10,uv.y),face);
             if resolve>0. && softness>0. {
-                let mm=select(uv*scale,vec2<f32>(uv.x*190.,22.*slope),face);
+                var mm=select(uv*scale,vec2<f32>(uv.x*190.,22.*slope),face);
+#ifdef VERTEX_UVS_B
+                if face && in.uv_b.y>-150. {mm.x=unrolled(in.uv_b,uv.x).x+95.;}
+#endif
                 let p=mat2x2<f32>(1.27,0.64,-0.64,1.27)*mm
                     +0.34*sin(mm.yx*0.89+mm*0.31);
                 var fine=1.;
@@ -1682,8 +1837,8 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
                 let much=2.*min(in.color.a-1.,0.5)*(1.-smoothstep(4.,9.,max(length(px),length(py))));
                 let own=muscles(p);
                 let slope=vec2<f32>(muscles(p+vec2<f32>(1.,0.)).x,muscles(p+vec2<f32>(0.,1.)).x)-own.x;
-                let ex=normalize((wx*py.y-wy*px.y)/det);
-                let ey=normalize((wy*px.x-wx*py.x)/det);
+                let ex=level[0];
+                let ey=level[1];
                 pbr.N=normalize(pbr.N-(ex*slope.x+ey*slope.y)*much);
                 pbr.material.base_color*=vec4<f32>(vec3<f32>(1.)-vec3<f32>(0.62,1.,1.04)*own.y*much,1.);
                 // Drawn tight over muscle the skin shines a little more.
@@ -1700,22 +1855,21 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
                 let much=2.*(in.color.a-1.)*smoothstep(-201.,-212.,p.y);
                 let own=bones(p);
                 let slope=vec2<f32>(bones(p+vec2<f32>(1.,0.)).x,bones(p+vec2<f32>(0.,1.)).x)-own.x;
-                let ex=normalize((wx*py.y-wy*px.y)/det);
-                let ey=normalize((wy*px.x-wx*py.x)/det);
+                let ex=level[0];
+                let ey=level[1];
                 pbr.N=normalize(pbr.N-(ex*slope.x+ey*slope.y)*much);
                 pbr.material.base_color*=vec4<f32>(vec3<f32>(1.)-vec3<f32>(0.7,1.,1.)*own.y*much,1.);
             }
         }
         if face && in.uv_b.y>-150. {
             let p=in.uv_b;
-            let px=dpdx(p);
-            let py=dpdy(p);
-            let grain=max(length(px),length(py));
-            let det=px.x*py.y-px.y*py.x;
-            let front=smoothstep(0.4,0.6,in.color.a)*softness;
-            if front>0. && grain<3. && abs(det)>1e-7 {
+            let flat=unrolled(p,uv.x);
+            let grain=max(length(dpdx(flat)),length(dpdy(flat)));
+            // It fades towards the ear, with no line where it ends.
+            let front=smoothstep(0.02,0.9,in.color.a)*softness;
+            if front>0. && grain<3. {
                 let x=abs(p.x);
-                let own=p+vec2<f32>(living.lids.w*61.,living.lids.w*23.);
+                let own=flat+vec2<f32>(living.lids.w*61.,living.lids.w*23.);
                 // Blood and pigment lie unevenly under the skin.
                 let wide=cloud(own/9.);
                 let small=cloud(own/2.7+7.);
@@ -1730,10 +1884,10 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
                 // Oil takes a little of the colour of what is under it.
                 pbr.material.metallic=0.12*(1.+0.8*living.born[0].w)*min(shine,1.)*front;
                 pbr.material.reflectance=mix(pbr.material.reflectance,vec3<f32>(0.62),min(shine,1.)*front);
-                let ex=normalize((wx*py.y-wy*px.y)/det);
-                let ey=normalize((wy*px.x-wx*py.x)/det);
+                let ex=level[0];
+                let ey=level[1];
                 var slope=vec2<f32>(0.);
-                let mine=marks(p,grain,dot(pbr.material.base_color.rgb,vec3<f32>(0.30,0.59,0.11)));
+                let mine=marks(p,flat,grain,dot(pbr.material.base_color.rgb,vec3<f32>(0.30,0.59,0.11)));
                 pbr.material.base_color*=vec4<f32>(mix(vec3<f32>(1.),mine.tint,front),1.);
                 pbr.material.perceptual_roughness=clamp(pbr.material.perceptual_roughness+mine.rough*front,0.2,1.);
                 slope+=mine.slope;
@@ -1790,7 +1944,7 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
             pbr.material.perceptual_roughness=clamp(pbr.material.perceptual_roughness+0.10*much*own.y,0.2,1.);
             pbr.material.reflectance*=1.-0.45*much;
             if abs(det)>1e-7 {
-                let ex=normalize((wx*py.y-wy*px.y)/det);
+                let ex=level[0];
                 pbr.N=normalize(pbr.N-ex*(own.z*much));
             }
         }
@@ -1799,6 +1953,18 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
             pbr.material.base_color*=vec4<f32>(mix(vec3<f32>(1.),modelled(in.uv_b),much),1.);
             // The walls of the nose are matt; its back and its wings shine.
             pbr.material.reflectance*=1.-0.6*much*hump((abs(in.uv_b.x)-13.)/5.5)*hump((in.uv_b.y+16.)/17.);
+        }
+        if face && living.born[1].w>0.5 && in.uv_b.y>-150. {
+            let p=in.uv_b;
+            let there=smoothstep(0.4,0.6,in.color.a)*(1.-smoothstep(0.1,0.4,in.color.a-1.));
+            let own=daub(p,max(length(dpdx(p)),length(dpdy(p))));
+            let much=own.a*there;
+            // Dry earth in fat: it hides the skin and hardly shines.
+            pbr.material.base_color=vec4<f32>(mix(pbr.material.base_color.rgb,own.rgb,much),1.);
+            pbr.material.perceptual_roughness=mix(pbr.material.perceptual_roughness,0.78,much);
+            pbr.material.reflectance*=1.-0.45*much;
+            pbr.material.metallic*=1.-much;
+            softness*=1.-0.6*much;
         }
         if living.tone.x+living.tone.y+living.tone.z>0. && (face || body) {
             let front=smoothstep(0.4,0.6,in.color.a);
@@ -1814,8 +1980,8 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
             let det=px.x*py.y-px.y*py.x;
             if creased && face && front>0. && grain<4. && abs(det)>1e-7 {
                 let f=folds(p,grain);
-                let ex=normalize((wx*py.y-wy*px.y)/det);
-                let ey=normalize((wy*px.x-wx*py.x)/det);
+                let ex=level[0];
+                let ey=level[1];
                 let much=front*(1.-smoothstep(2.6,4.,grain));
                 pbr.N=normalize(pbr.N-(ex*f.slope.x+ey*f.slope.y)*much);
                 let deep=min(f.depth,0.9)*much;
@@ -1829,8 +1995,8 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
                 tear.lens*=front;
                 tear.shade*=front;
                 // The directions one millimetre of the face goes in, on the skin.
-                let ex=normalize((wx*py.y-wy*px.y)/det);
-                let ey=normalize((wy*px.x-wx*py.x)/det);
+                let ex=level[0];
+                let ey=level[1];
                 let tilt=(ex*tear.slope.x+ey*tear.slope.y)*front;
                 // The water has a mirror of its own, over the skin that is
                 // seen through it.
@@ -1856,8 +2022,8 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
             if thick>0.004 && abs(det)>1e-9 {
                 // It stands on the skin with a surface of its own, as a tear
                 // does, only that hardly any light comes back from below.
-                let ex=normalize((wx*py.y-wy*px.y)/det);
-                let ey=normalize((wy*px.x-wx*py.x)/det);
+                let ex=level[0];
+                let ey=level[1];
                 let h=clamp(0.6*grain,0.12,1.2);
                 let slope=vec2<f32>(blood(mm+vec2<f32>(h,0.),at+ex*h*0.001,seen,grain)-thick,
                     blood(mm+vec2<f32>(0.,h),at+ey*h*0.001,seen,grain)-thick)/h;

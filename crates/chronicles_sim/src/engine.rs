@@ -535,6 +535,11 @@ impl SimulationEngine {
         Ok(true)
     }
 
+    /// See [`chronicles_core::WorldState::begin_anew`].
+    pub fn begin_anew(&mut self, id: &chronicles_ids::CharacterId) -> Result<(), SimulationError> {
+        Ok(self.world.begin_anew(id)?)
+    }
+
     pub fn relocate_debug(&mut self,actor:&chronicles_ids::CharacterId,to:chronicles_core::GroundPoint,
         area:&chronicles_core::WalkArea)->Result<bool,SimulationError>{
         if self.is_paused(){return Ok(false);}

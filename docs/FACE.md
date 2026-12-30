@@ -4,7 +4,9 @@ Use **F2** to inspect the selected resident, **Tab** to change residents and **B
 
 ## Character Studio
 
-The tabs stand in two rows: **Eyes**, **Brow**, **Nose**, **Mouth**, **Jaw** and **Skin** for the face, and **Hair**, **Colour**, **Body**, **Dress**, **Life** and **Voice** under them. Select one with the mouse or **Page Up / Page Down**. [BODY.md](BODY.md#the-studios-life-page) describes the last one. Scroll the wheel over the panel to reveal more controls. Arrow up and down select a row, left and right change it. The active row stays visible when navigating with the keyboard. Drag a slider to set its value. **Home** resets the selected resident. **F5** saves.
+The tabs stand in two rows: **Eyes**, **Brow**, **Nose**, **Mouth**, **Jaw** and **Skin** for the face, and **Hair**, **Colour**, **Body**, **Dress**, **Life** and **Voice** under them. Select one with the mouse or **Page Up / Page Down**. [BODY.md](BODY.md#the-studios-life-page) describes the last one. Scroll the wheel over the panel to reveal more controls. Arrow up and down select a row, left and right change it. The active row stays visible when navigating with the keyboard. Drag a slider to set its value. **Home** resets the selected resident. **Esc** closes the studio and keeps everything that was changed; **Kembalikan** takes back what was changed since it was opened.
+
+The row of faces below holds designs for later. **Simpan** puts the one in view into the place that is lit, or else into the first free one. A click on a face puts it on, and a click on a free place saves there. The same row stands below the character screen (**F4**), which opens with the design that was made last. All of them are in `saves/characters.json`, apart from the worlds.
 
 Over the canvas, scroll to zoom around the pointer. Hold the middle mouse button and drag horizontally or vertically to orbit. A drag that starts on a panel leaves the camera alone. **C** recentres the camera without changing the profile or time of day. Face, Body, Hair and the eye inspection each keep their own zoom until you recenter or exit. At high magnification the field of view narrows so the camera stays outside the model.
 
@@ -331,3 +333,11 @@ cargo test --locked -p chronicles_game figure::
 ```
 
 The offline converter uses Python's standard library. It selects HM08 head quads, removes the socket and throat interiors, registers each morph to the eye line and chin, aligns lid and lip margins, diffuses corrections over neighbouring edges and resamples a meridian of the eye mesh. Head coordinates use hundredths of a millimetre. The companion script `tools/convert_body.py` uses the source joint centres to retarget the arms, aligns the feet to the gait rig and reuses the head indices at the neck. Body coordinates use tenths of a millimetre. The conversion depends on the source vertex numbering. Check the listed blobs before substituting another topology.
+
+## Clothes and headwear in the studio
+
+The **Dress** page sets the ready set, headwear, what is worn over it, the cloak, sleeves, skirt length, pattern, dye, belt and jewellery. Each can be combined with every other. The screen where a world begins offers the set, the headwear, the outer layer and the cloak. See Stage 63 in [MIGRATION_STATUS.md](MIGRATION_STATUS.md).
+
+## Paint and dyed hair
+
+The **Eyes** page has paint for the lids and kohl, **Brow** the shade of the brows, **Hair** streaks and the colour of the ends, and **Skin** six ways to paint a face in five colours of earth, woad and soot. T on the Skin page leaves most faces bare. See Stage 64 in [MIGRATION_STATUS.md](MIGRATION_STATUS.md).

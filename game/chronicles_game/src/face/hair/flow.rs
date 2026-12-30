@@ -55,6 +55,8 @@ pub(super) struct Path {
     pub among: bool,
     /// How dark it lies under the others.
     pub shade: f32,
+    /// Combed back: it comes out of the skin or from under others slowly.
+    pub hairline: bool,
 }
 
 fn dir(a: f32, bend: f32) -> Vec3 {
@@ -192,6 +194,15 @@ impl Design {
         Vec3::new(s, c * along.cos(), c * along.sin())
     }
 
+    /// Where hair that is combed back grows at `a` round the head: a little
+    /// under the hairline, where the skin still covers it.
+    fn edge(&self, comb: &Comb, a: f32) -> Vec3 {
+        dir(
+            a,
+            (hairline(a) - comb.receded).min(self.line(a)) + 0.02 + 0.006 * (a * 23.).sin(),
+        )
+    }
+
     /// How far below the eyes the hair at `a` round the head ends.
     fn hem(&self, a: f32) -> f32 {
         blend(self.sides, self.back, ramp((a.abs() - 1.30) / 0.85))
@@ -297,6 +308,19 @@ impl Design {
             } + 16. * self.stand * r(8);
             path.among = down > 0.08;
             path.high = !under && along > -0.40 && a < 2.7 || under && i < 5;
+            if self.slick > 0.5 && a < 1.72 {
+                // Combed back, the temples go the same way as the front.
+                path.root = self.edge(comb, side * a);
+                let level = 0.55 * hairline(a) + 0.45 * arc - 0.14 - 0.12 * r(15);
+                // The first of them still go up with the front.
+                let high = blend(0.80, level, ramp((a - 0.84) / 0.50));
+                path.bow = dir(side * (0.5 * (a + end) + 0.1), high);
+                path.hairline = true;
+                path.among = false;
+                path.measure();
+            }
+            // Nor is it seen to begin on top of what is combed over it.
+            path.hairline |= self.slick > 0.5;
             path.shade = if under { 0.80 } else { 0.90 + 0.22 * r(9) };
             plan.push((
                 Lock {
@@ -379,7 +403,7 @@ impl Design {
             };
             let root = (self.parting(along) + Vec3::X * (side * 0.02)).normalize();
             let root = if back {
-                dir(side * (0.03 + 0.98 * f), 1.17 - 0.03 * r(4) + 0.12 * f)
+                self.edge(comb, side * (0.03 + 0.98 * f))
             } else {
                 root
             };
@@ -387,6 +411,8 @@ impl Design {
             if back {
                 // Close over the top, side by side.
                 path.bow = dir(side * (0.6 + 1.2 * f), 0.16 + 0.62 * f);
+                path.hairline = true;
+                path.measure();
             } else if open && bang {
                 // The first of it follows the hairline, so that no scalp
                 // shows between the hair and the forehead.
@@ -508,7 +534,13 @@ impl Lock {
             (7.0 + 4.5 * comb.volume) * (PI * (s / 1.35).min(1.)).sin() * (1. - 0.6 * path.close);
         // It comes out from under what lies on the scalp: a root that is seen
         // whole looks glued on.
-        let mut lift = blend(-4.5, 4.4, ramp(s * 6.5)) + (self.lift - 4.4) * ramp(s * 1.05) + body;
+        let mut lift = if path.hairline {
+            // Out of the skin at a low angle, all of them alike, so that they
+            // make one line there and no step.
+            blend(-7. - 8. * path.root.z.max(0.), 4.4, ramp(s * 2.7)) + body * ramp(s * 1.7)
+        } else {
+            blend(-4.5, 4.4, ramp(s * 6.5)) + body
+        } + (self.lift - 4.4) * ramp(s * 1.05);
         let tip = ramp((t - 0.45) / 0.55);
         // Locks wind over and under each other on their way.
         let winds = s * 118. / 26. + self.phase;

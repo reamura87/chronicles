@@ -57,6 +57,10 @@ pub struct SoulRules {
     pub courtship_attraction: f32,
     /// Mutual affection needed before a proposal.
     pub proposal_affection: f32,
+    /// Whether two men or two women can be a couple. In the game itself a
+    /// couple is a man and a woman; whoever builds on it may choose.
+    #[serde(default)]
+    pub same_sex_couples: bool,
     /// Desperation needed before theft is weighed against conscience.
     pub theft_desperation: f32,
     /// Ruler approval below which unrest grows.
@@ -479,6 +483,7 @@ impl Default for SoulRules {
             yearly_birth_chance: 0.32,
             courtship_attraction: 0.45,
             proposal_affection: 0.62,
+            same_sex_couples: false,
             theft_desperation: 0.6,
             unrest_approval: 0.35,
             scheme_leak: 0.03,

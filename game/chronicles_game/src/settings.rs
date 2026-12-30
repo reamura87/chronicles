@@ -249,6 +249,8 @@ enum ActionBtn {
     SetGlow(Glow),
     ToggleNpcChat,
     ToggleNeuralAnim,
+    /// Begin anew. The first press asks, the second does it.
+    Anew(anew::Start),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -262,6 +264,11 @@ struct NeuralAnimLabel;
 
 #[derive(Component)]
 struct MuteLabel;
+
+#[derive(Component)]
+struct AnewLabel;
+
+const ANEW: &str = "Debug: reset karakter";
 
 const PANEL_BG: Tone = Tone::Sheet { fold: 0 };
 const BTN_BG: Tone = Tone::Button;
@@ -514,6 +521,34 @@ fn spawn_menu(mut commands: Commands) {
                         });
                     });
 
+                    // For trying the game from nothing.
+                    card.spawn(Node {
+                        width: Val::Percent(100.0),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn((
+                            AnewLabel,
+                            Text::new(ANEW),
+                            TextFont {
+                                font_size: 13.0,
+                                ..default()
+                            },
+                            TEXT_MUTED,
+                        ));
+                        row.spawn(Node {
+                            column_gap: Val::Px(6.0),
+                            ..default()
+                        })
+                        .with_children(|b| {
+                            use anew::Start;
+                            spawn_small_btn(b, "Di hutan", ActionBtn::Anew(Start::Woods), BTN_BG);
+                            spawn_small_btn(b, "Di kota", ActionBtn::Anew(Start::Town), BTN_BG);
+                        });
+                    });
+
                     // Footer
                     card.spawn(Node {
                         width: Val::Percent(100.0),
@@ -654,6 +689,11 @@ fn handle_input(
     actions: Query<(&Interaction, &ActionBtn), Changed<Interaction>>,
     tracks: Query<(&Interaction, &SliderKind, &ComputedNode, &GlobalTransform)>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    (mut fresh, mut asked, mut anew_lbl): (
+        Option<ResMut<anew::Anew>>,
+        Local<Option<anew::Start>>,
+        Query<&mut Text, With<AnewLabel>>,
+    ),
 ) {
     if editor.is_some_and(|e| e.open)
         || talk.is_some_and(|t| t.still())
@@ -741,10 +781,29 @@ fn handle_input(
                 settings.npc_chat_active = !settings.npc_chat_active;
                 dirty = true;
             }
+            ActionBtn::Anew(start) => {
+                if *asked == Some(start) {
+                    if let Some(fresh) = fresh.as_deref_mut() {
+                        fresh.0 = Some(start);
+                    }
+                    settings.open = false;
+                }
+            }
             ActionBtn::ToggleNeuralAnim => {
                 settings.neural_animation = !settings.neural_animation;
                 dirty = true;
             }
+        }
+    }
+
+    let pressed = actions.iter().find(|(i, _)| **i == Interaction::Pressed);
+    if let Some((_, action)) = pressed {
+        *asked = match *action {
+            ActionBtn::Anew(start) if settings.open => Some(start),
+            _ => None,
+        };
+        for mut t in &mut anew_lbl {
+            t.0 = if asked.is_some() { "Semua kenalan hilang. Klik lagi!" } else { ANEW }.into();
         }
     }
 

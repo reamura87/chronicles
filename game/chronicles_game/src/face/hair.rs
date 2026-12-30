@@ -161,6 +161,9 @@ struct Comb {
     color: Vec3,
     /// Hair cut down to the skin, which shows through it.
     stubble: Vec3,
+    /// Locks of another colour, and what the ends are like: -1 to 1.
+    streaks: f32,
+    ends: f32,
     volume: f32,
     length: f32,
 }
@@ -185,6 +188,8 @@ impl Comb {
                 },
                 |d| 0.55 * d.part,
             ),
+            streaks: p.value(profile::STREAKS),
+            ends: p.value(profile::ENDS),
             volume: p.value(profile::VOLUME),
             length: p.value(profile::LENGTH),
             forehead: p.value(4) * 6.,
@@ -198,6 +203,28 @@ impl Comb {
                 mixed * mixed
             },
         }
+    }
+
+    /// The colour of a lock `t` of the way down, `own` from 0 to 1 its own.
+    fn dyed(&self, own: f32, t: f32) -> Vec3 {
+        let turned = |color: Vec3, much: f32| {
+            if much > 0. {
+                // Bleached hair turns golden before it turns pale.
+                let light = color * 1.25 + tone(0xa88a66) * 0.50;
+                color.lerp(light.min(tone(0xe2cda4)).max(color), 0.85 * much)
+            } else {
+                color * (1. + 0.80 * much)
+            }
+        };
+        let mut color = self.color;
+        if self.streaks != 0. && own < 0.16 + 0.26 * self.streaks.abs() {
+            color = turned(color, self.streaks * (0.55 + 0.45 * ramp(t * 4.)));
+        }
+        if self.ends != 0. {
+            // Not all begin at the same height.
+            color = turned(color, self.ends * ramp((t - 0.26 - 0.24 * own) / 0.55));
+        }
+        color
     }
 
     /// Whether it is worn as it was cut to be.
@@ -841,6 +868,7 @@ impl Lock {
         let random = |k| comb.noise(id * 37 + k);
         let nx = self.segments(fine);
         let start = m.xyz.len();
+        let own = random(5);
         // Combed hair is of one colour; only tufts are told apart by theirs.
         let shade = if comb.stands() {
             0.93 + 0.10 * random(1)
@@ -923,6 +951,9 @@ impl Lock {
             };
             (point, side * c + normal * s, normal * c - side * s, width)
         });
+        // What is a strand and what is not stays the same however it is worn.
+        let edge = self.path.is_some_and(|path| path.hairline);
+        let combed = edge && !self.gathers(comb.way);
         grid(m, nx, steps, strands, |u, t| {
             let j = (t * steps as f32).round() as usize;
             let (t, (point, across, outer, width)) = (places[j], rows[j]);
@@ -932,6 +963,8 @@ impl Lock {
             } else {
                 width * if self.path.is_some() { 0.34 } else { 0.18 } * (1. - s * s)
             };
+            // Flat where the skin cuts it off.
+            let ridge = if combed { ridge * ramp(t * 5.) } else { ridge };
             let tip = ramp((t - 0.71) / 0.29);
             let stray = if fine {
                 (PI * t).sin() * 0.7 + (t * 7. + self.phase).sin() * 0.4 * t
@@ -945,12 +978,19 @@ impl Lock {
             // as dark as the roots of long hair.
             let root = if comb.stands() { 0.86 } else { 0.74 };
             let depth = (root + (1.02 - root) * ramp(t * 3.6)) * (1. + 0.12 * tip);
-            let pigment = comb.color * shade * depth * (1. - 0.08 * s * s);
+            let pigment = comb.dyed(own, t) * shade * depth * (1. - 0.08 * s * s);
             (
                 p,
                 pigment,
                 u0 + u * u_width,
-                if fine { t * 0.65 } else { t },
+                if fine {
+                    t * 0.65
+                } else if edge {
+                    // The strands begin where they come out of the skin.
+                    ((t - 0.030) / 0.970).max(0.)
+                } else {
+                    t
+                },
             )
         });
         // Locks that lie beside each other shine as one: each takes the light
@@ -1416,7 +1456,7 @@ impl Comb {
                     m.normals.push(n.to_array());
                     m.across.push(flat.extend(1.).to_array());
                     m.colors
-                        .push((self.color * shade * 1.04).extend(COMBED).to_array());
+                        .push((self.dyed(0.5, t) * shade * 1.04).extend(COMBED).to_array());
                     // A quarter of a tile: strands as thick as elsewhere.
                     m.uv.push(Surface::Hair.uv(0.02 + 0.06 * (s + u * 0.98), t));
                     if j < ROWS && i < ROUND {

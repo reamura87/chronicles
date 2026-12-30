@@ -12,6 +12,7 @@ mod panel;
 mod sound;
 #[cfg(test)]
 mod tests;
+mod wardrobe;
 mod wheel;
 pub(super) use gallery::capture_sculpt;
 pub(super) use generator::capture_generator;
@@ -20,6 +21,7 @@ pub(super) use irises::capture_eyes;
 pub(super) use moves::Move;
 pub use panel::{draw, spawn};
 pub use sound::{Desk, capture_voice, draw_sound, listen, sound, spawn_sound};
+pub use wardrobe::{Design, Wardrobe, draw_wardrobe, keep, press, spawn_wardrobe};
 pub(crate) use wheel::{Host, build, height};
 pub use wheel::{Mixer, draw_wheel, mix, spawn_wheel};
 
@@ -542,42 +544,51 @@ impl<'de> serde::Deserialize<'de> for Edits {
         let saved = BTreeMap::<CharacterId, Vec<u8>>::deserialize(deserializer)?;
         let mut edits = Self::default();
         for (id, source) in saved {
-            if !matches!(
-                source.len(),
-                profile::LEGACY_COUNT
-                    | profile::BODY_COUNT
-                    | profile::FACE_COUNT
-                    | profile::CONTOUR_COUNT
-                    | profile::ORBIT_COUNT
-                    | profile::CORNER_COUNT
-                    | profile::LIP_FORM_COUNT
-                    | profile::TINT_COUNT
-                    | profile::OUTFIT_COUNT
-                    | profile::TONE_COUNT
-                    | profile::DYED_COUNT
-                    | profile::BEARD_COUNT
-                    | COUNT
-            ) || source.iter().any(|&v| v > 100)
-            {
-                return Err(D::Error::custom("invalid appearance"));
-            }
-            let mut values = profile::neutral();
-            values[..source.len()].copy_from_slice(&source);
-            if source.len() == profile::LEGACY_COUNT {
-                values[6] = profile::cut_slot(profile::choice(source[6], 5));
-            }
-            if source.len() < profile::ORBIT_COUNT {
-                // Old saves may have an intermediate value between detents.
-                let shape = values[profile::EYE_SHAPE];
-                let previous = profile::choice(shape, 5) * 2;
-                if profile::choice(shape, profile::EYES.len()) != previous {
-                    values[profile::EYE_SHAPE] = profile::slot(previous, profile::EYES.len());
-                }
-            }
+            let values = revive(&source).ok_or_else(|| D::Error::custom("invalid appearance"))?;
             edits.0.insert(id, values);
         }
         Ok(edits)
     }
+}
+
+/// The looks in a save of any age, with everything that came later in its
+/// middle place. None if it was never such a list.
+fn revive(source: &[u8]) -> Option<Values> {
+    if !matches!(
+        source.len(),
+        profile::LEGACY_COUNT
+            | profile::BODY_COUNT
+            | profile::FACE_COUNT
+            | profile::CONTOUR_COUNT
+            | profile::ORBIT_COUNT
+            | profile::CORNER_COUNT
+            | profile::LIP_FORM_COUNT
+            | profile::TINT_COUNT
+            | profile::OUTFIT_COUNT
+            | profile::TONE_COUNT
+            | profile::DYED_COUNT
+            | profile::BEARD_COUNT
+            | profile::HEADWEAR_COUNT
+            | profile::DRESS_COUNT
+            | COUNT
+    ) || source.iter().any(|&v| v > 100)
+    {
+        return None;
+    }
+    let mut values = profile::neutral();
+    values[..source.len()].copy_from_slice(source);
+    if source.len() == profile::LEGACY_COUNT {
+        values[6] = profile::cut_slot(profile::choice(source[6], 5));
+    }
+    if source.len() < profile::ORBIT_COUNT {
+        // Old saves may have an intermediate value between detents.
+        let shape = values[profile::EYE_SHAPE];
+        let previous = profile::choice(shape, 5) * 2;
+        if profile::choice(shape, profile::EYES.len()) != previous {
+            values[profile::EYE_SHAPE] = profile::slot(previous, profile::EYES.len());
+        }
+    }
+    Some(values)
 }
 
 #[derive(Resource, Default)]
@@ -599,6 +610,8 @@ pub struct Editor {
     drag: Option<usize>,
     /// Which of the [`moves`] the person here goes through.
     movement: usize,
+    /// Whoever is here is a woman, and has no use for the rows of a beard.
+    woman: bool,
 }
 fn adult(session: &SimulationSession, folk: Option<&folk::Folk>, index: usize) -> bool {
     if index >= roster::len() {
@@ -675,7 +688,11 @@ impl Editor {
         self.wear((self.expression as i32 + by).rem_euclid(all) as usize);
     }
     fn fields(&self) -> &'static [usize] {
-        panel::SECTIONS[self.section].1
+        let all = panel::SECTIONS[self.section].1;
+        let beards = [profile::BEARD, profile::BEARD_LENGTH];
+        all.strip_suffix(&beards)
+            .filter(|_| self.woman)
+            .unwrap_or(all)
     }
     fn section(&mut self, n: usize) {
         self.section = n;
@@ -762,14 +779,12 @@ fn choice_count(i: usize) -> Option<usize> {
         profile::LIP_SHAPE => Some(profile::LIP_SHAPES.len()),
         profile::IRIS => Some(profile::IRIS_STOPS),
         profile::BROW => Some(profile::BROWS.len()),
-        profile::OUTFIT => Some(profile::OUTFITS[0].len()),
         profile::BEARD => Some(profile::BEARDS.len()),
         profile::NOSE_SHAPE => Some(profile::NOSES.len()),
         profile::SCAR => Some(profile::SCARS.len()),
         profile::DYE_LOT => Some(profile::DYE_LOTS.len()),
-        profile::HEADWEAR => Some(profile::HEADS.len()),
         moves::FIELD => Some(moves::CHOICES),
-        _ => life::choices(i),
+        _ => profile::dress_stops(i).or_else(|| life::choices(i)),
     }
 }
 
@@ -858,6 +873,12 @@ pub fn input(
     }
     if !editor.open {
         return;
+    }
+    let here = cast.profiles.get(&direct::actor(selection.0));
+    let woman = here.is_some_and(|p| !p.broad);
+    if woman != editor.woman {
+        editor.woman = woman;
+        (editor.first, editor.row, editor.drag) = (0, 0, None);
     }
     let dt = time.delta_secs().min(0.1);
     if keys.just_pressed(KeyCode::KeyW) {
@@ -1009,8 +1030,9 @@ pub fn input(
             values.looks[i] = match (i, choice_count(i)) {
                 // What they do with the mouth just now is no part of the face.
                 (14 | 15, _) => continue,
-                // Few have a scar.
+                // Few have a scar, or paint on their face.
                 (profile::SCAR, _) if some(1) > 0.2 => 0,
+                (profile::PAINT | profile::LID_PAINT, _) if some(1) > 0.2 => 50,
                 (_, Some(n)) => profile::slot((some(0) * n as f32) as usize % n, n),
                 _ => (100. * (some(0) + some(1) + some(2)) / 3.).round() as u8,
             };

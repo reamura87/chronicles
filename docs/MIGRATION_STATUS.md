@@ -710,6 +710,14 @@ Tests:
 - `cargo test --workspace` passes. `cargo clippy --workspace --all-targets -- -D warnings` reports only `manual_range_contains` in `hydro/lod.rs:37`, which predates this stage.
 - In the game (`--capture-talk`, RTX 3050 laptop, Qwen3-4B), Sena began both replies in 0.8–1.0 s after a 1.07 s pause. The first reply went calm, grateful, curious, a 0.6 s thought, then on.
 
+## Stage 62 — Kept designs, beginning anew, and who can be a couple
+
+- `studio/wardrobe.rs` keeps the last design and six others in `saves/characters.json`, written atomically and read with the same tolerance for older lists of sliders as a world. A damaged file is set aside as `characters.damaged.json`. Leaving the studio marks the world for saving; closing the window saves the world that is played. The first screen offers to go on with the world that was played last.
+- The character screen (`F4`) no longer writes over the look of whoever is played: closing it gives the world its era and its character back. A new look stays if it was made for the man or the woman that they are.
+- `anew.rs` in the game and `Society::begin_anew` in the mind crate make the player a stranger with nothing, for testing (`--debug-009`, `--debug-010`, or the settings). Age, looks and temperament stay. This is no rebirth: beginning again as a child among people one knows is not there yet. A world that saves by itself is copied to `world-<seed>.before-reset.json` first.
+- Couples are a man and a woman. `SoulRules::same_sex_couples` (off, and stored with each society) is the one switch for whoever builds on the game and wants it otherwise. With it off, an older save's couples of one sex become the closest of friends when it is loaded.
+- Whoever is played in a new town is chosen from the people of the wanted sex. Before, the sex of a resident was changed and their husband or wife stayed.
+
 ## Stage 61 — Faces carved after portraits
 
 Owner request: Arthur, Luma and Selena are failed designs, the eyes were still the old template, and faces, light and bodies should come much closer to Crusader Kings 3. Only proportions and style were studied; no asset was copied.
@@ -1495,3 +1503,22 @@ The separate waist mesh uses a corrective shape driven by knee motion.
 Flat floor only. Stage 32 should sample terrain height and slope per foot.
 No general hand IK, cloth physics or facial animation. Expressions remain
 a later portrait task following the Godot NPCPortraitGenerator reference.
+
+## Stage 63 — A wardrobe of pieces
+
+- `profile/dress.rs` lists what can be worn: twelve ready sets for a man and for a woman in each age (`set_names`), 25 kinds of headwear, and pieces that change any set: sleeves, length of the skirt, what goes over it, pattern, belt, jewellery and a long cloak. Sliders 132 to 139 hold them. The middle of each means "as the set and the rank have it", so older saves look as they did (`clothes_of_older_saves_stay_what_they_were`).
+- `wear/robe.rs` cuts all new sets as a `Robe` with other measures (`Robe::more`). Clothes that are cut otherwise become the nearest robe when sleeves or a pattern are chosen (`Robe::like`). Men's clothes of the later ages are straight and go over trousers.
+- `wear/hat.rs` draws the headwear. Hair is pressed under a hat and left out under a hood or a veil (`Cover`); its mesh keeps its points, so nothing about its motion changes.
+- `wear/cloak.rs` sews a cloak to the body down to the belt; below it hangs from the net of the skirt and swings with it. `wear/jewel.rs` lays necklaces and brooches on the skin.
+- Residents draw their clothes and headwear at birth from their own seed (`Profile::born_dressed`). `Folk::dress` uses the same, so that how warm somebody is follows what is seen.
+- Hair that is combed back grows out of the skin strand by strand along the hairline (`Path::hairline` in `face/hair/flow.rs`).
+- `--capture-sculpt` with `CHRONICLES_SHOTS=set-,piece-,head-,nape-` photographs all of it, and `--era` says in which age.
+
+## Stage 64 — Fair hair, smooth skin and paint
+
+- **Lines round the eyes.** Fine relief on the skin was projected from the front, so that it was drawn out into streaks from the corner of the eye to the ear, and its directions came from each triangle, which broke it along every edge. Now `round_the_side` in `face/skin.rs` hands the shader the distance along the skin (`unrolled` there), and the directions (`level`) come from the rounded normal and a tangent that turns smoothly round the temples (`Paint::indexed_tangent`).
+- **The step before the ears.** `Face::carve` stopped widening the face where its front ends, which left a step of half a centimetre. It runs out behind the ears now (`the_sides_of_a_face_have_no_step_before_the_ears`).
+- **Fair, grey and white hair** deepens in its own colour in the shades instead of only getting darker (`steeped`), is darker at the roots and between the locks, and has a narrower and stronger band of light. Each lock is drawn as wisps within wisps. They fade out where a pixel cannot show them.
+- `profile/paint.rs` adds six settings, 140 to 145: the shade of the brows, streaks, the ends of the hair, paint round the eyes, paint on the face and its colour. The middle of each is what they were born with. `daub` in `portrait.rs` draws the paint. It costs nothing on bare skin.
+- Some residents of the oldest ages are painted from birth (`Profile::born_painted`).
+- `--capture-sculpt` with `CHRONICLES_SHOTS=hue-,lid-,daub-,tint-` photographs all of it.

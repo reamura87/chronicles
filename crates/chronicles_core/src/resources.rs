@@ -247,6 +247,14 @@ impl ResourceLedger {
             .checked_add(1).ok_or(ResourceError::SequenceConflict)
     }
 
+    /// No coin and nothing in the bag.
+    pub(crate) fn empty_hands(&mut self, id: &CharacterId) {
+        self.bags.remove(id);
+        if let Some(coins) = self.wallets.get_mut(id) {
+            *coins = 0;
+        }
+    }
+
     pub(crate) fn remove_owner(&mut self, id: &CharacterId) {
         self.bags.remove(id);
         self.wallets.remove(id);

@@ -28,7 +28,6 @@ pub const SCAR: usize = 130;
 // What they wear.
 pub const DYE_LOT: usize = 131;
 pub const HEADWEAR: usize = 132;
-pub const COUNT: usize = 133;
 
 /// Those that move the skin of the face.
 pub const FINER: std::ops::RangeInclusive<usize> = NOSE_LENGTH..=BROW_CURVE;
@@ -40,7 +39,6 @@ pub const NOSES: [&str; 9] = [
 const AS_BORN: usize = 4;
 pub const SCARS: [&str; 7] = ["None", "Brow", "Cheek", "Long cheek", "Nose", "Lip", "Chin"];
 pub const DYE_LOTS: [&str; 6] = ["Dye 1", "Dye 2", "Dye 3", "As born", "Dye 4", "Dye 5"];
-pub const HEADS: [&str; 5] = ["Bare", "Circlet", "By rank", "Crown", "Helmet"];
 
 /// What makes up a nose, and how each kind of them stands to the middle.
 pub const NOSE: [usize; 12] = [
@@ -115,12 +113,6 @@ impl Profile {
             k if k > 3 => k - 1,
             k => k,
         }
-    }
-
-    /// What is on their head: 0 nothing, 1 a ring, 2 what they are entitled
-    /// to, 3 a crown, 4 a helmet.
-    pub fn headwear(self) -> usize {
-        choice(self.sliders[HEADWEAR], HEADS.len())
     }
 
     /// What marks the skin beside the years: freckles, moles, blood in the

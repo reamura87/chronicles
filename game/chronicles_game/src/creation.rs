@@ -81,6 +81,9 @@ pub struct Creation {
     pub stature_idx: usize,
     pub build_idx: usize,
     pub outfit_idx: usize,
+    pub hat_idx: usize,
+    pub over_idx: usize,
+    pub cloak_idx: usize,
     /// Everything about how they look, once more was chosen than the rows give.
     look: Option<profile::Values>,
     /// Their face is being shaped in the studio, and this screen waits.
@@ -91,6 +94,21 @@ pub struct Creation {
     launch_requested: bool,
     ui_dirty: bool,
     name_counter: u64,
+    /// Somebody was designed here who has not begun a world yet.
+    drafted: bool,
+    /// What the world's own character was before this screen dressed them.
+    before: Option<Before>,
+    /// The world that was played last, to go on with.
+    found: Option<save::Found>,
+    resuming: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Before {
+    look: Option<profile::Values>,
+    era: Era,
+    male: bool,
+    name: String,
 }
 
 impl Default for Creation {
@@ -115,6 +133,10 @@ impl Default for Creation {
             stature_idx: 2,
             build_idx: 2,
             outfit_idx: 0,
+            // As their clothes and their rank have it.
+            hat_idx: profile::HATS.len() / 2,
+            over_idx: profile::OVERS.len() / 2,
+            cloak_idx: profile::CLOAKS.len() / 2,
             look: None,
             sculpting: false,
             focus: InputFocus::None,
@@ -123,6 +145,10 @@ impl Default for Creation {
             launch_requested: false,
             ui_dirty: true,
             name_counter: 1,
+            drafted: false,
+            before: None,
+            found: None,
+            resuming: false,
         }
     }
 }
@@ -132,6 +158,8 @@ impl Creation {
         Self {
             open,
             has_started: !open,
+            // Whoever stands there is the one that is written about.
+            preview_dirty: open,
             seed,
             seed_text: realm::plain(seed).to_string(),
             standing: realm::read(seed).map(|r| r.standing).filter(|_| realm::asked().0.is_some()),
@@ -141,6 +169,61 @@ impl Creation {
             ui_dirty: true,
             ..Self::default()
         }
+    }
+
+    /// Begin with the design that was made last, and offer the last world.
+    pub fn with(mut self, last: Option<&studio::Design>, found: Option<save::Found>) -> Self {
+        if let Some(d) = last {
+            self.adopt(d);
+            self.drafted = false;
+        }
+        self.found = found.filter(|_| self.open);
+        self
+    }
+
+    /// Whoever is made here looks like this now.
+    pub(super) fn adopt(&mut self, d: &studio::Design) {
+        self.player_name.clone_from(&d.name);
+        self.player_male = d.male;
+        self.look = Some(d.look);
+        // The rows show what comes nearest to it.
+        if profile::style(&d.look) != profile::OWN {
+            self.hair_style = usize::from(profile::style(&d.look));
+        }
+        let near = |of: &[(&str, u8)], v: u8| {
+            (0..of.len()).min_by_key(|&i| of[i].1.abs_diff(v)).unwrap_or(0)
+        };
+        self.stature_idx = near(&STATURES, d.look[9]);
+        self.build_idx = near(&BUILDS, d.look[profile::MUSCLE]);
+        self.outfit_idx = profile::chosen_set(d.look[profile::OUTFIT]).unwrap_or(0);
+        self.hat_idx = profile::choice(d.look[profile::HEADWEAR], profile::HATS.len());
+        self.over_idx = profile::choice(d.look[profile::OVER], profile::OVERS.len());
+        self.cloak_idx = profile::choice(d.look[profile::CLOAK], profile::CLOAKS.len());
+        (self.drafted, self.preview_dirty, self.ui_dirty) = (true, true, true);
+    }
+
+    pub(super) fn design(&self) -> studio::Design {
+        studio::Design {
+            name: self.person().0,
+            male: self.player_male,
+            look: self.build_sliders(),
+            voice: None,
+        }
+    }
+
+    pub(super) fn person(&self) -> (String, bool) {
+        let name = self.player_name.trim();
+        (if name.is_empty() { "Tanpa Nama" } else { name }.to_owned(), self.player_male)
+    }
+
+    /// The studio is open for whoever is being made here.
+    pub(super) fn sculpting(&self) -> bool {
+        self.sculpting
+    }
+
+    /// A world was begun, and nothing of this screen stands before it.
+    pub(super) fn playing(&self) -> bool {
+        self.has_started && !self.open && !self.sculpting
     }
 
     /// Leave for another world at once.
@@ -157,7 +240,7 @@ impl Creation {
         let mut look = self.build_sliders();
         look[dye.at()..dye.at() + 3].copy_from_slice(&mix);
         self.look = Some(look);
-        self.preview_dirty = true;
+        (self.drafted, self.preview_dirty) = (true, true);
     }
 
     /// What a row was turned to goes into the look that is there.
@@ -172,6 +255,9 @@ impl Creation {
             Field::Stature => 9,
             Field::Build => profile::MUSCLE,
             Field::Outfit => profile::OUTFIT,
+            Field::Hat => profile::HEADWEAR,
+            Field::Over => profile::OVER,
+            Field::Cloak => profile::CLOAK,
         };
         look[at] = rows[at];
     }
@@ -191,14 +277,10 @@ impl Creation {
             (self.iris_idx % profile::IRIS_PALETTE.len()) + usize::from(self.iris_idx % profile::IRIS_PALETTE.len() >= profile::INHERITED),
             profile::IRIS_STOPS,
         );
-        // Slots 0, 1, 3, 4 map directly to the 4 distinct outfits (skipping slot 2 "Own choice").
-        let outfit_slot = match self.outfit_idx % 4 {
-            0 => 0,
-            1 => 1,
-            2 => 3,
-            _ => 4,
-        };
-        s[profile::OUTFIT] = profile::slot(outfit_slot, profile::OUTFITS[0].len());
+        s[profile::OUTFIT] = profile::set_slot(self.outfit_idx);
+        s[profile::HEADWEAR] = profile::slot(self.hat_idx, profile::HATS.len());
+        s[profile::OVER] = profile::slot(self.over_idx, profile::OVERS.len());
+        s[profile::CLOAK] = profile::slot(self.cloak_idx, profile::CLOAKS.len());
         s[15] = 0;
         s
     }
@@ -331,48 +413,6 @@ fn era_summary_id(era: Era) -> &'static str {
         Era::Industrial => "Bangunan bata bakar & cerobong asap, pabrik uap dan setelan kerja.",
         Era::Modern => "Rumah beton datar berkaca lebar, gaya hidup dan pakaian kontemporer.",
     }
-}
-
-/// What the clothes of the classical and the medieval age are called.
-fn robe_names(era: Era, male: bool) -> Option<[&'static str; 4]> {
-    let classical = era.age() == Age::Classical;
-    Some(match (classical, male) {
-        (true, true) => ["Tunika", "Toga", "Klamis", "Tunika Kerja"],
-        (true, false) => ["Khiton", "Stola", "Peplos", "Palla"],
-        (false, _) if era != Era::Medieval => return None,
-        (false, true) => ["Cote", "Cote Bertudung", "Tabard", "Jaket Kulit"],
-        (false, false) => ["Kirtle", "Gaun Celemek", "Surkot", "Gaun Bertudung"],
-    })
-}
-
-/// The same for the studio, where the middle choice is their own taste.
-pub(super) fn robe_label(p: profile::Profile) -> Option<&'static str> {
-    let idx = match p.outfit() {
-        2 => return None,
-        k if k > 2 => k - 1,
-        k => k,
-    };
-    Some(robe_names(p.era, p.broad)?[idx])
-}
-
-fn outfit_label_id(era: Era, male: bool, idx: usize) -> &'static str {
-    if era == Era::Paleolithic {
-        let names = if male {
-            ["Jubah Bulu", "Rompi Pemburu", "Kulit Rusa", "Tunik Kulit"]
-        } else {
-            ["Kulit Rusa", "Tunik Kulit", "Jubah Bulu", "Rompi Pemburu"]
-        };
-        return names[idx % 4];
-    }
-    if let Some(names) = robe_names(era, male) {
-        return names[idx % 4];
-    }
-    let names = if male {
-        ["Kemeja", "Rompi", "Tunik", "Rompi Terbuka"]
-    } else {
-        ["Gaun", "Rok Lipit", "Rok Bertingkat", "Atasan Pendek"]
-    };
-    names[idx % 4]
 }
 
 #[derive(Component)]
@@ -624,6 +664,7 @@ enum Btn {
     /// Shape the face in the studio.
     Sculpt,
     StartWorld,
+    Resume,
     Cancel,
 }
 
@@ -633,10 +674,19 @@ enum Field {
     Stature,
     Build,
     Outfit,
+    Hat,
+    Over,
+    Cloak,
 }
 
 #[derive(Component, Clone, Copy)]
 struct ValueLabel(Field);
+
+#[derive(Component)]
+struct ResumeBtn;
+
+#[derive(Component)]
+struct ResumeLabel;
 
 #[derive(Component)]
 struct SeedTextLabel;
@@ -1148,8 +1198,8 @@ fn spawn_ui(
                     Node {
                         width: Val::Px(374.0),
                         flex_direction: FlexDirection::Column,
-                        padding: UiRect::axes(Val::Px(40.0), Val::Px(34.0)),
-                        row_gap: Val::Px(8.0),
+                        padding: UiRect::axes(Val::Px(40.0), Val::Px(24.0)),
+                        row_gap: Val::Px(6.0),
                         ..default()
                     },
                     BorderRadius::all(Val::Px(8.0)),
@@ -1268,6 +1318,9 @@ fn spawn_ui(
                         ("Tinggi Badan", Field::Stature),
                         ("Bentuk Tubuh", Field::Build),
                         ("Pakaian Zaman", Field::Outfit),
+                        ("Hiasan Kepala", Field::Hat),
+                        ("Lapisan Luar", Field::Over),
+                        ("Jubah Panjang", Field::Cloak),
                     ] {
                         spawn_selector_row(right, label, field);
                     }
@@ -1339,9 +1392,35 @@ fn spawn_ui(
                 ))
                 .with_children(|b| {
                     b.spawn((
-                        Text::new("Batal  (Esc)"),
+                        Text::new("Tutup  (Esc)"),
                         TextFont {
                             font_size: 13.0,
+                            ..default()
+                        },
+                        TEXT_MAIN,
+                    ));
+                });
+                bar.spawn((
+                    ResumeBtn,
+                    Button,
+                    Btn::Resume,
+                    Node {
+                        display: Display::None,
+                        height: Val::Px(40.0),
+                        padding: UiRect::horizontal(Val::Px(18.0)),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    BorderRadius::all(Val::Px(7.0)),
+                    BTN_ACTIVE,
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        ResumeLabel,
+                        Text::new(""),
+                        TextFont {
+                            font_size: 14.0,
                             ..default()
                         },
                         TEXT_MAIN,
@@ -1461,11 +1540,12 @@ fn handle_input(
     mut kb: EventReader<KeyboardInput>,
     mut creation: ResMut<Creation>,
     control: Option<Res<direct::Control>>,
-    (mut editor, mut selection, edits, player): (
+    (mut editor, mut selection, edits, player, cast): (
         Option<ResMut<studio::Editor>>,
         Option<ResMut<ResidentSelection>>,
         Option<Res<studio::Edits>>,
         Option<Res<market::Player>>,
+        Option<Res<figure::Cast>>,
     ),
     (talk, settings, planner, roster): (
         Option<Res<talk::Talk>>,
@@ -1485,6 +1565,7 @@ fn handle_input(
         creation.look = edits.and_then(|e| e.0.get(&direct::actor(me)).copied());
         creation.sculpting = false;
         creation.open = true;
+        creation.drafted = true;
         creation.preview_dirty = true;
         creation.ui_dirty = true;
         kb.clear();
@@ -1507,6 +1588,28 @@ fn handle_input(
             creation.open = false;
             creation.focus = InputFocus::None;
         } else {
+            // Whoever is played stands here as they are, unless a design
+            // that was made here waits.
+            let id = direct::actor(me);
+            if let Some(p) = cast.as_deref().and_then(|c| c.profiles.get(&id)) {
+                let was = Before {
+                    look: edits.as_deref().and_then(|e| e.0.get(&id).copied()),
+                    era: roster::era(),
+                    male: p.broad,
+                    name: roster::name(me),
+                };
+                if creation.has_started && !creation.drafted {
+                    creation.adopt(&studio::Design {
+                        name: roster::name(me),
+                        male: p.broad,
+                        look: p.sliders,
+                        voice: None,
+                    });
+                    creation.era = was.era;
+                    creation.drafted = false;
+                }
+                creation.before = creation.has_started.then_some(was);
+            }
             creation.open = true;
             creation.preview_dirty = true;
             creation.map_dirty = true;
@@ -1556,6 +1659,7 @@ fn handle_input(
                     creation.ui_dirty = true;
                 }
                 InputFocus::Name => {
+                    creation.drafted = true;
                     creation.player_name.pop();
                     creation.ui_dirty = true;
                 }
@@ -1581,6 +1685,7 @@ fn handle_input(
                     creation.ui_dirty = true;
                 }
                 InputFocus::Name => {
+                    creation.drafted = true;
                     for ch in txt.chars() {
                         if ch.is_ascii_alphanumeric() && creation.player_name.len() < 18 {
                             creation.player_name.push(ch);
@@ -1622,6 +1727,7 @@ fn handle_input(
                 let pool = if creation.player_male { &MALE_NAMES } else { &FEMALE_NAMES };
                 let idx = (mix64(creation.seed, creation.name_counter, 43) as usize) % pool.len();
                 creation.player_name = pool[idx].to_owned();
+                creation.drafted = true;
                 creation.focus = InputFocus::None;
             }
             Btn::SelectEra(era) => {
@@ -1673,7 +1779,7 @@ fn handle_input(
                     {
                         creation.player_name = pool[0].to_owned();
                     }
-                    creation.preview_dirty = true;
+                    (creation.drafted, creation.preview_dirty) = (true, true);
                 }
                 creation.focus = InputFocus::None;
             }
@@ -1685,9 +1791,13 @@ fn handle_input(
                     Field::HairStyle => creation.hair_style = step(creation.hair_style, profile::CUTS.len(), delta),
                     Field::Stature => creation.stature_idx = step(creation.stature_idx, STATURES.len(), delta),
                     Field::Build => creation.build_idx = step(creation.build_idx, BUILDS.len(), delta),
-                    Field::Outfit => creation.outfit_idx = step(creation.outfit_idx, 4, delta),
+                    Field::Outfit => creation.outfit_idx = step(creation.outfit_idx, profile::SETS, delta),
+                    Field::Hat => creation.hat_idx = step(creation.hat_idx, profile::HATS.len(), delta),
+                    Field::Over => creation.over_idx = step(creation.over_idx, profile::OVERS.len(), delta),
+                    Field::Cloak => creation.cloak_idx = step(creation.cloak_idx, profile::CLOAKS.len(), delta),
                 }
                 creation.turned(field);
+                creation.drafted = true;
                 creation.focus = InputFocus::None;
                 creation.preview_dirty = true;
             }
@@ -1703,6 +1813,10 @@ fn handle_input(
                     }
                     editor.begin();
                 }
+            }
+            Btn::Resume => {
+                creation.resuming = creation.found.is_some();
+                creation.launch_requested = creation.resuming;
             }
             Btn::StartWorld => {
                 creation.focus = InputFocus::None;
@@ -1729,21 +1843,66 @@ fn sync_live_preview(
     mut folk_res: Option<ResMut<folk::Folk>>,
     mut cast: Option<ResMut<figure::Cast>>,
     player: Option<Res<market::Player>>,
+    (mut wardrobe, mut slot): (Option<ResMut<studio::Wardrobe>>, Option<ResMut<save::Slot>>),
 ) {
-    if !creation.open || !creation.preview_dirty {
+    let me = player.map_or(0, |p| p.index);
+    if (creation.open || creation.sculpting)
+        && let Some(r) = roster_res.as_deref_mut()
+        && let Some(e) = r.entries.get_mut(me)
+        && e.name != creation.player_name
+        && r.procedural
+    {
+        e.name = creation.person().0;
+        r.activate();
+    }
+    let leaves = creation.before.is_some()
+        && !creation.open
+        && !creation.sculpting
+        && !creation.launch_requested;
+    if !leaves && (!creation.open || !creation.preview_dirty) {
         return;
     }
     creation.preview_dirty = false;
-    let me = player.map_or(0, |p| p.index);
     let my_id = direct::actor(me);
+    if creation.drafted && let Some(w) = wardrobe.as_deref_mut() {
+        w.wear_last(creation.design());
+    }
 
+    let (mut era, mut male) = (creation.era, creation.player_male);
+    let mut look = Some(creation.build_sliders());
+    if leaves && let Some(was) = creation.before.take() {
+        // The world goes on as it was. A new look stays, as long as it was
+        // made for the man or the woman that they are.
+        if !creation.drafted || male != was.male {
+            look = was.look;
+        } else {
+            creation.drafted = false;
+            if let Some(w) = wardrobe.as_deref_mut() {
+                w.settle();
+                w.tell("Tersimpan");
+            }
+            if let Some(slot) = slot.as_deref_mut() {
+                slot.dirty = true;
+            }
+        }
+        (era, male) = (was.era, was.male);
+        if let Some(r) = roster_res.as_deref_mut()
+            && let Some(e) = r.entries.get_mut(me)
+        {
+            e.name = was.name;
+            r.activate();
+        }
+    }
     if let Some(edits) = edits.as_deref_mut() {
-        edits.0.insert(my_id, creation.build_sliders());
+        match look {
+            Some(look) => edits.0.insert(my_id, look),
+            None => edits.0.remove(&my_id),
+        };
     }
     if let Some(r) = roster_res.as_deref_mut()
-        && r.era != creation.era
+        && r.era != era
     {
-        r.era = creation.era;
+        r.era = era;
         r.activate();
     }
     if let Some(f) = folk_res.as_deref_mut()
@@ -1751,7 +1910,7 @@ fn sync_live_preview(
     {
         let mind_id = f.mind(me).clone();
         if let Some(p) = f.society.get_mut(&mind_id) {
-            p.sex = if creation.player_male {
+            p.sex = if male {
                 chronicles_mind::soul::Sex::Male
             } else {
                 chronicles_mind::soul::Sex::Female
@@ -1769,15 +1928,22 @@ fn apply_new_world(world: &mut World) {
     let Some(req) = world.get_resource::<Creation>().filter(|c| c.launch_requested).cloned() else {
         return;
     };
-    let final_seed = req.world();
+    // A world that is gone on with is built from its seed, and then becomes
+    // what it was when it was left.
+    let found = req.found.clone().filter(|_| req.resuming);
+    if found.is_none() && let Some(mut w) = world.get_resource_mut::<studio::Wardrobe>() {
+        w.wear_last(req.design());
+        w.settle();
+    }
+    let final_seed = found.as_ref().map_or_else(|| req.world(), |f| f.seed);
     terrain::set_seed(final_seed);
 
     let (new_roster, new_sim, new_ctrl, new_village, new_folk) =
         roster::build_procedural_world_with_options(roster::WorldOptions {
             seed: final_seed,
-            era: req.era,
-            culture: req.culture,
-            resident_count: req.resident_count,
+            era: found.as_ref().map_or(req.era, |f| f.era),
+            culture: found.as_ref().map(|f| f.culture).or(req.culture),
+            resident_count: found.as_ref().map_or(req.resident_count, |f| f.residents),
             player_name: Some(req.player_name.clone()),
             player_male: Some(req.player_male),
             city: true,
@@ -1831,7 +1997,27 @@ fn apply_new_world(world: &mut World) {
     if let Some(mut cast) = world.get_resource_mut::<figure::Cast>() {
         cast.invalidate();
     }
+    let failed = found.as_ref().and_then(|f| save::resume(world, f).err());
+    if let Some(why) = failed {
+        warn!("save: the last world could not be opened ({why})");
+        if let Some(mut w) = world.get_resource_mut::<studio::Wardrobe>() {
+            w.tell("Dunia terakhir tidak bisa dibuka");
+        }
+    }
+    let now = found.filter(|_| failed.is_none()).map(|f| f.era);
+    if let Some(mut slot) = world.get_resource_mut::<save::Slot>() {
+        // A new world can be gone on with from its first moment.
+        slot.dirty = now.is_none() && failed.is_none();
+    }
     if let Some(mut c) = world.get_resource_mut::<Creation>() {
+        (c.drafted, c.before, c.found, c.resuming) = (false, None, None, false);
+        c.era = now.unwrap_or(c.era);
+        if failed.is_some() {
+            c.launch_requested = false;
+            c.preview_dirty = true;
+            c.ui_dirty = true;
+            return;
+        }
         c.seed = final_seed;
         c.seed_text = realm::plain(final_seed).to_string();
         c.open = false;
@@ -1875,7 +2061,7 @@ fn sync_ui(
     mut creation: ResMut<Creation>,
     mut images: Option<ResMut<Assets<Image>>>,
     map_tex: Option<Res<MapTexture>>,
-    mut root: Query<&mut Visibility, With<CreationRoot>>,
+    (mut root, mut resume, mut resume_lbl): (Query<&mut Visibility, With<CreationRoot>>, Query<(&mut Node, &Children), With<ResumeBtn>>, Query<&mut Text, (With<ResumeLabel>, Without<SeedTextLabel>, Without<NameTextLabel>, Without<MapSummaryLabel>, Without<EraDescLabel>, Without<CultureLabel>, Without<ValueLabel>)>),
     mut cancel_vis: Query<&mut Visibility, (With<CancelBtn>, Without<CreationRoot>)>,
     mut seed_box: Query<&mut Tone, (With<SeedBox>, Without<NameBox>)>,
     mut name_box: Query<&mut Tone, (With<NameBox>, Without<SeedBox>)>,
@@ -1911,6 +2097,14 @@ fn sync_ui(
     }
     if !creation.open {
         return;
+    }
+    for (mut node, inside) in &mut resume {
+        node.display = if creation.found.is_some() { Display::Flex } else { Display::None };
+        for &c in inside {
+            if let (Some(f), Ok(mut t)) = (&creation.found, resume_lbl.get_mut(c)) {
+                t.0 = format!("Lanjutkan {}", f.name);
+            }
+        }
     }
 
     if let Ok(mut bc) = seed_box.single_mut() {
@@ -1970,7 +2164,10 @@ fn sync_ui(
             Field::HairStyle => profile::CUTS[creation.hair_style % profile::CUTS.len()].to_owned(),
             Field::Stature => STATURES[creation.stature_idx % STATURES.len()].0.to_owned(),
             Field::Build => BUILDS[creation.build_idx % BUILDS.len()].0.to_owned(),
-            Field::Outfit => outfit_label_id(creation.era, creation.player_male, creation.outfit_idx).to_owned(),
+            Field::Outfit => profile::set_names(creation.era, creation.player_male)[creation.outfit_idx % profile::SETS].to_owned(),
+            Field::Hat => profile::HATS_ID[creation.hat_idx % profile::HATS_ID.len()].to_owned(),
+            Field::Over => profile::OVERS_ID[creation.over_idx % profile::OVERS_ID.len()].to_owned(),
+            Field::Cloak => profile::CLOAKS_ID[creation.cloak_idx % profile::CLOAKS_ID.len()].to_owned(),
         };
     }
     for (eb, mut bg) in &mut era_btns {
@@ -2052,8 +2249,8 @@ mod tests {
     fn default_creation_starts_in_paleolithic_and_builds_prehistoric_village() {
         let c = Creation::default();
         assert_eq!(c.era, Era::Paleolithic);
-        assert_eq!(outfit_label_id(Era::Paleolithic, true, 0), "Jubah Bulu");
-        assert_eq!(outfit_label_id(Era::Paleolithic, false, 0), "Kulit Rusa");
+        assert_eq!(profile::set_names(Era::Paleolithic, true)[0], "Jubah Bulu");
+        assert_eq!(profile::set_names(Era::Paleolithic, false)[0], "Kulit Rusa");
 
         let (r, eng, _ctrl, v, f) = roster::build_procedural_world_with_options(roster::WorldOptions {
             seed: 0x2026_0001,
@@ -2104,18 +2301,9 @@ mod tests {
         let mut c = Creation::default();
         for is_male in [true, false] {
             c.player_male = is_male;
-            for outfit_idx in 0..4 {
+            for outfit_idx in 0..profile::SETS {
                 c.outfit_idx = outfit_idx;
-                let mut sliders = c.build_sliders();
-                sliders[profile::OUTFIT] = profile::slot(
-                    match outfit_idx {
-                        0 => 0,
-                        1 => 1,
-                        2 => 3,
-                        _ => 4,
-                    },
-                    profile::OUTFITS[0].len(),
-                );
+                let sliders = c.build_sliders();
                 let paleo = profile::Profile {
                     broad: is_male,
                     iris: 0,
@@ -2210,6 +2398,124 @@ mod tests {
             .any(|p| p[1] > p[2].saturating_add(15) && p[1] > 60);
         assert!(has_water, "map preview should render water pixels");
         assert!(has_land, "map preview should render land pixels");
+    }
+
+    #[test]
+    fn the_world_that_was_played_last_is_gone_on_with() {
+        let mut app = crate::tests::direct_app();
+        app.insert_resource(Creation {
+            seed_text: "5150".into(),
+            era: Era::Medieval,
+            resident_count: 6,
+            launch_requested: true,
+            ..Creation::default()
+        })
+        .insert_resource(build::Village::default());
+        let mut look = profile::neutral();
+        look[profile::TIP_TILT] = 88;
+        app.world_mut().resource_mut::<Creation>().adopt(&studio::Design {
+            name: "Sari".into(),
+            male: false,
+            look,
+            voice: None,
+        });
+        apply_new_world(app.world_mut());
+        let w = app.world();
+        let me = direct::actor(0);
+        assert!(w.resource::<studio::Edits>().0[&me] == look);
+        assert!(w.resource::<save::Slot>().dirty);
+        let folk = w.resource::<folk::Folk>();
+        let p = folk.society.get(folk.mind(0)).unwrap();
+        assert_eq!((p.name.as_str(), p.sex), ("Sari", chronicles_mind::soul::Sex::Female));
+        let other = |id| folk.society.get(id).is_some_and(|q| q.sex != p.sex);
+        assert!(p.spouse.as_ref().is_none_or(other));
+        // It is left, and the game begins again somewhere else.
+        let left = save::encode(w).unwrap();
+        let dir = std::path::PathBuf::from("target/test-resume");
+        let _ = std::fs::remove_dir_all(&dir);
+        let seed = w.resource::<roster::Roster>().world_seed;
+        save::write_slot(&dir.join(format!("world-{seed}.json")), &left).unwrap();
+        save::write_slot(&dir.join(format!("world-{seed}.before-reset.json")), b"x").unwrap();
+        let found = save::newest(&dir).unwrap();
+        assert_eq!((found.seed, found.name.as_str()), (seed, "Sari"));
+        *app.world_mut().resource_mut::<Creation>() = Creation {
+            seed_text: "77".into(),
+            launch_requested: true,
+            ..Creation::default()
+        };
+        apply_new_world(app.world_mut());
+        assert!(save::encode(app.world()).unwrap() != left);
+        *app.world_mut().resource_mut::<Creation>() = Creation {
+            open: true,
+            found: Some(found),
+            resuming: true,
+            launch_requested: true,
+            ..Creation::default()
+        };
+        apply_new_world(app.world_mut());
+        assert!(save::encode(app.world()).unwrap() == left);
+        let c = app.world().resource::<Creation>();
+        assert!(c.playing() && c.era == Era::Medieval);
+        std::fs::remove_dir_all(&dir).unwrap();
+        terrain::elsewhere(None);
+        roster::Roster::classic().activate();
+    }
+
+    #[test]
+    fn closing_the_screen_gives_the_world_back_and_keeps_a_new_look() {
+        use chronicles_mind::soul::Sex;
+        let seed = 0x77_1234;
+        let (r, sim, ctrl, _, folk) = roster::build_procedural_world(seed, 6);
+        r.activate();
+        let me = r.entries[0].id.clone();
+        let name = r.entries[0].name.clone();
+        let mind = folk.mind(0).clone();
+        let sex = folk.society.get(&mind).unwrap().sex;
+        let male = sex == Sex::Male;
+        let was = profile::neutral();
+        let mut app = App::new();
+        app.insert_resource(Creation {
+            has_started: true,
+            ..Creation::default()
+        })
+        .insert_resource(r)
+        .insert_resource(folk)
+        .insert_resource(SimulationSession(sim))
+        .insert_resource(ctrl)
+        .insert_resource(studio::Edits([(me.clone(), was)].into()))
+        .init_resource::<studio::Wardrobe>()
+        .init_resource::<save::Slot>()
+        .add_systems(Update, sync_live_preview);
+        // On this thread, or another test would find this roster on its own.
+        app.edit_schedule(Update, |s| {
+            s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
+        });
+        // The other sex and another age are tried, and the screen is closed.
+        let mut look = was;
+        look[profile::TIP_TILT] = 90;
+        for (other, kept) in [(true, was), (false, look)] {
+            let mut c = app.world_mut().resource_mut::<Creation>();
+            c.before = Some(Before { look: Some(was), era: Era::Paleolithic, male, name: name.clone() });
+            c.adopt(&studio::Design { name: "Rin".into(), male: male != other, look, voice: None });
+            c.era = Era::Medieval;
+            c.open = true;
+            app.update();
+            let w = app.world();
+            assert_eq!(w.resource::<roster::Roster>().entries[0].name, "Rin");
+            assert!(w.resource::<studio::Edits>().0[&me] == look);
+            app.world_mut().resource_mut::<Creation>().open = false;
+            app.update();
+            let w = app.world();
+            let r = w.resource::<roster::Roster>();
+            assert_eq!((r.era, &r.entries[0].name), (Era::Paleolithic, &name));
+            let folk = w.resource::<folk::Folk>();
+            assert_eq!(folk.society.get(&mind).unwrap().sex, sex);
+            assert!(w.resource::<studio::Edits>().0[&me] == kept);
+            // Whatever was made is there the next time.
+            assert!(w.resource::<studio::Wardrobe>().last().unwrap().look == look);
+        }
+        assert!(app.world().resource::<save::Slot>().dirty);
+        roster::Roster::classic().activate();
     }
 
     #[test]

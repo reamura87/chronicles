@@ -55,6 +55,11 @@ pub enum Motif {
     Ermine,
     /// A strap set with studs.
     Studs,
+    Stripes,
+    /// Broad and narrow lines both ways.
+    Checks,
+    /// Small flowers strewn over it.
+    Flowers,
 }
 
 const ALL: [Fabric; 9] = [
@@ -562,6 +567,28 @@ fn figure(p:vec2<f32>,motif:u32,grain:f32)->f32 {
         let one=step_in(t-0.10,soft)*step_in(0.46-t,soft)+step_in(t-0.62,soft)*step_in(0.72-t,soft);
         return mix(clamp(one,0.,1.),0.46,smoothstep(0.25,0.7,grain/0.024));
     }
+    if motif==8u {
+        let t=fract(p.x/0.046);
+        let soft=max(grain/0.046,0.02);
+        let on=step_in(t-0.08,soft)*step_in(0.40-t,soft)+step_in(t-0.62,soft)*step_in(0.72-t,soft);
+        return mix(clamp(on,0.,1.),0.42,smoothstep(0.25,0.7,grain/0.046));
+    }
+    if motif==9u {
+        let t=fract(p/0.070);
+        let soft=max(grain/0.070,0.012);
+        let a=vec2<f32>(step_in(0.17-abs(t.x-0.5),soft)+step_in(0.022-abs(t.x-0.86),soft),
+            step_in(0.17-abs(t.y-0.5),soft)+step_in(0.022-abs(t.y-0.86),soft));
+        return mix(0.5*(a.x+a.y),0.36,smoothstep(0.25,0.7,grain/0.070));
+    }
+    if motif==10u {
+        let q=p/vec2<f32>(0.046,0.046);
+        let odd=0.5*(floor(q.y)-2.*floor(q.y*0.5));
+        let c=vec2<f32>(fract(q.x+odd)-0.5,fract(q.y)-0.5);
+        let r=length(c);
+        let soft=max(grain/0.046,0.02);
+        let petal=0.17+0.075*cos(5.*atan2(c.x,c.y));
+        return mix(step_in(petal-r,soft)*step_in(r-0.045,soft),0.10,smoothstep(0.25,0.7,grain/0.046));
+    }
     // Rings, each second row moved by half.
     let q=p/vec2<f32>(0.074,0.074);
     let odd=0.5*(floor(q.y)-2.*floor(q.y*0.5));
@@ -706,9 +733,11 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->Drawn {
             let yarn=select(select(thread,vec3<f32>(0.62,0.45,0.20),motif==1u),vec3<f32>(0.72,0.56,0.30),motif==5u);
             base=mix(select(other,base*0.40,motif==5u),yarn*felt.tone,made.x);
             gold=made.x*select(0.85,0.,motif==1u || motif==5u);
-        } else if motif==2u || motif==3u {
+        } else if motif==2u || motif==3u || motif>=8u {
             let on=figure(flat_p,motif,wide_px);
-            let second=select(base*0.48,mix(base*1.5,vec3<f32>(0.52,0.37,0.17),0.42),motif==3u);
+            var second=select(base*0.48,mix(base*1.5,vec3<f32>(0.52,0.37,0.17),0.42),motif==3u);
+            if motif==8u || motif==9u {second=mix(other,base*0.45,0.35);}
+            if motif==10u {second=mix(vec3<f32>(0.80,0.72,0.58),base.brg,0.18);}
             base=mix(base,second,0.86*on);
         } else if motif==4u {
             gold=0.62*felt.cover;

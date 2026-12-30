@@ -299,7 +299,7 @@ fn older_faces_keep_the_clothes_they_were_born_to_like() {
     assert_eq!(saved.0[&id][profile::OUTFIT], 50);
     let mut p = profile::generate(preview_engine(true).world(), profile::SEED)[&id];
     p.edit(saved.0[&id]);
-    assert_eq!(profile::OUTFITS[0][p.outfit()], "Own choice");
+    assert_eq!(p.set_name(), "Own choice");
 }
 
 #[test]
@@ -344,7 +344,9 @@ fn sections_cover_every_setting_once_and_choices_round_trip() {
         profile::NOSES.len(),
         profile::SCARS.len(),
         profile::DYE_LOTS.len(),
-        profile::HEADS.len(),
+        profile::HATS.len(),
+        profile::SETS + 1,
+        profile::OVERS.len(),
     ] {
         for j in 0..n {
             assert_eq!(j, profile::choice(profile::slot(j, n), n));

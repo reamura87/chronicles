@@ -80,6 +80,11 @@ impl Friendship {
 }
 
 impl Romance {
+    /// More than a wish.
+    pub fn couple(&self) -> bool {
+        matches!(self, Self::Courting | Self::Betrothed | Self::Married)
+    }
+
     pub fn is_none(&self) -> bool {
         *self == Romance::None
     }

@@ -768,6 +768,14 @@ pub(super) fn build_procedural_world_with_options(
         .collect();
     // Deterministically shuffle candidates so two seeds produce totally distinct rosters.
     candidates.sort_by_key(|&k| mix(seed, k as u64, 53));
+    // Whoever is played is a man or a woman of this village from the start,
+    // with the family that they have.
+    let sex = opts.player_male.map(|male| {
+        if male { chronicles_mind::soul::Sex::Male } else { chronicles_mind::soul::Sex::Female }
+    });
+    if let Some(at) = candidates.iter().position(|&k| Some(society.people[k].sex) == sex) {
+        candidates[..=at].rotate_right(1);
+    }
     candidates.truncate(target);
 
     // A town has those who rule it, and they live in its castle.
@@ -827,14 +835,11 @@ pub(super) fn build_procedural_world_with_options(
 
     // Apply custom player name & sex onto resident 0 so body, voice, and mind stay aligned.
     if let Some(&first_k) = candidates.first() {
-        let p = &mut society.people[first_k];
-        if let Some(male) = opts.player_male {
-            p.sex = if male {
-                chronicles_mind::soul::Sex::Male
-            } else {
-                chronicles_mind::soul::Sex::Female
-            };
+        if let Some(sex) = sex {
+            let id = society.people[first_k].id.clone();
+            society.set_sex(&id, sex);
         }
+        let p = &mut society.people[first_k];
         if let Some(custom_name) = opts.player_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             p.name = sanitize_ascii(custom_name, 0);
         }

@@ -150,6 +150,9 @@ pub(crate) fn takes(
         if b.kin.is_some_and(|k| k != Kin::Spouse) {
             return Some(Refused(Refusal::Kin));
         }
+        if !rules.pairs(npc.sex, other.sex) {
+            return Some(Refused(Refusal::Unwilling));
+        }
         if bound(npc, &other.id) || bound(other, &npc.id) {
             return Some(Refused(Refusal::Taken));
         }
@@ -189,7 +192,8 @@ pub fn bind(society: &mut Society, a: &CharacterId, b: &CharacterId, tie: Tie) {
     let (Some(i), Some(k)) = (society.idx(a), society.idx(b)) else {
         return;
     };
-    if i == k {
+    let sexes = [i, k].map(|x| society.people[x].sex);
+    if i == k || tie.romantic() && !society.rules.pairs(sexes[0], sexes[1]) {
         return;
     }
     if tie == Tie::Married {
@@ -270,6 +274,25 @@ pub fn part(society: &mut Society, a: &CharacterId, b: &CharacterId) {
     }
 }
 
+impl Person {
+    /// `other` is no more to them than the closest of friends.
+    pub(crate) fn friends_only(&mut self, other: &CharacterId) {
+        if self.spouse.as_ref() == Some(other) {
+            self.spouse = None;
+        }
+        let b = self.bond(other);
+        let couple = b.romance.couple() || b.kin == Some(Kin::Spouse);
+        if b.kin == Some(Kin::Spouse) {
+            b.kin = None;
+        }
+        b.romance = Romance::None;
+        b.attraction = 0.0;
+        if couple {
+            b.friendship = Friendship::Close;
+        }
+    }
+}
+
 /// Everybody is unmarried and promised to nobody. What a couple felt for each
 /// other is left as the affection of old friends.
 pub fn unattach(society: &mut Society) {
@@ -294,6 +317,11 @@ pub fn unattach(society: &mut Society) {
 pub fn ripen(society: &mut Society, npc: &CharacterId, player: &CharacterId, touch: Touch) {
     let need = society.rules.proposal_affection;
     let pull = society.rules.courtship_attraction;
+    let sex = society.get(player).map(|p| p.sex);
+    let pairs = society
+        .get(npc)
+        .zip(sex)
+        .is_some_and(|(p, sex)| society.rules.pairs(p.sex, sex));
     let Some(p) = society.get_mut(npc) else {
         return;
     };
@@ -309,7 +337,7 @@ pub fn ripen(society: &mut Society, npc: &CharacterId, player: &CharacterId, tou
     b.familiarity = b.familiarity.max(warm.min(0.6));
     b.resentment = 0.0;
     b.fear = 0.0;
-    if touch.leads_to().is_some_and(Tie::romantic) {
+    if pairs && touch.leads_to().is_some_and(Tie::romantic) {
         b.attraction = b.attraction.max(pull + 0.2);
     }
     p.grievances.retain(|g| g.against != *player);

@@ -434,6 +434,12 @@ impl Face {
         much * ends * climb * (1. - 0.6 * blink)
     }
 
+    /// How much of the way up the cheeks are, 0 to 1.
+    fn lifted(&self) -> f32 {
+        let smile = self.e.smile + 0.65 * self.p.value(14);
+        (0.75 * smile + 0.7 * self.e.squint).clamp(0., 1.)
+    }
+
     pub(super) fn deform(&self, v: Vec3, index: usize, blink: f32) -> Vec3 {
         let p = self.p;
         let side = if v.x < 0. { -1. } else { 1. };
@@ -452,12 +458,13 @@ impl Face {
             // cheek correction off at the first lip ring folded the corner.
             let guard = ramp((41. - x) / 16.) * ramp((28. - (y + 67.).abs()) / 14.);
             let front = front * (1. - guard);
+            let begun = ramp((-y - 9.) / 9.);
             let cheek = gauss((x - 36.) / 25., (y + 35.) / 26.) * front * ramp((-y - 9.) / 15.);
             q.z += cheek * if p.broad { 0.5 } else { 1.2 };
             if !p.broad {
                 // Draw the outer ridge in and fill the hollow below it a little.
-                q.x -= side * 1.1 * gauss((x - 60.) / 18., (y + 25.) / 20.) * front;
-                q.z += 1.3 * gauss((x - 43.) / 23., (y + 53.) / 28.) * front;
+                q.x -= side * 1.1 * gauss((x - 60.) / 18., (y + 25.) / 20.) * front * begun;
+                q.z += 1.3 * gauss((x - 43.) / 23., (y + 53.) / 28.) * front * begun;
                 q.x -= side * 1.0 * gauss((x - 31.) / 16., (y + 77.) / 20.) * front;
                 q.y += 1.6 * ramp((-y - 76.) / 27.) * front;
             }
@@ -564,7 +571,7 @@ impl Face {
                 * (1. - blink);
         }
         let pad = self.under_eye(x, y) * front;
-        q.z += pad.x * (0.35 + 0.53 * self.e.squint) - 0.27 * pad.y;
+        q.z += pad.x * (0.35 + 0.53 * self.e.squint) - 0.27 * pad.y * (1. - self.lifted());
         // Measured on the face at rest, from the edge of the lower lid.
         let t = (x - 31.) / 13.5;
         let below = 1.35 * along - 4.3 * (1. - along * along).max(0.).sqrt() - y;
@@ -621,7 +628,10 @@ impl Face {
         q.x *= 1. + 0.39 * p.value(profile::BRIDGE) * bridge;
         q.z += 1.65 * p.value(profile::BRIDGE) * bridge * ramp(x / 6.);
         q.z += -flat * nose * orbital + p.value(1) * 5.2 * gauss(x / 11., (y + 21.) / 30.) * front;
-        let cheek = gauss((x - 39.) / 22., (y + 25.) / 19.) * front * orbital;
+        // A cheek that is lifted swells from the lid down. If it began at once
+        // it would be a shelf under the eye, with the light on top of it.
+        let swell = ramp((-y - 2.) / 25.);
+        let cheek = gauss((x - 39.) / 22., (y + 27.) / 19.) * front * swell;
         q += cheek * self.cheeks[j].offset;
         // A sneer lifts the nostril wings and the skin over the upper lip,
         // and bunches the bridge of the nose.
@@ -788,7 +798,9 @@ impl Face {
     /// two walls and a tip, a full cheek and a chin of its own.
     fn carve(&self, v: Vec3, side: f32, front: f32) -> Vec3 {
         let (x, y) = (v.x.abs(), v.y);
-        if front <= 0. || y > 60. {
+        // How wide a face is runs out behind the ears, and not where its front
+        // ends: that would leave a step of half a centimetre before them.
+        if y > 60. || v.z < -100. {
             return Vec3::ZERO;
         }
         let man = self.p.broad;
@@ -801,7 +813,9 @@ impl Face {
         d.z -= free * 3.8 * gauss((x - 17.) / 6., (y - 5.) / 9.);
         d.z -= free * 1.9 * gauss((x - 33.) / 16., (y - 10.5) / 4.6);
         d.z += free * 1.5 * gauss((x - 27.) / 22., (y - 20.) / 6.);
-        d.z -= free * 1.0 * gauss((x - 24.) / 8., (y + 11. + 0.3 * (x - 24.)) / 4.);
+        // The groove under the eye. A cheek that comes up fills it.
+        let groove = 1. - 0.9 * self.lifted();
+        d.z -= free * groove * gauss((x - 24.) / 8., (y + 11. + 0.3 * (x - 24.)) / 4.);
         if x < 30. && (-62. ..24.).contains(&y) {
             d.z += free * 1.7 * gauss(x / 7.4, (y + 11.) / 20.);
             d.x -= v.x * free * 0.02 * gauss(x / 15., (y + 13.) / 17.);

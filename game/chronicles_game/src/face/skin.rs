@@ -341,7 +341,15 @@ fn soft(p: Profile) -> Option<Arc<Vec<Vec3>>> {
     Some(made)
 }
 
-/// The same for a point of the neck that belongs to the body, in metres.
+/// How much farther a place on the side of the head is from its middle, along
+/// the skin, than it looks from the front. The shader draws whatever is fine
+/// on the skin by this, see `unrolled` there.
+fn round_the_side(v: Vec3) -> f32 {
+    let deep = (-8. - v.z).clamp(0., 72.);
+    (deep * deep / (deep + 15.)).copysign(v.x) * ramp(v.x.abs() / 40.)
+}
+
+/// A point of the neck that belongs to the body, in metres, moved with the face.
 fn throat(v: Vec3, build: &body::Build) -> Vec3 {
     if build.plain() || v.y < 1.456 {
         return v;
@@ -544,7 +552,9 @@ impl Face {
                 }
                 let back = ramp((-v.z - 40.) / 60.);
                 let h = (v.y + 23.) / 22.;
-                let u = 0.5 + v.x / 190.;
+                // Never past the edge of its tile, which lies behind the ears.
+                let more = (0.4 * round_the_side(v).abs()).min((93. - v.x.abs()).max(0.));
+                let u = 0.5 + (v.x + more.copysign(v.x)) / 190.;
                 // Unwrap the skin continuously across both lips. The previous
                 // UV jump at the corners dragged gloss onto the cheek.
                 let row = POINTS[i][10];

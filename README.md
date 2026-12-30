@@ -97,6 +97,8 @@ Everything is in this one world: the town of your age with its people, work and 
 | `--debug-006 --era klasik\|pertengahan` | The same town under siege. `,` shoots the trebuchet at the house in view, Shift+`,` throws a burning stone, Ctrl+`,` turns the bombardment on and off |
 | `--debug-007` | A medieval village where everybody is single and can fall for the player. **F3** calls somebody over; in a conversation it makes them ready for the next step |
 | `--debug-008` | A medieval village at war: the player serves in its guard, and enemies come to the gate after 14 seconds |
+| `--debug-009` | Begin anew, lost in the woods: the character you designed last knows nobody, is known to nobody and owns nothing |
+| `--debug-010` | The same, as a stranger at the gate of the town. Both are in the settings (**F1**) of any world too |
 
 Options go after `--`, for example:
 

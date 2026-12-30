@@ -725,7 +725,10 @@ fn love_bomb_and_flirt_progress_romance_stages() {
     use chronicles_mind::dialogue::{ManipulationOutcome, Tactic};
     let (mut s, player) = world(Era::Medieval, Rank::Commoner);
     let npc = someone(&s, |p| {
-        p.rank == Rank::Commoner && p.age(s.date) > 20 && p.spouse.is_none()
+        p.sex == Sex::Female
+            && p.rank == Rank::Commoner
+            && p.age(s.date) > 20
+            && p.spouse.is_none()
     });
     {
         let p = s.get_mut(&npc).unwrap();

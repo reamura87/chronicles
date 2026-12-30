@@ -217,7 +217,7 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn write_slot(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_slot(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(directory) = destination.parent() {
         fs::create_dir_all(directory)?;
     }
@@ -237,7 +237,11 @@ fn save(world: &World) -> Result<(), &'static str> {
 }
 
 fn read_slot(world: &World) -> Result<Vec<u8>, &'static str> {
-    let file = File::open(path(world)).map_err(|err| match err.kind() {
+    read_file(&path(world))
+}
+
+fn read_file(file: &Path) -> Result<Vec<u8>, &'static str> {
+    let file = File::open(file).map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound => "No save yet",
         _ => "Cannot open save",
     })?;
@@ -514,6 +518,86 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
 
 pub(super) fn ordinary_frame(keys: Res<ButtonInput<KeyCode>>) -> bool {
     !keys.just_pressed(KeyCode::F5) && !keys.just_pressed(KeyCode::F9)
+}
+
+/// What the file of a world says about it, without building it.
+#[derive(Clone, Debug)]
+pub(super) struct Found {
+    pub file: PathBuf,
+    pub seed: u64,
+    pub era: chronicles_mind::era::Era,
+    pub culture: chronicles_mind::culture::CultureKey,
+    pub residents: usize,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+struct Peek {
+    player: CharacterId,
+    #[serde(default)]
+    town: bool,
+    #[serde(default)]
+    roster: Option<roster::Roster>,
+}
+
+fn peek(file: &Path) -> Option<Found> {
+    let envelope: Envelope = serde_json::from_slice(&read_file(file).ok()?).ok()?;
+    if envelope.format != DIRECT || envelope.checksum != checksum(envelope.payload.as_bytes()) {
+        return None;
+    }
+    let p: Peek = serde_json::from_str(&envelope.payload).ok()?;
+    let r = p.roster.filter(|r| r.procedural && p.town)?;
+    Some(Found {
+        file: file.into(),
+        seed: r.world_seed,
+        era: r.era,
+        culture: r.culture,
+        residents: r.entries.len(),
+        name: r.entries.iter().find(|e| e.id == p.player)?.name.clone(),
+    })
+}
+
+/// The town that was played last.
+pub(super) fn newest(directory: &Path) -> Option<Found> {
+    let mut files: Vec<_> = fs::read_dir(directory).ok()?.flatten()
+        .filter_map(|f| {
+            let name = f.file_name().into_string().ok()?;
+            let seed = name.strip_prefix("world-")?.strip_suffix(".json")?;
+            seed.parse::<u64>().ok()?;
+            Some((f.metadata().ok()?.modified().ok()?, f.path()))
+        })
+        .collect();
+    files.sort();
+    files.iter().rev().take(6).find_map(|(_, f)| peek(f))
+}
+
+/// Go on in a world that was built again from its seed.
+pub(super) fn resume(world: &mut World, found: &Found) -> Result<(), &'static str> {
+    let bytes = read_file(&found.file)?;
+    restore(world, &bytes)
+}
+
+/// A copy of the world beside its save, before something that cannot be undone.
+pub(super) fn set_aside(world: &World) {
+    if !world.get_resource::<Slot>().is_some_and(|s| s.autosave) {
+        return;
+    }
+    let file = path(world).with_extension("before-reset.json");
+    if let Err(err) = encode(world).and_then(|b| write_slot(&file, &b).map_err(|_| "Save failed")) {
+        warn!("save: no copy was made ({err})");
+    }
+}
+
+/// The game is being closed: nothing that was done is lost.
+pub(super) fn leave(world: &mut World) {
+    world.resource_mut::<studio::Wardrobe>().settle();
+    let playing = world.get_resource::<creation::Creation>().is_none_or(|c| c.playing());
+    let kept = world.get_resource::<Slot>().is_some_and(|s| s.autosave)
+        && world.get_resource::<roster::Roster>().is_some_and(|r| r.procedural)
+        && world.contains_resource::<direct::Control>();
+    if playing && kept && let Err(err) = save(world) {
+        warn!("save: the world was not saved on leaving ({err})");
+    }
 }
 
 /// Remove the persisted save file for the active world/debug slot so it starts fresh.

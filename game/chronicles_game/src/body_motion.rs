@@ -408,8 +408,8 @@ fn measure(skeleton: &Skeleton, p: Profile, m: &Paint) -> Marks {
     Marks::measure(skeleton, &Sheet::new(skin.chain(worn)))
 }
 
-/// Wool that hangs from the belt. It is the first patch of the waist's mesh
-/// and is written in the space of the figure.
+/// Wool that hangs from the belt, a skirt and a cloak. It comes first in the
+/// waist's mesh and is written in the space of the figure.
 #[derive(Component)]
 pub(in super::super) struct Wool {
     net: Skirt,
@@ -438,17 +438,12 @@ impl Wool {
             |round, down| lies(round, 1. - down),
             |v| body::worn(&trunk, v, y),
         );
-        let [round, down] = wear::PLEATS;
         let cloth = Cloth::new(
             &net,
-            (0..(round + 1) * (down + 1)).map(|i| {
-                let (u, v) = (i % (round + 1), i / (round + 1));
-                (
-                    [u as f32 / round as f32, 1. - v as f32 / down as f32],
-                    Vec3::from(m.xyz[i]),
-                    Vec3::from(m.normals[i]),
-                )
-            }),
+            wear::hung(p)
+                .into_iter()
+                .zip(m.xyz.iter().zip(&m.normals))
+                .map(|(on, (&at, &normal))| (on, at.into(), normal.into())),
         );
         Self {
             net,

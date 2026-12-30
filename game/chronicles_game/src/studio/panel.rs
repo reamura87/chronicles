@@ -27,6 +27,7 @@ pub(super) const SECTIONS: [(&str, &[usize]); 12] = [
             profile::IRIS_SIZE,
             profile::LASHES,
             profile::LASH_LENGTH,
+            profile::LID_PAINT,
         ],
     ),
     (
@@ -53,6 +54,8 @@ pub(super) const SECTIONS: [(&str, &[usize]); 12] = [
             6,
             7,
             profile::TONE,
+            profile::STREAKS,
+            profile::ENDS,
             profile::PARTING,
             profile::FRINGE,
             profile::SWEEP,
@@ -144,6 +147,7 @@ pub(super) const SECTIONS: [(&str, &[usize]); 12] = [
             profile::BROW_WEIGHT,
             profile::BROW_HEIGHT,
             profile::BROW_CURVE,
+            profile::BROW_SHADE,
             12,
             5,
             profile::EAR_SIZE,
@@ -164,16 +168,30 @@ pub(super) const SECTIONS: [(&str, &[usize]); 12] = [
             profile::WRINKLES,
             profile::SMILE_FOLD,
             profile::SCAR,
+            profile::PAINT,
+            profile::PAINT_DYE,
         ],
     ),
     (
         "Dress",
-        &[profile::OUTFIT, profile::DYE_LOT, profile::HEADWEAR],
+        &[
+            profile::OUTFIT,
+            profile::HEADWEAR,
+            profile::OVER,
+            profile::CLOAK,
+            profile::SLEEVES,
+            profile::SKIRT,
+            profile::PATTERN,
+            profile::DYE_LOT,
+            profile::BELT,
+            profile::JEWEL,
+        ],
     ),
 ];
 pub(super) const DRESS: usize = 11;
 /// Two rows of tabs: the face above, and all the rest under it.
-pub(super) const ORDER: [usize; SECTIONS.len()] = [0, 8, 5, 6, 7, 10, 2, wheel::PAGE, 1, DRESS, 3, 4];
+pub(super) const ORDER: [usize; SECTIONS.len()] =
+    [0, 8, 5, 6, 7, 10, 2, wheel::PAGE, 1, DRESS, 3, 4];
 /// Whether a page shapes the face.
 pub(super) fn facial(section: usize) -> bool {
     matches!(section, 0 | 5..=8 | 10)
@@ -299,6 +317,19 @@ const FINER: [&str; COUNT - profile::BEARD_COUNT] = [
     "Scar",
     "Cloth dye",
     "On the head",
+    "Sleeves",
+    "Skirt length",
+    "Worn over it",
+    "Pattern",
+    "Belt",
+    "Jewellery",
+    "Long cloak",
+    "Brow shade",
+    "Streaks",
+    "Hair ends",
+    "Eye paint",
+    "Face paint",
+    "Paint colour",
 ];
 
 pub(super) const ORIGIN: Vec2 = Vec2::new(16., 32.);
@@ -484,7 +515,7 @@ pub fn spawn(mut commands: Commands) {
         90.,
         12.,
         MUTED,
-        "Wheel Zoom   MMB Orbit   C Recenter\nTab NPC  H Body  A/D Orbit  Ctrl Eyes\nE Face   B Blink   V Hair   W Wind\nG Walk   U Anatomy 18+   Ins Noon\nHome Reset    F5 Save    F2 Exit",
+        "Wheel Zoom   MMB Orbit   C Recenter\nTab NPC  H Body  A/D Orbit  Ctrl Eyes\nE Face   B Blink   V Hair   W Wind\nG Walk   U Anatomy 18+   Ins Noon\nHome Reset    F5 Save    Esc Done",
     );
 }
 
@@ -570,8 +601,9 @@ pub fn draw(
                     .cue()
                     .map_or_else(|| "Neutral".to_string(), |c| format!("{c:?}"));
                 text.as_mut().unwrap().0 = format!(
-                    "CHARACTER STUDIO\n{}  /  {}",
+                    "CHARACTER STUDIO\n{}  /  {}  /  {}",
                     roster::name(selection.0),
+                    if p.broad { "Man" } else { "Woman" },
                     cue
                 );
             }
@@ -696,9 +728,9 @@ pub fn draw(
                             profile::LIP_SHAPE => profile::LIP_SHAPES[p.lip_shape()].to_owned(),
                             profile::LIP_COLOUR if v == 50 => "Natural 50".to_owned(),
                             profile::BROW => profile::BROWS[p.brow_shape()].to_owned(),
-                            profile::BEARD => {
-                                profile::BEARDS[profile::choice(v, profile::BEARDS.len())].to_owned()
-                            }
+                            profile::BEARD => profile::BEARDS
+                                [profile::choice(v, profile::BEARDS.len())]
+                            .to_owned(),
                             profile::NOSE_SHAPE => {
                                 profile::NOSES[profile::choice(v, profile::NOSES.len())].to_owned()
                             }
@@ -708,7 +740,20 @@ pub fn draw(
                             profile::DYE_LOT => profile::DYE_LOTS
                                 [profile::choice(v, profile::DYE_LOTS.len())]
                             .to_owned(),
-                            profile::HEADWEAR => profile::HEADS[p.headwear()].to_owned(),
+                            profile::HEADWEAR => profile::HATS
+                                [profile::choice(v, profile::HATS.len())]
+                            .1
+                            .to_owned(),
+                            profile::LID_PAINT | profile::PAINT | profile::PAINT_DYE => {
+                                let all = profile::paints(field).unwrap_or(&["-"]);
+                                all[profile::choice(v, all.len().max(2)).min(all.len() - 1)]
+                                    .to_owned()
+                            }
+                            profile::SLEEVES..profile::DRESS_COUNT => {
+                                let all = profile::pieces(field).unwrap_or(&["-"]);
+                                all[profile::choice(v, all.len().max(2)).min(all.len() - 1)]
+                                    .to_owned()
+                            }
                             profile::IRIS => {
                                 let name = profile::IRIS_PALETTE[p.iris_tint()].0;
                                 if profile::choice(v, profile::IRIS_STOPS) == profile::INHERITED {
@@ -717,10 +762,7 @@ pub fn draw(
                                     name.to_owned()
                                 }
                             }
-                            profile::OUTFIT => {
-                                let own = profile::OUTFITS[usize::from(p.broad)][p.outfit()];
-                                creation::robe_label(p).unwrap_or(own).to_owned()
-                            }
+                            profile::OUTFIT => p.set_name().to_owned(),
                             moves::FIELD => moves::label(v).to_owned(),
                             COUNT.. => life::label(field, v),
                             _ => v.to_string(),

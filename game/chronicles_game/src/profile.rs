@@ -11,6 +11,10 @@ mod beard;
 pub use beard::*;
 mod nose;
 pub use nose::*;
+mod dress;
+pub use dress::*;
+mod paint;
+pub use paint::*;
 pub mod dna;
 
 pub const SEED: u64 = 0xC17A_A001;
@@ -102,8 +106,6 @@ const OWN_MEASURES:[(usize,f32);36]=[
 pub const EYES:[&str;9]=["Sharp","Hooded","Lifted","Cat eye","Almond","Doe","Round","Soft oval","Downturned"];
 pub const BROWS:[&str;5]=["Straight","Angled","Soft arch","High arch","Tapered"];
 pub const LIP_SHAPES:[&str;7]=["Slim","Rounded","Heart","Natural","Full","M-shaped","Upturned"];
-// Hers, then his. In the middle is what they were born to like.
-pub const OUTFITS:[[&str;5];2]=[["Dress","Pleats","Own choice","Tiers","Short top"],["Shirt","Vest","Own choice","Tunic","Open vest"]];
 pub const IRIS_PALETTE:[(&str,u32);12]=[
     ("Espresso",0x533429),("Chestnut",0x744632),("Copper",0x8f5733),("Amber",0xa87a3a),
     ("Hazel",0x857642),("Moss",0x628056),("Jade",0x4a7b6b),("Lagoon",0x3f8798),
@@ -263,7 +265,6 @@ impl Profile {
 
     pub fn eye_shape(self)->usize {choice(self.sliders[EYE_SHAPE],EYES.len())}
     pub fn lip_shape(self)->usize {choice(self.sliders[LIP_SHAPE],LIP_SHAPES.len())}
-    pub fn outfit(self)->usize {choice(self.sliders[OUTFIT],OUTFITS[0].len())}
     pub fn brow_shape(self)->usize {choice(self.sliders[BROW],BROWS.len())}
     pub fn iris_index(self,stop:usize)->usize {
         match stop.cmp(&INHERITED) {
@@ -336,6 +337,7 @@ pub fn build_with_sex_era(
                 p.sliders[field]=source(100+field as u64).sliders[field];
             }
         }
+        p.born_dressed();
         if let Some(&values)=edits.0.get(id) {p.edit(values);}
         done.insert(id.clone(), p);
         if let Some(children) = world.parentage.get(id) {
@@ -352,6 +354,7 @@ pub fn build_with_sex_era(
         done.entry(id.clone()).or_insert_with(|| {
             let mut p = Profile::founder_with_sex(seed, id, sexes.get(id).copied());
             p.era = era;
+            p.born_dressed();
             p
         });
     }

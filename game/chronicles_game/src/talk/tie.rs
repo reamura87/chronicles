@@ -19,20 +19,9 @@ pub(crate) fn wanted() -> bool {
     *WANTED.get_or_init(|| !cfg!(test) && std::env::args().any(|a| a == "--debug-007"))
 }
 
-/// Nobody is married or promised, and whoever is grown can fall for whoever
-/// plays, whatever sex the two are.
+/// Nobody is married or promised. Couples are as the rules have them.
 pub(crate) fn unwed_all(folk: &mut folk::Folk) {
     chronicles_mind::tie::unattach(&mut folk.society);
-    let sex = folk.society.get(folk.mind(0)).map(|p| p.sex);
-    let today = folk.society.date;
-    for p in &mut folk.society.people {
-        if let Some(sex) = sex
-            && p.age(today) >= 18
-            && !p.attracted_to.contains(&sex)
-        {
-            p.attracted_to.push(sex);
-        }
-    }
 }
 
 /// What `me` is to `npc`.

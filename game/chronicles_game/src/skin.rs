@@ -627,12 +627,15 @@ fn spring(
 
 /// `--ui-pictures` looks at the interface as a player sees it, saves pictures
 /// of it in `target` and leaves.
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn capture(
     mut commands: Commands,
     mut frame: Local<u32>,
     mut inventory: ResMut<inventory::Inventory>,
     mut settings: ResMut<settings::Settings>,
     mut creation: ResMut<creation::Creation>,
+    mut editor: ResMut<studio::Editor>,
+    mut wardrobe: ResMut<studio::Wardrobe>,
     mut exit: EventWriter<AppExit>,
 ) {
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
@@ -644,6 +647,7 @@ fn capture(
             .observe(save_to_disk(path));
     };
     match *frame {
+        1 => (creation.open, creation.has_started) = (false, true),
         240 => shot("world"),
         245 => inventory.open = true,
         330 => shot("inventory"),
@@ -654,6 +658,7 @@ fn capture(
         400 => shot("settings"),
         405 => {
             settings.open = false;
+            wardrobe.sample();
             creation.open = !terrain::solo();
         }
         520 => shot("creation"),
@@ -661,7 +666,14 @@ fn capture(
         620 => shot("creation"),
         625 => creation.era = Age::Medieval.era(),
         720 => shot("creation"),
-        760 => {
+        725 => {
+            creation.open = false;
+            creation.has_started = true;
+            editor.begin();
+            wardrobe.tell("Tersimpan");
+        }
+        840 => shot("studio"),
+        860 => {
             exit.write(AppExit::Success);
         }
         _ => (),

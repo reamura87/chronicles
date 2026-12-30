@@ -915,7 +915,11 @@ pub fn judge(
                     stance = Some(Stance::Uncomfortable);
                     continue;
                 }
-                let pull = attraction(society.seed, npc, player, today).max(bond.attraction);
+                let pull = if rules.pairs(npc.sex, player.sex) {
+                    attraction(society.seed, npc, player, today).max(bond.attraction)
+                } else {
+                    0.0
+                };
                 let taken = npc.spouse.as_ref().is_some_and(|s| s != &player.id);
                 let kin = npc
                     .kin_of(&player.id)
@@ -1344,7 +1348,9 @@ pub fn judge(
         trust += eval.trust;
         fear += eval.fear;
         resentment += eval.resentment;
-        attract += eval.attraction;
+        if rules.pairs(npc.sex, player.sex) {
+            attract += eval.attraction;
+        }
         familiarity_gain += eval.familiarity;
         if eval.obligation.abs() > 0.001 {
             effects.push(Effect::Obligation(eval.obligation));
@@ -1374,7 +1380,8 @@ pub fn judge(
             let kin = npc
                 .kin_of(&player.id)
                 .is_some_and(|k| !matches!(k, crate::bond::Kin::Spouse));
-            if npc.age(today) >= adult && player.age(today) >= adult && !taken && !kin {
+            let pairs = rules.pairs(npc.sex, player.sex);
+            if npc.age(today) >= adult && player.age(today) >= adult && pairs && !taken && !kin {
                 let proj_aff = bond.affection + aff + breakthrough;
                 let proj_attr = bond.attraction + attract;
                 if bond.romance == Romance::None || bond.romance == Romance::Spurned {

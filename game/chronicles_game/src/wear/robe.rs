@@ -29,6 +29,14 @@ enum Over {
     /// Of leather, without sleeves.
     Jerkin,
     Apron,
+    /// A broad collar of fur.
+    Fur,
+    /// A cloth round the shoulders, with a point at the back.
+    Shawl,
+    /// Iron or bronze over the chest.
+    Plate,
+    /// A band from the right shoulder to the left hip.
+    Sash,
 }
 
 /// How a gown or a tunic is cut.
@@ -54,6 +62,16 @@ pub(crate) struct Robe {
     /// What is woven into it, and how broad its borders are.
     motif: Motif,
     band: f32,
+    /// Of the wool of the Middle Ages, not of linen.
+    wool: bool,
+    /// Of something else than both.
+    cloth: Option<Fabric>,
+    /// Sleeves that open wide at the wrist.
+    wide: bool,
+    /// Sewn through in long rows.
+    quilt: bool,
+    /// Worn with boots, not with low shoes.
+    boots: bool,
 }
 
 const LINEN: Robe = Robe {
@@ -71,6 +89,11 @@ const LINEN: Robe = Robe {
     rich: false,
     motif: Motif::Plain,
     band: 0.,
+    wool: false,
+    cloth: None,
+    wide: false,
+    quilt: false,
+    boots: false,
 };
 const WOOL: Robe = Robe {
     neck: [0.068, 1.402, 1.438],
@@ -87,6 +110,11 @@ const WOOL: Robe = Robe {
     rich: false,
     motif: Motif::Plain,
     band: 0.,
+    wool: true,
+    cloth: None,
+    wide: false,
+    quilt: false,
+    boots: false,
 };
 
 const CHITON: Robe = Robe {
@@ -219,6 +247,595 @@ pub(super) const COURT: [[u32; 3]; 5] = [
     [0x6d1f3a, 0xf4ecdc, 0xc6a04a],
 ];
 
+/// Somebody else's cloth: not the linen or the wool of the age.
+const HIDE: Robe = Robe {
+    neck: [0.084, 1.350, 1.400],
+    sleeve: Sleeve::Bare(0.38),
+    hem: 0.560,
+    flare: 0.052,
+    folds: 5.,
+    deep: 0.0125,
+    pale: false,
+    border: 0.,
+    band: 0.030,
+    cloth: Some(Fabric::Leather),
+    ..LINEN
+};
+const OURS: Robe = Robe {
+    neck: [0.076, 1.375, 1.422],
+    sleeve: Sleeve::To(1.165),
+    hem: 0.520,
+    flare: 0.070,
+    folds: 12.,
+    deep: 0.0110,
+    border: 0.,
+    cloth: Some(Fabric::Cotton),
+    boots: true,
+    ..WOOL
+};
+
+/// A man's: cut straight, over trousers.
+const HIS: Robe = Robe {
+    neck: [0.072, 1.385, 1.428],
+    hem: 0.815,
+    flare: 0.022,
+    folds: 5.,
+    deep: 0.0030,
+    hose: true,
+    belt: true,
+    ..OURS
+};
+
+/// Whether people of `era` wear robes and tunics from day to day.
+pub(super) fn aged(era: Era) -> bool {
+    (Era::BronzeAge..=Era::Medieval).contains(&era)
+}
+
+/// Where the skirt they chose ends.
+pub(super) fn length(p: Profile) -> Option<f32> {
+    let cut = p.piece(profile::SKIRT)?;
+    Some([0.660, 0.500, 0.420, 0.320, 0.200, 0.115][cut])
+}
+
+impl Robe {
+    /// The ready sets that came after the first four of each age.
+    pub fn more(era: Era, broad: bool, pick: usize) -> Self {
+        const CAPE: Over = Over::Cape { hood: false };
+        const HOOD: Over = Over::Cape { hood: true };
+        const LONG: Sleeve = Sleeve::To(0.872);
+        let all: [Self; 8] = match (era, broad) {
+            (Era::Paleolithic, _) => {
+                let hem = if broad { 0.640 } else { 0.520 };
+                [
+                    Robe {
+                        sleeve: LONG,
+                        hem,
+                        over: Over::Fur,
+                        hose: true,
+                        ..HIDE
+                    },
+                    Robe {
+                        sleeve: Sleeve::To(0.900),
+                        hem: 0.420,
+                        over: CAPE,
+                        hose: broad,
+                        ..HIDE
+                    },
+                    Robe {
+                        hem: 0.270,
+                        flare: 0.070,
+                        over: if broad {
+                            Over::Mantle(0.080)
+                        } else {
+                            Over::Nothing
+                        },
+                        ..HIDE
+                    },
+                    Robe {
+                        over: Over::Overfold,
+                        hem,
+                        ..HIDE
+                    },
+                    Robe {
+                        over: CAPE,
+                        hem,
+                        ..HIDE
+                    },
+                    Robe {
+                        over: HOOD,
+                        hose: true,
+                        hem,
+                        ..HIDE
+                    },
+                    Robe {
+                        over: Over::Shawl,
+                        hem: 0.360,
+                        ..HIDE
+                    },
+                    Robe {
+                        sleeve: Sleeve::Bare(0.30),
+                        hem: 0.690,
+                        ..HIDE
+                    },
+                ]
+            }
+            (Era::Medieval, true) => [
+                Robe {
+                    sleeve: Sleeve::To(0.900),
+                    wide: true,
+                    hem: 0.140,
+                    flare: 0.060,
+                    folds: 15.,
+                    over: Over::Fur,
+                    ..COTE
+                },
+                Robe {
+                    hem: 0.300,
+                    flare: 0.050,
+                    ..COTE
+                },
+                Robe {
+                    hem: 0.620,
+                    flare: 0.034,
+                    cloth: Some(Fabric::Cotton),
+                    quilt: true,
+                    ..COTE
+                },
+                Robe {
+                    hem: 0.740,
+                    flare: 0.030,
+                    cloth: Some(Fabric::Brocade),
+                    ..COTE
+                },
+                Robe {
+                    over: Over::Sash,
+                    ..COTE
+                },
+                Robe {
+                    sleeve: Sleeve::To(0.900),
+                    wide: true,
+                    hem: 0.125,
+                    flare: 0.052,
+                    over: HOOD,
+                    belt: false,
+                    hose: false,
+                    ..COTE
+                },
+                Robe {
+                    over: Over::Plate,
+                    hem: 0.560,
+                    ..COTE
+                },
+                Robe {
+                    over: Over::Apron,
+                    hem: 0.460,
+                    ..COTE
+                },
+            ],
+            (Era::Medieval, false) => [
+                Robe {
+                    sleeve: Sleeve::To(0.900),
+                    wide: true,
+                    hem: 0.120,
+                    flare: 0.100,
+                    folds: 16.,
+                    over: Over::Fur,
+                    belt: true,
+                    ..WOOL
+                },
+                Robe {
+                    neck: [0.080, 1.380, 1.425],
+                    sleeve: Sleeve::To(0.920),
+                    wide: true,
+                    hem: 0.150,
+                    folds: 22.,
+                    deep: 0.0105,
+                    belt: true,
+                    ..WOOL
+                },
+                Robe {
+                    neck: [0.088, 1.362, 1.415],
+                    hem: 0.150,
+                    flare: 0.110,
+                    folds: 14.,
+                    cloth: Some(Fabric::Brocade),
+                    belt: true,
+                    ..WOOL
+                },
+                Robe {
+                    over: Over::Shawl,
+                    ..WOOL
+                },
+                Robe {
+                    over: Over::Jerkin,
+                    pale: true,
+                    hem: 0.260,
+                    ..WOOL
+                },
+                Robe {
+                    sleeve: Sleeve::To(1.075),
+                    hem: 0.360,
+                    folds: 15.,
+                    flare: 0.092,
+                    ..WOOL
+                },
+                Robe { over: CAPE, ..WOOL },
+                Robe {
+                    sleeve: Sleeve::To(1.000),
+                    over: Over::Fur,
+                    hem: 0.300,
+                    pale: true,
+                    ..WOOL
+                },
+            ],
+            (Era::BronzeAge | Era::IronAge | Era::AxialAge | Era::Classical, true) => [
+                Robe {
+                    over: Over::Mantle(0.076),
+                    hem: 0.180,
+                    pale: false,
+                    ..TOGA
+                },
+                Robe {
+                    sleeve: LONG,
+                    border: 0.055,
+                    ..TOGA
+                },
+                Robe {
+                    sleeve: Sleeve::To(0.960),
+                    wide: true,
+                    hem: 0.360,
+                    ..TUNICA
+                },
+                Robe {
+                    over: HOOD,
+                    hem: 0.470,
+                    ..TUNICA
+                },
+                Robe {
+                    sleeve: LONG,
+                    hem: 0.240,
+                    pale: false,
+                    ..TUNICA
+                },
+                Robe {
+                    sleeve: Sleeve::Bare(0.26),
+                    hem: 0.640,
+                    belt: true,
+                    ..TUNICA
+                },
+                Robe {
+                    over: Over::Plate,
+                    hem: 0.560,
+                    belt: true,
+                    pale: false,
+                    ..TUNICA
+                },
+                Robe {
+                    over: Over::Sash,
+                    belt: true,
+                    ..TUNICA
+                },
+            ],
+            (Era::BronzeAge | Era::IronAge | Era::AxialAge | Era::Classical, false) => [
+                Robe {
+                    neck: [0.092, 1.368, 1.408],
+                    sleeve: Sleeve::To(1.075),
+                    wide: true,
+                    hem: 0.170,
+                    folds: 46.,
+                    deep: 0.0075,
+                    pale: false,
+                    ..LINEN
+                },
+                Robe {
+                    over: Over::Mantle(0.074),
+                    pale: false,
+                    hem: 0.180,
+                    ..CHITON
+                },
+                Robe {
+                    hem: 0.460,
+                    flare: 0.044,
+                    belt: true,
+                    ..CHITON
+                },
+                Robe {
+                    over: Over::Shawl,
+                    ..LINEN
+                },
+                Robe {
+                    sleeve: Sleeve::To(1.165),
+                    hem: 0.320,
+                    belt: true,
+                    pale: false,
+                    ..LINEN
+                },
+                Robe {
+                    over: CAPE,
+                    ..CHITON
+                },
+                Robe {
+                    sleeve: LONG,
+                    pale: false,
+                    hem: 0.180,
+                    ..LINEN
+                },
+                Robe {
+                    over: Over::Sash,
+                    sleeve: Sleeve::Bare(0.44),
+                    hem: 0.220,
+                    ..LINEN
+                },
+            ],
+            (_, true) => [
+                Robe {
+                    sleeve: LONG,
+                    hem: 0.640,
+                    ..HIS
+                },
+                Robe { pale: true, ..HIS },
+                Robe {
+                    sleeve: LONG,
+                    hem: 0.470,
+                    flare: 0.036,
+                    over: Over::Fur,
+                    cloth: Some(Fabric::Wool),
+                    ..HIS
+                },
+                Robe {
+                    sleeve: LONG,
+                    over: Over::Jerkin,
+                    pale: true,
+                    ..HIS
+                },
+                Robe {
+                    sleeve: LONG,
+                    over: HOOD,
+                    hem: 0.790,
+                    cloth: Some(Fabric::Knit),
+                    ..HIS
+                },
+                Robe {
+                    sleeve: LONG,
+                    over: Over::Sash,
+                    pale: true,
+                    ..HIS
+                },
+                Robe {
+                    over: Over::Apron,
+                    hem: 0.600,
+                    flare: 0.030,
+                    ..HIS
+                },
+                Robe {
+                    sleeve: Sleeve::To(0.920),
+                    wide: true,
+                    hem: 0.230,
+                    flare: 0.046,
+                    folds: 8.,
+                    deep: 0.0070,
+                    cloth: Some(Fabric::Satin),
+                    motif: Motif::Gold,
+                    band: 0.04,
+                    ..HIS
+                },
+            ],
+            (_, false) => [
+                Robe {
+                    sleeve: Sleeve::Bare(0.30),
+                    hem: 0.190,
+                    cloth: Some(Fabric::Satin),
+                    ..OURS
+                },
+                Robe {
+                    sleeve: Sleeve::Bare(0.26),
+                    hem: 0.560,
+                    motif: Motif::Flowers,
+                    ..OURS
+                },
+                Robe {
+                    over: Over::Shawl,
+                    hem: 0.340,
+                    ..OURS
+                },
+                Robe {
+                    over: Over::Apron,
+                    hem: 0.400,
+                    motif: Motif::Checks,
+                    ..OURS
+                },
+                Robe {
+                    sleeve: LONG,
+                    over: Over::Fur,
+                    hem: 0.360,
+                    cloth: Some(Fabric::Wool),
+                    belt: true,
+                    ..OURS
+                },
+                Robe {
+                    hem: 0.700,
+                    hose: true,
+                    belt: true,
+                    ..OURS
+                },
+                Robe {
+                    neck: [0.096, 1.345, 1.395],
+                    sleeve: Sleeve::Bare(0.24),
+                    hem: 0.140,
+                    flare: 0.125,
+                    cloth: Some(Fabric::Satin),
+                    motif: Motif::Gold,
+                    band: 0.048,
+                    ..OURS
+                },
+                Robe {
+                    sleeve: LONG,
+                    over: HOOD,
+                    hem: 0.300,
+                    cloth: Some(Fabric::Wool),
+                    ..OURS
+                },
+            ],
+        };
+        all[pick % 8]
+    }
+
+    /// The nearest gown or tunic to clothes that are cut otherwise.
+    pub fn like(outfit: Outfit) -> Self {
+        let bare = |share| Sleeve::Bare(share);
+        match outfit {
+            Outfit::Robe(robe) => robe,
+            Outfit::Dress => Robe {
+                neck: [0.079, 1.332, 1.388],
+                sleeve: bare(0.26),
+                hem: 0.395,
+                flare: 0.082,
+                cloth: Some(Fabric::Satin),
+                ..OURS
+            },
+            Outfit::Pleats => Robe {
+                sleeve: Sleeve::To(1.232),
+                hem: 0.700,
+                flare: 0.050,
+                folds: 26.,
+                pale: true,
+                belt: true,
+                ..OURS
+            },
+            Outfit::Tiers => Robe {
+                sleeve: bare(0.30),
+                hem: 0.560,
+                folds: 22.,
+                belt: true,
+                ..OURS
+            },
+            Outfit::Shirt => Robe {
+                sleeve: Sleeve::To(1.020),
+                hem: 0.800,
+                flare: 0.026,
+                hose: true,
+                belt: true,
+                pale: true,
+                ..OURS
+            },
+            Outfit::Tunic => Robe {
+                sleeve: Sleeve::To(0.872),
+                hem: 0.740,
+                flare: 0.030,
+                hose: true,
+                belt: true,
+                cloth: Some(Fabric::Brocade),
+                ..OURS
+            },
+            Outfit::Vest | Outfit::Open => Robe {
+                sleeve: bare(0.31),
+                hem: 0.800,
+                flare: 0.026,
+                hose: true,
+                belt: true,
+                ..OURS
+            },
+            Outfit::Short => Robe {
+                sleeve: Sleeve::To(1.262),
+                hem: 0.800,
+                flare: 0.026,
+                hose: true,
+                belt: true,
+                pale: true,
+                ..OURS
+            },
+            Outfit::PeltWrap => Robe {
+                sleeve: bare(0.25),
+                hem: 0.605,
+                ..HIDE
+            },
+            Outfit::HideTunic => Robe {
+                sleeve: bare(0.24),
+                hem: 0.640,
+                ..HIDE
+            },
+            Outfit::FurShawl => Robe {
+                sleeve: bare(0.26),
+                hem: 0.665,
+                over: Over::Fur,
+                ..HIDE
+            },
+            Outfit::HunterHide => Robe {
+                sleeve: bare(0.28),
+                hem: 0.740,
+                flare: 0.030,
+                hose: true,
+                ..HIDE
+            },
+        }
+    }
+
+    /// The same with every piece that they chose otherwise.
+    pub fn altered(self, p: Profile) -> Self {
+        let mut robe = self;
+        if let Some(cut) = p.piece(profile::SLEEVES) {
+            robe.wide = cut == 5;
+            robe.sleeve = [
+                Sleeve::Bare(0.28),
+                Sleeve::Bare(0.46),
+                Sleeve::To(1.235),
+                Sleeve::To(1.050),
+                Sleeve::To(0.872),
+                Sleeve::To(0.905),
+            ][cut];
+        }
+        if let Some(hem) = length(p) {
+            robe.hem = hem;
+        }
+        if let Some(over) = p.piece(profile::OVER) {
+            robe.over = [
+                Over::Nothing,
+                Over::Mantle(0.070),
+                Over::Cape { hood: false },
+                Over::Cape { hood: true },
+                Over::Surcoat,
+                Over::Jerkin,
+                Over::Apron,
+                Over::Overfold,
+                Over::Fur,
+                Over::Shawl,
+                Over::Plate,
+                Over::Sash,
+            ][over];
+        }
+        if let Some(pattern) = p.piece(profile::PATTERN) {
+            (robe.motif, robe.band) = [
+                (Motif::Plain, 0.),
+                (Motif::Edged, 0.028),
+                (Motif::Stripes, 0.),
+                (Motif::Checks, 0.),
+                (Motif::Zigzag, 0.036),
+                (Motif::Rings, 0.040),
+                (Motif::Flowers, 0.),
+                (Motif::Key, 0.032),
+                (Motif::Gold, 0.052),
+                (Motif::Ermine, 0.),
+            ][pattern];
+            robe.border = 0.;
+        }
+        robe
+    }
+
+    /// Only what goes over it, for clothes that are cut otherwise.
+    pub(super) fn cover(&self, s: &Skin, m: &mut Paint, d: &Dyes, low: f32) {
+        let [_, over, border] = self.colours(d);
+        self.sew_over(s, m, [over, border], low);
+    }
+
+    pub fn boots(&self) -> bool {
+        self.boots
+    }
+
+    pub fn hide(&self) -> bool {
+        self.cloth == Some(Fabric::Leather)
+    }
+}
+
 impl Robe {
     /// What those who rule wear.
     pub fn court(p: Profile) -> Option<Self> {
@@ -237,6 +854,9 @@ impl Robe {
     /// The same with what is woven into it and sewn on it. Whoever rules has
     /// gold; of the others some have a border, and fewer have more.
     pub fn adorned(self, p: Profile) -> Self {
+        if self.cloth.is_some() && !aged(p.era) {
+            return self;
+        }
         let draw = |key| chronicles_motion::math::unit(p.seed ^ 0xC107, key);
         let wool = self.wool();
         let (motif, band) = if self.rich && wool {
@@ -343,11 +963,19 @@ impl Robe {
     }
 
     fn wool(&self) -> bool {
-        self.neck == WOOL.neck
+        self.wool
     }
 
     pub fn code(&self) -> f32 {
-        let cloth = if self.rich {
+        if self.hide() && self.motif == Motif::Plain {
+            return Fabric::Leather.code(Fabric::Wool, self.band);
+        }
+        let cloth = if self.motif == Motif::Gold {
+            // Its gold follows what is woven into the cloth.
+            Fabric::Brocade
+        } else if let Some(cloth) = self.cloth {
+            cloth
+        } else if self.rich {
             Fabric::Brocade
         } else if self.wool() {
             Fabric::Wool
@@ -360,6 +988,13 @@ impl Robe {
     /// The cloth of what goes over it, and that of a hood.
     fn over_code(&self) -> f32 {
         match self.over {
+            Over::Fur if self.rich => Fabric::Wool.woven(Motif::Ermine, 0.),
+            Over::Fur => Fabric::Wool.code(Fabric::Wool, 0.),
+            // Metal is dark in the shade; this has to shine there too.
+            Over::Plate => Fabric::Satin.code(Fabric::Satin, 0.),
+            Over::Shawl if self.cloth.is_some() && !self.hide() => {
+                Fabric::Knit.code(Fabric::Knit, 0.)
+            }
             Over::Cape { .. } if self.rich && self.wool() => Fabric::Wool.woven(Motif::Ermine, 0.),
             // The gown has the pattern, and what covers it is plain.
             _ if self.wool() && !self.rich && self.band > 0. => {
@@ -376,6 +1011,11 @@ impl Robe {
             Over::Jerkin => d.leather * 0.85,
             Over::Apron => d.light,
             Over::Overfold => d.main,
+            Over::Fur if !self.rich => d.leather * 0.45 + tone(0x5a422c) * 0.6,
+            Over::Plate if self.wool() => tone(0x6b737d),
+            Over::Plate => tone(0x9a6c34),
+            Over::Shawl | Over::Sash if self.pale => d.main,
+            Over::Shawl | Over::Sash if self.wool() => d.dark,
             // Ermine round the shoulders.
             Over::Cape { .. } if self.rich => d.light,
             _ if self.pale => d.main,
@@ -414,7 +1054,19 @@ impl Robe {
                     let fine = (a.p.x * 260. + 1.5 * wave(a.p, 3.)).sin();
                     let trunk = 1. - ramp(a.arm / 0.4);
                     let linen = if self.wool() { 0. } else { 0.0016 };
-                    0.9 * loose(a, end) + linen * trunk * fine
+                    let sleeve = ramp((a.arm - 0.5) / 0.2);
+                    let wide = if self.wide {
+                        let round = (a.p.z * 170. + a.p.y * 25.).sin();
+                        sleeve * ramp((1.100 - a.y) / 0.20) * (0.020 + 0.003 * round)
+                    } else {
+                        0.
+                    };
+                    let row = if self.quilt {
+                        rows(a) * (0.0030 + 0.0010 * trunk)
+                    } else {
+                        0.
+                    };
+                    0.9 * loose(a, end) + linen * trunk * fine + wide + row
                 },
                 taut: 14,
                 dye: &|a| {
@@ -425,7 +1077,12 @@ impl Robe {
                         bell((a.y - end - 0.012) / 0.009).powi(2) * ramp((a.arm - 0.5) / 0.1);
                     let cuff = if self.border > 0. { cuff } else { 0. };
                     let fold = 0.96 + 0.04 * (a.p.x * 260. + 1.5 * wave(a.p, 3.)).sin();
-                    body.lerp(border, line.max(cuff).min(1.)) * fold
+                    let row = if self.quilt {
+                        0.80 + 0.22 * rows(a)
+                    } else {
+                        1.
+                    };
+                    body.lerp(border, line.max(cuff).min(1.)) * fold * row
                 },
                 code,
                 thick: 0.006,
@@ -507,6 +1164,89 @@ impl Robe {
                 } else {
                     button(s, m, 1.398, 0.013, 0.021, tone(0xc9a45c));
                 }
+            }
+            Over::Fur => {
+                let tuft = |a: &At| wave(a.p * 3.4, 6.) * (a.p.x * 210. + a.y * 160.).sin();
+                let far = |a: &At| neckline(a, 0.060, 1.420, 1.446);
+                let wide = |a: &At| 0.062 + 0.016 * ramp(a.p.z / 0.05) + 0.003 * wave(a.p * 2., 1.);
+                lay(
+                    &|a| far(a).min(wide(a) - far(a)),
+                    &|a| {
+                        let up = (far(a) / wide(a)).clamp(0., 1.);
+                        0.0150 + 0.0170 * (PI * up).sin().max(0.).sqrt() + 0.0032 * tuft(a)
+                    },
+                    &|a| dye * (0.90 + 0.24 * wave(a.p * 2.4, 5.) + 0.16 * tuft(a)),
+                    code,
+                );
+            }
+            Over::Shawl => {
+                let fold = |a: &At| (a.y * 120. + a.x * 150. + 1.4 * wave(a.p, 3.)).sin();
+                lay(
+                    &|a| {
+                        // Down to a point behind, open in front.
+                        let behind = ramp((0.02 - a.p.z) / 0.05);
+                        let end = 1.262 - behind * (0.150 - 0.85 * a.x.min(0.176));
+                        let gap = if a.p.z > 0.02 {
+                            (a.x - 0.010 - 0.42 * (1.405 - a.y).max(0.)) * 0.9
+                        } else {
+                            1.
+                        };
+                        neckline(a, 0.064, 1.405, 1.444).min(a.y - end).min(gap)
+                    },
+                    &|a| 0.0185 + 0.0040 * fold(a),
+                    &|a| dye * (0.94 + 0.09 * fold(a)),
+                    code,
+                );
+            }
+            Over::Plate => {
+                let steel = self.wool();
+                lay(
+                    &|a| {
+                        neckline(a, 0.080, 1.376, 1.420)
+                            .min(armhole(a, 0.27))
+                            .min(a.y - low - 0.020)
+                    },
+                    &|a| {
+                        // Beaten out over the chest, with a rim at every edge.
+                        let edge = neckline(a, 0.080, 1.376, 1.420).min(armhole(a, 0.27));
+                        let ridge = bell(a.x / 0.010) * ramp(a.p.z / 0.04);
+                        let chest = bell((a.y - 1.29) / 0.075) * ramp(a.p.z / 0.05);
+                        above(a, 0.0175)
+                            + 0.0040 * bell((edge - 0.005) / 0.004)
+                            + if steel {
+                                0.0060 * ridge
+                            } else {
+                                0.0060 * chest - 0.0040 * ridge
+                            }
+                    },
+                    &|a| {
+                        let edge = neckline(a, 0.080, 1.376, 1.420).min(armhole(a, 0.27));
+                        let line = bell((edge - 0.012) / 0.0022);
+                        let ribs = bell((a.y - 1.205) / 0.004) * ramp(a.p.z / 0.04);
+                        let ribs = if steel { 0. } else { ribs };
+                        let strap = bell((a.y - 1.150) / 0.004) * ramp((-a.p.z - 0.01) / 0.03);
+                        dye * (1. - 0.55 * line.max(ribs).max(strap))
+                    },
+                    code,
+                );
+            }
+            Over::Sash => {
+                let off = |a: &At| 0.844 * a.p.x + 0.535 * (a.y - 1.255);
+                let fold = |a: &At| (off(a) * 420. + 1.1 * wave(a.p, 4.)).sin();
+                lay(
+                    &|a| {
+                        (0.036 - off(a).abs())
+                            .min(neckline(a, 0.062, 1.425, 1.448))
+                            .min(armhole(a, 0.55))
+                            .min(a.y - low)
+                    },
+                    &|a| above(a, 0.0165 + 0.0020 * fold(a)),
+                    &|a| {
+                        let edge = bell((0.028 - off(a).abs()) / 0.004);
+                        dye.lerp(border, 0.8 * edge) * (0.95 + 0.06 * fold(a))
+                    },
+                    code,
+                );
             }
             Over::Overfold => {
                 let fold = |a: &At| (a.p.x * 200. + 1.2 * wave(a.p, 6.)).sin();
@@ -592,6 +1332,12 @@ impl Robe {
             main
         }
     }
+}
+
+/// The rows quilted cloth is sewn in, 0 in the seam and 1 between two.
+fn rows(a: &At) -> f32 {
+    let round = if a.arm > 0.5 { a.p.z } else { a.p.x };
+    (round * PI / 0.027).sin().abs().sqrt()
 }
 
 /// A hood that lies on the back: a roll of cloth round the neck, thick
@@ -792,22 +1538,9 @@ pub(super) fn crown(s: &Skin, m: &mut Paint, p: Profile) {
             (0.010 + 0.020 * leaf * gap, 0.0030, 0.004 * leaf, gold)
         } else if rules {
             let points = (a * 4.).cos().abs().powf(2.2);
-            let stone = (a * 4.).sin().abs() < 0.24 || (a * 4.).cos().abs() < 0.24;
-            let mid = (0.10..0.26).contains(&v);
-            (
-                0.026 + 0.034 * points,
-                0.0034,
-                0.006 * points,
-                if stone && mid { gem } else { gold },
-            )
+            (0.026 + 0.034 * points, 0.0034, 0.006 * points, gold)
         } else {
-            let stone = front > 0.97 && v < 0.5;
-            (
-                0.011 + 0.012 * front.powi(6),
-                0.0028,
-                0.,
-                if stone { gem } else { gold },
-            )
+            (0.011 + 0.012 * front.powi(6), 0.0028, 0., gold)
         };
         let _ = q;
         let off = thick * c + out * up;
@@ -815,10 +1548,33 @@ pub(super) fn crown(s: &Skin, m: &mut Paint, p: Profile) {
             (rx + off) * a.sin(),
             // A little higher over the forehead.
             foot + high * up + 0.012 * a.cos(),
-            axis + (rz + off) * a.cos(),
+            axis + (rz + off + hat::behind(a)) * a.cos(),
         );
         (p, dye, 1.)
     });
+    if !wreath {
+        // Stones on it: one under each point and a small one between, or a
+        // single one over the forehead.
+        let count = if rules { 16 } else { 1 };
+        for i in 0..count {
+            let a = TAU * i as f32 / count as f32;
+            let big = i % 2 == 0;
+            let out = Vec3::new(a.sin(), 0., a.cos());
+            let off = if big && rules { 0.0040 } else { 0.0025 };
+            let at = Vec3::new(
+                (rx + off) * a.sin(),
+                foot + if rules { 0.016 } else { 0.011 } + 0.012 * a.cos(),
+                axis + (rz + off + hat::behind(a)) * a.cos(),
+            );
+            let size = match (rules, big) {
+                (true, true) => [0.0068, 0.0088],
+                (true, false) => [0.0040, 0.0040],
+                _ => [0.0072, 0.0080],
+            };
+            let dye = if big { gem } else { tone(0xf0e8de) };
+            stone(m, at, out, size, dye);
+        }
+    }
     let skull =
         s.at.iter()
             .zip(&s.m.blend)

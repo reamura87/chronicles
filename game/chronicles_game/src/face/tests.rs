@@ -1319,3 +1319,38 @@ fn a_face_narrows_from_its_cheekbones_to_its_chin() {
         );
     }
 }
+
+#[test]
+fn the_sides_of_a_face_have_no_step_before_the_ears() {
+    // Neighbours on the cage move together, or a line shows on the skin.
+    for broad in [false, true] {
+        for limit in [0, 50, 100] {
+            let mut p = Profile { broad, ..profile() };
+            p.edit([limit; profile::COUNT]);
+            for p in [Profile { broad, ..profile() }, p] {
+                let f = Face::new(p);
+                let moved = |i: usize| f.deform(f.rest(i), i, 0.) - f.rest(i);
+                for quad in anatomy::QUADS {
+                    for k in 0..4 {
+                        let [a, b] = [quad[k], quad[(k + 1) % 4]].map(|i| i as usize);
+                        let (from, to) = (f.rest(a), f.rest(b));
+                        let beside = |v: Vec3| {
+                            v.x.abs() > 50.
+                                && (-60.0..10.).contains(&v.y)
+                                && (-60.0..-15.).contains(&v.z)
+                        };
+                        if a == b || !beside(from) || !beside(to) {
+                            continue;
+                        }
+                        let step = (moved(a) - moved(b)).length();
+                        let far = from.distance(to);
+                        assert!(
+                            step < 0.45 * far + 0.3,
+                            "broad {broad}: {step:.1} mm over {far:.1} at {from:.0}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -102,6 +102,10 @@ pub(crate) fn elsewhere(seed: Option<u64>) {
 pub fn set_seed(seed: u64) {
     init_seed();
     let norm = if seed == 0 { 0x5EED_CAFE_1234 } else { seed };
+    // Other tests go on in their own world.
+    #[cfg(test)]
+    elsewhere(Some(norm));
+    #[cfg(not(test))]
     ACTIVE_SEED.store(norm, std::sync::atomic::Ordering::Release);
 }
 

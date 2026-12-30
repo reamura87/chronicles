@@ -1268,9 +1268,10 @@ impl Society {
                     )
                 });
                 let family = if n == 0 { 0.5 } else { sum / n as f32 };
-                let same_sex = p.sex == q.sex;
-                let custom_ok =
-                    !same_sex || self.era >= crate::era::Era::Modern && c.conservatism < 0.6;
+                let custom_ok = p.sex != q.sex
+                    || rules.same_sex_couples
+                        && self.era >= crate::era::Era::Modern
+                        && c.conservatism < 0.6;
                 if custom_ok
                     && family * c.arranged_marriage + (1.0 - c.arranged_marriage) * 0.6 > 0.25
                 {

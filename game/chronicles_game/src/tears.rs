@@ -453,7 +453,7 @@ pub(crate) fn weep(
             let [spots, moles, flush, shine, scar, fold] = p.marked();
             pose.tears.born_skin = [
                 Vec4::new(spots, moles, flush, shine),
-                Vec4::new(scar, fold, 0.13 * p.value(profile::HAIRLINE), 0.),
+                Vec4::new(scar, fold, 0.13 * p.value(profile::HAIRLINE), p.painted()),
             ];
             pose.tears.roots = figure::roots(p).extend(1.);
         }

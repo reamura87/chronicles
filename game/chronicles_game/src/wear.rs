@@ -14,6 +14,14 @@ use std::collections::HashMap;
 #[path = "wear/robe.rs"]
 mod robe;
 use robe::Robe;
+#[path = "wear/cloak.rs"]
+mod cloak;
+#[path = "wear/hat.rs"]
+pub(super) mod hat;
+#[path = "wear/jewel.rs"]
+mod jewel;
+pub(super) use cloak::hung;
+use jewel::{ahead, disc, stone};
 
 /// A set of clothes. Which one somebody wears is settled at birth.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,11 +56,31 @@ pub(super) enum Outfit {
 
 impl Outfit {
     pub fn of(p: Profile) -> Self {
-        let pick = match p.outfit() {
-            k @ 0..=1 => k,
-            2 => usize::from(p.cloth) % 3,
-            k => k - 1,
+        let own = Self::cut(p);
+        let chosen = |field| p.piece(field).is_some();
+        let robe = match own {
+            Self::Robe(robe) => robe,
+            // Other sleeves or another cloth need another cut of the same.
+            _ if chosen(profile::SLEEVES)
+                || chosen(profile::PATTERN)
+                || matches!(p.piece(profile::OVER), Some(6 | 7))
+                || chosen(profile::SKIRT) && !own.falls() =>
+            {
+                Robe::like(own)
+            }
+            _ => return own,
         };
+        Self::Robe(robe.altered(p))
+    }
+
+    /// The set of clothes itself, before anything about it is changed.
+    fn cut(p: Profile) -> Self {
+        // The studio chooses among all of them.
+        let pick = p.set().unwrap_or(usize::from(p.cloth) % 3);
+        if pick >= 4 && p.noble == 0 && p.arms == 0 {
+            return Self::Robe(Robe::more(p.era, p.broad, pick - 4).adorned(p));
+        }
+        let pick = pick % 4;
         if p.era == chronicles_mind::era::Era::Paleolithic {
             let all = if p.broad {
                 [
@@ -82,8 +110,21 @@ impl Outfit {
         } else {
             [Self::Dress, Self::Pleats, Self::Tiers, Self::Short]
         };
-        // The studio chooses among all four, birth among the first three.
         all[pick]
+    }
+
+    /// Whether what it consists of hangs from the waist.
+    fn falls(self) -> bool {
+        matches!(
+            self,
+            Self::Dress
+                | Self::Pleats
+                | Self::Tiers
+                | Self::PeltWrap
+                | Self::HideTunic
+                | Self::FurShawl
+                | Self::Robe(_)
+        )
     }
 
     /// Jeans that sit on the hips, under a bare belly.
@@ -100,22 +141,17 @@ impl Outfit {
 
     /// Low shoes, held by a thong.
     fn thonged(self) -> bool {
-        self.is_prehistoric() || matches!(self, Self::Robe(_))
+        self.is_prehistoric() || matches!(self, Self::Robe(robe) if !robe.boots())
     }
 }
 
-/// Whether what they wear hangs from the waist.
+fn falls(p: Profile) -> bool {
+    Outfit::of(p).falls()
+}
+
+/// Whether anything they wear hangs from the waist, a skirt or a cloak.
 pub(super) fn skirted(p: Profile) -> bool {
-    matches!(
-        Outfit::of(p),
-        Outfit::Dress
-            | Outfit::Pleats
-            | Outfit::Tiers
-            | Outfit::PeltWrap
-            | Outfit::HideTunic
-            | Outfit::FurShawl
-            | Outfit::Robe(_)
-    )
+    falls(p) || cloak::worn(p)
 }
 
 /// The lower edge of the short top.
@@ -529,7 +565,7 @@ impl Dyes {
                 [0x594230, 0xa88a6a, 0x2a1d14],
                 [0xb28b5e, 0xdcc6a3, 0x563d28],
             ][p.dye_lot()]
-                .map(tone);
+            .map(tone);
             let leather = Palette::new(p).leather * Vec3::new(0.76, 0.68, 0.56);
             return Self {
                 main,
@@ -546,18 +582,14 @@ impl Dyes {
             [0x8fa6c4, 0xeceae6, 0x2c3344],
             [0xd4b07c, 0xf3e9d6, 0x4a382a],
         ];
-        let robed = matches!(Outfit::of(p), Outfit::Robe(_));
+        let robed = robe::aged(p.era);
         let all = match p.noble {
             1.. if robed => robe::COURT,
             _ if robed => Robe::dyes(p.era),
             _ => modern,
         };
         // Purple is for the crown alone.
-        let which = if p.noble > 1 && robed {
-            0
-        } else {
-            p.dye_lot()
-        };
+        let which = if p.noble > 1 && robed { 0 } else { p.dye_lot() };
         let [main, light, dark] = if robed && p.arms > 0 && p.noble == 0 {
             // One colour for all of them, so that everybody knows whose they are.
             {
@@ -572,6 +604,12 @@ impl Dyes {
             }
         } else {
             all[which].map(tone)
+        };
+        // Men wear the same colours deeper.
+        let main = if p.broad && !robed {
+            [0x6d3a40, 0x55634a, 0x742c33, 0x3d5575, 0x8f6a38].map(tone)[p.dye_lot()]
+        } else {
+            main
         };
         let leather = Palette::new(p).leather;
         Self {
@@ -986,16 +1024,13 @@ pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
             );
         }
     }
-    boots(&mut m, p, &d);
-    let robed = matches!(outfit, Outfit::Robe(_));
-    match p.headwear() {
-        1 => robe::crown(&s, &mut m, Profile { noble: 1, ..p }),
-        2 if p.noble > 0 && robed => robe::crown(&s, &mut m, p),
-        2 if p.arms > 0 && robed => robe::helmet(&s, &mut m, p),
-        3 => robe::crown(&s, &mut m, Profile { noble: 2, ..p }),
-        4 => robe::helmet(&s, &mut m, p),
-        _ => {}
+    if !matches!(outfit, Outfit::Robe(_)) && p.piece(profile::OVER).is_some() {
+        Robe::like(outfit).altered(p).cover(&s, &mut m, &d, low);
     }
+    cloak::sew(&s, &mut m, p, &d);
+    boots(&mut m, p, &d);
+    jewel::sew(&s, &mut m, p);
+    hat::put(&s, &mut m, p, &d);
     m
 }
 
@@ -1363,6 +1398,10 @@ impl Fall {
             Outfit::FurShawl => (0.665, 0.040),
             _ => (0.590, 0.064),
         };
+        let hem = match kind {
+            Outfit::Robe(_) => hem,
+            _ => robe::length(p).unwrap_or(hem),
+        };
         Self { hem, flare, kind }
     }
 
@@ -1447,6 +1486,11 @@ pub(super) const PLEATS: [usize; 2] = [168, 27];
 /// The way the cloth of the skirt hangs without its folds, `u` round and `v`
 /// up from the hem: over the hips, and from there down.
 pub(super) fn skirt(p: Profile) -> impl Fn(f32, f32) -> Vec3 {
+    skirt_to(p, cloak::reach(p))
+}
+
+/// The same down to another height.
+fn skirt_to(p: Profile, hem: f32) -> impl Fn(f32, f32) -> Vec3 {
     const LEVELS: usize = 9;
     let top = tie(p) + 0.034;
     let fall = Fall::of(p);
@@ -1464,7 +1508,7 @@ pub(super) fn skirt(p: Profile) -> impl Fn(f32, f32) -> Vec3 {
         rings.push(ring);
     }
     move |u, v| {
-        let (a, y) = (TAU * u, fall.hem + (top - fall.hem) * v);
+        let (a, y) = (TAU * u, hem + (top - hem) * v);
         let t = ((top - y) / step).clamp(0., LEVELS as f32 - 1.001);
         let k = t as usize;
         let (r, s) = (round(&rings[k], a), round(&rings[k + 1], a));
@@ -1508,7 +1552,16 @@ pub(super) fn round(far: &[f32; PULLS], a: f32) -> f32 {
 
 /// The skirt with its folds. It is written anew whenever it moves.
 pub(super) fn hang(m: &mut Paint, p: Profile) {
-    let (d, fall, lies) = (Dyes::of(p), Fall::of(p), skirt(p));
+    let (d, fall) = (Dyes::of(p), Fall::of(p));
+    if falls(p) {
+        pleat(m, p, &d, fall);
+    }
+    cloak::hang(m, p, &d);
+    m.blend.resize(m.xyz.len(), body::LOOSE);
+}
+
+fn pleat(m: &mut Paint, p: Profile, d: &Dyes, fall: Fall) {
+    let lies = skirt_to(p, fall.hem);
     let long = tie(p) + 0.034 - fall.hem;
     let dye = match fall.kind {
         Outfit::Pleats => d.dark,
@@ -1528,12 +1581,11 @@ pub(super) fn hang(m: &mut Paint, p: Profile) {
             _ => 0.84 + 13. * fold,
         };
         let dye = match fall.kind {
-            Outfit::Robe(robe) => robe.hang(&d, TAU * u, v * long, 1. - v),
+            Outfit::Robe(robe) => robe.hang(d, TAU * u, v * long, 1. - v),
             _ => dye,
         };
         (at + out * fold, dye * shade.clamp(0.45, 1.12), v * long)
     });
-    m.blend.resize(m.xyz.len(), body::LOOSE);
 }
 
 /// Boots (or low sinew-lashed rawhide moccasins in the Paleolithic era).
@@ -1681,7 +1733,14 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
         Outfit::Robe(r) => Some(r),
         _ => None,
     };
-    if outfit.is_prehistoric() || robe.is_some_and(|r| !r.belt()) {
+    let kind = p.piece(profile::BELT).unwrap_or(match robe {
+        _ if outfit.is_prehistoric() => 1,
+        Some(r) if !r.belt() => usize::from(r.hide()),
+        Some(r) if r.studs() => 4,
+        None if outfit == Outfit::Dress => 2,
+        _ => 3,
+    });
+    if kind < 2 {
         // Thick twisted rawhide/hemp waist cord strung with carved pale bone beads.
         let leather = Fabric::Leather.code(Fabric::Leather, 0.);
         let cord = d.dark * 0.85;
@@ -1696,7 +1755,7 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
             )
         });
         let bone = tone(0xe8dec6);
-        let beads = if robe.is_some() { 0 } else { 7 };
+        let beads = 7 * kind;
         for k in 0..beads {
             let u = 0.90 + k as f32 * 0.032;
             let center = lies(u.rem_euclid(1.0), 0.5);
@@ -1712,7 +1771,7 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
                 )
             });
         }
-    } else if outfit == Outfit::Dress {
+    } else if kind == 2 {
         // A sash with soft creases, tied in front with a bow.
         let satin = Fabric::Satin.code(Fabric::Satin, 0.);
         let dye = d.main * 0.80;
@@ -1727,18 +1786,40 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
                 edge + 0.012,
             )
         });
-        bow(m, lies(0.965, 0.5), dye, satin);
+        bow(m, lies(0.965, 0.5), dye, satin, !p.broad);
     } else {
         let leather = Fabric::Leather.code(Fabric::Leather, 0.);
-        let studded = robe.is_some_and(|r| r.studs());
+        let (studded, plates) = (kind == 4, kind == 5);
         let strap = if studded {
             Fabric::Leather.woven(Motif::Studs, 0.)
         } else {
             leather
         };
-        sheet(m, [72, 8], strap, |u, v| {
-            (lies(u, v), d.leather * 1.1, 0.046 * v.min(1. - v))
-        });
+        if plates {
+            // Square plates of gold with a stone in every other one.
+            let shine = Fabric::Satin.code(Fabric::Satin, 0.);
+            let gem = [tone(0xa3142a), tone(0x1d3f9e), tone(0x17704a)][(p.seed % 3) as usize];
+            sheet(m, [264, 12], shine, |u, v| {
+                let t = u * 24.;
+                let (x, y) = ((t.fract() - 0.5).abs() * 2., (2. * v - 1.).abs());
+                let edge = ramp((0.90 - x) / 0.10);
+                let stone = t as usize % 2 == 0 && x.hypot(y) < 0.44;
+                let rim = x.max(y) > 0.70;
+                let dye = if stone {
+                    gem
+                } else {
+                    tone(if rim { 0xf0c866 } else { 0xb98a34 })
+                };
+                let at = lies(u, v);
+                let up = 0.0045 * edge + if stone { 0.003 } else { 0. };
+                let out = at.with_y(0.).normalize_or(Vec3::Z);
+                (at + out * up, d.leather.lerp(dye, edge), 1.)
+            });
+        } else {
+            sheet(m, [72, 8], strap, |u, v| {
+                (lies(u, v), d.leather * 1.1, 0.046 * v.min(1. - v))
+            });
+        }
         if studded {
             // What is left of the strap hangs down beside the buckle.
             let from = lies(0.035, 0.45);
@@ -1788,13 +1869,15 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
 }
 
 /// Two loops, two ends and a knot.
-fn bow(m: &mut Paint, at: Vec3, dye: Vec3, code: f32) {
+fn bow(m: &mut Paint, at: Vec3, dye: Vec3, code: f32, loops: bool) {
     for side in [-1., 1.] {
+        // Tied in a plain knot there are only the two ends.
+        let open = if loops { 1. } else { 0.05 };
         sheet(m, [18, 5], code, |u, v| {
             let t = PI * u;
             let wide = (v - 0.5) * (0.010 + 0.034 * t.sin());
             let p = Vec3::new(
-                side * 0.062 * t.sin() * (1. - 0.25 * (2. * u - 1.).abs()),
+                side * 0.062 * open * t.sin() * (1. - 0.25 * (2. * u - 1.).abs()),
                 0.013 * (2. * t).sin() - 0.012 * t.sin() + wide,
                 0.009 + 0.017 * t.sin() * (0.35 + 0.65 * u) - 0.10 * wide * wide.signum(),
             );
@@ -1877,9 +1960,8 @@ fn hides_cover_the_trunk_of_every_woman() {
     let mut p = profile::generate(engine.world(), profile::SEED)[&direct::actor(1)];
     p.broad = false;
     p.era = chronicles_mind::era::Era::Paleolithic;
-    let slots = profile::OUTFITS[0].len();
-    for slot in 0..slots {
-        p.sliders[profile::OUTFIT] = profile::slot(slot, slots);
+    for set in 0..profile::SETS {
+        p.sliders[profile::OUTFIT] = profile::set_slot(set);
         let skin = Part::Face.geometry(p);
         let cloth = dress(p, &skin);
         for x in [-0.08_f32, 0.08] {
@@ -1890,4 +1972,82 @@ fn hides_cover_the_trunk_of_every_woman() {
             }
         }
     }
+}
+
+/// Every ready set of every age and every piece that can be changed about it
+/// is whole, is bound to the body and looks like nothing else that is there.
+#[test]
+fn everything_that_can_be_worn_is_whole() {
+    use chronicles_mind::era::Era;
+    let engine = preview_engine(true);
+    let all = profile::generate(engine.world(), profile::SEED);
+    let look = |p: Profile, what: &str| {
+        let mut sum = 0_u64;
+        for part in [Part::Wear, Part::Waist] {
+            let m = part.geometry(p);
+            assert!(!m.indices.is_empty(), "{what}");
+            assert_eq!(m.xyz.len(), m.normals.len(), "{what}");
+            assert_eq!(m.xyz.len(), m.colors.len(), "{what}");
+            assert!(m.indices.iter().all(|&i| (i as usize) < m.xyz.len()));
+            for (v, c) in m.xyz.iter().zip(&m.colors) {
+                assert!(v.iter().chain(c).all(|x| x.is_finite()), "{what}");
+                assert!(
+                    v[0].abs() < 1.2 && v[2].abs() < 0.6 && (-0.02..2.3).contains(&v[1]),
+                    "{what}: {v:?}"
+                );
+                let code = |x: f32| (x * 2000.) as i64 as u64;
+                for x in [v[0], v[1], v[2], c[0], c[1]] {
+                    sum = sum.wrapping_mul(0x0100_0000_01b3) ^ code(x);
+                }
+            }
+            for x in &m.plain {
+                // What it is woven of.
+                sum = sum.wrapping_mul(0x0100_0000_01b3) ^ u64::from(x[1].to_bits());
+            }
+            if matches!(part, Part::Waist) && skirted(p) {
+                // Whoever swings it knows a place for each point of it.
+                let on = hung(p);
+                assert!(on.len() <= m.xyz.len(), "{what}");
+                assert!(on.iter().flatten().all(|x| (-1e-4..1.0001).contains(x)));
+            }
+        }
+        sum
+    };
+    // Two sexes and three ages at a time, each on a thread of its own.
+    std::thread::scope(|threads| {
+        for who in [0, 1] {
+            for era in [Era::Paleolithic, Era::Classical, Era::Medieval, Era::Modern] {
+                let (look, mut p) = (&look, all[&direct::actor(who)]);
+                threads.spawn(move || {
+                    p.era = era;
+                    p.sliders[profile::HEADWEAR] = 0;
+                    for at in profile::SLEEVES..profile::DRESS_COUNT {
+                        p.sliders[at] = 50;
+                    }
+                    let mut seen = std::collections::BTreeMap::new();
+                    for (set, name) in profile::set_names(era, p.broad).into_iter().enumerate() {
+                        p.sliders[profile::OUTFIT] = profile::set_slot(set);
+                        let sum = look(p, name);
+                        if let Some(same) = seen.insert(sum, name) {
+                            panic!("{era:?}: {name} is the same as {same}");
+                        }
+                    }
+                    for set in [0, 3] {
+                        p.sliders[profile::OUTFIT] = profile::set_slot(set);
+                        for field in profile::SLEEVES..profile::DRESS_COUNT {
+                            let names = profile::pieces(field).unwrap_or_default();
+                            let mut seen = std::collections::BTreeSet::new();
+                            for (k, name) in names.iter().enumerate() {
+                                let mut q = p;
+                                q.sliders[field] = profile::slot(k, names.len());
+                                seen.insert(look(q, name));
+                            }
+                            // One of them may be what is worn already.
+                            assert!(seen.len() + 2 > names.len(), "{era:?} {field}: {seen:?}");
+                        }
+                    }
+                });
+            }
+        }
+    });
 }

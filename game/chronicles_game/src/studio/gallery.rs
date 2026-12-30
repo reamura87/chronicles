@@ -21,6 +21,9 @@ pub(in super::super) struct Shot {
     face: usize,
     /// How old they are to be.
     years: Option<u8>,
+    /// How far the wheel is turned, and over which place: heights of the
+    /// picture from its middle.
+    near: (f32, Vec2),
 }
 
 fn shots() -> Vec<Shot> {
@@ -34,12 +37,49 @@ fn shots() -> Vec<Shot> {
         world: false,
         face: 0,
         years: None,
+        near: (0., Vec2::ZERO),
     };
     let mut all = Vec::new();
     for style in profile::DESIGNED..profile::CUTS.len() {
         for who in [1, 0] {
             let set = vec![(profile::MADE, 50), (6, profile::cut_slot(style))];
             all.push(shot(format!("cut-{style}-{who}"), who, 2, set, 12));
+        }
+    }
+    // Light hair, which shows its shape by its shades alone.
+    let pale = [
+        ("blond", [11, 48, 82]),
+        ("flax", [12, 30, 93]),
+        ("silver", [11, 5, 68]),
+        ("white", [12, 3, 98]),
+        ("black", [6, 40, 4]),
+    ];
+    for (name, mix) in pale {
+        for (cut, who) in [(24, 1), (0, 1), (33, 1), (24, 0), (2, 0)] {
+            let mut set = vec![
+                (profile::MADE, 50),
+                (6, profile::cut_slot(cut)),
+                (profile::HEADWEAR, 0),
+            ];
+            set.extend((0..3).map(|i| (profile::Dye::Hair.at() + i, mix[i])));
+            all.push(shot(format!("hue-{name}-{who}-{cut}"), who, 2, set, 10));
+        }
+    }
+    // The skin round the eyes of people nobody chose, from three sides.
+    for who in [1, 0] {
+        for k in 0..5 {
+            let seed = 7 + 31 * k + who as u64;
+            let own = profile::Profile::founder(seed, &direct::actor(who)).sliders;
+            for (turn, x) in [(0, 0.26), (0, -0.26), (7, 0.10), (15, 0.)] {
+                let mut set: Vec<_> = own.into_iter().enumerate().collect();
+                set.extend([(profile::MADE, 50), (6, profile::cut_slot(24))]);
+                set.push((profile::HEADWEAR, 0));
+                let side = if x < 0. { "r" } else { "l" };
+                let name = format!("lid-{who}-{k}-{turn:02}{side}");
+                let mut lid = shot(name, who, 0, set, turn);
+                lid.near = (6., Vec2::new(x, 0.));
+                all.push(lid);
+            }
         }
     }
     for (section, name) in [(0, "eyes"), (5, "nose"), (7, "jaw"), (8, "brow")] {
@@ -178,9 +218,62 @@ fn shots() -> Vec<Shot> {
         ] {
             all.push(shot(format!("mark-{name}-{who}"), who, 10, set, 0));
         }
-        for head in 0..profile::HEADS.len() {
-            let set = vec![(profile::HEADWEAR, profile::slot(head, profile::HEADS.len()))];
-            all.push(shot(format!("head-{who}-{head}"), who, 11, set, 8));
+        for field in [profile::PAINT, profile::LID_PAINT] {
+            for k in 0..7 {
+                let set = vec![
+                    (field, profile::slot(k, 7)),
+                    (profile::PAINT_DYE, profile::slot(k % 5, 5)),
+                    (profile::HEADWEAR, 0),
+                ];
+                all.push(shot(format!("daub-{field}-{who}-{k}"), who, 10, set, 3));
+            }
+        }
+        for (name, field) in [
+            ("brow", profile::BROW_SHADE),
+            ("streaks", profile::STREAKS),
+            ("ends", profile::ENDS),
+        ] {
+            for (hair, dark) in [("dark", 8), ("fair", 78)] {
+                for value in [0, 50, 100] {
+                    let set = vec![
+                        (field, value),
+                        (7, dark),
+                        (profile::MADE, 50),
+                        (6, profile::cut_slot([2, 0][who])),
+                        (profile::HEADWEAR, 0),
+                    ];
+                    let name = format!("tint-{name}-{who}-{hair}-{value:03}");
+                    all.push(shot(name, who, 2, set, 6));
+                }
+            }
+        }
+        for head in 0..profile::HATS.len() {
+            let set = vec![(profile::HEADWEAR, profile::slot(head, profile::HATS.len()))];
+            for (view, turn) in [("head", 8), ("nape", 26)] {
+                all.push(shot(
+                    format!("{view}-{who}-{head:02}"),
+                    who,
+                    11,
+                    set.clone(),
+                    turn,
+                ));
+            }
+        }
+        for outfit in 0..profile::SETS {
+            let set = vec![(profile::OUTFIT, profile::set_slot(outfit))];
+            let mut worn = shot(format!("set-{who}-{outfit:02}"), who, 11, set, 8);
+            worn.full = true;
+            all.push(worn);
+        }
+        for field in profile::SLEEVES..profile::DRESS_COUNT {
+            let count = profile::pieces(field).map_or(0, <[_]>::len);
+            for k in 0..count {
+                let set = vec![(field, profile::slot(k, count))];
+                let turn = if field == profile::CLOAK { 24 } else { 6 };
+                let mut worn = shot(format!("piece-{field}-{who}-{k:02}"), who, 11, set, turn);
+                worn.full = true;
+                all.push(worn);
+            }
         }
     }
     // Only those that are asked for, as in `beard,face-1`.
@@ -202,6 +295,7 @@ pub(in super::super) fn capture_sculpt(
     creation: Option<ResMut<creation::Creation>>,
     cast: Res<figure::Cast>,
     folk: Option<ResMut<folk::Folk>>,
+    mut view: ResMut<viewpoint::View>,
     mut exit: EventWriter<AppExit>,
 ) {
     use KeyCode::*;
@@ -268,6 +362,7 @@ pub(in super::super) fn capture_sculpt(
     match k {
         4 if shot.turn != 0 => keys.press(KeyD),
         _ if k == 4 + shot.turn.unsigned_abs() => keys.release(KeyD),
+        _ if k == EACH - 8 && shot.near.0 > 0. => view.closer(shot.near.0, shot.near.1),
         _ if k == EACH - 2 => {
             let _ = std::fs::create_dir_all("target/sculpt-preview");
             let path = format!("target/sculpt-preview/{}.png", shot.name);

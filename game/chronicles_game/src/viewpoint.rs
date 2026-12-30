@@ -165,6 +165,12 @@ fn boom(focus: Vec3, ray: Vec3, requested: f32) -> f32 {
 }
 
 impl View {
+    /// As if somebody had turned the wheel over a place, for photographs.
+    pub fn closer(&mut self,steps:f32,at:Vec2) {
+        let shot=self.shot();
+        self.framing[shot]=default();
+        self.framing[shot].scroll(steps,at,0.);
+    }
     fn shot(&self)->usize {
         if self.eye_detail {3} else if self.full_length {1} else if self.hair_panel {2} else {0}
     }
