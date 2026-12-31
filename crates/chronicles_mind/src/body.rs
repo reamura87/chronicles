@@ -16,7 +16,7 @@ use crate::lang::{Bi, Lang};
 use crate::person::{Activity, Person};
 use crate::personality::Facet;
 use crate::rand::{around, clamp01, hash_str, roll};
-use crate::rules::BodyRules;
+use crate::rules::{BodyRules, NatureRules};
 use crate::society::{DayReport, Event, Society, Witnesses};
 use crate::soul::{Emotion, Need};
 use chronicles_ids::CharacterId;
@@ -140,6 +140,9 @@ pub struct Wound {
     /// Who did it, if somebody did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<CharacterId>,
+    /// It has a clean dressing ([`crate::mend`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bound: bool,
 }
 
 impl Wound {
@@ -209,6 +212,59 @@ pub struct Illness {
     pub turned: bool,
 }
 
+/// Local air controls condensation immediately. Only the accumulated
+/// heat deficit survives a journey to shelter or a save/load boundary.
+/// Both are unit intervals, not measurements of core body temperature.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cold {
+    pub load: f32,
+    pub air: f32,
+    /// Once down, even a brief improvement must not put them on their feet.
+    pub collapsed: bool,
+    /// Game hours spent unconscious without getting warmer.
+    pub critical: f32,
+}
+
+impl Cold {
+    pub fn valid(self) -> bool {
+        (0.0..=1.0).contains(&self.load)
+            && (0.0..=1.0).contains(&self.air)
+            && (0.0..=1.0).contains(&self.critical)
+            && (self.collapsed || self.critical == 0.0)
+    }
+
+    /// One game hour of full exposure fills one unit. At milder
+    /// temperatures the deficit builds more slowly and has a lower ceiling.
+    pub fn advance(&mut self, air: f32, exposure: f32, hours: f32) {
+        if hours <= 0.0 || !hours.is_finite() || !air.is_finite() || !exposure.is_finite() {
+            return;
+        }
+        self.air = clamp01(air);
+        let target = clamp01(exposure);
+        self.load = if self.load < target {
+            (self.load + hours * exposure).min(target)
+        } else {
+            (self.load - hours).max(target)
+        };
+    }
+
+    pub fn hypothermia(self, rules: &NatureRules) -> f32 {
+        let onset = rules.disaster_severity;
+        clamp01((self.load - onset) / (1.0 - onset).max(f32::EPSILON))
+    }
+
+    pub fn shiver(self, rules: &NatureRules) -> f32 {
+        if self.collapsed {
+            return 0.0;
+        }
+        let onset = rules.shelter_danger.max(f32::EPSILON);
+        let chilled = clamp01(self.load / onset);
+        // A spent but conscious character still trembles at the limit.
+        chilled / (1.0 + self.hypothermia(rules).powi(2))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Body {
@@ -220,10 +276,61 @@ pub struct Body {
     pub vigour: f32,
     pub wounds: Vec<Wound>,
     pub illness: Option<Illness>,
+    /// Accumulated missing daily portions. Malnutrition can coexist with infection.
+    #[serde(default)]
+    pub nutrition: Nutrition,
+    /// Transient irritation from breathing ash. It cannot start an epidemic.
+    pub ash: f32,
+    /// Environmental cooling is independent of contagious illnesses.
+    pub cold: Cold,
     /// Fright that is still in the body after harm, `[0, 1]`.
     pub shock: f32,
     /// The day they last got over an illness: for a while it does not return.
     pub mended: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Nutrition {
+    pub missed: f32,
+    pub illness: f32,
+    pub onset: i64,
+    /// Food found between daily household settlements.
+    extra: f32,
+}
+
+impl Nutrition {
+    pub fn valid(self) -> bool {
+        self.missed.is_finite()
+            && self.missed >= 0.
+            && (0.0..=1.0).contains(&self.illness)
+            && (0.0..=1.0).contains(&self.extra)
+    }
+
+    pub fn supplement(&mut self, portion: f32) {
+        self.extra = clamp01(self.extra + portion);
+    }
+
+    /// Use the existing pantry horizon, wasting and recovery rules.
+    /// A meal arrests the decline before the body has fully recovered.
+    pub fn ration(&mut self, portion: f32, rules: &BodyRules, day: i64) {
+        let before = self.illness;
+        let fed = clamp01(portion + std::mem::take(&mut self.extra));
+        if fed >= 1. {
+            self.missed = (self.missed - 1.).max(0.);
+            self.illness = (self.illness - rules.recover).max(0.);
+        } else {
+            let missing = 1. - fed;
+            self.missed += missing;
+            let exposed = (self.missed - crate::work::STORE_DAYS as f32).clamp(0., missing);
+            self.illness = clamp01(self.illness + rules.starve * exposed);
+        }
+        if self.illness == 0. {
+            self.onset = 0;
+        } else if before == 0. {
+            self.onset = day;
+        }
+    }
 }
 
 impl Default for Body {
@@ -234,6 +341,9 @@ impl Default for Body {
             vigour: 1.0,
             wounds: Vec::new(),
             illness: None,
+            nutrition: Nutrition::default(),
+            ash: 0.0,
+            cold: Cold::default(),
             shock: 0.0,
             mended: None,
         }
@@ -259,6 +369,12 @@ impl Body {
         }
     }
 
+    /// Reversible loss of strength. Warming cannot heal a wound.
+    pub fn strength(&self, rules: &crate::rules::SoulRules) -> f32 {
+        let cold = self.cold.hypothermia(&rules.nature);
+        self.vigour * (1.0 - cold * (1.0 - rules.body.spared))
+    }
+
     /// How much everything together hurts, `[0, 1]`.
     pub fn pain(&self) -> f32 {
         1.0 - self.wounds.iter().map(|w| 1.0 - w.pain()).product::<f32>()
@@ -273,6 +389,10 @@ impl Body {
 
     /// How ill they are, `[0, 1]`.
     pub fn ill(&self) -> f32 {
+        self.infection().max(self.nutrition.illness)
+    }
+
+    fn infection(&self) -> f32 {
         self.illness.as_ref().map_or(0.0, |i| i.level)
     }
 
@@ -293,7 +413,7 @@ impl Body {
     }
 
     /// The strength they would have if nothing changed any more.
-    fn holds(&self, food: f32, years: f32, rules: &BodyRules) -> f32 {
+    pub(crate) fn holds(&self, food: f32, years: f32, rules: &BodyRules) -> f32 {
         let starved = clamp01((0.35 - food) / 0.35);
         let wasted = clamp01((-0.45 - self.weight) / 0.55);
         clamp01(
@@ -324,7 +444,7 @@ impl Body {
         if self.illness.as_ref().is_some_and(|i| i.peak >= peak) {
             return false;
         }
-        let level = self.ill().max(0.12);
+        let level = self.infection().max(0.12);
         self.illness = Some(Illness {
             kind,
             level,
@@ -354,6 +474,8 @@ pub struct Condition {
     pub shock: f32,
     /// Whether their legs give way.
     pub faint: bool,
+    /// Unconscious until the heat deficit has fallen below onset.
+    pub freezing: bool,
     /// From −1 to 1, as [`Body::weight`].
     pub weight: f32,
     /// Years, with the part of the year that has passed.
@@ -408,6 +530,43 @@ impl Person {
 }
 
 impl Society {
+    /// Advance environmental cold on the world clock. At the ordinary faint
+    /// reserve the legs give way. The remaining share of one exposure hour
+    /// is the window for rescue, even in a storm or a pre-existing cold save.
+    /// Return true only on the transition to death.
+    pub fn chill(&mut self, who: &CharacterId, air: f32, exposure: f32, hours: f32) -> bool {
+        if hours <= 0.0 || !hours.is_finite() || !air.is_finite() || !exposure.is_finite() {
+            return false;
+        }
+        let reserve = clamp01(self.rules.body.faint);
+        let onset = self.rules.nature.disaster_severity;
+        let Some(person) = self.get_mut(who).filter(|p| p.alive()) else {
+            return false;
+        };
+        let cold = &mut person.body.cold;
+        let before = cold.load;
+        cold.advance(air, exposure, hours);
+        if cold.load <= onset {
+            cold.collapsed = false;
+            cold.critical = 0.0;
+        } else if cold.collapsed {
+            if cold.load < before {
+                cold.critical = (cold.critical - hours).max(0.0);
+            } else {
+                // Stalled above onset is still dangerous. A partially
+                // protected body must never remain unconscious indefinitely.
+                cold.critical = (cold.critical + hours).min(1.0);
+                if cold.critical >= reserve {
+                    self.die(who, None);
+                    return true;
+                }
+            }
+        } else if cold.load >= 1.0 - reserve {
+            cold.collapsed = true;
+        }
+        false
+    }
+
     /// How somebody's body shows from outside.
     pub fn condition(&self, who: &CharacterId) -> Condition {
         let Some(p) = self.get(who) else {
@@ -418,20 +577,66 @@ impl Society {
         let pain = b.pain();
         let ill = b.ill();
         let (cough, fever) = b.illness.as_ref().map_or((0.0, 0.0), |i| i.kind.signs());
-        let weak = clamp01((0.75 - b.vigour) / 0.6);
+        let cold = b.cold.hypothermia(&self.rules.nature);
+        let weak = clamp01((0.75 - b.vigour) / 0.6).max(cold);
         Condition {
             pain,
             site: b.worst().filter(|w| w.pain() > 0.04).map(|w| w.site),
-            cough: clamp01(1.5 * cough * ill),
-            fever: clamp01(1.2 * fever * ill),
+            cough: clamp01(1.5 * cough * b.infection()).max(b.ash),
+            fever: clamp01(1.2 * fever * b.infection()),
             pale: clamp01(0.75 * pain + 0.65 * ill + 0.6 * weak + 0.35 * b.shock),
             worn: clamp01(0.95 * ill + 0.55 * pain + 0.7 * weak + 0.4 * b.shock),
-            weak,
+            weak: weak.max(b.ash),
             shock: b.shock,
-            faint: b.faint(rules) && p.alive(),
+            faint: (b.faint(rules) || b.cold.collapsed) && p.alive(),
+            freezing: b.cold.collapsed && p.alive(),
             weight: b.weight,
             years: p.years(self.date),
         }
+    }
+
+    /// Continuous contact deepens the same burn. A single incident must not
+    /// evict unrelated wounds or create a new story at every clock step.
+    pub fn lava_contact(&mut self, who: &CharacterId, dose: f32) -> bool {
+        let Some(i) = self.idx(who) else { return false };
+        let p = &mut self.people[i];
+        if !p.alive() || p.body.vigour <= 0.0 || !dose.is_finite() || dose <= 0.0 {
+            return false;
+        }
+        let mut dose = dose.min(1.0);
+        for site in [Site::LeftLeg, Site::RightLeg, Site::Belly] {
+            let body = &mut self.people[i].body;
+            let existing = body.wounds.iter_mut().find(|w| {
+                w.site == site && w.cause == Cause::Fire && w.by.is_none() && w.day == self.day
+            });
+            if let Some(w) = existing {
+                let deep = (1.0 - w.depth * w.open).min(dose);
+                w.depth = w.depth * w.open + deep;
+                w.open = 1.0;
+                let rules = &self.rules.body;
+                body.vigour = clamp01(body.vigour - rules.blow * deep * site.vital());
+                body.shock = clamp01(body.shock + rules.shock * deep * (1.0 - body.shock));
+                dose -= deep;
+                if dose <= 0.0 {
+                    break;
+                }
+            } else {
+                self.wound(
+                    i,
+                    Wound {
+                        site,
+                        cause: Cause::Fire,
+                        depth: dose,
+                        open: 1.0,
+                        day: self.day,
+                        by: None,
+                        bound: false,
+                    },
+                );
+                break;
+            }
+        }
+        true
     }
 
     /// Somebody is hurt. When another person did it, it is a deed that they
@@ -460,6 +665,7 @@ impl Society {
                 open: 1.0,
                 day: self.day,
                 by: by.cloned(),
+                bound: false,
             },
         );
         let doer = by.filter(|d| *d != who)?;
@@ -514,7 +720,9 @@ impl Society {
                 p.body.mended = Some(day);
             }
             p.body.vigour = 1.0;
+            p.body.nutrition = Nutrition::default();
             p.body.shock = 0.0;
+            p.body.ash = 0.0;
         }
     }
 
@@ -652,10 +860,11 @@ impl Society {
             let closes = rules.close * (0.6 + 0.4 * b.vigour) * (1.0 - 0.5 * frail) * (1.0 + care);
             let mut foul = 0.0f32;
             for w in &mut b.wounds {
-                w.open = (w.open - closes / (0.35 + w.depth)).max(0.0);
+                let dressed = if w.bound { rules.dressing } else { 0.0 };
+                w.open = (w.open - closes * (1.0 + dressed) / (0.35 + w.depth)).max(0.0);
                 let k = 10 + w.site as u64;
                 let chance = rules.fester * w.cause.dirty() * w.depth * w.open;
-                if draw(k) < chance * (1.0 - 0.5 * care) {
+                if draw(k) < chance * (1.0 - 0.5 * care) * (1.0 - 0.8 * dressed) {
                     foul = foul.max(0.45 + 0.5 * w.depth);
                 }
             }
@@ -785,7 +994,12 @@ impl Society {
                 }
             }
             if !played && vigour < rules.deadly && draw(8) < rules.dies * (1.0 - 0.5 * care) {
-                dead.push((p.id.clone(), p.body.worst().and_then(|w| w.by.clone())));
+                let by = if p.body.nutrition.illness > p.body.wound_load() {
+                    None
+                } else {
+                    p.body.worst().and_then(|w| w.by.clone())
+                };
+                dead.push((p.id.clone(), by));
             }
         }
         for (who, by) in dead {
@@ -845,7 +1059,7 @@ impl Society {
             if !p.alive() {
                 continue;
             }
-            let now = p.body.illness.is_some();
+            let now = p.body.illness.is_some() || p.body.nutrition.illness > 0.;
             if now != *ill {
                 report.events.push(Event::Sickness {
                     who: p.id.clone(),
@@ -862,7 +1076,12 @@ impl Society {
     pub(crate) fn body_marks(&self) -> Vec<(bool, bool)> {
         self.people
             .iter()
-            .map(|p| (p.body.illness.is_some(), p.body.faint(&self.rules.body)))
+            .map(|p| {
+                (
+                    p.body.illness.is_some() || p.body.nutrition.illness > 0.,
+                    p.body.faint(&self.rules.body),
+                )
+            })
             .collect()
     }
 }
@@ -930,6 +1149,15 @@ pub fn complaint(society: &Society, p: &Person, lang: Lang, turn: usize) -> Opti
         let (en, id) = list[turn % list.len()];
         lang.pick(en, id).replace("{when}", &since(from))
     };
+    if b.nutrition.illness > b.infection() {
+        return Some(
+            lang.pick(
+                "We've gone hungry for days. I hardly have the strength to stand.",
+                "Kami sudah berhari-hari kekurangan makan. Berdiri saja rasanya berat.",
+            )
+            .to_owned(),
+        );
+    }
     if let Some(x) = b.illness.as_ref().filter(|x| x.level > 0.1) {
         let list: &[(&str, &str)] = match (x.kind, x.turned) {
             (Ailment::Cold, true) => &[
@@ -1093,6 +1321,9 @@ pub fn describe(society: &Society, p: &Person) -> Option<String> {
     if let Some(build) = build {
         parts.push(format!("they are {build}"));
     }
+    if b.nutrition.illness > 0. {
+        parts.push("they are ill from prolonged hunger".to_owned());
+    }
     if b.weight < b.build - 0.25 {
         parts.push("they have lost much weight lately".to_owned());
     }
@@ -1133,4 +1364,113 @@ pub fn describe(society: &Society, p: &Person) -> Option<String> {
             .push("still shaken by what was done to them: jumpy, and tears come easily".to_owned());
     }
     (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+#[cfg(test)]
+mod nutrition_tests {
+    use super::*;
+    use crate::{culture::CultureKey, era::Era, work::STORE_DAYS};
+
+    #[test]
+    fn prolonged_shortage_weakens_then_kills_without_spreading_an_infection() {
+        let mut s = Society::generate(4, Era::Medieval, CultureKey::NorthernMist, 8, Lang::Id);
+        let k = s
+            .people
+            .iter()
+            .position(|p| p.alive() && !p.is_player)
+            .unwrap();
+        let id = s.people[k].id.clone();
+        s.people[k].body = Body::default();
+        s.rules.body.chill = 0.;
+        s.rules.body.about = 0.;
+        s.rules.body.house = 0.;
+        s.rules.body.dies = 1.;
+        let mut collapsed = false;
+        for d in 1..=s.rules.nature.famine_days {
+            s.day += 1;
+            let p = &mut s.people[k];
+            p.needs.set(Need::Hunger, 0.);
+            p.body.nutrition.ration(0., &s.rules.body, s.day);
+            if d <= STORE_DAYS {
+                assert_eq!(p.body.ill(), 0.);
+            } else {
+                assert!(p.body.ill() > 0.);
+            }
+            assert_eq!(s.condition(&id).cough, 0.);
+            s.body_day(0., &[], &mut DayReport::default());
+            collapsed |= s.people[k].body.faint(&s.rules.body);
+            if !s.people[k].alive() {
+                break;
+            }
+        }
+        assert!(collapsed && !s.people[k].alive());
+    }
+
+    #[test]
+    fn a_market_day_charges_the_right_pantry_and_counts_food_on_the_road_once() {
+        use crate::work::MarketDay;
+        let mut s = Society::generate(4, Era::Medieval, CultureKey::NorthernMist, 8, Lang::Id);
+        let k = s
+            .people
+            .iter()
+            .position(|p| p.alive() && !p.is_player)
+            .unwrap();
+        let h = s.people[k].household;
+        for p in &mut s.people {
+            p.job = None;
+        }
+        let mut market = MarketDay {
+            price: 1,
+            meals: 100.,
+            residents: [(h, 0)].into(),
+            towns: vec![MarketDay {
+                price: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        s.households[h as usize].food = 0.;
+        s.households[h as usize].wallet = 100;
+        s.people[k].body.nutrition.missed = STORE_DAYS as f32;
+        s.tick_market(Some(&mut market));
+        assert_eq!(market.rations[k], Some(0.));
+        assert!(s.people[k].body.nutrition.illness > 0.);
+        market.away.push(k);
+        market.road_meals.push((k, 0.));
+        s.people[k].body.nutrition.supplement(1.);
+        s.tick_market(Some(&mut market));
+        assert_eq!(s.people[k].body.nutrition.illness, 0.);
+        assert_eq!(market.worked[k], 0);
+        s.tick_market(Some(&mut market));
+        assert!(s.people[k].body.nutrition.illness > 0.);
+        market.away.clear();
+        market.road_meals.clear();
+        market.towns[0].meals = 100.;
+        s.tick_market(Some(&mut market));
+        assert_eq!(market.rations[k], Some(1.));
+        assert!(market.towns[0].meals < 100.);
+        assert_eq!(s.people[k].body.nutrition.illness, 0.);
+    }
+
+    #[test]
+    fn a_supplement_counts_once_and_recovery_takes_time() {
+        let r = BodyRules::default();
+        let mut n = Nutrition::default();
+        for _ in 0..STORE_DAYS {
+            n.ration(0., &r, 1);
+        }
+        n.supplement(0.5);
+        n.ration(0.5, &r, 1);
+        assert_eq!(n.illness, 0.);
+        for _ in 0..STORE_DAYS {
+            n.ration(0., &r, 1);
+        }
+        let peak = n.illness;
+        n.ration(1., &r, 1);
+        assert!(n.illness > 0. && n.illness < peak);
+        for _ in 0..(STORE_DAYS * 2) {
+            n.ration(1., &r, 1);
+        }
+        assert_eq!(n, Nutrition::default());
+    }
 }

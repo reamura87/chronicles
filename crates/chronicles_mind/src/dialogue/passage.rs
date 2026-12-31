@@ -231,7 +231,10 @@ fn lasting(cue: Cue) -> (f32, f32) {
 /// What passes over somebody who is touched, or asked for it.
 /// `dear` is whether the two love each other.
 fn held(n: &Nature, a: &Answer, dear: bool, seed: u64) -> Vec<(Cue, f32)> {
-    use Touch::{Carry, HandInHand, Handshake, Hug, KissBrow, KissCheek, KissLips, Salim};
+    use Touch::{
+        Avow, Carry, Dance, Flower, Foreheads, HandInHand, Handshake, HighFive, Hug, KissBrow,
+        KissCheek, KissLips, Pinky, Ring, Salim, Vows,
+    };
     let shy = a.welcome == Welcome::Shy;
     // Of their own accord nothing takes them by surprise.
     let own = a.by == Speaker::Npc;
@@ -247,6 +250,11 @@ fn held(n: &Nature, a: &Answer, dear: bool, seed: u64) -> Vec<(Cue, f32)> {
                 });
             }
             Refusal::Sore | Refusal::Afraid => {}
+            Refusal::Soon => {
+                way.push((Cue::Surprised, 0.45));
+                way.push((Cue::Shy, 0.60));
+                way.push((Cue::Smile, 0.40));
+            }
             Refusal::Later => way.push((Cue::Smile, 0.35)),
             Refusal::Heavy | Refusal::Enough => {
                 way.push((Cue::Surprised, 0.35));
@@ -330,6 +338,35 @@ fn held(n: &Nature, a: &Answer, dear: bool, seed: u64) -> Vec<(Cue, f32)> {
                 way.push((Cue::Shy, 0.70));
             }
             way.push((Cue::Smile, 0.65));
+        }
+        HighFive => {
+            way.push((if n.lively > 0.3 { Cue::Laugh } else { Cue::Smile }, 0.70));
+            way.push((Cue::Smile, 0.60));
+        }
+        Pinky => {
+            way.push((Cue::Proud, 0.45));
+            way.push((Cue::Smile, 0.70));
+        }
+        Flower | Foreheads => {
+            way.push((if shy { Cue::Shy } else { Cue::Smile }, 0.75));
+            way.push((Cue::Love, 0.65));
+        }
+        Avow => {
+            way.push((if shy { Cue::Shy } else { Cue::Relieved }, 0.75));
+            way.push((Cue::Love, 0.85));
+            way.push((Cue::Smile, 0.60));
+        }
+        // It comes over them all at once.
+        Ring | Vows => {
+            if n.soft > 0.30 {
+                way.push((Cue::Cry, 0.45));
+            }
+            way.push((Cue::Love, 0.90));
+            way.push((Cue::Smile, 0.70));
+        }
+        Dance => {
+            way.push((if shy { Cue::Shy } else { Cue::Laugh }, 0.60));
+            way.push((Cue::Smile, 0.70));
         }
         Carry => {
             way.push(match (shy, n.lively > 0.35) {

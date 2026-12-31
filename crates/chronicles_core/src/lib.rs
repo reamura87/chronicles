@@ -10,17 +10,18 @@ mod kinship;
 mod memory_consolidation;
 mod movement;
 pub use movement::{
-    GroundPoint, NeedSite, NeedVisit, SpatialState, VisitOutcome, VisitPhase,
+    GroundPoint, Lanes, NeedSite, NeedVisit, SpatialState, Tread, VisitOutcome, VisitPhase,
     WalkArea, WalkRect, WalkingRoute, WalkingStep, choose_need_site,
 };
 mod needs;
 mod observation;
 mod relationship;
 mod resources;
+pub mod farm;
 pub mod harvest;
 pub use resources::{
     FoodPurchase, FoodStall, Inventory, ProvisionPlan, ResourceAction, ResourceError, ResourceKind, ResourceLedger, ResourceOrder,
-    ResourceReceipt, SiteUse,
+    ResourceReceipt, SiteUse, TRADE_REACH,
 };
 mod revision;
 pub use revision::{BeliefPosition, BeliefRevision, RevisionKind, RevisionRecord};
@@ -117,6 +118,9 @@ pub struct WorldState {
     pub resources: ResourceLedger,
     #[serde(default)]
     pub harvest: harvest::HarvestLedger,
+    /// What people have planted.
+    #[serde(default, skip_serializing_if = "farm::FarmLedger::is_empty")]
+    pub farm: farm::FarmLedger,
     #[serde(default)]
     pub spatial: BTreeMap<CharacterId, SpatialState>,
     pub date: Option<GameDate>,
@@ -1028,6 +1032,31 @@ impl WorldState {
         self.add_character(character)
     }
 
+    /// Somebody begins anew where they stand: no family, nobody they know,
+    /// nothing remembered, and empty hands. What they own is gone with them,
+    /// as when they leave the world. A trader keeps the stall.
+    pub fn begin_anew(&mut self, id: &CharacterId) -> Result<(), WorldError> {
+        if !self.character_life(id)?.is_alive() {
+            return Err(WorldError::CharacterAlreadyDead(id.clone()));
+        }
+        self.parentage.remove(id);
+        for children in self.parentage.values_mut() { children.remove(id); }
+        self.parentage.retain(|_, children| !children.is_empty());
+        self.event_memories.remove(id);
+        self.memory_consolidations.remove(id);
+        self.beliefs.remove(id);
+        self.observations.remove(id);
+        self.evidence.remove(id);
+        self.belief_revisions.remove(id);
+        self.social_relationships.remove(id);
+        for targets in self.social_relationships.values_mut() { targets.remove(id); }
+        self.social_relationships.retain(|_, targets| !targets.is_empty());
+        self.resources.empty_hands(id);
+        self.harvest.release(id);
+        self.farm.release(id);
+        Ok(())
+    }
+
     pub fn remove_character(&mut self, id: &CharacterId) -> Result<Character, WorldError> {
         let character = self
             .characters
@@ -1048,6 +1077,7 @@ impl WorldState {
         self.spatial.remove(id);
         self.resources.remove_owner(id);
         self.harvest.release(id);
+        self.farm.release(id);
         self.belief_revisions.remove(id);
         for targets in self.social_relationships.values_mut() { targets.remove(id); }
         self.social_relationships.retain(|_, targets| !targets.is_empty());

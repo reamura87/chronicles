@@ -158,7 +158,7 @@ fn viable(c: &direct::Control, p: IVec2, front: weather::Front) -> bool {
         let sample = c.surface(p);
         let s = sample.site;
         let local = hydro::world::climate_at(p.x, p.y, s, front.tick);
-        if s.ocean || s.bed < 0.18 || s.water > 0.016 || sample.channel {
+        if s.ocean || s.bed < 0.18 || s.water > 0.016 || sample.channel || s.summit.growth()<0.4 {
             return false;
         }
         (

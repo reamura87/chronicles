@@ -12,7 +12,7 @@ pub(super) const PAGE: usize = 4;
 const TRAITS: usize = 5;
 /// How the traits of a voice are left out where the window is too short.
 const TRAIT: f32 = 17.;
-const LINES: f32 = 84.;
+const LINES: [f32; 2] = [60., 84.];
 /// Letters that fit in the box.
 const FITS: usize = 150;
 const HOVER: Color = Color::srgb(0.26, 0.36, 0.38);
@@ -60,7 +60,7 @@ pub(super) struct Layout {
 impl Layout {
     pub fn new(window: Option<&Window>) -> Self {
         Self {
-            traits: window.is_none_or(|w| w.height() >= 620.),
+            traits: window.is_none_or(|w| w.height() >= 656.),
         }
     }
 
@@ -72,12 +72,17 @@ impl Layout {
         }
     }
 
+    /// The box of words is lower in a low window.
+    fn lines(&self) -> f32 {
+        LINES[usize::from(self.traits)]
+    }
+
     pub fn height(&self) -> f32 {
-        self.under() + 100. + LINES + 8.
+        self.under() + 100. + self.lines() + 8.
     }
 
     fn rect(&self, target: Target) -> Rect {
-        let y = self.under();
+        let (y, lines) = (self.under(), self.lines());
         let (x, y, w, h) = match target {
             Less => (0., 0., 28., 30.),
             Seed => (32., 0., 92., 30.),
@@ -87,9 +92,9 @@ impl Layout {
             Target::Engine(i) => (i as f32 * 68., y, 64., 24.),
             Before => (0., y + 30., 28., 24.),
             After => (240., y + 30., 28., 24.),
-            Words => (0., y + 60., WIDTH, LINES),
-            Speak => (0., y + 66. + LINES, 176., 28.),
-            Stop => (182., y + 66. + LINES, 86., 28.),
+            Words => (0., y + 60., WIDTH, lines),
+            Speak => (0., y + 66. + lines, 176., 28.),
+            Stop => (182., y + 66. + lines, 86., 28.),
         };
         Rect::new(X + x, y, X + x + w, y + h)
     }

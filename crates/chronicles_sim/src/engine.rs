@@ -32,6 +32,8 @@ pub struct SimulationEngine {
     contacts: crate::perception::Contacts,
     #[serde(default)]
     direct_steps: std::collections::BTreeSet<chronicles_ids::CharacterId>,
+    #[serde(default)]
+    pub(crate) wildlife: crate::wildlife::Wildlife,
 }
 
 #[derive(serde::Deserialize)]
@@ -44,13 +46,15 @@ struct EngineCheckpoint {
     contacts: crate::perception::Contacts,
     #[serde(default)]
     direct_steps: std::collections::BTreeSet<chronicles_ids::CharacterId>,
+    #[serde(default)]
+    pub(crate) wildlife: crate::wildlife::Wildlife,
 }
 
 impl TryFrom<EngineCheckpoint> for SimulationEngine {
     type Error = &'static str;
 
     fn try_from(data: EngineCheckpoint) -> Result<Self, Self::Error> {
-        let EngineCheckpoint { world, clock, rng, life_course, contacts, direct_steps } = data;
+        let EngineCheckpoint { world, clock, rng, life_course, contacts, direct_steps, wildlife } = data;
         let today = world.date.ok_or("missing world date")?;
         let valid_date = |d: GameDate| GameDate::new(d.year, d.month, d.day).is_ok();
         if !clock.is_consistent() || !valid_date(today) || today.year == i64::MAX {
@@ -85,7 +89,7 @@ impl TryFrom<EngineCheckpoint> for SimulationEngine {
             }
             scheduler.schedule(check.date, check.character, check.kind);
         }
-        Ok(Self { world, clock, rng, life_course: scheduler, events: VecDeque::new(), contacts, direct_steps })
+        Ok(Self { world, clock, rng, life_course: scheduler, events: VecDeque::new(), contacts, direct_steps, wildlife })
     }
 }
 
@@ -112,6 +116,7 @@ impl SimulationEngine {
             events: VecDeque::new(),
             contacts: crate::perception::Contacts::default(),
             direct_steps: Default::default(),
+            wildlife: Default::default(),
         }
     }
 
@@ -141,6 +146,45 @@ impl SimulationEngine {
         Ok(receipt)
     }
 
+    /// See [`chronicles_core::WorldState::farm`].
+    pub fn farm(
+        &mut self,
+        actor: &chronicles_ids::CharacterId,
+        at: (i32, i32),
+        crop: chronicles_core::farm::Crop,
+    ) -> Result<chronicles_core::farm::Yield, chronicles_core::farm::FarmError> {
+        if self.is_paused() {
+            return Err(chronicles_core::farm::FarmError::Paused);
+        }
+        self.world.farm(actor, at, crop)
+    }
+
+    /// See [`chronicles_core::WorldState::abandon`].
+    pub fn abandon_bed(&mut self, actor: &chronicles_ids::CharacterId, at: (i32, i32)) -> bool {
+        !self.is_paused() && self.world.abandon(actor, at)
+    }
+
+    /// Whatever was planted grows up to this hour of the world.
+    pub fn grow_beds(&mut self, sky: impl FnOnce() -> (f32, bool)) {
+        let hour = self.tick() * 24 / u64::from(self.ticks_per_day()) + 1;
+        self.world.farm.grow(hour, sky);
+    }
+
+    /// See [`chronicles_core::WorldState::use_bandage`].
+    pub fn use_bandage(&mut self, actor: &chronicles_ids::CharacterId) -> bool {
+        !self.is_paused() && self.world.use_bandage(actor)
+    }
+
+    pub fn mine_deposit(
+        &mut self,
+        actor: &chronicles_ids::CharacterId,
+        node: chronicles_core::harvest::NodeId,
+        catalog: impl FnOnce(chronicles_core::harvest::NodeId) -> Option<chronicles_core::harvest::minerals::Mineral>,
+    ) -> Result<chronicles_core::harvest::minerals::Mineral, chronicles_core::harvest::HarvestError> {
+        if self.is_paused() {return Err(chronicles_core::harvest::HarvestError::Paused);}
+        self.world.mine_deposit(actor, node, catalog)
+    }
+
     pub fn renew_tree(&mut self,node:chronicles_core::harvest::NodeId)->bool {
         !self.is_paused() && self.world.renew_tree(node)
     }
@@ -152,6 +196,31 @@ impl SimulationEngine {
         let receipt=self.world.gather(actor,node,sites)?;
         self.events.push_back(WorldEvent::Gathered(receipt.clone()));
         Ok(receipt)
+    }
+
+    /// Take what a patch of clay or fibre has; it is back after `rest` ticks.
+    pub fn pick(&mut self, actor: &chronicles_ids::CharacterId,
+        patch: chronicles_core::harvest::load::Patch, rest: u64)
+        -> Option<chronicles_core::harvest::load::Load> {
+        if self.is_paused() { return None; }
+        let now = self.tick();
+        self.world.pick(actor, patch, now, now.saturating_add(rest))
+    }
+
+    /// Spend one piece of carried wood, only on a running clock.
+    pub fn burn_firewood(&mut self, actor: &chronicles_ids::CharacterId) -> bool {
+        !self.is_paused() && self.world.burn_firewood(actor)
+    }
+
+    /// Give what somebody carries to a building, as far as it is wanted.
+    pub fn hand_over(&mut self, actor: &chronicles_ids::CharacterId,
+        want: chronicles_core::harvest::load::Load) -> chronicles_core::harvest::load::Load {
+        self.world.hand_over(actor, want)
+    }
+
+    pub fn hand_back(&mut self, actor: &chronicles_ids::CharacterId,
+        load: chronicles_core::harvest::load::Load) -> chronicles_core::harvest::load::Load {
+        self.world.hand_back(actor, load)
     }
 
     pub fn world(&self) -> &WorldState {
@@ -498,6 +567,30 @@ impl SimulationEngine {
         self.direct_steps.insert(actor.clone());
         self.events.push_back(WorldEvent::CharacterStepped { character: actor.clone(), step });
         Ok(true)
+    }
+
+    pub(crate) fn follow_road(
+        &mut self,
+        actor: &chronicles_ids::CharacterId,
+        goal: chronicles_core::GroundPoint,
+        pace: u32,
+        area: &chronicles_core::WalkArea,
+    ) -> Option<chronicles_core::WalkingStep> {
+        if self.is_paused() {
+            return None;
+        }
+        let step = self.world.follow_road(actor, goal, pace, area).ok()??;
+        self.direct_steps.insert(actor.clone());
+        self.events.push_back(WorldEvent::CharacterStepped {
+            character: actor.clone(),
+            step,
+        });
+        Some(step)
+    }
+
+    /// See [`chronicles_core::WorldState::begin_anew`].
+    pub fn begin_anew(&mut self, id: &chronicles_ids::CharacterId) -> Result<(), SimulationError> {
+        Ok(self.world.begin_anew(id)?)
     }
 
     pub fn relocate_debug(&mut self,actor:&chronicles_ids::CharacterId,to:chronicles_core::GroundPoint,

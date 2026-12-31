@@ -1,0 +1,33 @@
+# The town, what lies about, a tree felled with an axe of one's own, a cave:
+#   --world --era medieval --seed 11 --capture-trailer=tools/trailer/world.txt --wide
+0.0  keys F11 6
+0.7  key Insert
+3.0  eye -34 30 36 0 0 0
+9.0  rec kota
+11.0 eye
+11.1 free
+11.2 cam 0.8 0.12 11 2.0 0.12 11 2.6
+14.0 branch
+14.2 cam 0.5 0.3 7 0.8 0.3 7 3
+15.0 hold KeyE 1.6
+17.4 stone
+18.0 hold KeyE 1.6
+20.2 fruit
+20.8 hold KeyE 1.6
+23.0 tree
+23.4 hold KeyE 1.6
+25.6 key Digit5
+26.4 key Digit6
+27.2 tree
+27.3 cam -0.3 0.2 11 0.5 0.3 10 5
+28.2 click
+29.4 click
+30.6 click
+31.8 click
+35.0 key Period
+36.0 mouth -4
+36.2 cam 0.4 0.25 10 1.2 0.25 9 3
+40.0 mouth 14
+40.2 cam 0.4 0.2 7 1.0 0.2 7 3
+44.0 cut
+44.3 end

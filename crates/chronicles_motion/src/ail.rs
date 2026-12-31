@@ -70,7 +70,7 @@ impl Arms {
     pub fn seen(s: &Skeleton, joints: &Joints) -> Self {
         let chest = &joints.all[bone::CHEST];
         let from =
-            |b: usize| s.rest[bone::CHEST] + chest.turn.inverse() * (joints.all[b].at - chest.at);
+            |b: usize| s.bind[bone::CHEST] + chest.turn.inverse() * (joints.all[b].at - chest.at) / chest.scale;
         Self(
             [0, 1]
                 .map(|k| [bone::ARM, bone::ELBOW, bone::HAND].map(|part| from(bone::of(k, part)))),

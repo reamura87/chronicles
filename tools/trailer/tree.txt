@@ -1,0 +1,21 @@
+# One tree from the first blow to the planks:
+#   --debug-003 --capture-trailer=tools/trailer/tree.txt --wide
+0.0  keys F11 6
+0.7  key Insert
+1.0  cam -0.3 0.2 11 -0.3 0.2 11 1
+2.0  rec tree
+2.2  click
+3.4  click
+4.6  click
+5.2  cam -0.3 0.2 11 0.9 0.35 9 4
+9.8  cam 0.9 0.35 9 0.9 0.6 6 1
+10.2 click
+11.4 click
+12.6 hold KeyD 0.5
+13.4 hold KeyW 0.8
+13.4 cam 0.9 0.6 6 -0.9 0.7 6 2
+14.8 click
+16.4 click
+17.6 cam -0.9 0.7 6 -0.7 0.4 8 2
+19.6 cut
+19.8 end

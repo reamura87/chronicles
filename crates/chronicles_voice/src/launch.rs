@@ -1,14 +1,14 @@
 //! Starts the llama.cpp server installed in the project's `tools/llm`
-//! folder (see `tools/llm/setup.ps1`) when no model server is running, and
-//! stops it with the voice. Everything it touches stays in that folder: the
+//! folder (see `setup.ps1`) as a part of the game, starts it again if it
+//! fails, and stops it with the voice. Everything it touches stays in that folder: the
 //! server binary, the model, the server's log, and the graphics driver's
 //! shader cache, which drivers would otherwise keep in the user's profile.
-use super::{Settings, VoiceError, agent, get};
+use super::{Api, Endpoint, Settings, VoiceError, agent, get, list_models};
 use std::fs::File;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -219,11 +219,86 @@ fn quiet(command: &mut Command) -> &mut Command {
     command
 }
 
+/// Ties a child to this process: Windows ends it as soon as the game is gone,
+/// also when that crashed and nobody was left to stop it. A model server left
+/// behind would go on holding some 3 GB of memory.
+///
+/// The three calls are declared here and not taken from `windows-sys`: more
+/// of its features would have the whole of Bevy built anew.
+#[cfg(windows)]
+fn tie(child: &Child) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+
+    /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        least_working_set: usize,
+        most_working_set: usize,
+        active: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+        io: [u64; 6],
+        process_memory: usize,
+        job_memory: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+    const EXTENDED_LIMITS: i32 = 9;
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            limits: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    }
+
+    // The handle stays open as long as the game runs. Closing it is what ends
+    // the children, and Windows does that itself when a process ends.
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| {
+        let limits = Limits {
+            flags: KILL_ON_JOB_CLOSE,
+            ..Limits::default()
+        };
+        // SAFETY: no name and no attributes are asked for; the limits are laid
+        // out as Windows has them, and are of the size that is told.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let size = size_of::<Limits>() as u32;
+            let limits = (&raw const limits).cast();
+            if job.is_null() || SetInformationJobObject(job, EXTENDED_LIMITS, limits, size) == 0 {
+                return 0;
+            }
+            job as usize
+        }
+    });
+    // SAFETY: both handles are open: the child is borrowed, the job is kept.
+    job != 0 && unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle()) } != 0
+}
+
+#[cfg(not(windows))]
+fn tie(_: &Child) -> bool {
+    false
+}
+
 /// The running server, shared between the voice and its worker.
 #[derive(Clone, Default)]
 pub struct Server {
     child: Arc<Mutex<Option<Child>>>,
     stopped: Arc<AtomicBool>,
+    port: Arc<AtomicU16>,
 }
 
 impl Server {
@@ -233,13 +308,18 @@ impl Server {
     }
 
     /// End the child process, if any, without stopping the server for good.
-    fn reap(&self) {
+    pub(super) fn reap(&self) {
         if let Ok(mut slot) = self.child.lock() {
             if let Some(mut child) = slot.take() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn port(&self) -> u16 {
+        self.port.load(Ordering::SeqCst)
     }
 
     fn exited(&self) -> Option<String> {
@@ -254,6 +334,7 @@ impl Server {
     /// Choose a device, start the server and wait until the model is loaded.
     /// Runs on the voice's worker thread.
     pub fn run(&self, install: &Install, port: u16, settings: &Settings) -> Result<(), VoiceError> {
+        self.port.store(port, Ordering::SeqCst);
         let device = settings.device.clone().or_else(|| {
             let out = install.command().arg("--list-devices").output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout).into_owned()
@@ -310,6 +391,7 @@ impl Server {
         let child = command.spawn().map_err(|e| {
             VoiceError::Failed(format!("cannot start {}: {e}", install.server.display()))
         })?;
+        tie(&child);
         {
             let mut slot = self
                 .child
@@ -364,6 +446,33 @@ pub const LEAN: [&str; 12] = [
     "256",
 ];
 
+/// How the server of `install` is reached at `port`.
+pub(super) fn endpoint(install: &Install, port: u16) -> Endpoint {
+    Endpoint {
+        base: format!("http://127.0.0.1:{port}"),
+        api: Api::OpenAi,
+        model: install.alias(),
+    }
+}
+
+/// Whether a model server answers there.
+pub(super) fn alive(base: &str) -> bool {
+    let probe = agent(Duration::from_secs(3));
+    matches!(get(&probe, &format!("{base}/health")), Ok((200, _)))
+}
+
+/// The port at which the game's own model is loaded already, by another
+/// window of the game.
+pub(super) fn shared(install: &Install) -> Option<u16> {
+    let probe = agent(Duration::from_secs(2));
+    PORTS.clone().find(|&port| {
+        // Knocking at a closed port takes Windows two seconds; binding none.
+        TcpListener::bind(("127.0.0.1", port)).is_err()
+            && list_models(&probe, &format!("http://127.0.0.1:{port}"), Api::OpenAi)
+                .is_ok_and(|names| names.contains(&install.alias()))
+    })
+}
+
 /// Reserve a port for a server about to start.
 pub fn port() -> Result<u16, VoiceError> {
     free_port().ok_or_else(|| VoiceError::Failed("no free local port between 9931 and 9940".into()))
@@ -385,6 +494,22 @@ mod tests {
             pick_device("  CUDA0: NVIDIA GeForce RTX 4090 (24000 MiB, 23000 MiB free)").as_deref(),
             Some("CUDA0")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_server_can_be_tied_to_the_game() {
+        let mut command = Command::new("ping");
+        command
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null());
+        let mut child = quiet(&mut command)
+            .spawn()
+            .expect("ping comes with Windows");
+        let tied = tie(&child);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(tied);
     }
 
     #[test]

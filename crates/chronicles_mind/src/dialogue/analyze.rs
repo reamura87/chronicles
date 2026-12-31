@@ -73,6 +73,9 @@ pub struct Analysis {
     /// They reach out without a word: what that looks like.
     #[serde(default)]
     pub gesture: String,
+    /// The speaker bows to them.
+    #[serde(default)]
+    pub bows: bool,
     /// The line asks whether they remember what was said.
     #[serde(default)]
     pub remembers: bool,
@@ -82,6 +85,9 @@ pub struct Analysis {
     /// Psychological manipulation tactic detected in this line, if any.
     #[serde(default)]
     pub tactic: Option<super::manipulate::Tactic>,
+    /// They know nothing of it, or do not want to talk about it.
+    #[serde(default)]
+    pub shrugs: bool,
     /// Human-readable cues, shown to the voice and in debugging.
     pub cues: Vec<String>,
 }
@@ -145,6 +151,65 @@ impl Analysis {
 
 /// People the speaker might name: (lower-case name, id).
 pub type Names<'a> = &'a [(String, CharacterId)];
+
+/// Strip paired quotation spans (`"..."`, `“...”`, and non-contraction `'...'`)
+/// and drop clauses containing meta-denial markers so quoted or disavowed
+/// phrases do not trigger manipulation detection.
+fn strip_quoted_and_meta_denial(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut unquoted = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '\u{201C}' {
+            let close = if c == '"' { '"' } else { '\u{201D}' };
+            if let Some(rel) = chars[i + 1..].iter().position(|&ch| ch == close) {
+                unquoted.push(' ');
+                i += 1 + rel + 1;
+                continue;
+            }
+        } else if c == '\'' || c == '\u{2018}' {
+            let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+            let close = if c == '\'' { '\'' } else { '\u{2019}' };
+            if !prev_alnum && let Some(rel) = chars[i + 1..].iter().position(|&ch| ch == close) {
+                let close_idx = i + 1 + rel;
+                let next_alnum =
+                    close_idx + 1 < chars.len() && chars[close_idx + 1].is_alphanumeric();
+                if !next_alnum {
+                    unquoted.push(' ');
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+        unquoted.push(c);
+        i += 1;
+    }
+
+    const DENIALS: &[&str] = &[
+        "tidak berkata",
+        "tidak bilang",
+        "tidak mengatakan",
+        "tidak pernah bilang",
+        "tak pernah bilang",
+        "bukan bilang",
+        "didn't say",
+        "did not say",
+        "never said",
+        "not saying",
+    ];
+    let mut kept = String::with_capacity(unquoted.len());
+    for clause in unquoted.split(['.', ';', '!', '?']) {
+        let low = clause.to_lowercase();
+        if DENIALS.iter().any(|d| low.contains(d)) {
+            kept.push(' ');
+        } else {
+            kept.push_str(clause);
+            kept.push(' ');
+        }
+    }
+    kept
+}
 
 pub fn analyze(
     text: &str,
@@ -432,7 +497,9 @@ pub fn analyze(
     }
 
     let tactic = if news.is_none() {
-        super::manipulate::detect(&padded, &mentions)
+        let manip_tokens = tokenize(&strip_quoted_and_meta_denial(text));
+        let manip_padded = format!(" {} ", manip_tokens.join(" "));
+        super::manipulate::detect(&manip_padded, &mentions)
     } else {
         None
     };
@@ -459,6 +526,7 @@ pub fn analyze(
         ));
     }
     Analysis {
+        bows: false,
         text: text.to_owned(),
         lang,
         tokens,
@@ -486,8 +554,66 @@ pub fn analyze(
         remembers,
         news,
         tactic,
+        shrugs: !question && shrugs(text),
         cues,
     }
+}
+
+/// Whether somebody has nothing to say to what they were asked, or would
+/// rather not go on about it.
+pub fn shrugs(text: &str) -> bool {
+    const SAID: &[&str] = &[
+        "tidak tahu",
+        "tidak tau",
+        "tak tahu",
+        "tak tau",
+        "gak tahu",
+        "gak tau",
+        "ga tau",
+        "nggak tahu",
+        "nggak tau",
+        "ngga tau",
+        "enggak tahu",
+        "kurang tahu",
+        "mana kutahu",
+        "mana aku tahu",
+        "entah",
+        "terserah",
+        "tidak peduli",
+        "tak peduli",
+        "tidak tertarik",
+        "bukan urusan",
+        "tidak mau bahas",
+        "jangan bahas",
+        "tidak ingin membahas",
+        "ganti topik",
+        "tidak mengerti",
+        "tidak paham",
+        "gak ngerti",
+        "gak paham",
+        "sudah kubilang",
+        "sudah saya bilang",
+        "don't know",
+        "dont know",
+        "do not know",
+        "no idea",
+        "dunno",
+        "whatever",
+        "don't care",
+        "do not care",
+        "not interested",
+        "none of my business",
+        "drop it",
+        "i already told you",
+    ];
+    const ALONE: &[&str] = &["hm", "hmm", "hmmm", "oh", "ok", "oke", "okay", "eh"];
+    let low = text.trim().to_lowercase().replace('\u{2019}', "'");
+    if low.ends_with('?') {
+        return false;
+    }
+    let words = low.split_whitespace().count();
+    let bare = low.trim_matches(|c: char| !c.is_alphanumeric());
+    words <= 14 && SAID.iter().any(|s| low.contains(s)) || ALONE.contains(&bare)
 }
 
 #[cfg(test)]
@@ -596,5 +722,29 @@ mod tests {
         assert!(read("Tidak, aku tidak mau.").has(Act::Refuse));
         assert!(read("Ya, baiklah").has(Act::Accept));
         assert!(read("lagi apa?").asks_doing);
+    }
+
+    #[test]
+    fn quoted_and_meta_denied_manipulation_phrases_are_ignored() {
+        assert_eq!(
+            read(r#"Aku tidak berkata "kamu salah lihat"; aku hanya bertanya."#).tactic,
+            None
+        );
+        assert_eq!(
+            read("Aku tidak pernah bilang 'kamu salah lihat' padamu.").tactic,
+            None
+        );
+        assert_eq!(
+            read("I didn't say you're imagining it; I was asking.").tactic,
+            None
+        );
+        assert_eq!(
+            read("Kamu salah lihat! Itu tidak pernah terjadi.").tactic,
+            Some(super::super::manipulate::Tactic::Gaslight)
+        );
+        assert_eq!(
+            read("You're imagining it").tactic,
+            Some(super::super::manipulate::Tactic::Gaslight)
+        );
     }
 }

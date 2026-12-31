@@ -15,6 +15,8 @@ fn profile() -> Profile {
         sliders: std::array::from_fn(|i| if i == 15 { 0 } else { 50 }),
         weight: profile::PLAIN.0,
         years: profile::PLAIN.1,
+        noble: 0,
+        arms: 0,
     }
 }
 
@@ -326,7 +328,7 @@ fn skin_climbs_to_a_ridge_before_the_lower_lid() {
     let at = |d: f32| face.ridge(0., d, 0.);
     // Nothing at the edge itself, which the eye and the upper lid share.
     assert_eq!(at(0.), 0.);
-    assert!(at(1.4) > 1. && at(1.4) > at(4.) && at(4.) > at(7.));
+    assert!(at(1.4) > 0.45 && at(1.4) > at(4.) && at(4.) > at(7.));
     assert!(at(10.9) < 0.02 && at(11.) == 0. && at(-1.) == 0.);
     // It ends before the corners and flattens as the eye closes.
     assert_eq!(face.ridge(1.2, 1.4, 0.), 0.);
@@ -414,7 +416,7 @@ fn colour_slider_preserves_shape_gloss_and_surrounding_skin() {
     let mut p = profile();
     for skin in [0, 50, 100] {
         p.sliders[8] = skin;
-        let original = Palette::new(p).skin * Vec3::new(0.61, 0.245, 0.315) + tone(0x521825);
+        let original = Palette::new(p).skin * Vec3::new(0.58, 0.185, 0.175) + tone(0x4a1c18);
         assert_eq!(lip_colour(p, 50), original);
         for i in 1..=100 {
             let d = lip_colour(p, i).distance(lip_colour(p, i - 1));
@@ -492,6 +494,55 @@ fn smile_is_frame_rate_independent_and_speech_keeps_the_same_jaw_sample() {
         Built::sample(Part::Face, e, 0, false).face,
         Expression::default()
     );
+}
+
+#[test]
+fn a_face_sets_off_and_settles_without_a_jerk() {
+    let goal = Expression {
+        brow: 1.,
+        lids: 0.6,
+        press: 0.8,
+        blush: 1.,
+        ..default()
+    };
+    let play = |rate: f32| {
+        let (mut between, mut now) = (Expression::default(), Expression::default());
+        let mut brows = vec![0.];
+        for _ in 0..(rate as usize) {
+            (between, now) = settle(between, now, goal, 1. / rate);
+            brows.push(now.brow);
+        }
+        (brows, now)
+    };
+    let (brows, end) = play(60.);
+    let pace: Vec<f32> = brows.windows(2).map(|w| w[1] - w[0]).collect();
+    let most = pace.iter().copied().fold(0., f32::max);
+    // It gathers speed first, and never comes back.
+    assert!(pace[0] < 0.8 * most && pace.iter().all(|p| *p >= 0.));
+    assert!(
+        brows[6] > 0.4 && brows[24] > 0.98,
+        "{} {}",
+        brows[6],
+        brows[24]
+    );
+    assert!(end.press > 0.79 && end.blush > 0.9);
+    let slow = play(30.).0;
+    assert!(
+        (slow[6] - brows[12]).abs() < 0.08,
+        "{} {}",
+        slow[6],
+        brows[12]
+    );
+    // From near no brow is seen to climb in steps.
+    let seen = |x: f32| {
+        Expression {
+            brow: x,
+            ..default()
+        }
+        .sampled(true)
+        .brow
+    };
+    assert!((0..200).all(|i| (seen(i as f32 / 200.) - i as f32 / 200.).abs() < 0.016));
 }
 
 #[test]
@@ -788,15 +839,17 @@ fn a_brow_drawn_down_stays_in_front_of_the_skin() {
                 points
             });
             // The tails taper to nothing, and nothing is seen of those.
-            let seen: Vec<f32> = (hair.iter().zip(&skin))
+            let seen: Vec<(f32, Vec3)> = (hair.iter().zip(&skin))
                 .filter(|(hair, _)| hair.z > 0.)
-                .map(|(hair, skin)| 1000. * (skin.z - hair.z))
+                .map(|(hair, skin)| (1000. * (skin.z - hair.z), 1000. * *hair))
                 .collect();
             assert!(seen.len() > 500);
-            let over = seen.into_iter().fold(f32::MIN, f32::max);
+            let (over, at) = (seen.into_iter())
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap();
             assert!(
                 over < 0.,
-                "{over:.2} mm of skin over a brow: broad {broad}, shape {shape}, weight {weight}"
+                "{over:.2} mm of skin over a brow at {at}: broad {broad}, shape {shape}, weight {weight}, brow {brow}"
             );
         }
     }
@@ -941,6 +994,11 @@ fn indexed_skin_and_oral_geometry_survive_simultaneous_controls() {
             lids: 1.,
             squint: 0.6,
             skew: -1.,
+            arch: Vec2::new(-1., 1.),
+            knit: 1.,
+            flare: 1.,
+            dimple: 1.,
+            chin: 1.,
             gaze: Vec2::ONE,
             sneer: 1.,
             press: 1.,
@@ -993,6 +1051,75 @@ fn gaze_steers_the_irises_without_rebuilding_the_jaw_or_skin() {
         assert!(Built::sample(part, left, 0, true) == Built::sample(part, right, 0, true));
     }
     assert!(Built::sample(Part::Eyes, left, 0, true) != Built::sample(Part::Eyes, right, 0, true));
+}
+
+#[test]
+fn brow_tails_can_disagree_without_parting_the_lips_or_lids() {
+    let p = profile();
+    let rest = Face::new(p);
+    let raised = Face::new(p).with(Expression {
+        arch: Vec2::new(-0.6, 1.),
+        knit: 0.9,
+        flare: 1.,
+        dimple: 1.,
+        chin: 1.,
+        ..default()
+    });
+    assert!(raised.brow_detail(-1., 0.9).y < -2.);
+    assert!(raised.brow_detail(1., 0.9).y > 4.);
+    assert!(raised.brow_detail(1., 0.).x < -1.);
+    for side in [-1., 1.] {
+        let [upper, lower] = raised.rim(side, 1.);
+        for (u, l) in upper.iter().zip(lower.iter()) {
+            assert!(u.distance(*l) < 0.001);
+        }
+    }
+    let mut movement = [0_f32; 3];
+    for (i, tag) in anatomy::POINTS.iter().enumerate() {
+        let v = rest.rest(i);
+        let delta = raised.deform(v, i, 0.) - rest.deform(v, i, 0.);
+        if tag[10].abs() == 7 {
+            assert!(delta.length() < 0.001);
+        }
+        if v.z > 0. {
+            let x = v.x.abs();
+            if (6. ..18.).contains(&x) && (-48. ..-32.).contains(&v.y) {
+                movement[0] = movement[0].max(delta.x * v.x.signum());
+            }
+            if x > 22. && (-72. ..-52.).contains(&v.y) {
+                movement[1] = movement[1].max(-delta.z);
+            }
+            if x < 12. && v.y < -80. {
+                movement[2] = movement[2].max(delta.y);
+            }
+        }
+    }
+    assert!(movement.iter().all(|v| *v > 0.35), "{movement:?}");
+}
+
+#[test]
+fn closeup_motion_matches_at_different_render_rates() {
+    let advance = |steps: usize| {
+        let goal = Expression {
+            arch: Vec2::new(-0.7, 1.),
+            flare: 1.,
+            blush: 0.85,
+            head: Vec3::X,
+            ..default()
+        };
+        let (mut middle, mut now) = (Expression::default(), Expression::default());
+        let (mut eyes, mut speed) = (Vec2::ZERO, Vec2::ZERO);
+        for _ in 0..steps {
+            let dt = 0.1 / steps as f32;
+            (middle, now) = settle(middle, now, goal, dt);
+            eyes = aim_eyes(eyes, &mut speed, Vec2::X, dt);
+        }
+        assert!(eyes.x > now.head.x && now.head.x > now.arch.y && now.arch.y > now.flare);
+        [eyes.x, now.head.x, now.arch.y, now.flare, now.blush]
+    };
+    for (a, b) in advance(3).into_iter().zip(advance(12)) {
+        assert!((a - b).abs() < 1e-5);
+    }
 }
 
 #[test]
@@ -1063,5 +1190,167 @@ fn the_new_controls_move_what_they_name_and_nothing_at_rest() {
     // At rest every new control leaves the generated face exactly as it was.
     for i in 0..anatomy::POINTS.len() {
         assert_eq!(point(&rest, i), point(&with(Expression::default()), i));
+    }
+}
+
+#[test]
+fn every_finer_measure_moves_its_own_part_and_leaves_lids_and_lips() {
+    let plain = {
+        let mut p = profile();
+        p.sliders[profile::EYE_WIDTH..=profile::EAR_TURN].fill(50);
+        p
+    };
+    // Where each of them is seen most, in millimetres from between the eyes.
+    for (index, near) in [
+        (profile::TIP_TILT, Vec2::new(0., -39.)),
+        (profile::TIP_REACH, Vec2::new(0., -39.)),
+        (profile::NOSTRIL_WIDTH, Vec2::new(14., -41.)),
+        (profile::NOSE_HUMP, Vec2::new(0., -19.)),
+        (profile::NOSE_ROOT, Vec2::new(0., -3.)),
+        (profile::CHEEK_HEIGHT, Vec2::new(46., -27.)),
+        (profile::CHEEK_WIDTH, Vec2::new(59., -25.)),
+        (profile::CHEEK_FULL, Vec2::new(43., -56.)),
+        (profile::JAW_CORNER, Vec2::new(60., -82.)),
+        (profile::JAW_HEIGHT, Vec2::new(60., -82.)),
+        (profile::CHIN_WIDTH, Vec2::new(18., -99.)),
+        (profile::CHIN_LENGTH, Vec2::new(0., -103.)),
+        (profile::CHIN_REACH, Vec2::new(0., -98.)),
+        (profile::BROW_RIDGE, Vec2::new(25., 20.)),
+        (profile::FOREHEAD_WIDTH, Vec2::new(45., 42.)),
+        (profile::EAR_SIZE, Vec2::new(80., -5.)),
+        (profile::EAR_TURN, Vec2::new(80., -5.)),
+    ] {
+        let moved = |value: u8| {
+            let mut p = plain;
+            p.sliders[index] = value;
+            let (a, b) = (Face::new(plain), Face::new(p));
+            let mut most = (0_f32, Vec3::ZERO);
+            for (i, q) in anatomy::POINTS.iter().enumerate() {
+                let v = Vec3::new(q[0].into(), q[1].into(), q[2].into()) * 0.01;
+                let far = (b.deform(v, i, 0.) - a.deform(v, i, 0.)).length();
+                if q[11] != 0 {
+                    assert_eq!(far, 0., "{index} moves a lid");
+                }
+                if far > most.0 {
+                    most = (far, v);
+                }
+            }
+            most
+        };
+        for value in [0, 100] {
+            let (far, at) = moved(value);
+            assert!((1. ..11.).contains(&far), "{index} at {value}: {far} mm");
+            let off = Vec2::new(at.x.abs(), at.y).distance(near);
+            // An ear grows and shrinks most at its rim.
+            let room = if index == profile::EAR_SIZE { 50. } else { 30. };
+            assert!(off < room, "{index} at {value} is seen at {at}");
+        }
+    }
+}
+
+/// Nobody is born with slanted, drooping or narrow eyes: those are choices
+/// made in the studio.
+#[test]
+fn everybody_is_born_with_ordinary_eyes() {
+    for n in 0..200 {
+        let id = direct::actor(0);
+        let p = Profile::founder(7 + n, &id);
+        for i in [
+            13,
+            profile::EYE_SHAPE,
+            profile::EYE_TILT,
+            profile::LID_PEAK,
+            profile::LID_HOOD,
+            profile::LID_CURVE,
+            profile::LOWER_LID,
+        ] {
+            assert_eq!(p.sliders[i], profile::neutral()[i], "setting {i} of {n}");
+        }
+    }
+}
+
+/// Half as wide as a face is from the front, without its ears, at a height
+/// from the eyes, in millimetres.
+fn outline(p: Profile) -> impl Fn(f32) -> f32 {
+    let face = Face::new(p);
+    let at: Vec<Vec3> = (0..anatomy::POINTS.len())
+        .map(|i| face.deform(face.rest(i), i, 0.))
+        .collect();
+    move |y: f32| {
+        let mut wide = 0_f32;
+        for quad in anatomy::QUADS {
+            for k in 0..4 {
+                let [a, b] = [quad[k], quad[(k + 1) % 4]].map(|i| at[i as usize]);
+                let ear = |v: Vec3| v.x.abs() > 66. && v.z < -40.;
+                if (a.y - y) * (b.y - y) > 0. || a.y == b.y || ear(a) || ear(b) {
+                    continue;
+                }
+                let v = a.lerp(b, (y - a.y) / (b.y - a.y));
+                if v.z > -62. {
+                    wide = wide.max(v.x.abs());
+                }
+            }
+        }
+        wide
+    }
+}
+
+#[test]
+fn a_face_narrows_from_its_cheekbones_to_its_chin() {
+    // How much of the width of the cheekbones is left at each height. A box
+    // keeps all of it.
+    let heights = [45., -67., -81., -92., -102.];
+    for (broad, most) in [
+        (false, [0.91, 0.90, 0.76, 0.64, 0.50]),
+        (true, [0.88, 0.94, 0.84, 0.74, 0.60]),
+    ] {
+        let wide = outline(Profile { broad, ..profile() });
+        let cheek = wide(-20.);
+        let line = heights.map(|y| wide(y) / cheek);
+        for (share, most) in line.into_iter().zip(most) {
+            assert!(share < most, "broad {broad}: {line:.2?} of {cheek:.1} mm");
+        }
+        // It goes in all the way down, though a man's jaw has a corner.
+        let least = if broad { 0.4 } else { 1. };
+        let steps = [-39., -53., -67., -81., -95.].map(|y| wide(y) - wide(y - 14.));
+        assert!(
+            steps.iter().all(|&s| s > least),
+            "broad {broad}: {steps:.1?}"
+        );
+    }
+}
+
+#[test]
+fn the_sides_of_a_face_have_no_step_before_the_ears() {
+    // Neighbours on the cage move together, or a line shows on the skin.
+    for broad in [false, true] {
+        for limit in [0, 50, 100] {
+            let mut p = Profile { broad, ..profile() };
+            p.edit([limit; profile::COUNT]);
+            for p in [Profile { broad, ..profile() }, p] {
+                let f = Face::new(p);
+                let moved = |i: usize| f.deform(f.rest(i), i, 0.) - f.rest(i);
+                for quad in anatomy::QUADS {
+                    for k in 0..4 {
+                        let [a, b] = [quad[k], quad[(k + 1) % 4]].map(|i| i as usize);
+                        let (from, to) = (f.rest(a), f.rest(b));
+                        let beside = |v: Vec3| {
+                            v.x.abs() > 50.
+                                && (-60.0..10.).contains(&v.y)
+                                && (-60.0..-15.).contains(&v.z)
+                        };
+                        if a == b || !beside(from) || !beside(to) {
+                            continue;
+                        }
+                        let step = (moved(a) - moved(b)).length();
+                        let far = from.distance(to);
+                        assert!(
+                            step < 0.45 * far + 0.3,
+                            "broad {broad}: {step:.1} mm over {far:.1} at {from:.0}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

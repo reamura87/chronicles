@@ -229,7 +229,11 @@ const TOPIC_STOPWORDS: &[&str] = &[
     "hebat", "bagus", "keren", "oke", "siap", "mantap", "wajar", "biasa", "lanjut", "cukup",
     "gitu", "begitu", "seperti", "macam", "hal", "perkara", "urusan", "maksud", "maksudmu",
     "yaudah", "baiklah", "sampai", "jumpa", "menurut", "menurutmu", "pendapat", "pendapatmu",
-    "pikir", "pikirmu",
+    "pikir", "pikirmu", "lady", "lord", "tuan", "tuanku", "puan", "nyonya", "nona", "yang",
+    "mulia", "paduka", "hamba", "gusti", "kawan", "teman", "sobat", "tentu", "pasti", "mungkin",
+    "merasa", "rasa", "rasanya", "hidup", "semua", "semuanya", "sendiri", "sedikit", "banyak",
+    "tahu", "entah", "terserah", "mengerti", "paham", "maka", "jadi", "karena", "sebab", "tapi",
+    "namun", "senang", "bertemu", "ketemu", "kenal", "nama", "namaku", "namamu",
     // English
     "hello", "hi", "hey", "good", "morning", "afternoon", "evening", "night", "thanks",
     "thank", "sorry", "please", "you", "your", "yours", "what", "how", "why", "who", "when",
@@ -240,7 +244,9 @@ const TOPIC_STOPWORDS: &[&str] = &[
     "much", "many", "very", "also", "then", "now", "today", "tomorrow", "yesterday", "doing",
     "talk", "talking", "say", "said", "want", "like", "need", "going", "come", "look",
     "sure", "great", "nice", "true", "right", "thing", "stuff", "matter", "bye", "goodbye",
-    "farewell", "opinion", "thoughts",
+    "farewell", "opinion", "thoughts", "sir", "madam", "milady", "milord", "master", "mister",
+    "certainly", "maybe", "perhaps", "feel", "feeling", "all", "everything", "nothing", "name",
+    "idea", "whatever", "because", "pleased", "meet",
 ];
 
 const MAX_TOPICS: usize = 16;
@@ -257,6 +263,15 @@ fn clip_chars(text: &str, max: usize) -> String {
     }
 }
 
+/// Indonesian words for what is done, and for what is one's own.
+fn deed(word: &str) -> bool {
+    let long = word.chars().count() >= 7;
+    long && ["meng", "meny", "mem", "men", "ber", "ter", "di"]
+        .iter()
+        .any(|p| word.starts_with(p))
+        || word.len() > 5 && word.ends_with("ku")
+}
+
 /// Extract a concise `(label, stemmed_keywords)` topic from a spoken line.
 pub fn extract_topic(text: &str, tokens: &[String]) -> Option<(String, Vec<String>)> {
     let trimmed = text.trim();
@@ -265,20 +280,32 @@ pub fn extract_topic(text: &str, tokens: &[String]) -> Option<(String, Vec<Strin
     }
     let mut words: Vec<String> = Vec::new();
     let mut stems: Vec<String> = Vec::new();
+    // Words that stood side by side make sense side by side.
+    let mut run: Vec<String> = Vec::new();
     for raw in tokens {
         let low = raw.to_lowercase();
         if low.len() < 3
             || lang::is_function_word(&low)
             || TOPIC_STOPWORDS.contains(&low.as_str())
         {
+            run.clear();
             continue;
         }
         let stem = lang::stem_id(&low).to_owned();
         if stem.len() < 3 || TOPIC_STOPWORDS.contains(&stem.as_str()) {
+            run.clear();
             continue;
         }
         if !stems.contains(&stem) {
-            words.push(low);
+            // What somebody does or has is no name for it.
+            if deed(&low) {
+                run.clear();
+            } else {
+                run.push(low);
+                if run.len() > words.len() && run.len() <= 3 {
+                    words.clone_from(&run);
+                }
+            }
             stems.push(stem);
         }
         if stems.len() >= 6 {
@@ -290,7 +317,7 @@ pub fn extract_topic(text: &str, tokens: &[String]) -> Option<(String, Vec<Strin
     if !valid {
         return None;
     }
-    let label = clip_chars(&words.iter().take(4).cloned().collect::<Vec<_>>().join(" "), 48);
+    let label = clip_chars(&words.join(" "), 48);
     if label.is_empty() {
         return None;
     }
@@ -826,9 +853,12 @@ impl Memory {
         found.into_iter().map(|(_, t)| t).collect()
     }
 
-    /// Mark a topic as already shared with `listener`.
-    pub fn mark_topic_shared(&mut self, label: &str, listener: &CharacterId) {
-        if let Some(t) = self.topics.iter_mut().find(|t| t.label == label)
+    /// Mark a topic originally discussed with `with` as already shared with `listener`.
+    pub fn mark_topic_shared(&mut self, with: &CharacterId, label: &str, listener: &CharacterId) {
+        if let Some(t) = self
+            .topics
+            .iter_mut()
+            .find(|t| t.with == *with && t.label == label)
             && !t.shared_with.contains(listener)
         {
             t.shared_with.push(listener.clone());
@@ -837,7 +867,13 @@ impl Memory {
 
     /// Adopt a topic thread heard from another villager into memory so it can
     /// resurface in future conversations with the player or others.
-    pub fn adopt_shared_topic(&mut self, from: &CharacterId, day: i64, thread: &TopicThread) {
+    pub fn adopt_shared_topic(
+        &mut self,
+        from: &CharacterId,
+        player: Option<&CharacterId>,
+        day: i64,
+        thread: &TopicThread,
+    ) {
         if let Some(existing) = self.topics.iter_mut().find(|t| {
             t.label == thread.label || Self::keyword_match(t, &thread.keywords).0 >= 2
         }) {
@@ -857,7 +893,10 @@ impl Memory {
                 .topics
                 .iter()
                 .enumerate()
-                .min_by_key(|(i, t)| (t.depth, t.last_day, *i))
+                .min_by_key(|(i, t)| {
+                    let keep_player = usize::from(player.is_some_and(|p| t.with == *p));
+                    (keep_player, t.depth, t.last_day, *i)
+                })
                 .map(|(i, _)| i)
                 .unwrap_or(0);
             self.topics.remove(victim);
@@ -961,7 +1000,7 @@ mod tests {
 
         // Sharing & round-trip serde check.
         m.note_theme("children");
-        m.mark_topic_shared(&m.topics[0].label.clone(), &sena);
+        m.mark_topic_shared(&aru, &m.topics[0].label.clone(), &sena);
         assert_eq!(m.recent_theme_hits("children", 4), 1);
         assert!(m.matching_topic(&aru, &lang::tokenize("soal jembatan tadi")).is_some());
 
@@ -973,5 +1012,77 @@ mod tests {
         let old = r#"{"episodes":[],"player":{"entries":{}},"promises":[]}"#;
         let old_m: Memory = serde_json::from_str(old).expect("old memory parses");
         assert!(old_m.topics.is_empty() && old_m.recent_themes.is_empty());
+    }
+
+    #[test]
+    fn shared_topic_disambiguates_partner_and_protects_player_thread_on_eviction() {
+        let mut m = Memory::default();
+        let aru: CharacterId = "aru".into();
+        let sena: CharacterId = "sena".into();
+        let luma: CharacterId = "luma".into();
+
+        // Two distinct threads sharing the exact same label.
+        m.topics.push(TopicThread {
+            label: "jembatan batu".into(),
+            keywords: vec!["jembatan".into(), "batu".into()],
+            with: sena.clone(),
+            player_said: "soal jembatan".into(),
+            npc_thought: String::new(),
+            last_day: 1,
+            depth: 1,
+            shared_with: Vec::new(),
+        });
+        m.topics.push(TopicThread {
+            label: "jembatan batu".into(),
+            keywords: vec!["jembatan".into(), "batu".into()],
+            with: aru.clone(),
+            player_said: "bangun jembatan".into(),
+            npc_thought: String::new(),
+            last_day: 1,
+            depth: 1,
+            shared_with: Vec::new(),
+        });
+        m.mark_topic_shared(&aru, "jembatan batu", &luma);
+        assert!(m.topics[0].shared_with.is_empty());
+        assert_eq!(m.topics[1].shared_with, vec![luma.clone()]);
+
+        // Fill up to MAX_TOPICS where the player thread has lowest depth/day.
+        for i in 2..MAX_TOPICS {
+            m.topics.push(TopicThread {
+                label: format!("topik {i}"),
+                keywords: vec![format!("kw{i}")],
+                with: sena.clone(),
+                player_said: String::new(),
+                npc_thought: String::new(),
+                last_day: 10 + i as i64,
+                depth: 3,
+                shared_with: Vec::new(),
+            });
+        }
+        let incoming = TopicThread {
+            label: "topik baru".into(),
+            keywords: vec!["baru".into()],
+            with: luma.clone(),
+            player_said: String::new(),
+            npc_thought: String::new(),
+            last_day: 20,
+            depth: 2,
+            shared_with: Vec::new(),
+        };
+        m.adopt_shared_topic(&luma, Some(&aru), 20, &incoming);
+        assert!(
+            m.topics.iter().any(|t| t.with == aru),
+            "player thread must not be evicted before NPC-only threads"
+        );
+        assert!(
+            m.topics.iter().any(|t| t.label == "topik baru"),
+            "incoming thread should be adopted"
+        );
+        assert!(
+            !m.topics
+                .iter()
+                .any(|t| t.with == sena && t.label == "jembatan batu"),
+            "lowest-depth NPC thread should have been evicted"
+        );
     }
 }

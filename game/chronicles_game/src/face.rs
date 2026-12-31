@@ -1,8 +1,7 @@
 //! A shared expression rig for the sculpted skin, eyes and oral cavity.
 use super::*;
 
-
-fn gauss(x:f32,y:f32)->f32 {(-x*x-y*y).exp()}
+fn gauss(x:f32,y:f32)->f32 {(-x*x-y*y).exp()}
 pub(super) fn ramp(x:f32)->f32 {let t=x.clamp(0.,1.);t*t*(3.-2.*t)}
 fn blend(a:f32,b:f32,t:f32)->f32 {a+(b-a)*t}
 
@@ -64,6 +63,13 @@ pub(crate) struct Expression {
     pub squint:f32,
     /// One-sided brow and mouth corner, -1 to 1 (doubt, a smirk).
     pub skew:f32,
+    /// Independent brow tails, right then left. They need not pull the lips.
+    pub arch:Vec2,
+    /// Medial brow compression, nostril dilation, cheek dimples and chin lift.
+    pub knit:f32,
+    pub flare:f32,
+    pub dimple:f32,
+    pub chin:f32,
     /// Where the irises look, -1 to 1 on each axis; +x to the face's left.
     pub gaze:Vec2,
     /// Upper lip raised and nose wrinkled, 0 to 1 (disgust, a snarl, a
@@ -93,6 +99,8 @@ impl Expression {
         let s=|v:f32| c(v,-1.,1.);
         let u=|v:f32| c(v,0.,1.);
         Self { smile:s(self.smile),open:u(self.open),round:s(self.round),brow:s(self.brow),
+            arch:Vec2::new(s(self.arch.x),s(self.arch.y)),knit:u(self.knit),
+            flare:u(self.flare),dimple:u(self.dimple),chin:u(self.chin),
             inner:s(self.inner),lids:s(self.lids),squint:u(self.squint),
             skew:s(self.skew),gaze:Vec2::new(s(self.gaze.x),s(self.gaze.y)),
             sneer:u(self.sneer),press:u(self.press),pout:u(self.pout),stretch:u(self.stretch),blush:u(self.blush),
@@ -105,11 +113,15 @@ impl Expression {
     pub(super) fn sampled(self,detailed:bool)->Self {
         let q=|x:f32| (x*16.).round()/16.;
         let mouth=|x:f32| if detailed {(x*96.).round()/96.} else {q(x)};
+        // Close-ups carry small contractions all the way through a release.
+        let fine=mouth;
         let e=self.clamped();
-        Self {smile:mouth(e.smile),open:mouth(e.open),round:mouth(e.round),brow:q(e.brow),
-            inner:q(e.inner),lids:q(e.lids),squint:q(e.squint),skew:q(e.skew),
-            gaze:Vec2::new(q(e.gaze.x),q(e.gaze.y)),
-            sneer:q(e.sneer),press:q(e.press),pout:q(e.pout),stretch:q(e.stretch),blush:q(e.blush),
+        Self {smile:mouth(e.smile),open:mouth(e.open),round:mouth(e.round),brow:fine(e.brow),
+            arch:Vec2::new(fine(e.arch.x),fine(e.arch.y)),knit:fine(e.knit),
+            flare:fine(e.flare),dimple:fine(e.dimple),chin:fine(e.chin),
+            inner:fine(e.inner),lids:fine(e.lids),squint:fine(e.squint),skew:fine(e.skew),
+            gaze:Vec2::new(fine(e.gaze.x),fine(e.gaze.y)),
+            sneer:fine(e.sneer),press:fine(e.press),pout:fine(e.pout),stretch:fine(e.stretch),blush:q(e.blush),
             head:Vec3::new(q(e.head.x),q(e.head.y),q(e.head.z)),
             wet:q(e.wet),sore:q(e.sore)}
     }
@@ -117,6 +129,8 @@ impl Expression {
     pub(crate) fn lerp(self,to:Self,t:f32)->Self {
         let l=|a:f32,b:f32| a+(b-a)*t;
         Self { smile:l(self.smile,to.smile),open:l(self.open,to.open),round:l(self.round,to.round),brow:l(self.brow,to.brow),
+            arch:self.arch.lerp(to.arch,t),knit:l(self.knit,to.knit),
+            flare:l(self.flare,to.flare),dimple:l(self.dimple,to.dimple),chin:l(self.chin,to.chin),
             inner:l(self.inner,to.inner),lids:l(self.lids,to.lids),squint:l(self.squint,to.squint),
             skew:l(self.skew,to.skew),gaze:self.gaze.lerp(to.gaze,t),
             sneer:l(self.sneer,to.sneer),press:l(self.press,to.press),pout:l(self.pout,to.pout),
@@ -128,7 +142,7 @@ impl Expression {
     /// have come, the mouth and cheeks, and the head.
     pub(crate) fn pass(self,to:Self,eyes:f32,mouth:f32,head:f32)->Self {
         let (e,m)=(self.lerp(to,eyes),self.lerp(to,mouth));
-        Self {brow:e.brow,inner:e.inner,lids:e.lids,squint:e.squint,gaze:e.gaze,head:self.head.lerp(to.head,head),..m}
+        Self {brow:e.brow,inner:e.inner,arch:e.arch,knit:e.knit,lids:e.lids,squint:e.squint,gaze:e.gaze,head:self.head.lerp(to.head,head),..m}
     }
 
     /// The turn of the head this expression asks for, in radians: chin
@@ -142,6 +156,11 @@ mod anatomy;
 mod rig;
 #[path = "face/skin.rs"]
 mod skin;
+#[path = "face/beard.rs"]
+mod beard;
+#[path = "face/depth.rs"]
+mod depth;
+pub(crate) use depth::{openness, tint};
 pub(super) use skin::update_head;
 #[path = "face/features.rs"]
 mod features;
@@ -160,7 +179,25 @@ pub(super) fn shape(m:&mut Paint,p:Profile) {
     for v in &mut m.xyz {
         v[1]=if attached {raised(v[1],p)} else {height(v[1],p)};
     }
+    let t=p.childs_face();
+    if t<=0. {return;}
+    for (v,n) in m.xyz.iter_mut().zip(&mut m.normals) {
+        let at=Vec3::from(*v);
+        if at.y<1.40 {continue;}
+        let to=child::shape(at,t);
+        // The skin turns with it. What it does to a small triangle there it
+        // does to the normal as well.
+        const E:f32=0.002;
+        let normal=Vec3::from(*n);
+        let a=normal.any_orthonormal_vector();
+        let b=normal.cross(a);
+        let along=|w:Vec3|child::shape(at+w*E,t)-to;
+        if let Some(turned)=along(a).cross(along(b)).try_normalize() {*n=turned.to_array();}
+        *v=to.to_array();
+    }
 }
+#[path="face/child.rs"]
+mod child;
 fn crown(y:f32,p:Profile)->f32 {(y-1.505)*p.value(5)*0.075*ramp((y-1.48)/0.025)}
 /// How high the sliders put what sits on the head.
 pub(super) fn raised(y:f32,p:Profile)->f32 {y+p.neck()+crown(y,p)}

@@ -10,8 +10,12 @@ pub(super) const STEPS_PER_SECOND: f64 = 20.0;
 
 #[derive(Resource)]
 pub(super) struct Control {
+    pub arrival:Option<first_night::Camp>,
     pub window:hydro::world::Window,
+    pub tracks:highlands::snow::Tracks,
+    pub roofs:cold::Roofs,
     pub origin:IVec2,
+    pub cave:Option<cave::Cave>,
     pub fast:usize,
     pub history: identity::History,
     pub pending: Option<(usize, identity::Transition)>,
@@ -37,12 +41,25 @@ pub(super) struct Control {
     /// The share of the usual pace at which the player walks: less with
     /// somebody by the hand or in the arms.
     pub pace: f64,
+    /// They drag a log behind them, or have a load in their hands.
+    pub drags: bool,
+    pub laden: bool,
+    /// Whether they are to run, and for how long they still can.
+    pub wind: sprint::Wind,
     /// The player lies on the ground: nothing they press does anything.
     pub lies: bool,
     /// Cached wall colliders for placed village buildings (empty when none exist).
     pub building_obstacles: Vec<WalkRect>,
     /// Cached interior floor elevations `([min_x, min_z, max_x, max_z], floor_y)` in world metres.
     pub building_floors: Vec<([f32; 4], f32)>,
+    /// On which storey the player is, in a house that has more than one.
+    pub aloft: Option<Box<build::aloft::Aloft>>,
+    /// The player sits on a horse or a carriage, and does not walk.
+    pub rides: Option<ride::Rider>,
+    /// Where horses and carriages stand, as far as walkers know.
+    pub parked: Vec<WalkRect>,
+    /// The streets, by which people walk.
+    pub lanes: std::sync::Arc<chronicles_core::Lanes>,
 }
 
 pub(super) fn rect(x: i32, z: i32, dx: i32, dz: i32) -> WalkRect {
@@ -75,7 +92,7 @@ pub(super) fn navigation_with_buildings(
 )->WalkArea {
         // In tenths of a scene unit. Include capsule clearance. Props sit
         // 0.85 scene units behind each interaction point in spawn_sites.
-        let mut obstacles = if roster::is_procedural() {
+        let mut obstacles = if terrain::solo() { Vec::new() } else if roster::is_procedural() {
             // Only the small communal campfire and active food/water points block walking.
             vec![
                 rect(0, -26, 6, 6),
@@ -103,8 +120,8 @@ pub(super) fn navigation_with_buildings(
 impl Default for Control {
     fn default() -> Self {
         Self {
-            window:default(),nearby_age:0,
-            origin:IVec2::ZERO,fast:0,nearby:None,
+            arrival:None,window:default(),tracks:default(),roofs:default(),nearby_age:0,
+            origin:IVec2::ZERO,fast:0,nearby:None,cave:None,
             history: Default::default(),
             pending: None,
             preview_zone:None,water:default(),motion:default(),
@@ -121,9 +138,16 @@ impl Default for Control {
             off: Vec2::ZERO,
             trail: None,
             pace: 1.,
+            drags: false,
+            laden: false,
+            wind: default(),
             lies: false,
             building_obstacles: Vec::new(),
             building_floors: Vec::new(),
+            aloft: None,
+            rides: None,
+            parked: Vec::new(),
+            lanes: default(),
         }
     }
 }
@@ -140,10 +164,10 @@ pub(super) fn initialize(engine: &mut SimulationEngine) -> market::Player {
         waypoints:vec![GroundPoint{x:-20,z:28},GroundPoint{x:5,z:28},GroundPoint{x:-40,z:28}],
         units_per_tick:3,repeat:true,
     })}).expect("valid south patrol");
-    market::Player { index: 0, trip: travel::Trip::Hold, feedback: String::new() }
+    market::Player { index: 0, trip: travel::Trip::Hold, feedback: String::new(), closed: false }
 }
 
-fn nearby(index: usize, engine: &SimulationEngine) -> Option<NeedSite> {
+pub fn nearby(index: usize, engine: &SimulationEngine) -> Option<NeedSite> {
     let at = engine.world().spatial_state(&actor(index))?.position();
     needs::WEST.into_iter().chain(needs::EAST)
         .filter(|site| site.kind != BiologicalNeedKind::Food || *site == needs::WEST[0])
@@ -178,7 +202,7 @@ fn act(index: usize, engine: &mut SimulationEngine, eat: bool) -> Result<&'stati
 
 /// What the keys mean to somebody who looks the way `yaw` is turned, and the
 /// nearest of the eight ways there are on the ground.
-fn bearing(keys: GroundPoint, yaw: f32) -> Option<(Vec2, GroundPoint)> {
+pub(super) fn bearing(keys: GroundPoint, yaw: f32) -> Option<(Vec2, GroundPoint)> {
     let (sin, cos) = yaw.sin_cos();
     let way = Vec2::new(cos, -sin) * keys.x as f32 + Vec2::new(sin, cos) * keys.z as f32;
     let way = way.try_normalize()?;
@@ -200,9 +224,15 @@ pub(super) fn input(
     mut session: ResMut<SimulationSession>,
     mut rig: ResMut<CameraRig>,
     mut timber: Option<ResMut<timber::Timber>>,
+    (folk, cast, edits): (Option<ResMut<folk::Folk>>, Option<Res<figure::Cast>>, Option<ResMut<studio::Edits>>),
     time: Res<Time>,
 ) {
     let held = |key| i32::from(keys.pressed(key));
+    control.wind.asked = sprint::asks(&keys, &control);
+    if let Some((msg, left)) = control.wind.notice {
+        let left = left - time.delta_secs();
+        control.wind.notice = (left > 0.).then_some((msg, left));
+    }
     if keys.just_pressed(KeyCode::F12) {
         control.water.mode=if keys.any_pressed([KeyCode::ShiftLeft,KeyCode::ShiftRight]) {
             weather::Pattern::Auto
@@ -230,16 +260,39 @@ pub(super) fn input(
     }
     let zoom = held(KeyCode::KeyZ) - held(KeyCode::KeyQ);
     rig.distance = (rig.distance + zoom as f32 * time.delta_secs() * 8.0).clamp(5.0, 28.0);
+    if control.rides.is_some() {
+        // The reins have the keys.
+        control.action = default();
+        control.wind.asked = false;
+        return;
+    }
     if !keys.pressed(KeyCode::KeyE) || session.0.is_paused() || control.pending.is_some() || control.lies
         || !identity::alive(&session.0,&actor(player.index)) {control.action=default();}
     // Who lies senseless on the ground does nothing at all.
-    if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() || control.lies {return;}
-    if keys.just_pressed(KeyCode::PageUp) {control.fast=(control.fast+1).min(planet::SPEED.len()-1);}
+    if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() || control.lies || control.wind.cold.collapsed {return;}
+    if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+        && (keys.just_pressed(KeyCode::Digit8) || keys.just_pressed(KeyCode::Digit9))
+    {
+        if control.pending.is_some() || talk.as_deref().is_some_and(|t| t.session.is_some())
+            || timber.as_ref().is_some_and(|t| t.swing.is_some() || t.is_dragging() || t.night.as_ref().is_some_and(|n| n.moves())) {return;}
+        if keys.just_pressed(KeyCode::Digit8) {
+            if let Some(mut folk)=folk {
+                let camp=timber.as_deref_mut().and_then(|t| t.night.as_mut());
+                let msg=folk.warmth.kindle(&control,&mut session.0,player.index,camp);
+                control.wind.notice=Some((msg,3.));
+            }
+        } else if let (Some(cast),Some(mut edits))=(cast,edits) {
+            control.wind.notice=Some((cold::dress(player.index,&cast,&mut edits),3.));
+        }
+        return;
+    }
+    if control.cave.is_none() && keys.just_pressed(KeyCode::PageUp) {control.fast=(control.fast+1).min(planet::SPEED.len()-1);}
     if keys.just_pressed(KeyCode::PageDown) {control.fast=control.fast.saturating_sub(1);}
     if keys.just_pressed(KeyCode::Home) {
         control.aim=None;
         control.action=default();
         control.fast=0;
+        control.cave=None;
         control.fraction=0.;
         control.trail=None;
         control.direction=GroundPoint{x:0,z:0};
@@ -251,7 +304,7 @@ pub(super) fn input(
         p.x.abs().max(p.z.abs())>terrain::LIMIT
     });
     if away {control.aim=None;}
-    if !away && keys.just_pressed(KeyCode::F4) && control.pending.is_none() {
+    if !terrain::solo() && !away && keys.just_pressed(KeyCode::F4) && control.pending.is_none() {
         control.aim=if control.aim.is_none() {Some((2,0))} else {None};
         control.action=default();
         player.feedback.clear();
@@ -280,8 +333,15 @@ pub(super) fn input(
         && control.pending.is_none()
     {
         let talk_open = talk.as_deref().is_some_and(|tk| tk.session.is_some());
+        if t.night.is_some() && !talk_open && t.swing.is_none() && !t.is_dragging() {
+            let Some(p) = session.0.world().spatial_state(&actor(player.index)).map(|s|s.position()) else {return;};
+            if t.night.as_mut().is_some_and(|n| n.input(&keys, &control, &mut player, &mut session.0, p, time.delta_secs())) {
+                return;
+            }
+        }
         let over_ui = buttons.iter().any(|i| *i != Interaction::None);
         let clicked = !talk_open
+            && !keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight])
             && !over_ui
             && mouse
                 .as_deref()
@@ -298,10 +358,19 @@ pub(super) fn input(
             return;
         }
     }
-    if keys.pressed(KeyCode::KeyE) && control.pending.is_none()
-        && gathering::interact(&mut control,&mut player,&mut session.0,time.delta_secs()) {return;}
+    if terrain::solo() || control.cave.is_some() { return; }
+    let swings=timber.as_deref().is_some_and(|t|t.swing.is_some());
+    if keys.pressed(KeyCode::KeyE) && control.pending.is_none() && !swings
+        && gathering::interact(&mut control,&mut player,&mut session.0,time.delta_secs()) {
+        if let Some(t)=timber.as_deref_mut() {
+            if control.action.done() {t.pried();} else {t.pry(&control,control.action.target());}
+        }
+        return;
+    }
+    if let Some(t)=timber.as_deref_mut() {t.pry(&control,None);}
     if control.pending.is_none() && !keys.pressed(KeyCode::KeyE)
-        && let Some(key) = [KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7]
+        && let Some(key) = [KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit0,
+            KeyCode::Digit3]
             .into_iter().find(|key| keys.just_pressed(*key))
     {
         player.feedback = gathering::craft(&mut session.0, player.index, key).into();
@@ -333,7 +402,14 @@ pub(super) fn input(
             player.feedback=control.paving.toggle(state.position()).into();
         }
     } else if eat || (keys.just_pressed(KeyCode::KeyE) && control.pending.is_none()) {
-        player.feedback = act(player.index, &mut session.0, eat).map(String::from).unwrap_or_else(|e| e);
+        let shut = player.closed && !eat
+            && nearby(player.index, &session.0).is_some_and(|s| s.kind == BiologicalNeedKind::Food);
+        let sleep = |engine: &SimulationEngine| engine.world().biological_needs(&actor(player.index)).map_or(0, |n| n.sleep);
+        let tired = sleep(&session.0);
+        let done = if shut { Err("Market is closed".into()) } else { act(player.index, &mut session.0, eat) };
+        let slept = sleep(&session.0).saturating_sub(tired);
+        let mended = folk.filter(|_| slept > 0).is_some_and(|mut f| f.rests(player.index, f32::from(slept) / 100.));
+        player.feedback = done.map(|t| if mended { "Tidur memulihkan lukamu".into() } else { String::from(t) }).unwrap_or_else(|e| e);
     } else if direction.x != 0 || direction.z != 0 {
         player.feedback.clear();
     }
@@ -377,16 +453,51 @@ impl Control {
     }
 
     pub fn walk(&mut self, index: usize, engine: &mut SimulationEngine, seconds: f32) {
+        if self.rides.is_some() || self.lies || self.wind.cold.collapsed || self.wind.froze { return; }
         let d = self.direction;
-        if d.x == 0 && d.z == 0 { return; }
+        let moves = d.x != 0 || d.z != 0;
+        // Nobody runs through water that is above the knees.
+        let at = if moves && (terrain::solo() || self.wind.asked) {
+            engine.world().spatial_state(&actor(index)).map(|s| s.position())
+        } else {None};
+        let wades = self.wind.asked && at.is_some_and(|p| {
+            let (x, z) = (p.x.div_euclid(10), p.z.div_euclid(10));
+            self.on_sea(p) || planet::home(x, z) && self.water.depth(x, z) > 0.45
+        });
+        let mut depth = 0.;
+        if terrain::solo() && let Some(p) = at {
+            if self.fast == 0 {
+                let g = IVec2::new(p.x.div_euclid(10), p.z.div_euclid(10));
+                depth = highlands::snow::underfoot(self, g);
+            }
+            self.tracks.walk(self.origin, self.local(p), depth);
+        }
+        let hampered = wades || self.drags || self.laden;
+        let runs = self.wind.step(moves, if hampered {0.} else {self.pace / (1. + 1.6 * f64::from(depth))}, seconds);
+        if !moves { return; }
+        let pace = self.pace * runs * if self.drags {timber::DRAG_PACE} else {1.};
+        let seconds = if terrain::solo() && let Some(p)=at {
+            let (x,z)=(p.x.div_euclid(10),p.z.div_euclid(10));
+            if planet::home(x,z) {
+                seconds/(1.+1.6*self.water.depth(x,z).min(0.8))
+            } else if self.fast==0 && !self.on_sea(p) {
+                // Pace measures distance along the ground. One horizontal
+                // metre on a slope covers the hypotenuse of the rise.
+                let pos=self.local(p);
+                let dir=self.heading.unwrap_or_else(||Vec2::new(d.x as f32,d.z as f32)).normalize_or_zero();
+                let to=pos+dir;
+                let rise=self.own_ground(to.x,to.y)-self.own_ground(pos.x,pos.y);
+                seconds/(1_f32.hypot(rise)*(1.+1.6*depth))
+            } else {seconds}
+        } else { seconds };
         if let Some(way) = self.heading.filter(|_| self.fast == 0) {
-            self.roam(index, engine, way * (f64::from(seconds) * STEPS_PER_SECOND * self.pace) as f32);
+            self.roam(index, engine, way * (f64::from(seconds) * STEPS_PER_SECOND * pace) as f32);
             return;
         }
         let diagonal = d.x != 0 && d.z != 0;
         let factor = if diagonal { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
         let boost=planet::SPEED[self.fast];
-        self.fraction += f64::from(seconds) * STEPS_PER_SECOND * factor * f64::from(boost) * self.pace;
+        self.fraction += f64::from(seconds) * STEPS_PER_SECOND * factor * f64::from(boost) * pace;
         let count = (self.fraction + 0.000001).floor() as i64;
         self.fraction = (self.fraction - count as f64).max(0.0);
         let id = actor(index);
@@ -418,23 +529,39 @@ impl Control {
         let p=state.position();
         let next=planet::destination(p,d,1);
         let outside=next.x.abs().max(next.z.abs())>terrain::LIMIT;
-        if outside {
+        let layer = if outside {
+            let Some(layer)=self.cave_step(p,next) else {return false;};
+            layer
+        } else {None};
+        if outside && layer.is_none() {
             self.refresh_trees(p);
             let near=|id:&chronicles_core::harvest::NodeId,q:GroundPoint|
                 (id.x-q.x).abs().max((id.z-q.z).abs())<=5;
             if self.sites.iter().any(|id|near(id,next) && !near(id,p) && !self.removed.contains(id)) {return false;}
+            if country::soon(IVec2::new(next.x.div_euclid(10),next.z.div_euclid(10))).is_some_and(|c|c.blocked(next) && !c.blocked(p)) {return false;}
         }
-        let route=if outside || self.on_sea(next) {
+        // In over the edge of the town's land, whose bounds do not hold the
+        // place it is entered from.
+        let home=|q:GroundPoint| q.x.abs().max(q.z.abs())<=terrain::LIMIT;
+        let enters=!outside && !home(p);
+        if enters && !self.on_sea(next) {
+            let corners=[next,GroundPoint{x:next.x,z:p.z},GroundPoint{x:p.x,z:next.z}];
+            if corners.into_iter().any(|q|home(q) && !self.area.open(q)) {return false;}
+        }
+        let route=if outside || enters || self.on_sea(next) {
             bounds
-        } else if self.area.open(p) || p.x.abs().max(p.z.abs())>terrain::LIMIT {&self.area} else {
+        } else if let Some(a)=&self.aloft {a.area()} else if self.area.open(p) {&self.area} else {
             &*escape.get_or_insert_with(||navigation_with_buildings(&self.removed,&self.earth,None,&self.building_obstacles))
         };
-        matches!(engine.step_on_map(id, d, route, outside), Ok(true))
+        let went=matches!(engine.step_on_map(id, d, route, outside), Ok(true));
+        if went {self.cave=layer;}
+        if went && let Some(a)=&mut self.aloft {a.moved(next);}
+        went
     }
 
     /// Walk any way at all: along the straight line, with the steps on the
     /// ground that stay nearest to it. Along a wall it slides.
-    fn roam(&mut self, index: usize, engine: &mut SimulationEngine, by: Vec2) {
+    pub(crate) fn roam(&mut self, index: usize, engine: &mut SimulationEngine, by: Vec2) {
         let id = actor(index);
         if !identity::alive(engine, &id) { return; }
         let bounds = planet::bounds();
@@ -494,7 +621,11 @@ pub(super) fn follow(
     let Some(state) = session.0.world().spatial_state(&actor(player.index)) else { return };
     let p = state.position();
     let local=control.local(p);
-    rig.target = Vec3::new(local.x, 0.0, local.y);
+    let y=if p.x.abs().max(p.z.abs())>terrain::LIMIT {
+        control.own_ground(local.x,local.y)
+    } else {0.};
+    rig.target = Vec3::new(local.x, y, local.y);
+    if terrain::solo() { return; }
     let center=roots.iter().find(|(r,_)|r.0==actor(player.index)).map_or(rig.target,|(_,t)|t.translation);
     for (mut transform, mut visibility) in &mut marker {
         transform.translation = center + Vec3::Y * 0.035;
@@ -516,13 +647,22 @@ pub(super) fn refresh(
     mut hud: Query<&mut Text, With<SimulationHud>>,
 ) {
     if let Ok(mut text) = hud.single_mut() {
+        if let Some(n) = timber.as_deref().and_then(|t|t.night.as_ref())
+            && let Some(s) = session.0.world().spatial_state(&actor(player.index)) {
+            let mut panel = n.hud(s.position(), &player.feedback, &slot.message, &control);
+            if let Ok(needs) = session.0.world().biological_needs(&actor(player.index)) {
+                panel.push_str(&format!("\nKenyang {} / 100", needs.level(chronicles_core::BiologicalNeedKind::Food)));
+            }
+            text.bypass_change_detection().0 = panel;
+            return;
+        }
         // overlay::commit_panel flags the change only when the content differs.
         let text=text.bypass_change_detection();
         text.0 = panel(&session.0, selection.0, speed.0.max(1), &player, &slot.message, control.history.disabled,
             folk.as_deref());
         if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
             let p=state.position();
-            text.0.push_str(&format!("\n{:.4}° lat   {:.4}° lon   {}×  PgUp/PgDn   Home",
+            text.0.push_str(&format!("\n{:.4}° lat   {:.4}° lon   {}×  PgUp/PgDn   Home   / Atlas",
                 planet::latitude(p.z/10),planet::longitude(p.x/10),planet::SPEED[control.fast]));
             if p.x.abs().max(p.z.abs())>terrain::LIMIT {
                 let (x,z)=(p.x.div_euclid(10),p.z.div_euclid(10));
@@ -535,6 +675,14 @@ pub(super) fn refresh(
                 let name=if site.ocean {"Open ocean"} else if sample.flood {"Floodplain"} else if sample.channel {"Riverbed"} else {site.zone().name()};
                 text.0.push_str(&format!("\n{name}   {:.1} °C   {:.0} m   {}",
                     climate.temp,site.surface(),climate::cell(planet::latitude(z))));
+                if site.bed > highlands::FOOT && !sample.channel && !sample.flood {
+                    use std::fmt::Write;
+                    let g = IVec2::new(x,z);
+                    let air = highlands::wind::Barrier::at(g);
+                    let slope = if air.lee > 0.5 { "   Föhn" } else if air.lift > 0.5 { "   Windward" } else { "" };
+                    let _ = write!(text.0, "\n{}{slope}   Wind ×{:.1}   Moisture {:.0}%",
+                        highlands::label(g, site).0, air.gust(), climate.moisture * 100.);
+                }
                 if !site.ocean {
                     text.0.push_str(&format!("\nDepth {:.2} m   Flow {:.2} m³/s   Soil {:.0}%   Erosion {:+.0} mm",
                         site.water,sample.discharge,sample.soil*100.,sample.wear*1000.));
@@ -576,7 +724,7 @@ pub(super) fn refresh(
                 text.0.push_str(&build::hud_line(v));
             }
             if let Some(t) = timber.as_deref() {
-                text.0.push_str(&t.hud_line(&session.0, &control, player.index, p));
+                text.0.push_str(&t.hud_line(&session.0, player.index));
             }
         }
     }
@@ -620,7 +768,14 @@ fn panel(
             roster::len(),
             roster::world_seed(),
             inspected.role.label_id(),
-            life::activity_label_id(engine, &inspected, selected),
+            if folk.is_some_and(|f|f.migration.walking_id(&inspected.id)) {
+                "Pindah kota bersama keluarga"
+            } else if folk.is_some_and(|f|f.resettled(selected)) {
+                "Menetap di permukiman baru"
+            } else {
+                folk.and_then(|f| f.provisions.get(&inspected.id))
+                    .map_or_else(|| life::activity_label_id(engine, &inspected, selected), |s| s.activity())
+            },
         )
     } else {
         String::new()

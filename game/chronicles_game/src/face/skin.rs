@@ -118,6 +118,72 @@ static THIN: LazyLock<Vec<f32>> = LazyLock::new(|| {
     (0..at.len()).map(through).collect()
 });
 
+/// The whole skin of a man or a woman whom nothing makes other than plain.
+fn plain_cage(broad: bool) -> Vec<Sample> {
+    let p = Profile {
+        broad,
+        iris: 0,
+        style: 0,
+        cloth: 0,
+        seed: 0,
+        origin: profile::Origin {
+            lineage: 0,
+            region: 0,
+        },
+        era: chronicles_mind::era::Era::Medieval,
+        sliders: profile::neutral(),
+        weight: profile::PLAIN.0,
+        years: profile::PLAIN.1,
+        noble: 0,
+        arms: 0,
+    };
+    let head = POINTS.iter().map(|q| Sample {
+        position: world(Vec3::new(q[0].into(), q[1].into(), q[2].into()) * 0.01),
+        ..default()
+    });
+    let body = body::POINTS.iter().map(|row| {
+        let (position, arm) = body::rest(row, p, false);
+        Sample {
+            position,
+            arm,
+            ..default()
+        }
+    });
+    let mut cage: Vec<_> = head.chain(body).collect();
+    relax_neck(&mut cage);
+    cage
+}
+
+/// See [`depth`].
+pub(super) fn openness(broad: bool) -> depth::Openness {
+    let mut cage = plain_cage(broad);
+    let at: Vec<_> = cage.iter().map(|v| v.position).collect();
+    let arms: Vec<_> = cage.iter().map(|v| v.arm).collect();
+    let open = depth::open(&at, &arms, &WHOLE.quads);
+    for (v, open) in cage.iter_mut().zip(&open) {
+        v.thin = *open;
+    }
+    let skin = subdivide(&cage, &WHOLE);
+    depth::Openness {
+        cage: open,
+        skin: skin.iter().map(|v| v.thin).collect(),
+    }
+}
+
+/// Where every point of the finished skin is.
+#[cfg(test)]
+pub(super) fn places(broad: bool) -> Vec<Vec3> {
+    let all = subdivide(&plain_cage(broad), &WHOLE);
+    all.iter().map(|v| v.position).collect()
+}
+
+#[cfg(test)]
+pub(super) fn nearest(broad: bool, to: Vec3) -> Option<usize> {
+    let all = subdivide(&plain_cage(broad), &WHOLE);
+    let far = |i: &usize| all[*i].position.distance_squared(to);
+    (0..all.len()).min_by(|a, b| far(a).total_cmp(&far(b)))
+}
+
 /// How far it is along `way` to where that comes out through a triangle.
 fn leaves(from: Vec3, way: Vec3, [a, b, c]: &[Vec3; 3]) -> Option<f32> {
     let (ab, ac) = (b - a, c - a);
@@ -275,7 +341,15 @@ fn soft(p: Profile) -> Option<Arc<Vec<Vec3>>> {
     Some(made)
 }
 
-/// The same for a point of the neck that belongs to the body, in metres.
+/// How much farther a place on the side of the head is from its middle, along
+/// the skin, than it looks from the front. The shader draws whatever is fine
+/// on the skin by this, see `unrolled` there.
+fn round_the_side(v: Vec3) -> f32 {
+    let deep = (-8. - v.z).clamp(0., 72.);
+    (deep * deep / (deep + 15.)).copysign(v.x) * ramp(v.x.abs() / 40.)
+}
+
+/// A point of the neck that belongs to the body, in metres, moved with the face.
 fn throat(v: Vec3, build: &body::Build) -> Vec3 {
     if build.plain() || v.y < 1.456 {
         return v;
@@ -284,12 +358,45 @@ fn throat(v: Vec3, build: &body::Build) -> Vec3 {
 }
 
 impl Face {
+    /// A face is not of one colour. Over the forehead the skin lies close to
+    /// the bone and is yellower, cheeks, nose and ears are full of blood, and
+    /// where a beard grows it is colder. Below the cheekbones and towards the
+    /// jaw it is darker, as a painter would have it.
+    fn zones(&self, v: Vec3, row: i16, c: &Palette) -> Vec3 {
+        let (x, y, z) = (v.x.abs(), v.y, v.z);
+        let man = if self.p.broad { 1. } else { 0. };
+        let own = |shift: u32| 0.6 + 0.8 * ((self.p.seed >> shift) & 63) as f32 / 63.;
+        let front = ramp((z + 60.) / 40.);
+        let brow = ramp((y - 14.) / 16.) * front;
+        let cheek = gauss((x - 43.) / 17., (y + 30.) / 15.) * front;
+        let nose = gauss(x / 13., (y + 38.) / 11.) * ramp(z / 12.);
+        let ear = ramp((x - 69.) / 5.) * ramp((z + 100.) / 20.);
+        let red = (0.15 * cheek * own(9) + 0.21 * nose * own(18)) * (0.7 + 0.4 * man) + 0.26 * ear;
+        let hollow = gauss((x - 50.) / 14., (y + 53.) / 15.) * front;
+        let under = ramp((-y - 98.) / 14.);
+        let side = ramp((x - 52.) / 16.) * front;
+        let mut to = Vec3::ONE;
+        to *= Vec3::ONE - Vec3::new(-0.02, 0.0, 0.11) * brow;
+        to *= Vec3::ONE - Vec3::new(0.04, 0.66, 0.56) * red;
+        to *= Vec3::ONE - Vec3::new(0.10, 0.155, 0.15) * (hollow * (0.75 + 0.45 * man) * 0.10);
+        to *= Vec3::ONE - Vec3::new(0.09, 0.14, 0.15) * (0.35 * side + under);
+        // The roots of a beard under the skin, bluish on a fair one.
+        let dark = beard::shadow(&self.p.beard(), v, row);
+        if dark > 0. {
+            let grey = 0.34 * self.p.grey();
+            let hair = 0.55 + 0.45 * (1. - c.hair.max_element().min(1.));
+            to *= Vec3::ONE - Vec3::new(0.30, 0.27, 0.21) * (dark * hair * (1. - grey));
+        }
+        to
+    }
+
     fn pigment(&self, v: Vec3, index: usize, c: &Palette, lip: Vec3, blink: f32) -> Vec3 {
         let (x, y, z) = (v.x.abs(), v.y, v.z);
         let row = POINTS[index][10];
         let mask = ramp((z + 9.) / 22.);
+        let zone = self.zones(self.rest(index), row, c);
         if mask == 0. && row == 0 && POINTS[index][9] == 0 {
-            return c.skin;
+            return c.skin * zone;
         }
         let socket = gauss((x - 31.) / 20.5, (y - 3.) / 11.6)
             * mask
@@ -298,14 +405,35 @@ impl Face {
             + 0.47 * gauss(x / 14., (y + 39.) / 11.))
             * mask;
         let nostril = gauss((x - 8.1) / 4.9, (y + 43.4 - 0.14 * (x - 8.1)) / 2.75) * mask;
+        // No light finds its way out of the nose. What lies inside is told by
+        // how far back it is, for the skin before it is just as high.
+        let [cx, cy, cz] = [0, 1, 2].map(|k| f32::from(POINTS[index][k]) * 0.01);
+        let cx = cx.abs();
+        let hollow = if (6.0..12.).contains(&cx)
+            && (-44.4..-41.).contains(&cy)
+            && (26.0..31.2).contains(&cz)
+        {
+            0.05
+        } else if (5.4..11.2).contains(&cx)
+            && (-46.0..-41.).contains(&cy)
+            && (25.6..31.2).contains(&cz)
+        {
+            0.26
+        } else if cx < 11.5 && (-47.5..-43.).contains(&cy) && (25.0..32.5).contains(&cz) {
+            0.66
+        } else {
+            1.
+        };
         // A flush deepens the cheeks and warms the whole face a little.
         let flush = self.e.blush;
         let mut color = c.skin
+            * zone
             * (Vec3::ONE
-                - Vec3::new(0.115, 0.19, 0.17) * socket
-                - Vec3::new(-0.012, 0.135, 0.072) * blush * (1. + 1.3 * flush)
+                - Vec3::new(0.200, 0.300, 0.265) * socket * 0.8
+                - Vec3::new(0.020, 0.090, 0.075) * blush * (1. + 1.3 * flush)
                 - Vec3::new(0., 0.05, 0.045) * flush * mask)
-            * (1. - 0.76 * nostril);
+            * (1. - 0.16 * nostril)
+            * hollow;
         let lid = POINTS[index][9] as f32 * 0.0001;
         let liner = if lid > 0. {
             (0.52 - 0.22 * blink) * ramp(lid * 2.25)
@@ -313,10 +441,10 @@ impl Face {
             0.27 * ramp(-lid * 1.43)
         };
         let crease = self.fold(x, y) * mask;
-        color *= Vec3::ONE - Vec3::new(0.24, 0.34, 0.32) * crease * (1. - 0.81 * blink);
+        color *= Vec3::ONE - Vec3::new(0.36, 0.48, 0.48) * crease * (1. - 0.81 * blink);
         let pad = self.under_eye(x, y) * mask;
-        color *=
-            Vec3::ONE + Vec3::new(0.11, 0.08, 0.09) * pad.x - Vec3::new(0.09, 0.14, 0.12) * pad.y;
+        color *= Vec3::ONE + Vec3::new(0.11, 0.08, 0.09) * 0.1 * pad.x
+            - Vec3::new(0.09, 0.14, 0.12) * pad.y;
         // Brighten the bridge and soften the peach cast at the temples.
         color += c.skin * Vec3::new(0.053, 0.068, 0.082) * gauss(x / 6.1, (y + 24.) / 19.) * mask;
         if x < 15. && (-65. ..-46.).contains(&y) && (0..=3).contains(&row) {
@@ -327,7 +455,7 @@ impl Face {
         color = color.lerp(tone(0x311921), liner);
         if row != 0 {
             let k = row.unsigned_abs() as usize;
-            let strength = [0., 0.025, 0.20, 0.56, 0.85, 0.98, 1., 1.][k];
+            let strength = [0., 0.06, 0.45, 0.80, 0.94, 1., 1., 1.][k];
             let shade = [1., 1., 1., 1., 0.94, 0.66, 0.23, 0.085][k];
             let corner = ramp((x - 13.) / 11.);
             color = color.lerp(
@@ -342,6 +470,21 @@ impl Face {
                 0.28 * gauss((x - 4.) / 4., (k as f32 - 3.) / 0.76)
             };
             color += Vec3::new(0.17, 0.12, 0.11) * band * gloss;
+        }
+        // Years take the blood out of a skin, leave the eyes in shade and
+        // let small veins show on the cheeks and the nose.
+        let old = body::build(self.p).old.min(1.).powf(0.8);
+        if old > 0. && row == 0 {
+            color *= Vec3::ONE - Vec3::new(0.05, 0.075, 0.10) * old;
+            color *= Vec3::ONE - Vec3::new(0.13, 0.19, 0.16) * socket.min(1.) * old;
+            let own = (self.p.seed & 63) as f32;
+            let patch = (v.x * 0.21 + own).sin() * (y * 0.26 + 0.7 * own).cos();
+            let veins = (gauss((x - 42.) / 15., (y + 30.) / 13.)
+                + 0.9 * gauss(x / 12., (y + 39.) / 9.))
+                * (0.6 + 0.4 * patch)
+                * mask;
+            color *= Vec3::ONE - Vec3::new(0.02, 0.17, 0.13) * veins * old;
+            color *= Vec3::ONE - Vec3::new(0.05, 0.07, 0.08) * patch.max(0.) * old * mask;
         }
         // Hair keeps the light off the skin next to it.
         let shaded = 0.24 * ramp((y - 28.) / 36.) + 0.17 * ramp((x - 50.) / 18.);
@@ -368,18 +511,21 @@ impl Face {
         self.build_skin::<false>(m, c, 0., Some(study));
     }
 
+    /// All of the skin of somebody who sleeps.
+    pub(in super::super) fn asleep(&self, m: &mut Paint, c: &Palette) {
+        self.build_skin::<false>(m, c, 1., Some(false));
+    }
+
     /// The neck, as wide as it is. A patch of the head takes the same shape
     /// there as the whole figure did.
     fn thicken(&self, cage: &mut [Sample]) {
-        let [x, z] = thicker(self.p).to_array();
-        if x == 0. && z == 0. {
-            return;
-        }
+        let (thick, own) = (thicker(self.p), sturdy(self.p));
         for v in cage {
             let at = &mut v.position;
-            let neck = along_neck(at.y) * ramp((0.063 - at.z) / 0.024);
-            at.x *= 1. + x * neck;
-            at.z *= 1. + z * neck;
+            let more = thick * along_neck(at.y) + own * above_collar(at.y);
+            let more = more * ramp((0.063 - at.z) / 0.024);
+            at.x *= 1. + more.x;
+            at.z *= 1. + more.y;
         }
     }
 
@@ -392,11 +538,12 @@ impl Face {
     ) {
         let build = body::build(self.p);
         // Old lips are pale.
-        let lip = lip_colour(self.p, self.p.sliders[profile::LIP_COLOUR]).lerp(
+        let lip = colour(self.p, profile::Dye::Lips).lerp(
             c.skin * Vec3::new(0.80, 0.62, 0.60),
             0.45 * build.old.min(1.),
         );
         let soft = soft(self.p);
+        let open = &depth::openness(self.p.broad).cage;
         let mut cage: Vec<_> = (0..POINTS.len())
             .map(|i| {
                 let v = self.rest(i);
@@ -410,7 +557,9 @@ impl Face {
                 }
                 let back = ramp((-v.z - 40.) / 60.);
                 let h = (v.y + 23.) / 22.;
-                let u = 0.5 + v.x / 190.;
+                // Never past the edge of its tile, which lies behind the ears.
+                let more = (0.4 * round_the_side(v).abs()).min((93. - v.x.abs()).max(0.));
+                let u = 0.5 + (v.x + more.copysign(v.x)) / 190.;
                 // Unwrap the skin continuously across both lips. The previous
                 // UV jump at the corners dragged gloss onto the cheek.
                 let row = POINTS[i][10];
@@ -428,7 +577,8 @@ impl Face {
                 Sample {
                     position,
                     arm: 0.,
-                    color: self.pigment(v, i, c, lip, blink).extend(ahead + wet),
+                    color: depth::tint(self.pigment(v, i, c, lip, blink), open[i])
+                        .extend(ahead + wet),
                     uv: Vec2::new(u, blend(front, 0.83 + v.y / 1100., back)),
                     plain: Vec2::new(v.x, v.y),
                     thin: THIN[i],
@@ -525,6 +675,7 @@ impl Face {
             self.brows(m, c, &topology.forehead);
             m.plain.resize(m.xyz.len(), [0., -200.]);
         }
+        self.beard::<MOTION>(m, c);
         if body_mode.is_some() {
             m.blend.resize(m.xyz.len(), body::Blend::one(bone::HEAD));
         }
@@ -606,6 +757,7 @@ fn paint_body(
         strips[i as usize] = Some(Surface::Complexion);
     }
     m.blend.clone_from(&CARRIED);
+    let open = &depth::openness(p.broad).skin;
     for tri in m.indices[head_indices..].chunks_exact_mut(3) {
         let [a, b, d] = [tri[0], tri[1], tri[2]].map(|i| points[i as usize]);
         let center = (a.position + b.position + d.position) / 3.;
@@ -644,7 +796,9 @@ fn paint_body(
                     (tint * (1. - shade[i]), uv)
                 }
             };
-            m.colors[k] = tint.extend(1. + 0.5 * bony[i]).to_array();
+            m.colors[k] = depth::tint(tint, open[i])
+                .extend(1. + 0.5 * bony[i])
+                .to_array();
             m.uv[k] = uv;
             *j = k as u32;
         }
@@ -666,7 +820,22 @@ fn thicker(p: Profile) -> Vec2 {
     body::build(p).neck() + Vec2::splat(0.142 * p.value(profile::NECK_WIDTH) - 1.)
 }
 
+/// Drawn, a neck is a stalk. It is nearly as wide as the jaw it carries, but
+/// only above the collar, where no cloth lies on it.
+fn sturdy(p: Profile) -> Vec2 {
+    if p.broad {
+        Vec2::new(0.34, 0.12)
+    } else {
+        Vec2::new(0.22, 0.07)
+    }
+}
+
 /// How much of that there is at each height.
+fn above_collar(y: f32) -> f32 {
+    ramp((y - 1.472) / 0.040) * ramp((1.542 - y) / 0.037)
+}
+
+/// How much of what is `thicker` there is at each height.
 fn along_neck(y: f32) -> f32 {
     ramp((y - 1.411) / 0.079) * ramp((1.542 - y) / 0.037)
 }
@@ -675,7 +844,7 @@ fn along_neck(y: f32) -> f32 {
 /// ranges back into the welded mesh, leaving the nape and outfit alone.
 pub(in super::super) fn update_head(target: &mut Mesh, m: Paint, p: Profile) {
     // The nape ends at 49 mm, and on a thick neck as much farther forward.
-    let (neck, deep) = (p.neck(), thicker(p).y * ramp(0.014 / 0.024));
+    let (neck, deep) = (p.neck(), (thicker(p) + sturdy(p)).y * ramp(0.014 / 0.024));
     let count = POINTS.len();
     let edge = count + HEAD.quads.len();
     let brows = edge + HEAD.edges.len();

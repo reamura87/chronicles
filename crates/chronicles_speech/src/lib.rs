@@ -59,6 +59,23 @@ impl Voice {
         mixed
     }
 
+    /// Takes some rows of the table for how a voice sounds from another. The
+    /// networks look at the rows one by one, so the result is a voice that
+    /// neither of the two mixtures has.
+    pub fn graft(&mut self, other: &Voice, rows: impl Fn(usize) -> bool) {
+        let own = self.style.chunks_exact_mut(STYLE.1);
+        for (row, (to, from)) in own.zip(other.style.chunks_exact(STYLE.1)).enumerate() {
+            if rows(row) {
+                to.copy_from_slice(from);
+            }
+        }
+    }
+
+    /// Takes the rhythm of another voice.
+    pub fn keep_time(&mut self, other: &Voice) {
+        self.tempo.copy_from_slice(&other.tempo);
+    }
+
     /// A voice in the file format of the model.
     fn read(path: &Path) -> Result<Self> {
         let file: serde_json::Value = serde_json::from_slice(&read(path)?)?;

@@ -2,6 +2,8 @@
 //! The panel starts hidden so the world is unobstructed; F6 or the corner
 //! button shows it, and `--show-panel` starts with it open. Nothing here
 //! touches the world, camera or lighting.
+use skin::{Drawn, Sign};
+
 use super::*;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 
@@ -10,14 +12,24 @@ pub struct Panel {
     pub shown: bool,
 }
 
+/// Anchor for readouts below the rightmost button. Absolute children
+/// follow this row without affecting the width of the toolbar.
+#[derive(Component)]
+pub(crate) struct Corner;
+
 #[derive(Component)]
 struct Readout;
 
 #[derive(Component)]
 struct Toggle;
 
-#[derive(Component)]
-struct ToggleLabel;
+/// The small pictures of the hour, the weather and the sound.
+#[derive(Component, Clone, Copy)]
+enum Status {
+    Hour,
+    Weather,
+    Sound,
+}
 
 #[derive(Component)]
 struct SettingsToggle;
@@ -27,6 +39,10 @@ struct CreationToggle;
 
 #[derive(Component)]
 struct InventoryToggle;
+
+/// The way to the nearest cave.
+#[derive(Component)]
+pub(crate) struct CaveToggle;
 
 pub struct Overlay;
 
@@ -41,15 +57,40 @@ impl Plugin for Overlay {
             .add_systems(Update, (toggle, readout))
             .add_systems(
                 PostUpdate,
-                (show_panel, commit_panel).before(bevy::ui::UiSystem::Prepare),
+                (show_panel, commit_panel, picture_status).before(bevy::ui::UiSystem::Prepare),
             );
     }
 }
 
-const QUIET: Color = Color::srgba(0.90, 0.93, 0.88, 0.72);
+pub(crate) fn pill() -> Node {
+    Node {
+        padding: UiRect::axes(Val::Px(11.), Val::Px(4.)),
+        column_gap: Val::Px(5.),
+        align_items: AlignItems::Center,
+        ..default()
+    }
+}
 
-fn label(shown: bool) -> &'static str {
-    if shown { "Hide UI  F6" } else { "Show UI  F6" }
+pub(crate) fn words(text: &str) -> impl Bundle + use<> {
+    (
+        Text::new(text),
+        TextFont {
+            font_size: 12.,
+            ..default()
+        },
+        skin::Ink::Main,
+    )
+}
+
+pub(crate) fn drawn(sign: Sign) -> impl Bundle {
+    (
+        Drawn(sign, skin::Ink::Main),
+        Node {
+            width: Val::Px(24.),
+            height: Val::Px(24.),
+            ..default()
+        },
+    )
 }
 
 fn spawn(mut commands: Commands) {
@@ -66,96 +107,96 @@ fn spawn(mut commands: Commands) {
                 align_items: AlignItems::Center,
                 ..default()
             },
+            Corner,
             ZIndex(20),
         ))
         .with_children(|row| {
-            row.spawn((
-                Readout,
-                Text::new(""),
-                TextFont {
-                    font_size: 12.,
+            row.spawn((pill(), skin::Tone::Cap, BorderRadius::all(Val::Px(6.))))
+                .with_children(|status| {
+                    status.spawn((Status::Hour, drawn(Sign::Sun)));
+                    status.spawn((Status::Weather, drawn(Sign::Cloud)));
+                    status.spawn((Status::Sound, drawn(Sign::Sound)));
+                    status.spawn((Readout, words("")));
+                });
+            let mut world = row.spawn((CreationToggle, Button, pill(), skin::Tone::Button));
+            if terrain::solo() {
+                world.insert(Node {
+                    display: Display::None,
                     ..default()
-                },
-                TextColor(QUIET),
-            ));
-            row.spawn((
-                CreationToggle,
-                Button,
-                Node {
-                    padding: UiRect::axes(Val::Px(7.), Val::Px(3.)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.18, 0.12, 0.06, 0.72)),
-            ))
-            .with_children(|button| {
-                button.spawn((
-                    Text::new("Dunia Baru  F4"),
-                    TextFont {
-                        font_size: 12.,
-                        ..default()
-                    },
-                    TextColor(QUIET),
-                ));
+                });
+            }
+            world.with_children(|b| {
+                b.spawn(drawn(Sign::World));
+                b.spawn(words("F4"));
             });
-            row.spawn((
-                InventoryToggle,
-                Button,
-                Node {
-                    padding: UiRect::axes(Val::Px(7.), Val::Px(3.)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.14, 0.12, 0.08, 0.72)),
-            ))
-            .with_children(|button| {
-                button.spawn((
-                    Text::new("Inventori  J"),
-                    TextFont {
-                        font_size: 12.,
-                        ..default()
-                    },
-                    TextColor(QUIET),
-                ));
-            });
-            row.spawn((
-                SettingsToggle,
-                Button,
-                Node {
-                    padding: UiRect::axes(Val::Px(7.), Val::Px(3.)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.035, 0.045, 0.04, 0.55)),
-            ))
-            .with_children(|button| {
-                button.spawn((
-                    Text::new("Pengaturan  F1"),
-                    TextFont {
-                        font_size: 12.,
-                        ..default()
-                    },
-                    TextColor(QUIET),
-                ));
-            });
-            row.spawn((
-                Toggle,
-                Button,
-                Node {
-                    padding: UiRect::axes(Val::Px(7.), Val::Px(3.)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.035, 0.045, 0.04, 0.55)),
-            ))
-            .with_children(|button| {
-                button.spawn((
-                    ToggleLabel,
-                    Text::new(label(false)),
-                    TextFont {
-                        font_size: 12.,
-                        ..default()
-                    },
-                    TextColor(QUIET),
-                ));
-            });
+            row.spawn((InventoryToggle, Button, pill(), skin::Tone::Button))
+                .with_children(|b| {
+                    b.spawn(drawn(Sign::Bag));
+                    b.spawn(words("J"));
+                });
+            row.spawn((CaveToggle, Button, pill(), skin::Tone::Button))
+                .with_children(|b| {
+                    b.spawn(drawn(Sign::Cave));
+                    b.spawn(words("."));
+                });
+            row.spawn((SettingsToggle, Button, pill(), skin::Tone::Button))
+                .with_children(|b| {
+                    b.spawn(drawn(Sign::Gear));
+                    b.spawn(words("F1"));
+                });
+            row.spawn((Toggle, Button, pill(), skin::Tone::Button))
+                .with_children(|b| {
+                    b.spawn(drawn(Sign::Eye));
+                    b.spawn(words("F6"));
+                });
         });
+}
+
+/// The sky and the sound, each as the picture that fits just now.
+fn picture_status(
+    day: Option<Res<daylight::Day>>,
+    preview: Option<Res<daylight::SunPreview>>,
+    weather: Option<Res<weather::Weather>>,
+    volume: Option<Res<soundscape::Volume>>,
+    mut all: Query<(&Status, &mut Drawn, &mut Node)>,
+) {
+    let hour = preview
+        .as_deref()
+        .and_then(daylight::SunPreview::hour)
+        .map(f32::from)
+        .or(day.map(|d| d.hour))
+        .unwrap_or(12.);
+    let light = if (6. ..18.).contains(&hour) {
+        Sign::Sun
+    } else {
+        Sign::Moon
+    };
+    let clear = weather
+        .as_ref()
+        .is_none_or(|w| w.kind() == weather::Kind::Clear);
+    for (status, mut drawn, mut node) in &mut all {
+        // A clear sky is what the first picture shows.
+        let display = if clear && matches!(status, Status::Weather) {
+            Display::None
+        } else {
+            Display::Flex
+        };
+        if node.display != display {
+            node.display = display;
+        }
+        let sign = match status {
+            Status::Hour => light,
+            Status::Weather => match weather.as_ref().map(|w| w.kind()) {
+                Some(weather::Kind::Rain | weather::Kind::Storm) => Sign::Rain,
+                Some(weather::Kind::Snow) => Sign::Snow,
+                Some(weather::Kind::Cloud | weather::Kind::Fog) => Sign::Cloud,
+                _ => light,
+            },
+            Status::Sound if volume.as_ref().is_some_and(|v| v.muted) => Sign::Mute,
+            Status::Sound => Sign::Sound,
+        };
+        drawn.set_if_neq(Drawn(sign, skin::Ink::Main));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -169,7 +210,6 @@ fn toggle(
     mut inventory: Option<ResMut<inventory::Inventory>>,
     mut creation: Option<ResMut<creation::Creation>>,
     mut panel: ResMut<Panel>,
-    mut labels: Query<&mut Text, With<ToggleLabel>>,
 ) {
     if creation_btns.iter().any(|i| *i == Interaction::Pressed)
         && let Some(c) = creation.as_deref_mut()
@@ -194,11 +234,6 @@ fn toggle(
     if (!creating && keys.just_pressed(KeyCode::F6)) || clicked {
         panel.shown = !panel.shown;
     }
-    if panel.is_changed() {
-        for mut text in &mut labels {
-            text.0 = label(panel.shown).into();
-        }
-    }
 }
 
 // Refresh four times a second so the readout itself costs no layout per frame.
@@ -210,6 +245,7 @@ fn readout(
     preview: Option<Res<daylight::SunPreview>>,
     weather: Option<Res<weather::Weather>>,
     volume: Option<Res<soundscape::Volume>>,
+    panel: Res<Panel>,
     time: Res<Time<Real>>,
     mut window: Local<(f32, f32)>,
     mut text: Query<&mut Text, With<Readout>>,
@@ -228,14 +264,34 @@ fn readout(
         .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
         .and_then(|d| d.smoothed());
     if let (Some(fps), Some(ms), Ok(mut text)) = (fps, ms, text.single_mut()) {
+        text.0 = format!("{fps:.0} FPS");
+        // The words come with the panel; the pictures say the rest.
+        if !panel.shown {
+            return;
+        }
         text.0 = format!("{fps:.0} FPS   {ms:.1} ms   max {worst:.0} ms");
-        if let (Some(day),Some(sound))=(day,volume) {
-            let at=preview.as_deref().and_then(daylight::SunPreview::hour);
-            let minutes=at.map_or_else(||(day.hour*60.) as u32, |h|u32::from(h)*60);
-            let mode=if at.is_some() {"Sun locked  [ ]  End: live"} else {"Ins: noon"};
-            let level=if sound.muted {"Off".to_owned()} else {format!("{}%",sound.percent)};
-            let sky=weather.as_deref().map_or_else(String::new,weather::Weather::label);
-            text.0=format!("{:02}:{:02}  {mode}   {sky}   Sound {level}  N  -/+     {}",minutes/60,minutes%60,text.0);
+        if let (Some(day), Some(sound)) = (day, volume) {
+            let at = preview.as_deref().and_then(daylight::SunPreview::hour);
+            let minutes = at.map_or_else(|| (day.hour * 60.) as u32, |h| u32::from(h) * 60);
+            let mode = if at.is_some() {
+                "Sun locked  [ ]  End: live"
+            } else {
+                "Ins: noon"
+            };
+            let level = if sound.muted {
+                "Off".to_owned()
+            } else {
+                format!("{}%", sound.percent)
+            };
+            let sky = weather
+                .as_deref()
+                .map_or_else(String::new, weather::Weather::label);
+            text.0 = format!(
+                "{:02}:{:02}  {mode}   {sky}   Sound {level}  N  -/+     {}",
+                minutes / 60,
+                minutes % 60,
+                text.0
+            );
         }
     }
 }

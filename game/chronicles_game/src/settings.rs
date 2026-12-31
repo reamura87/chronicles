@@ -3,6 +3,9 @@
 //! Audio Volume sliders. Saved automatically to `saves/settings.json`.
 
 use super::*;
+mod graphics;
+pub(crate) use graphics::{AntiAliasing, Blur, Glow, PlayerCamera, Shader};
+use skin::{Ink, Tone};
 use bevy::window::PrimaryWindow;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -11,22 +14,30 @@ use std::path::Path;
 const SETTINGS_PATH: &str = "saves/settings.json";
 const TRACK_WIDTH: f32 = 210.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Serialize, Deserialize)]
 pub enum LodQuality {
     Low,
     #[default]
     Medium,
     High,
+    /// Every tree within sight has its branches and leaves, whatever it costs.
+    Max,
 }
 
 impl LodQuality {
-    pub const ALL: [LodQuality; 3] = [LodQuality::Low, LodQuality::Medium, LodQuality::High];
+    pub const ALL: [LodQuality; 4] = [
+        LodQuality::Low,
+        LodQuality::Medium,
+        LodQuality::High,
+        LodQuality::Max,
+    ];
 
     pub fn label_id(self) -> &'static str {
         match self {
             LodQuality::Low => "Performa",
             LodQuality::Medium => "Seimbang",
             LodQuality::High => "Tinggi",
+            LodQuality::Max => "LOD MAX",
         }
     }
 
@@ -35,6 +46,7 @@ impl LodQuality {
             LodQuality::Low => 1,
             LodQuality::Medium => 2,
             LodQuality::High => 3,
+            LodQuality::Max => 4,
         }
     }
 
@@ -42,7 +54,7 @@ impl LodQuality {
         match self {
             LodQuality::Low => 2,
             LodQuality::Medium => 2,
-            LodQuality::High => 4,
+            LodQuality::High | LodQuality::Max => 4,
         }
     }
 
@@ -50,7 +62,7 @@ impl LodQuality {
         match self {
             LodQuality::Low => 0,
             LodQuality::Medium => 1,
-            LodQuality::High => 2,
+            LodQuality::High | LodQuality::Max => 2,
         }
     }
 
@@ -58,7 +70,7 @@ impl LodQuality {
         match self {
             LodQuality::Low => 1,
             LodQuality::Medium => 1,
-            LodQuality::High => 2,
+            LodQuality::High | LodQuality::Max => 2,
         }
     }
 
@@ -68,6 +80,7 @@ impl LodQuality {
             LodQuality::Low => [9.0, 20.0, 38.0],
             LodQuality::Medium => [12.0, 26.0, 52.0],
             LodQuality::High => [20.0, 42.0, 85.0],
+            LodQuality::Max => [26.0, 56.0, 110.0],
         }
     }
 }
@@ -78,6 +91,11 @@ pub struct Settings {
     #[serde(skip)]
     pub open: bool,
     pub render_distance: f32,
+    pub world_detail: u8,
+    pub anti_aliasing: AntiAliasing,
+    pub motion_blur: Blur,
+    pub bloom: Glow,
+    pub shader: Shader,
     pub fog_clarity: f32,
     pub lod_quality: LodQuality,
     pub npc_chat_active: bool,
@@ -89,6 +107,11 @@ impl Default for Settings {
         Self {
             open: false,
             render_distance: 120.0,
+            world_detail: 0,
+            anti_aliasing: default(),
+            motion_blur: default(),
+            bloom: default(),
+            shader: default(),
             fog_clarity: 0.85,
             lod_quality: LodQuality::Medium,
             npc_chat_active: true,
@@ -104,6 +127,7 @@ impl Settings {
     pub const MAX_CLARITY: f32 = 1.00;
 
     pub fn clamp(&mut self) {
+        self.world_detail = self.world_detail.min(100);
         if !self.render_distance.is_finite() {
             self.render_distance = Self::default().render_distance;
         }
@@ -118,8 +142,17 @@ impl Settings {
             .clamp(Self::MIN_CLARITY, Self::MAX_CLARITY);
     }
 
+    // A quadratic ramp leaves more adjustment near the inexpensive end.
+    pub fn detail_radius(&self) -> i32 {
+        let limit = (self.render_distance / terrain::SIDE as f32).ceil();
+        let most = self.lod_quality == LodQuality::Max;
+        let t = if most {1.} else {f32::from(self.world_detail) / 100.};
+        2 + ((limit - 2.) * t * t).round() as i32
+    }
+
     pub fn chunk_radius(&self) -> i32 {
-        ((self.render_distance / 36.0).round() as i32).clamp(2, 6)
+        // Reserve the outer vista for coarse geometry beyond the live grid.
+        ((self.render_distance / 32.).ceil() as i32).clamp(3, 6).max(self.detail_radius())
     }
 
     pub fn fog_bounds(&self, focus: f32) -> (f32, f32) {
@@ -133,7 +166,9 @@ impl Settings {
     }
 
     pub fn camera_far(&self) -> f32 {
-        (self.render_distance * 2.4).max(1000.0)
+        // Reverse-Z keeps the close camera precise while the world mesh
+        // extends to the last mountain range.
+        crate::daylight::SKY_RADIUS+1000.0
     }
 
     pub fn npc_cull_distance(&self) -> f32 {
@@ -190,6 +225,7 @@ impl Plugin for SettingsPlugin {
         let initial = Settings::load_from_disk();
         app.insert_resource(initial)
             .add_systems(Startup, spawn_menu)
+            .add_systems(PostUpdate, graphics::apply)
             .add_systems(Update, (handle_input, sync_ui).chain());
     }
 }
@@ -200,6 +236,7 @@ struct SettingsRoot;
 #[derive(Component, Clone, Copy)]
 enum SliderKind {
     RenderDistance,
+    Detail,
     Clarity,
     Volume,
 }
@@ -215,12 +252,19 @@ enum ActionBtn {
     Close,
     Reset,
     RenderStep(f32),
+    DetailStep(i16),
     ClarityStep(f32),
     VolumeStep(i16),
     ToggleMute,
     SetLod(LodQuality),
+    SetAa(AntiAliasing),
+    SetBlur(Blur),
+    SetGlow(Glow),
+    SetShader(Shader),
     ToggleNpcChat,
     ToggleNeuralAnim,
+    /// Begin anew. The first press asks, the second does it.
+    Anew(anew::Start),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -235,15 +279,20 @@ struct NeuralAnimLabel;
 #[derive(Component)]
 struct MuteLabel;
 
-const PANEL_BG: Color = Color::srgba(0.055, 0.068, 0.072, 0.94);
-const BTN_BG: Color = Color::srgba(0.14, 0.17, 0.18, 0.95);
-const BTN_ACTIVE: Color = Color::srgba(0.22, 0.50, 0.42, 0.98);
-const TRACK_BG: Color = Color::srgba(0.13, 0.15, 0.16, 1.0);
-const FILL_RENDER: Color = Color::srgba(0.28, 0.68, 0.58, 1.0);
-const FILL_CLARITY: Color = Color::srgba(0.36, 0.62, 0.88, 1.0);
-const FILL_VOLUME: Color = Color::srgba(0.84, 0.66, 0.30, 1.0);
-const TEXT_MAIN: Color = Color::srgba(0.93, 0.95, 0.92, 1.0);
-const TEXT_MUTED: Color = Color::srgba(0.76, 0.82, 0.78, 0.92);
+#[derive(Component)]
+struct AnewLabel;
+
+const ANEW: &str = "Debug: reset karakter";
+
+const PANEL_BG: Tone = Tone::Sheet { fold: 0 };
+const BTN_BG: Tone = Tone::Button;
+const BTN_ACTIVE: Tone = Tone::Active;
+const TRACK_BG: Tone = Tone::Track;
+const FILL_RENDER: Tone = Tone::Fill;
+const FILL_CLARITY: Tone = Tone::Fill;
+const FILL_VOLUME: Tone = Tone::Fill;
+const TEXT_MAIN: Ink = Ink::Main;
+const TEXT_MUTED: Ink = Ink::Faint;
 
 fn spawn_menu(mut commands: Commands) {
     if talk::films() {
@@ -260,7 +309,7 @@ fn spawn_menu(mut commands: Commands) {
                 align_items: AlignItems::Center,
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.38)),
+            Tone::Veil,
             Visibility::Hidden,
             ZIndex(60),
         ))
@@ -268,16 +317,14 @@ fn spawn_menu(mut commands: Commands) {
             backdrop
                 .spawn((
                     Node {
-                        width: Val::Px(460.0),
+                        width: Val::Px(500.0),
                         flex_direction: FlexDirection::Column,
-                        padding: UiRect::all(Val::Px(18.0)),
-                        row_gap: Val::Px(12.0),
-                        border: UiRect::all(Val::Px(1.0)),
+                        padding: UiRect::axes(Val::Px(46.0), Val::Px(43.0)),
+                        row_gap: Val::Px(5.0),
                         ..default()
                     },
                     BorderRadius::all(Val::Px(8.0)),
-                    BackgroundColor(PANEL_BG),
-                    BorderColor(Color::srgba(0.45, 0.62, 0.56, 0.55)),
+                    PANEL_BG,
                 ))
                 .with_children(|card| {
                     // Header
@@ -294,7 +341,7 @@ fn spawn_menu(mut commands: Commands) {
                                 font_size: 16.0,
                                 ..default()
                             },
-                            TextColor(TEXT_MAIN),
+                            TEXT_MAIN,
                         ));
                         spawn_small_btn(row, "X", ActionBtn::Close, BTN_BG);
                     });
@@ -306,6 +353,14 @@ fn spawn_menu(mut commands: Commands) {
                         FILL_RENDER,
                         ActionBtn::RenderStep(-16.0),
                         ActionBtn::RenderStep(16.0),
+                    );
+                    spawn_slider_row(
+                        card,
+                        "Detail Dunia (Medan & Pohon)",
+                        SliderKind::Detail,
+                        FILL_RENDER,
+                        ActionBtn::DetailStep(-5),
+                        ActionBtn::DetailStep(5),
                     );
                     spawn_slider_row(
                         card,
@@ -329,7 +384,7 @@ fn spawn_menu(mut commands: Commands) {
                                 font_size: 13.0,
                                 ..default()
                             },
-                            TextColor(TEXT_MUTED),
+                            TEXT_MUTED,
                         ));
                         col.spawn(Node {
                             column_gap: Val::Px(8.0),
@@ -346,7 +401,7 @@ fn spawn_menu(mut commands: Commands) {
                                         ..default()
                                     },
                                     BorderRadius::all(Val::Px(4.0)),
-                                    BackgroundColor(BTN_BG),
+                                    BTN_BG,
                                 ))
                                 .with_children(|btn| {
                                     btn.spawn((
@@ -355,12 +410,14 @@ fn spawn_menu(mut commands: Commands) {
                                             font_size: 12.5,
                                             ..default()
                                         },
-                                        TextColor(TEXT_MAIN),
+                                        TEXT_MAIN,
                                     ));
                                 });
                             }
                         });
                     });
+
+                    graphics::rows(card);
 
                     // NPC Interactions toggle
                     card.spawn(Node {
@@ -376,7 +433,7 @@ fn spawn_menu(mut commands: Commands) {
                                 font_size: 13.0,
                                 ..default()
                             },
-                            TextColor(TEXT_MUTED),
+                            TEXT_MUTED,
                         ));
                         row.spawn((
                             Button,
@@ -386,7 +443,7 @@ fn spawn_menu(mut commands: Commands) {
                                 ..default()
                             },
                             BorderRadius::all(Val::Px(4.0)),
-                            BackgroundColor(BTN_ACTIVE),
+                            BTN_ACTIVE,
                         ))
                         .with_children(|btn| {
                             btn.spawn((
@@ -396,7 +453,7 @@ fn spawn_menu(mut commands: Commands) {
                                     font_size: 12.5,
                                     ..default()
                                 },
-                                TextColor(TEXT_MAIN),
+                                TEXT_MAIN,
                             ));
                         });
                     });
@@ -415,7 +472,7 @@ fn spawn_menu(mut commands: Commands) {
                                 font_size: 13.0,
                                 ..default()
                             },
-                            TextColor(TEXT_MUTED),
+                            TEXT_MUTED,
                         ));
                         row.spawn((
                             Button,
@@ -425,7 +482,7 @@ fn spawn_menu(mut commands: Commands) {
                                 ..default()
                             },
                             BorderRadius::all(Val::Px(4.0)),
-                            BackgroundColor(BTN_ACTIVE),
+                            BTN_ACTIVE,
                         ))
                         .with_children(|btn| {
                             btn.spawn((
@@ -435,7 +492,7 @@ fn spawn_menu(mut commands: Commands) {
                                     font_size: 12.5,
                                     ..default()
                                 },
-                                TextColor(TEXT_MAIN),
+                                TEXT_MAIN,
                             ));
                         });
                     });
@@ -463,7 +520,7 @@ fn spawn_menu(mut commands: Commands) {
                                 ..default()
                             },
                             BorderRadius::all(Val::Px(4.0)),
-                            BackgroundColor(BTN_BG),
+                            BTN_BG,
                         ))
                         .with_children(|btn| {
                             btn.spawn((
@@ -473,8 +530,36 @@ fn spawn_menu(mut commands: Commands) {
                                     font_size: 12.0,
                                     ..default()
                                 },
-                                TextColor(TEXT_MAIN),
+                                TEXT_MAIN,
                             ));
+                        });
+                    });
+
+                    // For trying the game from nothing.
+                    card.spawn(Node {
+                        width: Val::Percent(100.0),
+                        justify_content: JustifyContent::SpaceBetween,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn((
+                            AnewLabel,
+                            Text::new(ANEW),
+                            TextFont {
+                                font_size: 13.0,
+                                ..default()
+                            },
+                            TEXT_MUTED,
+                        ));
+                        row.spawn(Node {
+                            column_gap: Val::Px(6.0),
+                            ..default()
+                        })
+                        .with_children(|b| {
+                            use anew::Start;
+                            spawn_small_btn(b, "Di hutan", ActionBtn::Anew(Start::Woods), BTN_BG);
+                            spawn_small_btn(b, "Di kota", ActionBtn::Anew(Start::Town), BTN_BG);
                         });
                     });
 
@@ -489,11 +574,22 @@ fn spawn_menu(mut commands: Commands) {
                         spawn_small_btn(row, "Reset Default", ActionBtn::Reset, BTN_BG);
                         spawn_small_btn(row, "Tutup (Esc)", ActionBtn::Close, BTN_ACTIVE);
                     });
+                    card.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(0.0),
+                            top: Val::Px(0.0),
+                            width: Val::Percent(100.0),
+                            height: Val::Percent(100.0),
+                            ..default()
+                        },
+                        Tone::Grain,
+                    ));
                 });
         });
 }
 
-fn spawn_small_btn(parent: &mut ChildSpawnerCommands, label: &str, action: ActionBtn, bg: Color) {
+fn spawn_small_btn(parent: &mut ChildSpawnerCommands, label: &str, action: ActionBtn, bg: Tone) {
     parent
         .spawn((
             Button,
@@ -503,7 +599,7 @@ fn spawn_small_btn(parent: &mut ChildSpawnerCommands, label: &str, action: Actio
                 ..default()
             },
             BorderRadius::all(Val::Px(4.0)),
-            BackgroundColor(bg),
+            bg,
         ))
         .with_children(|b| {
             b.spawn((
@@ -512,7 +608,7 @@ fn spawn_small_btn(parent: &mut ChildSpawnerCommands, label: &str, action: Actio
                     font_size: 12.5,
                     ..default()
                 },
-                TextColor(TEXT_MAIN),
+                TEXT_MAIN,
             ));
         });
 }
@@ -521,7 +617,7 @@ fn spawn_slider_row(
     parent: &mut ChildSpawnerCommands,
     title: &str,
     kind: SliderKind,
-    fill_color: Color,
+    fill_color: Tone,
     dec: ActionBtn,
     inc: ActionBtn,
 ) {
@@ -544,7 +640,7 @@ fn spawn_slider_row(
                         font_size: 13.0,
                         ..default()
                     },
-                    TextColor(TEXT_MUTED),
+                    TEXT_MUTED,
                 ));
                 head.spawn((
                     SliderValue(kind),
@@ -553,7 +649,7 @@ fn spawn_slider_row(
                         font_size: 13.0,
                         ..default()
                     },
-                    TextColor(TEXT_MAIN),
+                    TEXT_MAIN,
                 ));
             });
 
@@ -575,7 +671,7 @@ fn spawn_slider_row(
                         ..default()
                     },
                     BorderRadius::all(Val::Px(7.0)),
-                    BackgroundColor(TRACK_BG),
+                    TRACK_BG,
                 ))
                 .with_children(|track| {
                     track.spawn((
@@ -586,7 +682,7 @@ fn spawn_slider_row(
                             ..default()
                         },
                         BorderRadius::all(Val::Px(7.0)),
-                        BackgroundColor(fill_color),
+                        fill_color,
                     ));
                 });
                 spawn_small_btn(row, "+", inc, BTN_BG);
@@ -607,6 +703,11 @@ fn handle_input(
     actions: Query<(&Interaction, &ActionBtn), Changed<Interaction>>,
     tracks: Query<(&Interaction, &SliderKind, &ComputedNode, &GlobalTransform)>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    (mut fresh, mut asked, mut anew_lbl): (
+        Option<ResMut<anew::Anew>>,
+        Local<Option<anew::Start>>,
+        Query<&mut Text, With<AnewLabel>>,
+    ),
 ) {
     if editor.is_some_and(|e| e.open)
         || talk.is_some_and(|t| t.still())
@@ -652,6 +753,10 @@ fn handle_input(
                 settings.clamp();
                 dirty = true;
             }
+            ActionBtn::DetailStep(delta) => {
+                settings.world_detail = (i16::from(settings.world_detail) + delta).clamp(0,100) as u8;
+                dirty = true;
+            }
             ActionBtn::ClarityStep(delta) => {
                 settings.fog_clarity += delta;
                 settings.clamp();
@@ -674,14 +779,49 @@ fn handle_input(
                 settings.lod_quality = q;
                 dirty = true;
             }
+            ActionBtn::SetAa(mode) => {
+                settings.anti_aliasing = mode;
+                dirty = true;
+            }
+            ActionBtn::SetBlur(mode) => {
+                settings.motion_blur = mode;
+                dirty = true;
+            }
+            ActionBtn::SetShader(mode) => {
+                settings.shader = mode;
+                dirty = true;
+            }
+            ActionBtn::SetGlow(mode) => {
+                settings.bloom = mode;
+                dirty = true;
+            }
             ActionBtn::ToggleNpcChat => {
                 settings.npc_chat_active = !settings.npc_chat_active;
                 dirty = true;
+            }
+            ActionBtn::Anew(start) => {
+                if *asked == Some(start) {
+                    if let Some(fresh) = fresh.as_deref_mut() {
+                        fresh.0 = Some(start);
+                    }
+                    settings.open = false;
+                }
             }
             ActionBtn::ToggleNeuralAnim => {
                 settings.neural_animation = !settings.neural_animation;
                 dirty = true;
             }
+        }
+    }
+
+    let pressed = actions.iter().find(|(i, _)| **i == Interaction::Pressed);
+    if let Some((_, action)) = pressed {
+        *asked = match *action {
+            ActionBtn::Anew(start) if settings.open => Some(start),
+            _ => None,
+        };
+        for mut t in &mut anew_lbl {
+            t.0 = if asked.is_some() { "Semua kenalan hilang. Klik lagi!" } else { ANEW }.into();
         }
     }
 
@@ -705,6 +845,13 @@ fn handle_input(
                     if (settings.render_distance - next).abs() > 0.5 {
                         settings.render_distance = next.round();
                         settings.clamp();
+                        dirty = true;
+                    }
+                }
+                SliderKind::Detail => {
+                    let next = (100. * t).round() as u8;
+                    if next != settings.world_detail {
+                        settings.world_detail = next;
                         dirty = true;
                     }
                 }
@@ -747,8 +894,8 @@ fn sync_ui(
         (&SliderValue, &mut Text),
         (Without<NpcChatLabel>, Without<NeuralAnimLabel>, Without<MuteLabel>),
     >,
-    mut lod_btns: Query<(&LodLabel, &mut BackgroundColor)>,
-    mut chat_btn: Query<&mut BackgroundColor, (With<ActionBtn>, Without<LodLabel>)>,
+    mut lod_btns: Query<(&LodLabel, &mut Tone)>,
+    mut chat_btn: Query<&mut Tone, (With<ActionBtn>, Without<LodLabel>)>,
     mut chat_lbl: Query<
         &mut Text,
         (With<NpcChatLabel>, Without<SliderValue>, Without<NeuralAnimLabel>, Without<MuteLabel>),
@@ -777,11 +924,12 @@ fn sync_ui(
 
     let vol_pct = volume.as_deref().map_or(70, |v| v.percent);
     let muted = volume.as_deref().is_some_and(|v| v.muted);
-    let chunks = settings.chunk_radius() * 2 + 1;
+
 
     for (fill, mut node) in &mut fills {
         let frac = match fill.0 {
             SliderKind::RenderDistance => settings.render_fraction(),
+            SliderKind::Detail => f32::from(settings.world_detail) / 100.,
             SliderKind::Clarity => settings.clarity_fraction(),
             SliderKind::Volume => f32::from(vol_pct) / 100.0,
         };
@@ -790,8 +938,13 @@ fn sync_ui(
     for (val, mut text) in &mut values {
         let next = match val.0 {
             SliderKind::RenderDistance => {
-                format!("{:.0} m  (Chunk {chunks}x{chunks})", settings.render_distance)
+                format!("{:.0} m", settings.render_distance)
             }
+            SliderKind::Detail => match settings.world_detail {
+                0 => "Auto".to_owned(),
+                100 => "100% (Penuh)".to_owned(),
+                pct => format!("{pct}% ({} m)", settings.detail_radius()*terrain::SIDE),
+            },
             SliderKind::Clarity => format!("{:.0}%", settings.fog_clarity * 100.0),
             SliderKind::Volume => {
                 if muted {
@@ -806,30 +959,40 @@ fn sync_ui(
         }
     }
     for (lod, mut bg) in &mut lod_btns {
-        bg.0 = if lod.0 == settings.lod_quality {
+        bg.set_if_neq(if lod.0 == settings.lod_quality {
             BTN_ACTIVE
         } else {
             BTN_BG
-        };
+        });
     }
     for (entity, action) in &action_q {
+        let active = match *action {
+            ActionBtn::SetAa(mode) => Some(mode == settings.anti_aliasing),
+            ActionBtn::SetBlur(mode) => Some(mode == settings.motion_blur),
+            ActionBtn::SetGlow(mode) => Some(mode == settings.bloom),
+            ActionBtn::SetShader(mode) => Some(mode == settings.shader),
+            _ => None,
+        };
+        if let Some(active) = active && let Ok(mut bg) = chat_btn.get_mut(entity) {
+            bg.set_if_neq(if active { BTN_ACTIVE } else { BTN_BG });
+        }
         if matches!(action, ActionBtn::ToggleNpcChat)
             && let Ok(mut bg) = chat_btn.get_mut(entity)
         {
-            bg.0 = if settings.npc_chat_active {
+            bg.set_if_neq(if settings.npc_chat_active {
                 BTN_ACTIVE
             } else {
                 BTN_BG
-            };
+            });
         }
         if matches!(action, ActionBtn::ToggleNeuralAnim)
             && let Ok(mut bg) = chat_btn.get_mut(entity)
         {
-            bg.0 = if settings.neural_animation {
+            bg.set_if_neq(if settings.neural_animation {
                 BTN_ACTIVE
             } else {
                 BTN_BG
-            };
+            });
         }
     }
     for mut text in &mut chat_lbl {
@@ -865,9 +1028,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn world_detail_preserves_old_saves_and_reaches_view_limit() {
+        let mut s: Settings = serde_json::from_str(r#"{"render_distance":320}"#).unwrap();
+        assert_eq!(s.detail_radius(),2);
+        let mut previous=2;
+        for value in 0..=100 {
+            s.world_detail=value;
+            assert!(s.detail_radius()>=previous && s.detail_radius()<=s.chunk_radius());
+            previous=s.detail_radius();
+        }
+        assert_eq!(previous,20);
+        let saved=serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&saved).unwrap(),s);
+    }
+
+    #[test]
     fn settings_clamp_radii_fog_and_json_round_trip() {
         let mut s = Settings::default();
-        assert_eq!(s.chunk_radius(), 3);
+        assert_eq!(s.chunk_radius(), 4);
         assert!(s.camera_far() >= 1000.0);
         let (st_def, en_def) = s.fog_bounds(33.0);
         assert!(en_def > st_def);
@@ -875,7 +1053,7 @@ mod tests {
         s.render_distance = 64.0;
         s.fog_clarity = 0.2;
         s.clamp();
-        assert_eq!(s.chunk_radius(), 2);
+        assert_eq!(s.chunk_radius(), 3);
         let (_st_low, en_low) = s.fog_bounds(33.0);
         assert!(en_def > en_low, "higher render distance must push fog end out");
         assert!(
@@ -898,5 +1076,14 @@ mod tests {
 
         assert!(LodQuality::Low.npc_tiers()[2] < LodQuality::Medium.npc_tiers()[2]);
         assert!(LodQuality::Medium.npc_tiers()[2] < LodQuality::High.npc_tiers()[2]);
+
+        // At the most every tile that is there is there in full.
+        for far in [64., 120., 320.] {
+            let mut s = Settings { render_distance: far, ..default() };
+            assert_eq!(s.detail_radius(), 2);
+            s.lod_quality = LodQuality::Max;
+            assert_eq!(s.detail_radius(), (far / 16.).ceil() as i32);
+            assert_eq!(s.chunk_radius(), s.detail_radius());
+        }
     }
 }

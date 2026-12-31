@@ -20,6 +20,8 @@ pub(crate) enum Cry {
     Scream,
     /// Between clenched teeth.
     Grunt,
+    /// Out of the chest, by whoever goes for somebody.
+    War,
 }
 
 /// How one of them goes.
@@ -43,7 +45,7 @@ struct Shape {
 }
 
 impl Cry {
-    pub(crate) const ALL: [Self; 2] = [Self::Scream, Self::Grunt];
+    pub(crate) const ALL: [Self; 3] = [Self::Scream, Self::Grunt, Self::War];
 
     fn shape(self) -> Shape {
         match self {
@@ -71,6 +73,26 @@ impl Cry {
                 peak: 0.70,
                 soft: 0.55,
             },
+            // It is meant to be heard, not suffered: lower than a scream,
+            // full from the start, and it climbs as they come.
+            Self::War => Shape {
+                seconds: 1.05,
+                pitch: &[
+                    (0., 1.15),
+                    (0.12, 1.75),
+                    (0.55, 2.0),
+                    (0.85, 1.8),
+                    (1., 1.2),
+                ],
+                loud: &[(0., 0.), (0.04, 1.), (0.6, 1.), (0.85, 0.7), (1., 0.)],
+                rough: 0.52,
+                air: 0.14,
+                bright: 1.1,
+                wide: 1.02,
+                open: 0.92,
+                peak: 0.80,
+                soft: 0.62,
+            },
         }
     }
 
@@ -79,6 +101,7 @@ impl Cry {
         match self {
             Self::Scream => "Aaaakh!",
             Self::Grunt => "Hngh!",
+            Self::War => "Haaaah!",
         }
     }
 }
@@ -410,7 +433,7 @@ mod tests {
         }
         assert!(
             bad.is_empty(),
-            "{} of 800: {:?}",
+            "{} of 1200: {:?}",
             bad.len(),
             &bad[..bad.len().min(9)]
         );
@@ -438,10 +461,11 @@ mod tests {
                 );
                 assert!(*open > 0.15);
             }
-            let [scream, grunt] = [0, 1].map(|k| pitch(&heard[k].0));
+            let [scream, grunt, war] = [0, 1, 2].map(|k| pitch(&heard[k].0));
             println!("{seed}: speaks at {speech:.0}, screams at {scream:.0}, grunts at {grunt:.0}");
             assert!(scream > 1.9 * speech && scream < 4. * speech);
             assert!(grunt < 0.75 * scream);
+            assert!(war > 1.2 * speech && war < scream, "{war}");
         }
     }
 }

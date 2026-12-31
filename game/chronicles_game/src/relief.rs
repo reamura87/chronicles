@@ -22,7 +22,11 @@ impl Region {
     pub fn coast(self, x: f32, z: f32) -> f32 {
         if self.is_classic() {
             let edge = 106. + 9. * (x * 0.061).sin() + 14. * (self.noise(x, z, 26., 908) - 0.5);
-            return edge - z;
+            let d = edge - z;
+            if d.abs() > 16. { return d; }
+            let along = x + 4.5 * (x * 0.095).sin();
+            return d + smooth((16. - d.abs()) / 9.)
+                * (1.68 * (along * 0.237).sin() + 0.48 * (along * 0.64).sin());
         }
         crate::geology::GeoWorld::for_seed(self.0).coast(x, z)
     }

@@ -1,0 +1,12 @@
+# --debug-002 --cinematic-talk --fresh --wide
+0.0 scale 1
+0.0 keys F11 6
+1.4 rec cinematic-group
+2.0 key Enter
+10.5 say Selena, apa kabarmu?
+11.6 wait replied 1
+12.0 say Luna, aku mencintaimu.
+13.2 wait replied 1
+14.2 key Escape
+15.6 cut
+15.8 end

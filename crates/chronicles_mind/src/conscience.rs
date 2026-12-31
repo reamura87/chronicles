@@ -287,7 +287,7 @@ pub fn deliberate(person: &mut Person, index: usize, sit: &Situation) -> Option<
     let rules = sit.rules;
     let t = person.traits;
     let faith = crate::culture::faith(person.faith).tenets;
-    let culture = crate::culture::culture(person.culture);
+    let culture = person.customs();
     let seed_key = crate::rand::hash_str(&person.id.0) ^ index as u64;
     let (who, victim) = names(sit);
     let days = sit.day - person.grievances[index].opened;
@@ -452,7 +452,7 @@ fn weigh(person: &mut Person, index: usize, sit: &Situation, seed_key: u64) -> O
     let t = person.traits;
     let v = person.values;
     let faith = crate::culture::faith(person.faith).tenets;
-    let culture = crate::culture::culture(person.culture);
+    let culture = person.customs();
     let (who, _) = names(sit);
     let bond = person
         .bonds

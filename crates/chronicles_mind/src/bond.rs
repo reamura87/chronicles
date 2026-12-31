@@ -63,7 +63,28 @@ pub enum Romance {
     Estranged,
 }
 
+/// What two have promised each other as friends. Feelings come and go under
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+pub enum Friendship {
+    #[default]
+    None,
+    Friend,
+    Close,
+}
+
+impl Friendship {
+    pub fn is_none(&self) -> bool {
+        *self == Friendship::None
+    }
+}
+
 impl Romance {
+    /// More than a wish.
+    pub fn couple(&self) -> bool {
+        matches!(self, Self::Courting | Self::Betrothed | Self::Married)
+    }
+
     pub fn is_none(&self) -> bool {
         *self == Romance::None
     }
@@ -124,6 +145,8 @@ pub struct Bond {
     pub kin: Option<Kin>,
     #[serde(skip_serializing_if = "Romance::is_none")]
     pub romance: Romance,
+    #[serde(skip_serializing_if = "Friendship::is_none")]
+    pub friendship: Friendship,
     pub last_day: i64,
     pub contact_days: u32,
     #[serde(skip_serializing_if = "is_unset_day")]
@@ -149,6 +172,7 @@ impl Default for Bond {
             obligation: 0.0,
             kin: None,
             romance: Romance::None,
+            friendship: Friendship::None,
             last_day: i64::MIN / 2,
             contact_days: 0,
             talk_day: i64::MIN / 2,

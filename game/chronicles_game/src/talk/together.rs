@@ -62,6 +62,23 @@ fn deed(touch: Touch) -> Deed {
         Touch::KissLips => Deed::KissLips,
         Touch::HandInHand => Deed::HandInHand,
         Touch::Carry => Deed::Carry,
+        Touch::HighFive => Deed::HighFive,
+        Touch::Pinky => Deed::Pinky,
+        Touch::Flower => Deed::Flower,
+        Touch::Avow => Deed::Avow,
+        Touch::Ring => Deed::Ring,
+        Touch::Vows => Deed::Vows,
+        Touch::Dance => Deed::Dance,
+        Touch::Foreheads => Deed::Foreheads,
+    }
+}
+
+/// What two do right after it, because they cannot help it.
+fn after(deed: Deed) -> Option<Deed> {
+    match deed {
+        Deed::Avow | Deed::Ring => Some(Deed::Hug),
+        Deed::Vows => Some(Deed::Foreheads),
+        _ => None,
     }
 }
 
@@ -133,6 +150,8 @@ struct Wanted {
     resisted: bool,
     /// True when carrying a limp/dead body.
     limp: bool,
+    /// What the two go on to when it is done.
+    then: Option<Deed>,
 }
 
 /// Active ballistic throw of a corpse.
@@ -168,6 +187,7 @@ pub(crate) struct Pair {
     pub drift: Vec3,
     /// Hands that were let go of for a talk are taken again after it.
     again: bool,
+    then: Option<Deed>,
     /// Where two residents go, and the way one looks at the water there.
     way: Vec<GroundPoint>,
     goal: Option<(GroundPoint, f32)>,
@@ -206,6 +226,7 @@ impl Pair {
             lasting: w.lasting,
             drift: Vec3::ZERO,
             again: false,
+            then: w.then,
             way: Vec::new(),
             goal: None,
             view: None,
@@ -226,7 +247,18 @@ impl Pair {
             place: self.common.place,
             resisted: self.common.resisted,
             limp: self.common.limp,
+            then: self.then,
         }
+    }
+
+    /// What the two go on to, now that this is done.
+    fn next(&self) -> Option<Wanted> {
+        Some(Wanted {
+            deed: self.then?,
+            wait: [0.05, 0.15],
+            then: None,
+            ..self.wanted()
+        })
     }
 
     pub fn who(&self) -> [usize; 2] {
@@ -269,6 +301,9 @@ impl Pair {
             self.common.age += seconds;
             if let Some(t) = &mut self.common.leave {
                 *t += seconds;
+            }
+            if let Some(g) = &mut self.ground {
+                g.way += chronicles_motion::together::round(&self.common) * seconds;
             }
             if was && !self.common.aloft() {
                 // Set down: this is where they stand now.
@@ -314,6 +349,9 @@ pub(super) struct Share {
     /// What their eyes and lips do.
     pub face: Face,
     pub begun: bool,
+    /// Seconds since both are in it, and which of the two they are.
+    pub age: f32,
+    pub part: usize,
     pub deed: Deed,
     /// How glad they are of each other, 0 to 1. Whoever is being comforted
     /// is not.
@@ -362,7 +400,14 @@ impl Together {
             ([me, other], wait, 0., 0.)
         } else {
             let first = match deed {
-                Deed::Handshake | Deed::Hug => a.by == Speaker::Player,
+                Deed::Handshake
+                | Deed::Hug
+                | Deed::HighFive
+                | Deed::Pinky
+                | Deed::Avow
+                | Deed::Vows
+                | Deed::Dance
+                | Deed::Foreheads => a.by == Speaker::Player,
                 // The one at the keys leads.
                 Deed::HandInHand => true,
                 _ => a.wish.giver == Speaker::Player,
@@ -393,6 +438,7 @@ impl Together {
             place: None,
             resisted,
             limp: false,
+            then: after(deed).filter(|_| !resisted),
         });
     }
 
@@ -410,6 +456,7 @@ impl Together {
             place: None,
             resisted: false,
             limp: true,
+            then: None,
         });
     }
 
@@ -427,6 +474,7 @@ impl Together {
             place: Some(at),
             resisted: false,
             limp: false,
+            then: None,
         });
     }
 
@@ -444,6 +492,7 @@ impl Together {
             place: None,
             resisted: false,
             limp: false,
+            then: None,
         });
     }
 
@@ -461,6 +510,7 @@ impl Together {
             place: None,
             resisted: false,
             limp: false,
+            then: None,
         });
     }
 
@@ -596,6 +646,8 @@ impl Together {
                 Face::default()
             },
             begun: p.begun,
+            age: p.common.age,
+            part: k,
             deed: p.common.deed,
             warmth: if p.begun && !p.common.resisted {
                 p.common.warmth * (1. - p.common.comfort)
@@ -1012,6 +1064,8 @@ pub(super) fn tend(
         }
         if p.begun && a.done(p.common.turn) && b.done(p.common.turn) {
             again.extend(p.again.then(|| p.wanted()));
+            // Unless somebody has walked off in the middle of it.
+            again.extend(p.next().filter(|_| !gone && !over));
             if deed == Deed::Carry && p.by == 1 {
                 // The player stands where they were set down.
                 follow(engine, &control, me, at[1]);
@@ -1053,7 +1107,7 @@ pub(super) fn tend(
     // were doing.
     for i in 0..count {
         let alone = !chats.holds(i) && !ailing.busy(i) && !pairs.iter().any(|p| p.who.contains(&i));
-        if folk.along(i) && alone {
+        if folk.along(i) && alone && !folk.bound(i) {
             folk.release(engine, &control.area, i);
         }
     }

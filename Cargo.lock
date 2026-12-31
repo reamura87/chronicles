@@ -1531,6 +1531,7 @@ version = "0.1.0"
 dependencies = [
  "chronicles_core",
  "chronicles_mind",
+ "glam",
  "serde",
  "serde_json",
 ]
@@ -1562,6 +1563,7 @@ dependencies = [
  "bevy",
  "chronicles_build",
  "chronicles_core",
+ "chronicles_horse",
  "chronicles_ids",
  "chronicles_mind",
  "chronicles_motion",
@@ -1572,6 +1574,13 @@ dependencies = [
  "crossbeam-queue",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "chronicles_horse"
+version = "0.1.0"
+dependencies = [
+ "glam",
 ]
 
 [[package]]

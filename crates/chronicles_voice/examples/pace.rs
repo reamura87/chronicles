@@ -49,6 +49,7 @@ fn main() {
     );
     conv.commit(&mut s, first, spoken.ok());
     let client = Client::new(voice.endpoint.clone(), voice.settings.clone());
+    client.warm_up();
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(120)))
@@ -56,6 +57,19 @@ fn main() {
             .build(),
     );
     for line in LINES {
+        // As the game does while the answer is still being spoken. It reads
+        // ahead for the next line as well.
+        let t0 = Instant::now();
+        let choices = client.suggest(
+            Conversation::system(),
+            &conv.dossier,
+            &conv.options(&s),
+            &|| true,
+        );
+        println!(
+            "to choose from in {:.2} s: {choices:?}",
+            t0.elapsed().as_secs_f32()
+        );
         let prepared = conv.prepare(&s, line);
         let (url, mut body) =
             client.request(Conversation::system(), &conv.dossier, &prepared.moment);

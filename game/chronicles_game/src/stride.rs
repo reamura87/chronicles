@@ -8,6 +8,7 @@
 use super::*;
 use chronicles_motion::math::turn;
 use chronicles_motion::pass::{self, LIES, ROOM, dodge, press, rejoin, stroll};
+use chronicles_motion::swivel::Manner;
 use talk::{Pair, Role};
 
 /// The longest step two who hold each other take at once.
@@ -76,6 +77,11 @@ impl Crowd<'_> {
 }
 
 impl Pose {
+    /// Whether they go faster than anybody walks.
+    pub(crate) fn hurries(&self) -> bool {
+        self.trail.runs()
+    }
+
     /// Goes on by itself: after the place in the world, a step or two toward
     /// somebody and back again, and round to what it goes to or faces.
     pub(super) fn goes(
@@ -102,7 +108,8 @@ impl Pose {
         // down, and takes the last steps as fast.
         let aids = direction.aids.is_some();
         let slows = direction.toward.is_some() && self.trail.speed.length() < 1.7;
-        let bound = bound.filter(|_| !(aids && slows));
+        let faces = direction.fights && direction.toward.is_some();
+        let bound = bound.filter(|_| !(aids && slows || faces && self.trail.speed.length() < 2.6));
 
         // Who has somebody at the back turns round before they go there.
         let back = direction.toward.map_or(0., |to| {
@@ -116,7 +123,7 @@ impl Pose {
         };
         // Whoever goes somewhere walks round those who are in the way. Who
         // stands at their own place is walked round. Skip O(N) checks for far LOD.
-        let own = direction.aside == Vec3::ZERO && !direction.awake;
+        let own = direction.aside == Vec3::ZERO && !direction.awake && !direction.fights;
         let moves = self.trail.speed.length() > 0.15 || self.aside != Vec3::ZERO;
         let near = self.lod <= 1;
         let dodge_move = if near && own && moves {
@@ -175,6 +182,20 @@ impl Pose {
             stroll(&mut self.aside, &mut self.pace, goal, passed.min(0.1));
         }
         let stand = self.at();
+        // Nobody is turned: they come round, each as nimbly as they are.
+        let stiff = if self.trail.brisk { 0. } else { self.stiff() };
+        let afoot = if self.trail.brisk {
+            Manner::LED
+        } else {
+            Manner::AFOOT.slower(stiff)
+        };
+        let still = Manner::STANDING.slower(stiff);
+        if jumped {
+            self.swivel = default();
+        }
+        let from = self.facing;
+        self.bound = None;
+        let mut took = passed;
         if let Some(yaw) = bound {
             // Round somebody they look where they go.
             let way = self.trail.speed + self.pace;
@@ -183,19 +204,38 @@ impl Pose {
             } else {
                 yaw
             };
-            self.facing = turned(self.facing, yaw, 10., 8., dt);
+            took = dt;
+            self.bound = Some(yaw);
+            self.facing = self.swivel.step(from, yaw, afoot, dt);
         } else if let Some(target) = direction.toward {
             let to = target - stand;
             if to.xz().length_squared() > 0.0004 {
-                self.facing = turned(self.facing, to.x.atan2(to.z), 5., 3.6, wall);
+                let yaw = to.x.atan2(to.z);
+                took = wall;
+                self.bound = Some(yaw);
+                // Hands that are to get hold of something need all of the
+                // body before it. For anything else a look will do.
+                // A hand raised to the speaker's own face doesn't need the
+                // last few degrees of a full-body turn on a settled mark.
+                let hands = !direction.planted && direction.act.is_some_and(|d| d.act.by_hand());
+                self.facing = if aids || hands || faces || direction.lies.is_some() {
+                    self.swivel.step(from, yaw, still, wall)
+                } else {
+                    self.swivel.stands(from, yaw, still, wall)
+                };
             }
         } else if self.pace.length() > 0.35 && (direction.aside - self.aside).length() > 0.45 {
             // Nobody walks far with their back first.
-            let pace = self.pace;
-            self.facing = turned(self.facing, pace.x.atan2(pace.z), 5., 3.6, passed);
+            let yaw = self.pace.x.atan2(self.pace.z);
+            self.bound = Some(yaw);
+            self.facing = self.swivel.step(from, yaw, afoot, passed);
+        } else {
+            self.facing = self.swivel.idles(from, still, passed);
         }
         if !afloat(stand) {
-            self.facing = self.body.allow(self.facing);
+            let held = self.body.allow(self.facing);
+            self.swivel.held(from, held, took);
+            self.facing = held;
         }
     }
 }
@@ -308,7 +348,10 @@ fn bear(pair: &mut Pair, a: &mut Pose, b: &mut Pose, seconds: f32, crowd: &Crowd
         pair.drift *= (-0.9 * a.trail.speed.length() * dt).exp();
         sidle(&mut a.aside, &mut a.pace, past, dt);
         if let Some(yaw) = a.trail.heading() {
-            a.facing = a.body.allow(turned(a.facing, yaw, 6., 4., dt));
+            let to = a.swivel.step(a.facing, yaw, Manner::AFOOT.slower(0.5), dt);
+            let held = a.body.allow(to);
+            a.swivel.held(a.facing, held, dt);
+            a.facing = held;
         }
     }
     let (root, facing) = pair.plan.carried(a.at(), a.facing);

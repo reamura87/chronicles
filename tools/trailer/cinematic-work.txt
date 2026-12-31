@@ -1,0 +1,9 @@
+# --debug-001 --cinematic-talk --fresh --wide
+0.0 scale 1
+0.0 keys F11 6
+0.7 key Insert
+1.8 rec cinematic-work
+2.5 key Enter
+3.6 say Ada pekerjaan untukku?
+20.8 cut
+21.0 end

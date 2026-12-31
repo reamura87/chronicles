@@ -48,6 +48,13 @@ impl Beats {
                 off: 2.75 + 0.9 * w + 0.2 * u + 0.3 * v,
                 rest: 0.,
             },
+            // They come straight to rest.
+            Deed::Foreheads => Self {
+                near: 0.35,
+                touch: 1.10,
+                off: 1.10,
+                rest: 2.4 + 2.2 * w + 0.6 * v,
+            },
             _ => Self {
                 near: 0.35,
                 touch: 1.45 + 0.15 * u,
@@ -104,7 +111,14 @@ pub fn face(c: &Common, part: usize) -> Face {
             lips: 0.,
         };
     }
-    if !c.deed.kiss() {
+    if c.deed == Deed::Flower && part == 1 {
+        // Over the bloom the eyes fall shut.
+        return Face {
+            lids: swell(t, 3.45, 0.40, 4.25, 0.45),
+            lips: 0.,
+        };
+    }
+    if !c.deed.kiss() && c.deed != Deed::Foreheads {
         return Face::default();
     }
     let b = Beats::of(c);
@@ -112,7 +126,7 @@ pub fn face(c: &Common, part: usize) -> Face {
     // One closes the eyes a little before the other and opens them later.
     let own = 0.14 * (unit(c.seed, 58 + part as u64) - 0.5);
     let kissing = |from: f32, to: f32| smooth((t - from) / 0.34) * (1. - smooth((t - to) / 0.45));
-    let gives = part == 0 || c.deed == Deed::KissLips;
+    let gives = (part == 0 || c.deed == Deed::KissLips) && c.deed.kiss();
     let lips = kissing(b.touch - 0.40, b.off - 0.12) * open * (1. - 0.45 * b.again(c, t));
     let lids = match c.deed {
         Deed::KissLips => {
@@ -124,6 +138,7 @@ pub fn face(c: &Common, part: usize) -> Face {
             kissing(b.touch - 0.55 + own, until + own)
         }
         Deed::KissBrow => kissing(b.touch - 0.30 + own, b.off + own),
+        Deed::Foreheads => kissing(b.touch - 0.1 + own, b.off + 0.8 * b.rest),
         // Nobody closes the eyes for long for a cheek.
         _ if part == 0 => 0.85 * kissing(b.touch - 0.25, b.off - 0.05),
         _ => 0.45 * kissing(b.touch - 0.05, b.off),
@@ -325,6 +340,32 @@ pub(super) fn plan(c: &Common, a: &Partner, b: &Partner) -> Plan {
                 ..first
             }
         }
+        Deed::Foreheads => {
+            let like = |up: f32| {
+                let (tall, small) = sizes(up);
+                [
+                    0.10 + 0.10 * tall,
+                    0.,
+                    0.26 + 0.28 * tall - 0.20 * small,
+                    0.,
+                    -0.05 * go,
+                    0.012 * tall - 0.030 * small,
+                ]
+            };
+            let brow = |p: &Partner| p.marks.brow.by(0., 0.004, 0.);
+            let f = Faces {
+                spots: [brow(a), brow(b)],
+                square: [0.80, 0.10],
+                press: 0.002,
+            };
+            face_to_face(
+                [a, b],
+                &f,
+                [like(above), like(-above)],
+                None,
+                [near + 0.02, 0.092 * go],
+            )
+        }
         Deed::KissBrow => {
             let gives = |up: f32| {
                 let (tall, small) = sizes(up);
@@ -407,7 +448,7 @@ pub(super) fn plan(c: &Common, a: &Partner, b: &Partner) -> Plan {
 /// Which of the own places touches, and which of the other's.
 fn spots(w: &With, me: &Me, seen: &Seen, resting: bool) -> [Spot; 2] {
     let (own, who) = (me.marks, &seen.who.marks);
-    if resting {
+    if resting || w.common.deed == Deed::Foreheads {
         let up = |s: Spot| s.by(0., 0.004, 0.);
         return [up(own.brow), up(who.brow)];
     }
@@ -520,7 +561,9 @@ pub(super) fn play(
     let again = b.again(c, t);
     let apart = apart + 0.0075 * again;
     let apart = apart
-        + if b.rest > 0. {
+        + if c.deed == Deed::Foreheads {
+            0.
+        } else if b.rest > 0. {
             0.022 * to(b.off - 0.12, 0.42) * (1. - to(b.off + 0.30, 0.50))
         } else {
             0.050 * to(b.off - 0.05, 0.45)
@@ -638,7 +681,7 @@ fn hands(w: &With, me: &Me, seen: &Seen, fit: &Fit, a: &mut Aim, step: u32) {
     let caress = caress * c.warmth * slow.sin();
     // The hand that goes to the face comes from the side the head leaves.
     let high = usize::from(c.u(9) < 0.68);
-    let dear = c.deed == Deed::KissLips || c.warmth > 0.6;
+    let dear = matches!(c.deed, Deed::KissLips | Deed::Foreheads) || c.warmth > 0.6;
     for k in 0..2 {
         let (x, far) = (bone::sign(k), -bone::sign(k));
         let on = 1 - k;
@@ -728,7 +771,7 @@ fn hands(w: &With, me: &Me, seen: &Seen, fit: &Fit, a: &mut Aim, step: u32) {
             a.digits[k] = Digits::give();
         } else {
             // Round a waist the fingers follow it.
-            let round = contact.spot.at.y < who.skeleton.rest[CHEST].y - 0.05;
+            let round = contact.spot.at.y < who.skeleton.bind[CHEST].y - 0.05;
             a.hands[k] = Hold::On(contact);
             let holds = if round { -0.15 } else { 0.4 } + 0.12 * caress;
             a.digits[k] = Digits::cup().lerp(&Digits::flat(), holds);

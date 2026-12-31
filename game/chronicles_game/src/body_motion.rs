@@ -64,7 +64,11 @@ pub(super) struct Body {
 
 impl Body {
     pub fn new(p: Profile, skin: &Paint, root: Vec3) -> Self {
-        let (skeleton, marks) = fitted(p, skin);
+        Self::with(p, fitted(p, skin), root)
+    }
+
+    /// The same with the joints and touching places measured before.
+    pub fn with(p: Profile, (skeleton, marks): (Skeleton, Marks), root: Vec3) -> Self {
         let place = Place {
             root,
             facing: 0.,
@@ -284,7 +288,7 @@ impl Body {
     }
 
     fn brow(&self) -> Vec3 {
-        self.person.body.skeleton.rest[bone::HEAD] + Vec3::new(0., 0.06, 0.02)
+        self.person.body.skeleton.bind[bone::HEAD] + Vec3::new(0., 0.06, 0.02)
     }
 
     /// Where joint `b` is in the world.
@@ -363,7 +367,7 @@ impl Place {
 }
 
 /// The joints of this resident, moved with the skin by the same sliders.
-fn skeleton(p: Profile) -> Skeleton {
+pub(super) fn skeleton(p: Profile) -> Skeleton {
     let build = body::build(p);
     Skeleton::new(p.broad, |v, arm| {
         let mut v = body::joint(v, f32::from(u8::from(arm)), p);
@@ -371,6 +375,8 @@ fn skeleton(p: Profile) -> Skeleton {
         v
     })
     .lived(build.fat - build.thin, build.old, build.limbs())
+    .headed(p.head())
+    .legged(p.legs())
 }
 
 /// The joints of somebody and where hands can lie on them. This takes long.
@@ -408,8 +414,8 @@ fn measure(skeleton: &Skeleton, p: Profile, m: &Paint) -> Marks {
     Marks::measure(skeleton, &Sheet::new(skin.chain(worn)))
 }
 
-/// Wool that hangs from the belt. It is the first patch of the waist's mesh
-/// and is written in the space of the figure.
+/// Wool that hangs from the belt, a skirt and a cloak. It comes first in the
+/// waist's mesh and is written in the space of the figure.
 #[derive(Component)]
 pub(in super::super) struct Wool {
     net: Skirt,
@@ -417,7 +423,18 @@ pub(in super::super) struct Wool {
     /// The net as it was last drawn, and whether that has to be done again.
     shown: Vec<Vec3>,
     stale: bool,
+    /// Whether it hangs as it was sewn, because nobody is near.
+    laid: bool,
+    /// Seconds it has not moved on for, and whether it does so now.
+    waits: f32,
+    turn: bool,
+    /// The cloth as it goes into the mesh: which point, where, its normal and
+    /// tangent. Kept, so that no frame has to make room for it.
+    sheet: Vec<Stitch>,
 }
+
+/// A point of the mesh: which, where, its normal and its tangent.
+type Stitch = (usize, [f32; 3], [f32; 3], [f32; 4]);
 
 impl Wool {
     pub(super) fn sew(p: Profile, m: &Paint) -> Self {
@@ -427,23 +444,22 @@ impl Wool {
             |round, down| lies(round, 1. - down),
             |v| body::worn(&trunk, v, y),
         );
-        let [round, down] = wear::PLEATS;
         let cloth = Cloth::new(
             &net,
-            (0..(round + 1) * (down + 1)).map(|i| {
-                let (u, v) = (i % (round + 1), i / (round + 1));
-                (
-                    [u as f32 / round as f32, 1. - v as f32 / down as f32],
-                    Vec3::from(m.xyz[i]),
-                    Vec3::from(m.normals[i]),
-                )
-            }),
+            wear::hung(p)
+                .into_iter()
+                .zip(m.xyz.iter().zip(&m.normals))
+                .map(|(on, (&at, &normal))| (on, at.into(), normal.into())),
         );
         Self {
             net,
             cloth,
             shown: Vec::new(),
             stale: false,
+            laid: false,
+            waits: 0.,
+            turn: false,
+            sheet: Vec::new(),
         }
     }
 
@@ -467,6 +483,23 @@ impl Wool {
         hung
     }
 
+    /// Whether it goes down past the knees.
+    fn long(&self) -> bool {
+        self.net.at_rest().last().is_some_and(|p| p.y < 0.45)
+    }
+
+    /// Lays the cloth over the net.
+    fn fold(&mut self) {
+        let Self {
+            net, cloth, sheet, ..
+        } = self;
+        sheet.clear();
+        cloth.over(net, |i, p, n| {
+            let n = n.to_array();
+            sheet.push((i, p.to_array(), n, Paint::indexed_tangent(n)));
+        });
+    }
+
     fn write(&self, mesh: &mut Mesh) {
         let (mut xyz, mut normals, mut tangents) = (None, None, None);
         for (attribute, values) in mesh.attributes_mut() {
@@ -485,40 +518,104 @@ impl Wool {
             }
         }
         if let (Some(xyz), Some(normals), Some(tangents)) = (xyz, normals, tangents) {
-            self.cloth.over(&self.net, |i, p, n| {
-                xyz[i] = p.to_array();
-                normals[i] = n.to_array();
-                tangents[i] = Paint::indexed_tangent(n.to_array());
-            });
+            for &(i, p, n, t) in &self.sheet {
+                (xyz[i], normals[i], tangents[i]) = (p, n, t);
+            }
         }
     }
 }
 
+/// Whether somebody's hips are well below where they stand.
+fn low(b: &Body) -> bool {
+    let b = &b.person.body;
+    b.joints.all[bone::PELVIS].at.y < b.skeleton.rest[bone::PELVIS].y - 0.10
+}
+
+/// How many garments of a crowd are drawn anew in one picture.
+const GARMENTS: usize = 4;
+
 /// Moves the skirts after the bodies that wear them. A net that has hardly
-/// moved is not sent to the graphics card again.
+/// moved is not sent to the graphics card again. In a crowd
+/// they go on by turns, a few in each picture and none more than some 30 times
+/// a second: each time all of the garment is copied to the card, the better
+/// part of a megabyte, and that is what a full town waited for.
 pub(in super::super) fn drape(
     motor: Option<Res<direct::Control>>,
     view: Res<viewpoint::View>,
-    roots: Query<&Pose>,
-    mut skirts: Query<(&ChildOf, &Mesh3d, &mut Wool)>,
+    player: Option<Res<market::Player>>,
+    roots: Query<(&Pose, &ResidentVisual)>,
+    mut skirts: Query<(Entity, &ChildOf, &Mesh3d, &mut Wool)>,
+    mut turns: Local<Vec<(f32, Entity)>>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let (motor, portrait) = (motor.as_deref(), view.portrait());
-    skirts.par_iter_mut().for_each(|(parent, _, mut wool)| {
-        let Ok(pose) = roots.get(parent.parent()) else {
+    let own = player.map(|p| direct::actor(p.index));
+    turns.clear();
+    for (e, parent, _, mut wool) in &mut skirts {
+        let Ok((pose, resident)) = roots.get(parent.parent()) else {
+            continue;
+        };
+        if pose.outside || pose.lod >= 3 {
+            wool.waits = 0.;
+            wool.turn = false;
+            continue;
+        }
+        wool.waits += pose.body.passed;
+        // Whoever is looked at moves with every picture.
+        wool.turn = portrait
+            || pose.featured
+            || wool.shown.is_empty()
+            || own.as_ref() == Some(&resident.0);
+        let rests = if pose.lod >= 1 || pose.small() {
+            0.05
+        } else {
+            0.032
+        };
+        if !wool.turn && !wool.laid && wool.waits >= rests {
+            turns.push((wool.waits, e));
+        }
+        // Who comes near again must not be seen in what hung as it was sewn.
+        wool.turn |= wool.laid;
+    }
+    turns.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    for &(_, e) in turns.iter().take(GARMENTS) {
+        if let Ok((.., mut wool)) = skirts.get_mut(e) {
+            wool.turn = true;
+        }
+    }
+    skirts.par_iter_mut().for_each(|(_, parent, _, mut wool)| {
+        let Ok((pose, _)) = roots.get(parent.parent()) else {
             return;
         };
-        if pose.lod >= 1 && !portrait && !pose.direction.awake {
+        let b = &pose.body;
+        // Further off a short one hangs as it was sewn. Legs would walk out
+        // through a long gown that does, and one who crouches out of any.
+        if pose.outside || pose.lod >= 3 { return; }
+        let far = pose.lod >= 1 && !portrait && !pose.featured;
+        if far && (pose.lod >= 2 || !(wool.long() || low(b))) {
+            if !wool.laid {
+                let s = &b.person.body.skeleton;
+                let belt = wool.net.at_rest()[0].y;
+                wool.net.lay(s.level(belt) - belt);
+                wool.laid = true;
+                wool.stale = true;
+                wool.waits = 0.;
+                wool.fold();
+            }
             return;
         }
-        let b = &pose.body;
+        wool.laid = false;
         wool.net.carry(b.carried);
         if b.passed <= 0. && !wool.shown.is_empty() {
             return;
         }
+        if !wool.turn {
+            return;
+        }
+        let dt = std::mem::take(&mut wool.waits);
         let level = b.place.root.y;
         let ground = |x: f32, z: f32| match motor {
-            Some(c) if !portrait => c.ground_y(x, z),
+            Some(c) if !portrait => c.ground_near(x, z, level),
             _ => level,
         };
         let Person { body, .. } = &b.person;
@@ -527,28 +624,36 @@ pub(in super::super) fn drape(
             &body.marks,
             &body.joints,
             &Way {
-                dt: b.passed,
+                dt,
                 root: b.place.root,
                 facing: b.place.facing,
                 scale: b.place.scale,
                 ground: &ground,
             },
         );
-        let near = if portrait || pose.direction.awake {
+        let near = if portrait || pose.featured {
             0.0003_f32
+        } else if far {
+            0.006
         } else {
-            0.0025
+            // Nobody sees less than half a pixel.
+            (0.5 * pose.grain).clamp(0.0025, 0.006)
         };
         let moved = |(a, b): (&Vec3, &Vec3)| a.distance_squared(*b) > near * near;
         wool.stale = wool.shown.len() != wool.net.net().len()
             || wool.shown.iter().zip(wool.net.net()).any(moved);
+        if wool.stale {
+            wool.fold();
+        }
     });
-    for (_, mesh, mut wool) in &mut skirts {
+    for (_, _, mesh, mut wool) in &mut skirts {
         if wool.stale
             && let Some(mesh) = meshes.get_mut(&mesh.0)
         {
             wool.write(mesh);
-            wool.shown = wool.net.net().to_vec();
+            let Wool { net, shown, .. } = &mut *wool;
+            shown.clear();
+            shown.extend_from_slice(net.net());
             wool.stale = false;
         }
     }

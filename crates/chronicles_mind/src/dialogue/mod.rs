@@ -22,6 +22,7 @@ pub mod judge;
 pub mod lexicon;
 pub mod manipulate;
 pub mod news;
+pub mod options;
 pub mod passage;
 pub mod perform;
 pub mod reply;
@@ -364,6 +365,15 @@ pub struct Conversation {
     /// Total breakthrough affection granted so far in this conversation.
     #[serde(default)]
     pub conv_breakthrough: f32,
+    /// What made them come up to the player and speak first.
+    #[serde(default)]
+    pub overture: Option<crate::tie::Overture>,
+    /// A step they have asked the player for, until it is answered.
+    #[serde(default)]
+    pub offer: Option<touch::Touch>,
+    /// How the player has carried themselves before somebody above them.
+    #[serde(default)]
+    pub manners: crate::courtesy::Manners,
     turn: usize,
     recent: Vec<BTreeSet<String>>,
     ingratiating: Vec<bool>,
@@ -381,6 +391,21 @@ fn clip(text: &str, max: usize) -> String {
         Some((i, _)) => format!("{}…", &t[..i]),
         None => t.to_owned(),
     }
+}
+
+/// Whether a line says yes to what was asked.
+fn agrees(a: &Analysis) -> bool {
+    if a.negated {
+        return false;
+    }
+    const YES: &[&str] = &[
+        "ya", "iya", "mau", "boleh", "tentu", "setuju", "siap", "janji", "yes", "sure", "gladly",
+        "ayo", "baik", "baiklah", "ok", "oke", "okay", "terima", "kuterima", "pasti",
+    ];
+    a.has(crate::act::Act::Accept)
+        || crate::lang::tokenize(&a.text)
+            .iter()
+            .any(|t| YES.contains(&t.as_str()))
 }
 
 impl Conversation {
@@ -442,6 +467,7 @@ impl Conversation {
             passage: &Passage::default(),
         });
         Ok(Conversation {
+            manners: Default::default(),
             npc: npc.clone(),
             player,
             started: day,
@@ -459,6 +485,8 @@ impl Conversation {
             recent_tactics: Vec::new(),
             momentum: 0.0,
             conv_breakthrough: 0.0,
+            overture: None,
+            offer: None,
             turn: 0,
             recent: Vec::new(),
             ingratiating: Vec::new(),
@@ -491,6 +519,16 @@ impl Conversation {
             recent_tactics: &self.recent_tactics,
             momentum: self.momentum,
             conv_breakthrough: self.conv_breakthrough,
+            manners: self.manners,
+        }
+    }
+
+    /// The part of the next brief that is known before the player's line. A
+    /// voice reads it ahead, so that an answer begins sooner.
+    pub fn ahead(&self, society: &Society) -> String {
+        match (society.get(&self.npc), society.get(&self.player)) {
+            (Some(npc), Some(player)) => brief::ahead(society, self, npc, player),
+            _ => String::new(),
         }
     }
 
@@ -505,7 +543,19 @@ impl Conversation {
             .filter(|p| p.id != self.npc && p.id != self.player)
             .map(|p| (p.name.to_lowercase(), p.id.clone()))
             .collect();
-        let analysis = analyze(&text, society.era, self.lang, &npc.name, &names);
+        let mut analysis = analyze(&text, society.era, self.lang, &npc.name, &names);
+        // A yes to what they have asked for: they do it, and it counts.
+        if let Some(touch) = self.offer
+            && analysis.touch.is_none()
+            && agrees(&analysis)
+        {
+            // They came with it: the flower and the ring are theirs to give.
+            analysis.touch = Some(touch::Wish {
+                touch,
+                giver: Speaker::Npc,
+                open: false,
+            });
+        }
         self.weigh_up(society, npc, player, analysis)
     }
 
@@ -519,6 +569,26 @@ impl Conversation {
             ..analyze("", society.era, self.lang, &npc.name, &[])
         };
         self.weigh_up(society, npc, player, analysis)
+    }
+
+    /// The player bows without a word.
+    pub fn prepare_bow(&self, society: &Society) -> Prepared {
+        let npc = society.get(&self.npc).expect("conversation partner exists");
+        let player = society.get(&self.player).expect("player exists");
+        let analysis = Analysis {
+            bows: true,
+            acts: vec![(crate::act::Act::Greet, 1.0)],
+            gesture: self.lang.pick("bows deeply", "membungkuk hormat").to_owned(),
+            ..analyze("", society.era, self.lang, &npc.name, &[])
+        };
+        self.weigh_up(society, npc, player, analysis)
+    }
+
+    /// How many slips they still bear, from 0 to 1. `None` if nothing is owed.
+    pub fn grace(&self, society: &Society) -> Option<f32> {
+        let (npc, player) = (society.get(&self.npc)?, society.get(&self.player)?);
+        let bears = society.courtly(npc, player)?;
+        Some(crate::courtesy::Courtesy::left(self.manners.slips, bears))
     }
 
     fn weigh_up(
@@ -599,7 +669,22 @@ impl Conversation {
         let said = spoken
             .as_ref()
             .map(|s| {
-                let raw = clip(&s.reply, MAX_LINE);
+                let mut raw = clip(&s.reply, MAX_LINE);
+                if self.hushed(stance, &passage) {
+                    raw = reply::unasking(&raw, false);
+                }
+                // The voice does not always say that they are going.
+                if judgement.ends
+                    && let (Some(npc), Some(player)) =
+                        (society.get(&self.npc), society.get(&self.player))
+                    && !raw.trim().is_empty()
+                {
+                    let addr = reply::address(society, npc, player, analysis.lang);
+                    let seed = self.line_seed(society);
+                    if let Some(bye) = reply::goodbye(&raw, &addr, analysis.lang, seed) {
+                        raw = format!("{} {bye}", raw.trim_end());
+                    }
+                }
                 (
                     self.perform(society, stance, &passage, &raw, false),
                     clip(&s.gesture, 160),
@@ -619,10 +704,10 @@ impl Conversation {
         let (performance, mut gesture) = match said {
             Some(said) => said,
             None => {
-                let (text, gesture) = match group_fallback {
-                    Some((_, fb_raw)) => (fb_raw, String::new()),
-                    None => match thanks {
-                        Some(thanks) => thanks,
+                let (text, gesture) = match thanks {
+                    Some(thanks) => thanks,
+                    None => match group_fallback {
+                        Some((_, fb_raw)) => (fb_raw, String::new()),
                         None => {
                             let npc = society.get(&self.npc).expect("conversation partner exists");
                             let player = society.get(&self.player).expect("player exists");
@@ -662,14 +747,18 @@ impl Conversation {
         if let Some(i) = society.idx(&self.npc) {
             let is_player = society.player.as_ref() == Some(&self.player);
             let partner_name = player_name(society, &self.player);
+            let topical = society.without_names(&analysis.tokens);
             let p = &mut society.people[i];
-            if !judgement.stance.is_hostile()
+            // Small talk among the villagers is not worth telling others.
+            if is_player
+                && !analysis.shrugs
+                && !judgement.stance.is_hostile()
                 && judgement.felt() > -0.35
                 && let Some((label, depth)) = p.memory.develop_topic(
                     &self.player,
                     day,
                     &analysis.text,
-                    &analysis.tokens,
+                    &topical,
                     &reply,
                     is_player,
                 )
@@ -721,6 +810,9 @@ impl Conversation {
             self.ingratiating.remove(0);
         }
         self.patience -= judgement.patience_cost;
+        if let Some(c) = &judgement.court {
+            self.manners = c.after(self.manners, self.turn);
+        }
         self.turn += 1;
         self.conv_breakthrough += judgement.breakthrough;
         if let Some(m) = &judgement.manipulation {
@@ -768,6 +860,7 @@ impl Conversation {
                 self.patience = self.patience.max(1.0);
             }
             None => {
+                self.pressed_turns = 0;
                 if judgement.ends && !judgement.news.as_ref().is_some_and(|n| n.leaves()) {
                     self.reluctant = true;
                 }
@@ -829,7 +922,76 @@ impl Conversation {
             stance,
             passage,
         };
+        let raw = &self.freshly(raw, open);
+        // What is still being said is the voice's; the whole of it went
+        // through the same in [`Conversation::commit`].
+        let raw = &if open && self.hushed(stance, passage) {
+            reply::unasking(raw, true)
+        } else {
+            raw.clone()
+        };
         perform::plan(&who, raw, self.line_seed(society) ^ 0x5CE4_E5EE, open)
+    }
+
+    /// Whether they ask nothing now: they did so just before, the other one
+    /// has nothing to say to it, or they are going. A talk is no interview,
+    /// and a small voice does not keep to that by itself. In a quarrel, or
+    /// where somebody needs help, people do ask again.
+    fn hushed(&self, stance: Stance, passage: &Passage) -> bool {
+        let presses = stance.is_hostile()
+            || matches!(
+                stance,
+                Stance::Suspicious | Stance::Shaken | Stance::Caring | Stance::Afraid
+            );
+        if passage.hurry || presses {
+            return false;
+        }
+        let last = |who: fn(&Speaker) -> bool| self.lines.iter().rev().find(|l| who(&l.speaker));
+        stance == Stance::Leaving
+            || last(|s| *s == Speaker::Npc).is_some_and(|l| reply::asks(&l.text))
+            || last(|s| *s != Speaker::Npc).is_some_and(|l| analyze::shrugs(&l.text))
+    }
+
+    /// A small voice begins every reply with the same little word. Nobody
+    /// talks like that, so it is left out.
+    fn freshly(&self, raw: &str, open: bool) -> String {
+        const LITTLE: &[&str] = &["maka", "jadi", "nah", "lalu", "so", "then", "well"];
+        // Behind the faces it begins with.
+        let mut at = 0;
+        loop {
+            let rest = &raw[at..];
+            let skipped = rest.len() - rest.trim_start().len();
+            at += skipped;
+            match (raw[at..].starts_with('['), raw[at..].find(']')) {
+                (true, Some(end)) => at += end + 1,
+                (true, None) => return raw.to_owned(),
+                _ => break,
+            }
+        }
+        let rest = &raw[at..];
+        let len = rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len());
+        let word = rest[..len].to_lowercase();
+        if open && len == rest.len() && !word.is_empty() {
+            // It may still become one of them.
+            let may = LITTLE.iter().any(|w| w.starts_with(&word));
+            return raw[..if may { at } else { raw.len() }].to_owned();
+        }
+        let last = self.lines.iter().rev().find(|l| l.speaker == Speaker::Npc);
+        let again = last.is_some_and(|l| {
+            crate::lang::tokenize(&l.text).first().is_some_and(|w| *w == word)
+        });
+        if !LITTLE.contains(&word.as_str()) || !(again || word == "maka") {
+            return raw.to_owned();
+        }
+        let after = rest[len..].trim_start_matches([',', ' ']);
+        let mut left = after.chars();
+        match left.next() {
+            Some(c) if c.is_alphabetic() => {
+                format!("{}{}{}", &raw[..at], c.to_uppercase(), left.as_str())
+            }
+            Some(_) => format!("{}{after}", &raw[..at]),
+            None => raw[..at].to_owned(),
+        }
     }
 
     /// The player's line may answer what the listener asked, and may keep a
@@ -862,6 +1024,15 @@ impl Conversation {
         out
     }
 
+    /// They have come over for this.
+    pub fn comes_for(&mut self, overture: crate::tie::Overture) {
+        self.overture = Some(overture);
+        self.offer = match overture {
+            crate::tie::Overture::Asks(touch) => Some(touch),
+            _ => None,
+        };
+    }
+
     /// Set the favour this listener is about to ask for, recorded with
     /// [`crate::favour::raise`].
     pub fn ask_for(&mut self, favour: u64) {
@@ -887,6 +1058,9 @@ impl Conversation {
         let Some(npc) = society.get(&self.npc) else {
             return Stance::Polite;
         };
+        if let Some(o) = self.overture {
+            return o.stance();
+        }
         if let Some(h) = self.accuses(society) {
             return among::attitude(npc, h);
         }
@@ -907,7 +1081,11 @@ impl Conversation {
             .favour
             .and_then(|id| crate::favour::get(society, id))
             .map(|f| f.plea.clone());
-        let asks = self.accuses(society).cloned();
+        let overture = self.overture;
+        let asks = self
+            .accuses(society)
+            .filter(|_| overture.is_none())
+            .cloned();
         let npc = society.get(&self.npc).expect("conversation partner exists");
         let player = society.get(&self.player).expect("player exists");
         let stance = self.opens(society);
@@ -928,6 +1106,12 @@ impl Conversation {
                 let (text, gesture) = match &plea {
                     Some(plea) => {
                         crate::favour::opening_line(society, npc, player, plea, self.lang)
+                    }
+                    None if overture.is_some() => {
+                        let addr = reply::address(society, npc, player, self.lang);
+                        let seed = self.line_seed(society);
+                        let line = overture.map_or("", |o| o.line(self.lang, seed));
+                        (line.replace("{a}", &addr), String::new())
                     }
                     None => {
                         let addr = reply::address(society, npc, player, self.lang);
@@ -971,6 +1155,7 @@ impl Conversation {
             gesture,
             stance,
             judgement: Judgement {
+                court: None,
                 acts: match &asks {
                     Some(_) => vec![Act::Ask],
                     None => vec![Act::Greet, Act::Request],
@@ -1207,6 +1392,7 @@ impl Conversation {
                 }
                 Effect::Claim(claim) => self.claim(society, i, claim),
                 Effect::Admit(claim) => self.admit(society, claim),
+                Effect::Tie(tie) => crate::tie::bind(society, &self.npc, &player, *tie),
                 Effect::Romance(r) => {
                     society.people[i].bond(&player).romance = *r;
                     if matches!(r, Romance::Courting | Romance::Betrothed) {

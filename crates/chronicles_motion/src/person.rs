@@ -10,12 +10,15 @@ use crate::{
     gait::Way,
     hand::{Hang, Hold},
     marks::Marks,
-    math::{Spring, bell, lerp, signed, smooth, swell, unit, wander},
+    math::{Spring, bell, lerp, signed, smooth, swell, turn, unit, wander},
     pose::{Digits, Joints},
     rig::Skeleton,
     together::{self, Deed, Me, Partner, Seen, With},
 };
 use glam::{Quat, Vec2, Vec3};
+
+mod inflection;
+pub use inflection::Reach;
 
 /// How a feeling sits in a body that is not doing anything about it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,6 +72,8 @@ impl Mood {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Ask {
     pub mood: Mood,
+    /// Seek warmth with free hands. Fear can cause a tremor without this.
+    pub chilled: bool,
     /// Something to do, how strongly and by which seed, and how long ago it
     /// began. `None` lets the person just stand or walk.
     pub act: Option<Doing>,
@@ -91,10 +96,18 @@ pub struct Ask {
     pub look: Option<Vec3>,
     /// The shoulder of somebody who lies there, in the world.
     pub lies: Option<Vec3>,
+    /// A world-space hand target. The normal pose interpolator owns the
+    /// approach and release, even when the target changes while speaking.
+    pub reach: Option<Reach>,
     /// The face's own nod, turn and tilt.
     pub nod: Vec3,
+    /// The way they are to face in the end, in the world, if they are still
+    /// on their way round to it.
+    pub bound: Option<f32>,
     /// Optional neural/LLM motion drive. `None` keeps pure procedural control.
     pub neural: Option<crate::neural::NeuralDrive>,
+    /// They sit on something that carries them.
+    pub seat: Option<crate::seat::Seat>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,9 +138,12 @@ const STEPS: u32 = 16;
 /// What somebody is about: a thing of their own, or one with somebody.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum About {
+    Reach,
     Act(Act),
     Deed(Deed),
     Down,
+    /// On a seat, and which kind of one.
+    Seat(bool),
 }
 
 /// A person's own way of standing and walking.
@@ -140,6 +156,10 @@ struct Habit {
     fore: f32,
     stoop: f32,
     swing: f32,
+    /// How much hips and shoulders sway in a walk, and how much shorter or
+    /// longer than anybody else's their steps are.
+    sway: f32,
+    step: f32,
     carry: f32,
     /// How much there is to carry and how old they are, both 0 to 1. The body
     /// is another one from one day to the next, the bearing never.
@@ -166,6 +186,7 @@ pub struct Person {
     mood: Mood,
     speaking: f32,
     stress: Spring<f32>,
+    inflection: inflection::Inflection,
     /// The last of the tears, and how much of them there is.
     tears: (Beat, f32),
     /// What the act shook last, and what an act that was broken off has left
@@ -208,6 +229,12 @@ pub struct Person {
     pub hair: Strands,
     /// Lazy per-person 30 Hz neural animation stepper (only allocated when used).
     neural: Option<crate::neural::NeuralStepper>,
+    /// What drove it last, for when nothing does any more and it fades.
+    drive: crate::neural::NeuralDrive,
+    /// How still they hold for somebody they touch, 0 to 1.
+    hush: f32,
+    /// Whether they walked in the last frame.
+    walked: bool,
 }
 
 impl Person {
@@ -222,7 +249,9 @@ impl Person {
             out: [-(0.13 + 0.09 * u(3)), 0.13 + 0.09 * u(4)],
             fore: 0.03 * signed(seed, 205),
             stoop: 0.030 * signed(seed, 206),
-            swing: 1. + 0.22 * signed(seed, 207),
+            swing: 1. + 0.26 * signed(seed, 207),
+            sway: if broad { 0.92 } else { 1.18 } + 0.22 * signed(seed, 211),
+            step: 0.05 * signed(seed, 212),
             carry: 0.02 * signed(seed, 208),
             heavy: skeleton.weight.max(0.),
             old: skeleton.old,
@@ -240,6 +269,7 @@ impl Person {
             mood: Mood::default(),
             speaking: 0.,
             stress: Spring::default(),
+            inflection: inflection::Inflection::default(),
             tears: (Beat::default(), 0.),
             shook: Shake::default(),
             ebb: (Shake::default(), 9.),
@@ -262,6 +292,9 @@ impl Person {
             full: 0.,
             hair: Strands::default(),
             neural: None,
+            drive: crate::neural::NeuralDrive::default(),
+            hush: 0.,
+            walked: false,
         }
     }
 
@@ -305,6 +338,11 @@ impl Person {
     /// Whether it is in the middle of something.
     pub fn busy(&self) -> bool {
         self.about.0.is_some()
+    }
+
+    /// How far they are out of breath, from running or from a load, 0 to 1.
+    pub fn winded(&self) -> f32 {
+        self.winded
     }
 
     /// The hand this person writes and strikes with: 0 the right, 1 the left.
@@ -361,6 +399,7 @@ impl Person {
         let (heavy, old) = (self.habit.heavy, self.habit.old);
         let strides = self.body.walker.amount;
         let down = ask.down.filter(|d| with.is_none() && !d.over());
+        let seat = ask.seat.filter(|_| with.is_none() && down.is_none());
         let awake = down.map_or(1., |d| d.awake());
         // Whoever has fainted feels nothing.
         self.pang = if ask.still || awake < 0.3 {
@@ -370,7 +409,12 @@ impl Person {
         };
         // It takes a while until they pant, and longer until they do not.
         let runs = self.body.walker.running();
-        let (much, takes) = if runs > 0.5 { (1., 5.) } else { (0., 13.) };
+        let bears = ask.act.is_some_and(|d| d.act.afoot());
+        let (much, takes) = match () {
+            () if runs > 0.5 => (1., lerp(5., 3.2, self.body.walker.sprinting())),
+            () if bears => (0.35 + 0.25 * strides, 9.),
+            () => (0., 13.),
+        };
         self.winded += (much - self.winded) * (1. - (-dt / takes).exp());
         // Pain and weakness make the breath quick and flat. A stab stops it.
         let air = Air {
@@ -405,29 +449,67 @@ impl Person {
         };
         let walking = self.body.walker.walking();
         let marks = self.body.marks.clone();
-        let doing = ask
-            .act
-            .filter(|d| (!walking || d.act == Act::DragLog) && with.is_none() && down.is_none());
+        let doing = ask.act.filter(|d| {
+            // Who runs needs both arms for it.
+            (!walking || d.act.afoot() || d.act.strolls() && runs < 0.5 || d.act.fences())
+                && with.is_none()
+                && down.is_none()
+                && seat.is_none()
+        });
         // Who goes hand in hand does with the rest of the body what they
         // would do anyway.
         let along = with.is_some_and(|w| w.common.deed == Deed::HandInHand);
         // Nobody shifts to the other leg in the middle of doing something.
         let held = (doing.is_some() || with.is_some() && !along) && self.about.0.is_some();
         let mut about = (None, 0);
+        // Eyes that have a turn to go ahead of do not stray meanwhile.
+        let turns = ask
+            .bound
+            .is_some_and(|to| turn(way.facing, to).abs() > 0.15);
+        // Two whose faces or hands meet hold still for each other, and nobody
+        // lets the head stray over a wound or a blade.
+        let hush = if with.is_some() && !along { 1. } else { 0. };
+        self.hush += (hush - self.hush) * (1. - (-6. * dt).exp());
+        let hush = self.hush;
         if !ask.still && down.is_none() {
-            about.1 = self.idle(&marks, &mood, walking, held, &mut a);
+            let looks = ask.look.is_none() && !turns;
+            let mut drifts = sh;
+            about.1 = self.idle(&marks, &mood, (walking, looks), held, &mut a, &mut drifts);
+            sh.head = drifts.head.lerp(sh.head, hush);
         }
         // Whoever has nothing to do sighs, rolls a stiff shoulder or neck,
         // looks about and rocks on the soles.
-        let free = !(ask.still || held || walking || doing.is_some());
-        let free = free && with.is_none() && down.is_none() && !speaking && self.rest > 1.5;
+        let free = !(ask.still || turns || held || walking || doing.is_some());
+        let free = free && with.is_none() && down.is_none() && seat.is_none();
+        let free = free && !speaking && self.rest > 1.5;
         let free = free && ail.pain.max(ail.weak) < 0.3 && ask.weeping.is_none();
-        let bored = if free { 1. } else { 0. };
+        let bored = if free && !ask.chilled { 1. } else { 0. };
         self.bored += (bored - self.bored) * (1. - (-2.5 * dt).exp());
         if self.bored > 0.003 {
             let looks = ask.look.is_none();
             self.habit
                 .whims(self.clock, self.bored, looks, &mood, &mut a, &mut sh);
+        }
+        // Let the normal pose interpolator wrap each hand around the
+        // opposite arm and release both hands when a task or a step begins.
+        // Keep a separate idle identity, so a weight shift cannot restart it.
+        if ask.chilled
+            && !ask.still
+            && !walking
+            && !held
+            && doing.is_none()
+            && with.is_none()
+            && down.is_none()
+            && seat.is_none()
+            && ask.reach.is_none()
+            && ask.cough.is_none()
+            && ask.weeping.is_none()
+            && self.rest > 0.0
+        {
+            act::arms_folded(&mut a, &marks, self.habit.hand);
+            a.chest.x += 0.09 * mood.closed;
+            a.neck.x += 0.07 * mood.closed;
+            about.1 = u32::MAX;
         }
         let mut pace = Pace::of(if walking || self.body.walker.amount > 0.3 {
             0.55
@@ -439,7 +521,17 @@ impl Person {
         } else {
             awake
         };
-        self.posture(&mood, live, sh.breath, &mut a, &mut sh);
+        let mut lives = sh;
+        self.posture(&mood, live, sh.breath, &mut a, &mut lives);
+        // Of all that only the shivering is left.
+        lives.waist = lives.waist.lerp(sh.waist, hush);
+        lives.head.x = lerp(lives.head.x, sh.head.x, hush);
+        sh = lives;
+        if ask.look.is_none() {
+            // Eyes that nothing holds go where the spirits are: a bowed head
+            // is not kept level, and neither is a proud one.
+            a.look *= 1. - 0.62 * mood.droop.max(-0.7 * mood.droop).clamp(0., 1.);
+        }
         let hand = ail.uses(self.habit.hand);
         // Who holds a hurt arm goes to where that one is bound for.
         let arms = ail::Arms::seen(&self.body.skeleton, &self.body.meant);
@@ -469,6 +561,26 @@ impl Person {
         for (now, sore) in self.body.walker.limp.iter_mut().zip(ail.limp()) {
             *now += (sore - *now) * (1. - (-2. * dt).exp());
         }
+        // Lead with the eyes and neck. The ribs settle later and the
+        // shoulders follow the actual stance, never a separate walk clock.
+        let free = !ask.still
+            && down.is_none()
+            && with.is_none()
+            && tends == 0
+            && ask.cough.is_none()
+            && ask.weeping.is_none()
+            && doing.is_none_or(|d| d.act == Act::Tell);
+        self.inflection.step(
+            &mut a,
+            inflection::Input {
+                free,
+                way: &way,
+                ask,
+                stress,
+                hand: self.habit.hand,
+                gait: &self.body.walker,
+            },
+        );
         // Who gives a word weight gives it with the head and the back.
         sh.head.x += 0.034 * stress;
         sh.chest.x += 0.008 * stress;
@@ -486,9 +598,8 @@ impl Person {
         let mut size = 1.;
         let calm = sh;
         if let Some(d) = doing {
-            let (with_d, sh_d, m, held, over) = self.eval_doing(
-                d, &a, &sh, &marks, arms, ail, hand, ask, &way, stress,
-            );
+            let (with_d, sh_d, m, held, over) =
+                self.eval_doing(d, &a, &sh, &marks, arms, ail, hand, ask, &way, stress);
             if over {
                 self.done = Some(d.turn);
                 if self.about.0.is_some() {
@@ -529,6 +640,13 @@ impl Person {
         } else if let Some(fall) = fell {
             pace = Pace::of(1.4);
             self.risen = fall.risen();
+        }
+        if let Some(seat) = &seat {
+            seat.take(&self.body.skeleton, &mut a);
+            pace = Pace::of(0.32);
+            size = 0.6;
+            about = (Some((About::Seat(seat.reins), 0)), 0);
+            tends = 0;
         }
         // Until their root is put there they stand beside it.
         if let Some(off) = self.risen {
@@ -604,8 +722,14 @@ impl Person {
         }
         // Nobody takes long steps with somebody in the arms.
         let load = with.is_some_and(|w| w.common.deed == Deed::Carry && w.part == 0)
-            || doing.is_some_and(|d| d.act == Act::DragLog);
-        let short = if load { 0.16 } else { 0. } + 0.20 * ail.weak.max(old) + 0.07 * heavy;
+            || doing.is_some_and(|d| d.act.afoot());
+        // Low spirits drag the feet, high ones stride out.
+        let short = if load { 0.16 } else { 0. }
+            + 0.20 * ail.weak.max(old)
+            + 0.07 * heavy
+            + if with.is_none() { self.habit.step } else { 0. }
+            + 0.13 * mood.droop.clamp(-0.4, 1.)
+            + 0.04 * mood.closed;
         self.body.walker.short += (short - self.body.walker.short) * (1. - (-3. * dt).exp());
         self.body.walker.wide = 0.026 * heavy + 0.014 * old;
         self.body.walker.old = old;
@@ -636,13 +760,26 @@ impl Person {
         if !walking {
             hipshot(&mut a, size * (1. - 0.45 * old));
         }
-        if let Some(drive) = ask.neural
+        // What nobody asks for any more fades. It does not stop.
+        let shows = self.neural.as_ref().is_some_and(|n| n.shows());
+        let drive = match ask.neural.filter(|d| d.blend > 0.01) {
+            Some(d) => {
+                self.drive = d;
+                Some(d)
+            }
+            None => shows.then_some(crate::neural::NeuralDrive {
+                blend: 0.,
+                talking: false,
+                ..self.drive
+            }),
+        };
+        if let Some(drive) = drive
             && !ask.still
             && down.is_none()
             && with.is_none()
             && !walking
             && tends == 0
-            && drive.blend > 0.01
+            && !doing.is_some_and(|d| d.act.by_hand())
         {
             let stepper = self.neural.get_or_insert_with(|| {
                 crate::neural::NeuralStepper::new(
@@ -665,15 +802,27 @@ impl Person {
         } else if let Some(stepper) = &mut self.neural {
             stepper.reset();
         }
+        if let Some(reach) = ask.reach.filter(|_| free && doing.is_none()) {
+            let (kind, timing) = reach.pose(&mut a, &way, hand);
+            about = (Some((About::Reach, kind)), 0);
+            pace = timing;
+        }
         for (side, digits) in a.digits.iter_mut().enumerate() {
             *digits = digits.alive(self.habit.seed, side, self.clock, awake);
             digits.limit();
         }
         let past = self.past;
         let (new, tended) = (about != self.about, tends != self.tends);
-        self.round_the_side(&mut a, new || tended);
+        // Hands that swing an axe have a way of their own over the shoulder.
+        let strikes = |about: Option<(About, u32)>| matches!(about, Some((About::Act(act), _)) if act.strikes());
+        if strikes(about.0) {
+            (self.side, self.past) = ([1; 2], [false; 2]);
+        } else {
+            self.round_the_side(&mut a, new || tended);
+        }
         if past != self.past && self.past != [false; 2] {
-            pace = Pace::of(0.70);
+            // Somebody else waits for the hand: it comes round quicker.
+            pace = Pace::of(if with.is_some() && !along { 0.42 } else { 0.70 });
         } else if !tended && tends > 0 {
             // A hand on a wound or before the mouth stays there, whatever
             // the rest turns to.
@@ -700,22 +849,43 @@ impl Person {
                 pace = pace.hand(k, 0., 0.37);
             }
         }
-        if new && !tended && with.is_none() && down.is_none() {
+        // One blow after another keeps the time of the axe.
+        let again = strikes(self.about.0) && strikes(about.0);
+        if new && !tended && with.is_none() && down.is_none() && !again {
             let incoming_urgent = matches!(about.0, Some((About::Act(act), _)) if urgent_act(act));
-            if self.about.0.is_some() && about.0.is_some() && self.about.0 != about.0 && !incoming_urgent {
+            if self.about.0.is_some()
+                && about.0.is_some()
+                && self.about.0 != about.0
+                && !incoming_urgent
+            {
                 pace = pace.morphism(self.habit.hand, 0.58);
             } else if self.about.0.is_some() && about.0.is_none() {
                 pace = pace.morphism(self.habit.hand, 1.05);
             }
         }
         if with.is_none() && !tended {
-            pace = pace.slower(1. + 0.28 * old + 0.08 * heavy);
+            let hands = pace.hands;
+            // What is done with little feeling is done without haste.
+            let calm = doing.map_or(0., |d| {
+                f32::from(u8::from(d.act.strolls())) * (0.9 - d.strength).clamp(0., 0.6)
+            });
+            pace = pace.slower(1. + 0.28 * old + 0.08 * heavy + 0.45 * calm);
+            if strikes(about.0) {
+                pace.hands = hands;
+            }
         }
+        // Whoever sets off or stops in the middle of something goes on with
+        // it, but stands or walks another way from there on. What two do
+        // together keeps its own time.
+        let sets_off = walking != self.walked && with.is_none() && down.is_none();
         if !self.started {
             self.started = true;
         } else if new || tended || past != self.past {
             self.body.turn_to(&a, &pace);
+        } else if sets_off {
+            self.body.turn_to(&a, &Pace::of(0.75).keep(0).keep(1));
         }
+        self.walked = walking;
         self.about = about;
         self.tends = tends;
         self.rest = if walking || about.0.is_some() || tends > 0 {
@@ -726,6 +896,12 @@ impl Person {
         self.full = sh.breath;
         self.hair = a.hair;
         let lively = mood.vigour;
+        // Nobody who is bowed or tense lets the hips go.
+        let sway = self.habit.sway
+            * (1. - 0.30 * mood.droop.clamp(-0.6, 1.))
+            * (1. - 0.35 * mood.tense)
+            * (1. - 0.4 * old);
+        let ahead = ask.bound.map_or(0., |to| turn(way.facing, to)) * awake * (1. - close);
         // Two who hold each other have settled how both of them stand.
         let stoop = (1. - close)
             * (self.habit.stoop
@@ -754,6 +930,8 @@ impl Person {
                     * (1. - 0.32 * old)
                     * (1. - 0.12 * heavy),
                 stoop: self.stoop,
+                sway: sway.clamp(0.4, 1.6),
+                ahead,
                 beside: near.then_some(&beside),
             },
         );
@@ -925,9 +1103,14 @@ impl Person {
             a.waist.x += 0.003 * sway_b * k;
             a.chest.y += 0.004 * sway_c * k;
             a.head += Vec3::new(0.005 * sway_b, 0.006 * sway_a, 0.004 * sway_c) * k;
-            let b_float = (breath - 0.5) * 0.012 * live;
-            a.shrug(b_float, -0.004 * b_float);
         }
+        // Every breath lifts the shoulders and tips the head back a little,
+        // and in somebody out of breath the whole back heaves with it.
+        let heave = breath - 0.25;
+        let hard = self.winded;
+        a.shrug((0.012 + 0.075 * hard) * heave, -0.03 * hard * heave);
+        sh.head.x -= (0.018 + 0.05 * hard) * heave;
+        sh.waist.x -= (0.008 + 0.05 * hard) * heave;
         // Old hands and an old head are never quite still.
         let old = smooth((self.habit.old - 0.45) / 0.55);
         if old > 0. {
@@ -936,8 +1119,16 @@ impl Person {
             sh.arms[0][1] += 0.014 * shake(262);
             sh.arms[1][1] += 0.014 * shake(263);
         }
-        let s = m.shiver * wander(self.habit.seed, 260, self.clock, 9.5);
+        // Brief uneven bouts through the shoulder girdle. Keep hips,
+        // planted feet and the target of the gaze out of the tremor.
+        let s = if m.shiver > 0. {
+            let burst = wander(self.habit.seed, 264, self.clock, 1.4);
+            m.shiver * wander(self.habit.seed, 260, self.clock, 9.5) * (1. + burst)
+        } else {
+            0.
+        };
         sh.head.y += 0.008 * s;
+        sh.chest.x += 0.012 * s;
         sh.girdle[0][0] += 0.014 * s;
         sh.girdle[1][0] += 0.013 * s;
         sh.arms[0][1] += 0.02 * s;
@@ -946,23 +1137,50 @@ impl Person {
 
     /// Standing about: the weight goes from one leg to the other now and
     /// then, and every few times the hands find somewhere else to be.
-    fn idle(&mut self, marks: &Marks, mood: &Mood, walking: bool, held: bool, a: &mut Aim) -> u32 {
+    fn idle(
+        &mut self,
+        marks: &Marks,
+        mood: &Mood,
+        (walking, looks): (bool, bool),
+        held: bool,
+        a: &mut Aim,
+        sh: &mut Shake,
+    ) -> u32 {
         let h = &self.habit;
         let seed = h.seed;
         let t = self.clock;
         let live = |key: u64, rate: f32| wander(seed, 300 + key, t, rate);
         // Nobody stands like a post: the whole body drifts a little.
-        a.lean(0.010 * live(1, 0.22));
-        a.bend(0.010 * live(2, 0.17));
-        a.head += Vec3::new(
-            0.022 * live(3, 0.30),
-            0.035 * live(4, 0.24),
-            0.018 * live(5, 0.2),
+        a.lean(0.016 * live(1, 0.22));
+        a.bend(0.015 * live(2, 0.17));
+        // The head is held up against all of that and has a life of its own.
+        let free = if looks { 1. } else { 0.3 };
+        sh.head += Vec3::new(
+            0.024 * live(3, 0.30),
+            0.060 * live(4, 0.24) * free,
+            0.026 * live(5, 0.2),
         );
         if walking {
+            // Somebody on their way looks about: at a door, at whoever goes
+            // by, at the sky. Whoever is low looks at the ground instead.
+            if looks {
+                let long = 5. + 4. * f64::from(unit(seed, 231));
+                let n = (t / long).floor();
+                let draw = |k: u64| unit(seed ^ 0x3a1c, (31 * k).wrapping_add(n as u64));
+                let x = (t - n * long) as f32;
+                let there = bell((x - 2.3) / (0.55 + 0.35 * draw(1)));
+                let side = if draw(2) < 0.5 { 1. } else { -1. };
+                // In a bend the eyes are needed where it leads.
+                let keen = (1. - 0.6 * mood.droop.max(0.))
+                    * (0.35 + 0.65 * draw(3))
+                    * (1. - self.body.rounds());
+                sh.head.y += side * 0.62 * keen * there;
+                a.chest.y += side * 0.07 * keen * there;
+                sh.head.x += (0.16 * draw(4) - 0.10) * there;
+            }
             return 1;
         }
-        let long = 7.5 + 3. * f64::from(unit(seed, 210));
+        let long = 5.8 + 3.2 * f64::from(unit(seed, 210));
         let knot = |k: i64| {
             let own = f64::from(signed(seed, 2000_u64.wrapping_add_signed(k)));
             (k as f64 + 0.32 * own) * long
@@ -989,7 +1207,9 @@ impl Person {
         } else {
             side * (0.50 + 0.36 * draw(3))
         };
-        a.weight = w;
+        // Even on one leg the hips are always on their way somewhere.
+        a.weight = w + 0.07 * live(6, 0.35);
+        a.toward += 0.10 * live(7, 0.28);
         let free = usize::from(w < 0.);
         let sx = bone::sign(free);
         a.feet[free] += Vec2::new(sx * 0.018, 0.035 + 0.045 * draw(4));
@@ -1002,6 +1222,7 @@ impl Person {
         // takes a hand from the front of the body straight to the back.
         let calm = mood.tense < 0.4
             && mood.droop < 0.5
+            && self.speaking <= 0.
             && self.rest > 1.8
             && t - knot(3 * place - 1) > 1.2;
         let (hip, clasp, back, hold, fold) = if self.body.skeleton.broad {
@@ -1054,13 +1275,13 @@ impl Habit {
         self.old += (s.old - self.old) * t;
     }
 
-    /// The small things of somebody who only stands there: one every ten
+    /// The small things of somebody who only stands there: one every eight
     /// seconds or so, each beginning and ending in nothing.
     fn whims(&self, clock: f64, much: f32, looks: bool, mood: &Mood, a: &mut Aim, sh: &mut Shake) {
-        let long = 9. + 4. * f64::from(unit(self.seed, 230));
+        let long = 7. + 3.5 * f64::from(unit(self.seed, 230));
         let n = (clock / long).floor();
         let draw = |k: u64| unit(self.seed ^ 0xb0ed, (31 * k).wrapping_add(n as u64));
-        let t = (clock - n * long) as f32 - 0.4 - 3.2 * draw(1);
+        let t = (clock - n * long) as f32 - 0.3 - 1.2 * draw(1);
         let side = if draw(2) < 0.5 { 1. } else { -1. };
         let k = usize::from(side < 0.);
         let much = much * (0.75 + 0.5 * draw(3));
@@ -1121,6 +1342,8 @@ impl Habit {
         let mut hands = [Hang::default(); 2];
         for (k, h) in hands.iter_mut().enumerate() {
             h.elbow += 0.05 * signed(self.seed, 220 + k as u64) + 0.16 * old + 0.06 * heavy;
+            h.out += 0.055;
+            h.elbow += 0.07;
             h.inward += 0.06 * signed(self.seed, 222 + k as u64);
             h.roll += 0.10 * signed(self.seed, 224 + k as u64);
         }

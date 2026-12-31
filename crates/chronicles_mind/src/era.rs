@@ -17,6 +17,36 @@ pub enum Era {
     Modern,
 }
 
+/// The three ages the game is played in. Every [`Era`] belongs to one of them:
+/// it says which look things have and which eras are offered for a new world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Age {
+    #[default]
+    Stone,
+    Classical,
+    Medieval,
+}
+
+impl Age {
+    pub const ALL: [Age; 3] = [Age::Stone, Age::Classical, Age::Medieval];
+
+    /// The era a new world of this age starts in.
+    pub fn era(self) -> Era {
+        match self {
+            Age::Stone => Era::Paleolithic,
+            Age::Classical => Era::Classical,
+            Age::Medieval => Era::Medieval,
+        }
+    }
+
+    pub fn name(self) -> Bi {
+        match self {
+            Age::Stone => Bi::new("Stone Age", "Zaman Batu"),
+            _ => self.era().name(),
+        }
+    }
+}
+
 /// How value changes hands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Currency {
@@ -56,6 +86,16 @@ impl Era {
         Era::Industrial,
         Era::Modern,
     ];
+
+    /// The age this era is played as. The eras between them stay in the world:
+    /// older saves and `--era` still know all ten.
+    pub fn age(self) -> Age {
+        match self {
+            Era::Paleolithic | Era::Neolithic => Age::Stone,
+            Era::BronzeAge | Era::IronAge | Era::AxialAge | Era::Classical => Age::Classical,
+            Era::Medieval | Era::Renaissance | Era::Industrial | Era::Modern => Age::Medieval,
+        }
+    }
 
     pub fn index(self) -> u8 {
         self as u8
@@ -420,6 +460,14 @@ pub fn distance_words(tech: &Technology, era: Era, lang: Lang) -> &'static str {
 mod tests {
     use super::*;
     use crate::lang::tokenize;
+
+    #[test]
+    fn three_ages_are_played_and_no_era_is_lost() {
+        for age in Age::ALL {
+            assert_eq!(age.era().age(), age);
+        }
+        assert!(Era::ALL.windows(2).all(|w| w[0].age() <= w[1].age()));
+    }
 
     #[test]
     fn eras_are_ordered_and_anachronisms_are_relative() {

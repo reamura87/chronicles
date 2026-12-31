@@ -12,6 +12,7 @@ chronicles_core = { path = "../../crates/chronicles_core" }
 chronicles_ids = { path = "../../crates/chronicles_ids" }
 chronicles_mind = { path = "../../crates/chronicles_mind" }
 chronicles_speech = { path = "../../crates/chronicles_speech" }
+chronicles_horse = { path = "../../crates/chronicles_horse" }
 chronicles_motion = { path = "../../crates/chronicles_motion" }
 chronicles_voice = { path = "../../crates/chronicles_voice" }
 chronicles_sim = { path = "../../crates/chronicles_sim" }

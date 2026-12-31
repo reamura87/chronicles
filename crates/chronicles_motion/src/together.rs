@@ -25,9 +25,11 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 mod along;
 mod carry;
+mod court;
 mod kiss;
 mod stab;
 pub use along::Escort;
+pub use court::{Gift, gift, round};
 pub use kiss::{Face, face};
 pub use stab::{ARMED, BLADE, Thrust, knife, wound};
 
@@ -45,10 +47,21 @@ pub enum Deed {
     Carry,
     /// With a knife. Nothing two have agreed on.
     Stab,
+    HighFive,
+    Pinky,
+    /// A flower is held out, taken and smelled.
+    Flower,
+    /// Both hands held, eye to eye.
+    Avow,
+    /// On one knee, with a ring.
+    Ring,
+    Vows,
+    Dance,
+    Foreheads,
 }
 
 impl Deed {
-    pub const ALL: [Deed; 9] = [
+    pub const ALL: [Deed; 17] = [
         Deed::Handshake,
         Deed::Salim,
         Deed::Hug,
@@ -58,6 +71,14 @@ impl Deed {
         Deed::HandInHand,
         Deed::Carry,
         Deed::Stab,
+        Deed::HighFive,
+        Deed::Pinky,
+        Deed::Flower,
+        Deed::Avow,
+        Deed::Ring,
+        Deed::Vows,
+        Deed::Dance,
+        Deed::Foreheads,
     ];
 
     pub fn kiss(self) -> bool {
@@ -75,7 +96,8 @@ impl Deed {
     pub fn begins(self) -> f32 {
         match self {
             Deed::Hug => 0.42,
-            Deed::KissCheek | Deed::KissBrow | Deed::KissLips => 0.30,
+            Deed::KissCheek | Deed::KissBrow | Deed::KissLips | Deed::Foreheads => 0.30,
+            Deed::Dance => 0.25,
             Deed::HandInHand => 0.35,
             Deed::Stab => 0.45,
             _ => 0.10,
@@ -192,6 +214,7 @@ impl Plan {
         match c.deed {
             Deed::Carry => [0., -FRAC_PI_2],
             Deed::Stab => stab::turned(c),
+            Deed::Dance => court::turned(c),
             _ => [0.; 2],
         }
     }
@@ -212,6 +235,7 @@ impl Common {
                 Deed::HandInHand => 1.45,
                 Deed::Carry => f32::INFINITY,
                 Deed::Stab => Thrust::of(self).free,
+                _ => 1.2,
             };
         }
         let (w, u) = (self.warmth, self.u(0));
@@ -219,9 +243,12 @@ impl Common {
             Deed::Handshake => 2.1 + 0.9 * w + 0.3 * u,
             Deed::Salim => 3.35 + 0.4 * u,
             Deed::Hug => 2.4 + 2.6 * w + 0.8 * u + 5. * self.comfort,
-            Deed::KissCheek | Deed::KissBrow | Deed::KissLips => kiss::Beats::of(self).end(),
+            Deed::KissCheek | Deed::KissBrow | Deed::KissLips | Deed::Foreheads => {
+                kiss::Beats::of(self).end()
+            }
             Deed::Stab => Thrust::of(self).free,
             Deed::HandInHand | Deed::Carry => f32::INFINITY,
+            _ => court::holds(self),
         }
     }
 
@@ -242,7 +269,11 @@ impl Common {
             ];
         }
         match self.deed {
-            Deed::Hug | Deed::KissCheek | Deed::KissBrow | Deed::KissLips => {
+            Deed::Hug
+            | Deed::KissCheek
+            | Deed::KissBrow
+            | Deed::KissLips
+            | Deed::Foreheads => {
                 // The arms have to come off a back first.
                 let (wait, far) = if self.deed == Deed::Hug {
                     (0.40, 0.30)
@@ -343,7 +374,7 @@ impl<'a> Seen<'a> {
 fn part_at(s: &Skeleton, y: f32) -> usize {
     [CHEST, RIBS, LOIN]
         .into_iter()
-        .find(|b| y >= s.rest[*b].y)
+        .find(|b| y >= s.bind[*b].y)
         .unwrap_or(PELVIS)
 }
 
@@ -391,7 +422,7 @@ impl<'a> Shape<'a> {
     }
 
     fn out(&self, bone: usize, p: Vec3) -> Vec3 {
-        let p = self.trunk[bone].place(self.who.skeleton.rest[bone], p);
+        let p = self.trunk[bone].place(self.who.skeleton.bind[bone], p);
         self.at + self.turn * (p * self.who.scale)
     }
 
@@ -616,10 +647,13 @@ impl Plan {
             },
             Deed::Salim => Self::salim(a, b),
             Deed::Hug => Self::hug(c, a, b),
-            Deed::KissCheek | Deed::KissBrow | Deed::KissLips => kiss::plan(c, a, b),
+            Deed::KissCheek | Deed::KissBrow | Deed::KissLips | Deed::Foreheads => {
+                kiss::plan(c, a, b)
+            }
             Deed::HandInHand => along::plan(c, a, b),
             Deed::Carry => carry::plan(c, a, b),
             Deed::Stab => stab::plan(c, a, b),
+            _ => court::plan(c, a, b),
         }
     }
 
@@ -631,7 +665,7 @@ impl Plan {
             bent_over(&mut aim, bend, 1.);
             let head = &actor::stands(&a.skeleton, &aim, 0.9)[HEAD];
             [
-                head.place(a.skeleton.rest[HEAD], a.marks.brow.at),
+                head.place(a.skeleton.bind[HEAD], a.marks.brow.at),
                 head.turn * a.marks.brow.out,
             ]
         };
@@ -786,12 +820,13 @@ pub fn play(
         Deed::Handshake => handshake(w, me, seen, a),
         Deed::Salim => salim(w, me, seen, a),
         Deed::Hug => hug(w, me, seen, a, sh),
-        Deed::KissCheek | Deed::KissBrow | Deed::KissLips => {
+        Deed::KissCheek | Deed::KissBrow | Deed::KissLips | Deed::Foreheads => {
             kiss::play(w, me, seen, (a, sh), near, dt)
         }
         Deed::HandInHand => along::play(w, me, seen, a),
         Deed::Carry => carry::play(w, me, seen, a),
         Deed::Stab => stab::play(w, me, seen, a, sh),
+        _ => court::play(w, me, seen, a, sh),
     }
 }
 

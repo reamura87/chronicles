@@ -1,0 +1,14 @@
+# Debug 003. Widen the angle as the last blow lands to follow the feet.
+0.0  keys F11 6
+0.7  key Insert
+1.0  cam 0.90 0.10 6.5 1.25 0.20 13.0 5
+2.0  rec acting-work-wide
+2.2  click
+3.1  click
+4.0  click
+6.0  hold KeyD 0.7
+6.7  hold KeyA 0.7
+7.4  hold KeyS 0.7
+8.1  hold KeyW 0.7
+9.1  cut
+9.4  end

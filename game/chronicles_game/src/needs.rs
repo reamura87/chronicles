@@ -22,7 +22,7 @@ const MARKET_COST: NeedPolicy = NeedPolicy {
     walking_extra: NeedCost { food: 0, water: 1, sleep: 0 },
 };
 
-const fn threshold(kind: BiologicalNeedKind) -> u8 {
+pub(super) const fn threshold(kind: BiologicalNeedKind) -> u8 {
     match kind {
         Food => 40,
         Water => 25,
@@ -31,6 +31,15 @@ const fn threshold(kind: BiologicalNeedKind) -> u8 {
 }
 
 pub(super) fn advance(engine: &mut SimulationEngine,area:Option<&chronicles_core::WalkArea>) -> bool {
+    if crate::terrain::solo() {
+        // One unit of hunger per half hour of simulated time.
+        let interval = u64::from((engine.ticks_per_day() / 48).max(1));
+        let mut cost = NeedPolicy::default();
+        if (engine.tick() + 1) % interval == 0 {
+            cost.elapsed.food = 1;
+        }
+        return engine.advance_in(cost, area);
+    }
     if super::market::enabled(engine) {
         let interval=u64::from((engine.ticks_per_day()/MARKET_DAY_TICKS).max(1));
         let cost=if (engine.tick()+1)%interval==0 {MARKET_COST} else {NeedPolicy::default()};
@@ -91,6 +100,12 @@ fn set_deficit(engine: &mut SimulationEngine, character: CharacterId, kind: Biol
     }).expect("live preview resident with a nonzero need");
 }
 
+/// The same, where it may well be refused.
+pub(super) fn tries(engine: &mut SimulationEngine, action: ResourceAction) -> bool {
+    let Ok(sequence) = engine.world().resources.next_sequence() else { return false };
+    engine.execute(SimulationCommand::ResourceOrder(ResourceOrder { sequence, action })).is_ok()
+}
+
 pub(super) fn order(engine: &mut SimulationEngine, action: ResourceAction) {
     let sequence = engine.world().resources.next_sequence().expect("preview sequence available");
     engine.execute(SimulationCommand::ResourceOrder(ResourceOrder { sequence, action }))
@@ -147,17 +162,17 @@ pub fn start(engine: &mut SimulationEngine, market_day: bool) {
                 let _ = engine.execute(SimulationCommand::SetBiologicalNeedLevel {
                     character: id.clone(),
                     kind: Food,
-                    level: 70 + ((index as u8 * 7) % 28),
+                    level: 70 + (index * 7 % 28) as u8,
                 });
                 let _ = engine.execute(SimulationCommand::SetBiologicalNeedLevel {
                     character: id.clone(),
                     kind: Water,
-                    level: 72 + ((index as u8 * 11) % 26),
+                    level: 72 + (index * 11 % 26) as u8,
                 });
                 let _ = engine.execute(SimulationCommand::SetBiologicalNeedLevel {
                     character: id,
                     kind: Sleep,
-                    level: 68 + ((index as u8 * 13) % 30),
+                    level: 68 + (index * 13 % 30) as u8,
                 });
             }
         }
@@ -176,14 +191,21 @@ pub struct Kept {
     pub held: Vec<usize>,
     /// They are with somebody, or off their feet, and go nowhere at all.
     pub along: Vec<usize>,
+    /// Nobody sells anything now.
+    pub shut: bool,
+    /// Everybody goes home for the night: a visit to their bed would lead
+    /// them back to where they were.
+    pub dark: bool,
     /// How fast each of them walks; [`PACE`] for whom it does not say.
-    pub pace: Vec<u32>,
+    /// A resident with no local pace uses the receiving town's facilities.
+    pub local_pace: Vec<Option<u32>>,
 }
 
 pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool, kept: &Kept) {
     let market = super::market::enabled(engine);
     for index in 0..roster::len() {
         if manual && index == player { continue; }
+        let Some(pace) = kept.local_pace.get(index).copied().unwrap_or(Some(PACE)) else { continue };
         let resident = roster::entry(index);
         let character = resident.id;
         let world = engine.world();
@@ -216,7 +238,7 @@ pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool, kept: &K
         // The thresholds govern autonomous choices only. The player may
         // still eat at any level below full satisfaction.
         let include_food = !market || (levels.food <= threshold(Food)
-            && super::market::include_food(engine, index, player, sites[0]));
+            && super::market::include_food(engine, index, player, sites[0], !kept.shut));
         let known: Vec<_> = sites.into_iter().filter(|site| {
             if !market { return true; }
             match site.kind {
@@ -225,16 +247,21 @@ pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool, kept: &K
             }
         }).collect();
         if known.is_empty() { continue; }
+        let far = kept.dark && engine.world().spatial_state(&character)
+            .is_some_and(|s| s.position().distance_squared(resident.home) > 60 * 60);
         match engine.world().plan_provision(&character, &known).expect("valid preview sites") {
             Some(ProvisionPlan::UseBag { kind, target_level }) => {
                 order(engine, ResourceAction::Consume { character, kind, target_level });
             }
-            Some(ProvisionPlan::Visit(goal)) if !kept.along.contains(&index)
+            Some(ProvisionPlan::Visit(goal)) if !kept.along.contains(&index) && !far
+                // They are on their way there.
+                && engine.world().spatial_state(&character)
+                    .is_none_or(|s| s.route_end() != Some(goal.position))
                 && (!kept.held.contains(&index) || goal.kind == Sleep) => {
                 engine.execute(SimulationCommand::SeekNeeds {
                     character,
                     known_sites: vec![goal],
-                    units_per_tick: kept.pace.get(index).copied().unwrap_or(PACE),
+                    units_per_tick: pace,
                 }).expect("valid preview sites and resident");
             }
             Some(ProvisionPlan::Visit(_)) | None => {}
@@ -350,6 +377,7 @@ pub(super) fn sync_site_props(
     roster_res: Option<Res<roster::Roster>>,
     control: Option<Res<direct::Control>>,
 ) {
+    if crate::terrain::solo() { return; }
     let (procedural, seed, era) = roster_res
         .as_deref()
         .map_or((false, crate::profile::SEED, Era::Medieval), |r| {
@@ -466,13 +494,13 @@ pub(super) fn sync_site_props(
     let water = materials.add(Color::srgb(0.14, 0.48, 0.56));
     let ember = materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.48, 0.12),
-        emissive: LinearRgba::new(4.2, 1.35, 0.25, 1.0),
+        emissive: LinearRgba::new(6.4, 1.75, 0.31, 1.0),
         perceptual_roughness: 0.7,
         ..default()
     });
     let flame = materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.72, 0.22),
-        emissive: LinearRgba::new(6.0, 2.8, 0.45, 1.0),
+        emissive: LinearRgba::new(9.5, 4.6, 0.92, 1.0),
         unlit: true,
         ..default()
     });
@@ -480,7 +508,7 @@ pub(super) fn sync_site_props(
     let linen = materials.add(Color::srgb(0.95, 0.89, 0.72));
 
     let is_paleo = era == Era::Paleolithic;
-    let is_early = matches!(era, Era::Paleolithic | Era::Neolithic | Era::BronzeAge | Era::IronAge);
+    let is_early = crate::cold::early(era);
 
     // 1. Communal campfire ring for early eras (Paleolithic..IronAge).
     if is_early {

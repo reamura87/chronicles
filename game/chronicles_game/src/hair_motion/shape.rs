@@ -148,6 +148,7 @@ pub(in super::super) fn scalp(p: Profile, fastened: u8) -> Paint {
     } else {
         Way::other(p).unwrap_or(own)
     };
+    let p = pressed(p);
     let mut m = Paint::default();
     face::scalp(
         &mut m,
@@ -156,8 +157,56 @@ pub(in super::super) fn scalp(p: Profile, fastened: u8) -> Paint {
         way,
         f32::from(fastened) / BANDS,
     );
+    flat(&mut m, p);
     face::shape(&mut m, p);
     m
+}
+
+/// Under a hat nobody's hair is full.
+fn pressed(mut p: Profile) -> Profile {
+    if wear::hat::cover(p) != wear::hat::Cover::Open {
+        let full = &mut p.sliders[profile::VOLUME];
+        *full = (*full).min(8);
+    }
+    p
+}
+
+/// Under a hat it lies against the head.
+fn flat(m: &mut Paint, p: Profile) {
+    if wear::hat::cover(p) == wear::hat::Cover::Open {
+        return;
+    }
+    let mut cap = Paint::default();
+    face::scalp(&mut cap, p, &Palette::new(p), Way::of(p), 0.);
+    let most = |f: fn(&[f32; 3]) -> f32| cap.xyz.iter().map(f).fold(f32::MIN, f32::max);
+    let (wide, top) = (most(|v| v[0].abs()), most(|v| v[1]));
+    let (front, back) = (most(|v| v[2]), -most(|v| -v[2]));
+    let middle = Vec3::new(0., top - 0.095, (front + back) * 0.5);
+    let round = Vec3::new(wide, 0.095, (front - back) * 0.5) - Vec3::splat(0.003);
+    // Tucked away altogether, it does so all the way down.
+    let hidden = wear::hat::cover(p) == wear::hat::Cover::Hidden;
+    // A fringe comes out from under a brim, which sits higher in front.
+    let low = |z: f32| {
+        if hidden {
+            0.160
+        } else {
+            0.055 - 0.083 * face::ramp((z - middle.z - 0.01) / 0.05)
+        }
+    };
+    for v in &mut m.xyz {
+        let at = Vec3::from(*v);
+        // Only as far down as it is covered.
+        let y = at.y.max(middle.y);
+        let out = (Vec3::new(at.x, y, at.z) - middle) / round;
+        let far = out.length();
+        let share = face::ramp((at.y - middle.y + low(at.z)) / 0.030);
+        if far > 1. && share > 0. {
+            // What lay over something else still does.
+            let over = (far - 1.) / (far - 0.75);
+            let to = middle + (at - middle) * ((1. + 0.05 * over) / far);
+            *v = at.lerp(to, share).to_array();
+        }
+    }
 }
 
 /// As it is cut to be worn.
@@ -167,9 +216,16 @@ pub(in super::super) fn usual(p: Profile) -> u8 {
 
 /// All the locks, worn in one way.
 pub(in super::super) fn locks(p: Profile, way: Way) -> Paint {
+    let p = pressed(p);
     let mut m = Paint::default();
     face::groom(&mut m, p, &Palette::new(p), way);
+    flat(&mut m, p);
     face::shape(&mut m, p);
+    if wear::hat::cover(p) == wear::hat::Cover::Hidden {
+        // It is all under cloth. A mesh is never empty.
+        m.indices.clear();
+        m.indices.extend([0; 3]);
+    }
     m
 }
 

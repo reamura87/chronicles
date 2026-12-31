@@ -32,6 +32,67 @@ fn days(s: &mut Society, n: usize) -> Vec<Event> {
 }
 
 #[test]
+fn cold_exposure_is_reversible_and_does_not_heal_wounds_or_spread() {
+    use chronicles_mind::body::Body;
+    let mut s = village(3);
+    let (id, other) = married(&s);
+    let old: Body = serde_json::from_str(r#"{"vigour":0.8}"#).unwrap();
+    assert_eq!(old.cold.load, 0.);
+    s.get_mut(&id).unwrap().body = old;
+    let rules = s.rules.clone();
+    let b = &mut s.get_mut(&id).unwrap().body;
+    b.cold.advance(1., 1., 0.);
+    assert_eq!(b.cold.load, 0.);
+    b.cold.advance(1., 1., rules.nature.shelter_danger);
+    assert!(b.cold.shiver(&rules.nature) > 0.);
+    assert_eq!(b.strength(&rules), 0.8);
+    b.cold.advance(1., 1., 0.5);
+    let frozen = b.cold;
+    assert!(b.strength(&rules) < 0.8);
+    assert!(b.illness.is_none() && b.wounds.is_empty());
+    let restored: Body = serde_json::from_slice(&serde_json::to_vec(b).unwrap()).unwrap();
+    assert_eq!(restored.cold, frozen);
+    assert!(s.condition(&id).slow() > 0.);
+    assert_eq!(s.get(&other).unwrap().body.cold.load, 0.);
+    let b = &mut s.get_mut(&id).unwrap().body;
+    b.cold.advance(0., 0., 0.25);
+    assert!(b.cold.load > 0. && b.cold.load < frozen.load && b.cold.air == 0.);
+    b.cold.advance(0., 0., 1.);
+    assert_eq!(b.strength(&rules), 0.8);
+    assert_eq!(b.cold.shiver(&rules.nature), 0.);
+    b.cold.advance(1., 1., 1.);
+    let exhausted = b.cold.shiver(&rules.nature);
+    assert!(exhausted > 0. && exhausted < frozen.shiver(&rules.nature));
+}
+
+#[test]
+fn cold_collapse_persists_until_warm_and_a_legacy_maximum_allows_rescue() {
+    let mut s = village(3);
+    let (a, b) = married(&s);
+    s.player = Some(a.clone());
+    s.get_mut(&a).unwrap().is_player = true;
+    for id in [&a, &b] {
+        s.get_mut(id).unwrap().body.cold =
+            serde_json::from_str(r#"{"load":1,"air":1}"#).unwrap();
+        assert!(!s.chill(id, 1., 1., 0.01));
+        assert!(s.condition(id).freezing && s.condition(id).faint);
+        assert!(!s.chill(id, 1., 1., 0.10));
+        assert!(s.get(id).unwrap().body.cold.critical > 0.);
+    }
+    // Care without heat cannot wake them. Warming does not heal an injury.
+    let vigour = s.get(&b).unwrap().body.vigour;
+    assert!(!s.chill(&b, 1., 0., 0.3));
+    assert!(s.condition(&b).freezing);
+    assert!(!s.chill(&b, 1., 0., 0.7));
+    assert!(!s.condition(&b).freezing && s.get(&b).unwrap().alive());
+    assert_eq!(s.get(&b).unwrap().body.vigour, vigour);
+    assert!(s.chill(&a, 1., 1., 0.2));
+    assert!(!s.chill(&a, 0., 0., 1.));
+    assert!(!s.get(&a).unwrap().alive());
+    assert!(!s.condition(&a).faint);
+}
+
+#[test]
 fn a_wound_hurts_and_closes() {
     let mut s = village(3);
     let (who, _) = married(&s);
@@ -306,7 +367,7 @@ fn the_ill_and_the_hurt_say_so_when_they_are_asked() {
     let mut s = village(13);
     let me = s.add_player("Raka", Sex::Male, 27, Rank::Commoner, None);
     let (who, spouse) = married(&s);
-    let (well, calm) = asked(&s, &who, "Kamu sehat?");
+    let (well, calm) = asked(&s, &who, "Tuanku sehat?");
     assert!(well.contains("sehat"), "{well}");
     assert!(
         calm.marks()

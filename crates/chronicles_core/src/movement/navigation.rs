@@ -1,26 +1,49 @@
 //! Deterministic cardinal routing. A visit retains its original goal and
-//! return address. A detour never edits patrol cursors or save data.
+//! return address. A detour never edits patrol cursors.
 use super::{GroundPoint as Point, SpatialState, VisitPhase, WalkArea};
 use std::collections::VecDeque;
 
 impl SpatialState {
     pub fn next_position_in(&self,area:Option<&WalkArea>)->Point {
         let Some(area)=area else { return self.next_position() };
-        let (goal,speed)=if let Some(visit)=self.visit {
+        let Some((goal,speed))=self.goal() else { return self.position };
+        // Whoever found the way round something goes on along it.
+        let aim=match (self.detour.first(),self.detour.last()) {
+            (Some(&next),Some(&last)) if last==goal=>next,
+            _=>goal,
+        };
+        area.next_leg(self.position,aim,speed).unwrap_or(self.position)
+    }
+
+    /// Where they are bound for by whatever way, and how fast.
+    fn goal(&self)->Option<(Point,u32)> {
+        Some(if let Some(visit)=self.visit {
             (match visit.phase {
                 VisitPhase::Seeking=>visit.site.position,
                 VisitPhase::Returning=>visit.origin,
             },visit.units_per_tick)
         } else if let Some(route)=&self.route {
-            let Some(&goal)=route.waypoints.get(self.cursor) else { return self.position };
-            (goal,route.units_per_tick)
-        } else { return self.position };
-        area.next_leg(self.position,goal,speed).unwrap_or(self.position)
+            (*route.waypoints.get(self.cursor)?,route.units_per_tick)
+        } else { return None })
+    }
+
+    /// Looks for the way round what is before them once, and not anew at
+    /// every step of it.
+    pub(super) fn look_ahead(&mut self,area:&WalkArea) {
+        let Some((goal,_))=self.goal() else {
+            self.detour.clear();
+            return;
+        };
+        // Something may have been built across it since.
+        // Once past the corner the rest of the way is plain again.
+        if self.detour.last()==Some(&goal) && area.clear_segment(self.position,self.detour[0])
+            && !area.elbow(self.position,goal) {return;}
+        self.detour=area.way_round(self.position,goal).unwrap_or_default();
     }
 }
 
 impl WalkArea {
-    fn clear_segment(&self,a:Point,b:Point)->bool {
+    pub(super) fn clear_segment(&self,a:Point,b:Point)->bool {
         !self.obstacles.iter().any(|r|r.min.x<=a.x.max(b.x) && r.max.x>=a.x.min(b.x)
             && r.min.z<=a.z.max(b.z) && r.max.z>=a.z.min(b.z))
     }
@@ -48,6 +71,28 @@ impl WalkArea {
             let hi=Point{x:start.x.max(end.x).saturating_add(pad).min(self.bounds.max.x),
                 z:start.z.max(end.z).saturating_add(pad).min(self.bounds.max.z)};
             if let Some(next)=self.flood(start,end,speed,lo,hi){return Some(next);}
+            if lo==self.bounds.min && hi==self.bounds.max {break;}
+        }
+        None
+    }
+
+    /// Whether two straight legs lead there.
+    fn elbow(&self,start:Point,end:Point)->bool {
+        [Point{x:end.x,z:start.z},Point{x:start.x,z:end.z}].into_iter()
+            .any(|c|self.clear_segment(start,c) && self.clear_segment(c,end))
+    }
+
+    /// The corners of the shortest way to `end` where no plain elbow leads
+    /// there, or nothing.
+    fn way_round(&self,start:Point,end:Point)->Option<Vec<Point>> {
+        if start==end || !self.bounds.contains(start) || !self.open(end) {return None;}
+        if self.elbow(start,end) {return None;}
+        for pad in [48,256,4096] {
+            let lo=Point{x:start.x.min(end.x).saturating_sub(pad).max(self.bounds.min.x),
+                z:start.z.min(end.z).saturating_sub(pad).max(self.bounds.min.z)};
+            let hi=Point{x:start.x.max(end.x).saturating_add(pad).min(self.bounds.max.x),
+                z:start.z.max(end.z).saturating_add(pad).min(self.bounds.max.z)};
+            if let Some(way)=self.flood_route(start,end,lo,hi,8_388_608) {return Some(way);}
             if lo==self.bounds.min && hi==self.bounds.max {break;}
         }
         None
@@ -182,14 +227,43 @@ impl WalkArea {
             x: start.x.max(end.x).saturating_add(pad).min(self.bounds.max.x),
             z: start.z.max(end.z).saturating_add(pad).min(self.bounds.max.z),
         };
-        self.flood_route(start, end, lo, hi)
+        self.flood_route(start, end, lo, hi, 262_144)
     }
 
-    fn flood_route(&self, start: Point, end: Point, lo: Point, hi: Point) -> Option<Vec<Point>> {
+    /// Like [`Self::route`], for a way that leads round whole blocks of a
+    /// town. It looks at much more ground, some milliseconds of it: not for
+    /// every frame.
+    pub fn route_far(&self, start: Point, end: Point) -> Option<Vec<Point>> {
+        self.route(start, end, 48).or_else(|| {
+            if !self.bounds.contains(start) || !self.open(end) {
+                return None;
+            }
+            [160, 480].into_iter().find_map(|pad| {
+                let lo = Point {
+                    x: start.x.min(end.x).saturating_sub(pad).max(self.bounds.min.x),
+                    z: start.z.min(end.z).saturating_sub(pad).max(self.bounds.min.z),
+                };
+                let hi = Point {
+                    x: start.x.max(end.x).saturating_add(pad).min(self.bounds.max.x),
+                    z: start.z.max(end.z).saturating_add(pad).min(self.bounds.max.z),
+                };
+                self.flood_route(start, end, lo, hi, 4_194_304)
+            })
+        })
+    }
+
+    fn flood_route(
+        &self,
+        start: Point,
+        end: Point,
+        lo: Point,
+        hi: Point,
+        most: usize,
+    ) -> Option<Vec<Point>> {
         let width = usize::try_from(hi.x.abs_diff(lo.x)).ok()?.checked_add(1)?;
         let height = usize::try_from(hi.z.abs_diff(lo.z)).ok()?.checked_add(1)?;
         let size = width.checked_mul(height)?;
-        if size > 262_144 {
+        if size > most {
             return None;
         }
         let index = |x: i32, z: i32| (z - lo.z) as usize * width + (x - lo.x) as usize;
@@ -317,6 +391,33 @@ impl WalkArea {
 mod tests {
     use super::*;
     use crate::WalkRect;
+    #[test]
+    fn a_way_round_is_looked_for_once_and_again_when_it_is_barred() {
+        use super::super::{SpatialState,WalkingRoute};
+        let p=|x,z|Point{x,z};
+        let mut area=WalkArea{bounds:WalkRect{min:p(-400,-400),max:p(400,400)},
+            obstacles:vec![WalkRect{min:p(0,-70),max:p(2,70)}]};
+        let mut s=SpatialState{position:p(-20,0),cursor:0,visit:None,detour:vec![],
+            route:Some(WalkingRoute{waypoints:vec![p(30,0)],units_per_tick:8,repeat:false})};
+        s.advance(Some(&area)).unwrap();
+        let way=s.detour.clone();
+        assert!(way.len()>=3 && way.last()==Some(&p(30,0)));
+        s.advance(Some(&area)).unwrap();
+        assert!(!s.detour.is_empty() && way.ends_with(&s.detour),"another way: {:?}",s.detour);
+        // It is saved with them, and older saves lack it.
+        let saved=serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<SpatialState>(&saved).unwrap(),s);
+        // A wall across the way they had.
+        let side=way[1].z.signum();
+        area.obstacles.push(WalkRect{min:p(-400,side*60),max:p(2,side*60)});
+        for _ in 0..80 {
+            let from=s.position;
+            if s.advance(Some(&area)).is_none() {break;}
+            assert!(area.clear_segment(from,s.position),"{from:?} {s:?}");
+        }
+        assert_eq!((s.position,s.route.clone(),s.detour.len()),(p(30,0),None,0));
+    }
+
     #[test]
     fn large_map_expands_the_search_around_a_long_cliff(){
         let p=|x,z|Point{x,z};

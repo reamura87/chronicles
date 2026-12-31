@@ -158,6 +158,38 @@ fn ollama_is_found_and_asked_for_structured_json() {
 }
 
 #[test]
+fn lines_for_the_player_come_beside_the_answers() {
+    let three = json!({"options": ["Ya, tentu.", "Kenapa begitu?", "Aku pamit dulu."]});
+    let (base, log) = serve(vec![
+        route("GET", "/api/tags", 200, tags()),
+        route("POST", "/api/chat", 200, ollama_chat(&three.to_string())),
+        route("POST", "/api/chat", 200, ollama_chat(&answer())),
+        route("POST", "/api/chat", 200, ollama_chat("no idea")),
+    ]);
+    let mut voice = Voice::start(discover(&settings(&base)).unwrap(), Settings::default());
+    let wait = |voice: &mut Voice, t| {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(lines) = voice.suggested(t) {
+                return lines;
+            }
+            assert!(start.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let t = voice.suggest("SYSTEM", "DOSSIER", "AHEAD three lines");
+    assert_eq!(wait(&mut voice, t), ["Ya, tentu.", "Kenapa begitu?", "Aku pamit dulu."]);
+    let spoken = voice.speak("SYSTEM", "DOSSIER", "MOMENT").unwrap();
+    assert!(spoken.reply.starts_with("Anak-anak"));
+    let t = voice.suggest("SYSTEM", "DOSSIER", "AHEAD three lines");
+    assert!(wait(&mut voice, t).is_empty(), "the mind has its own then");
+    let log = log.lock().unwrap();
+    let (_, _, body) = log.iter().find(|(_, p, _)| p == "/api/chat").unwrap();
+    assert_eq!(body["messages"][1]["content"], "AHEAD three lines");
+    assert_eq!(body["format"]["properties"]["options"]["type"], "array");
+}
+
+#[test]
 fn a_missing_model_is_named_with_what_is_installed() {
     let (base, _) = serve(vec![route(
         "GET",
@@ -377,4 +409,51 @@ fn without_a_server_the_mind_still_replies() {
     assert!(matches!(error, Some(VoiceError::NoServer(_))), "{error:?}");
     assert!(!out.voiced);
     assert!(!out.reply.is_empty());
+}
+
+#[test]
+fn a_dossier_is_read_ahead_with_or_without_the_next_moment() {
+    let reply = json!({"choices": [{"message": {"content": "{}"}}]});
+    let (base, log) = serve(vec![
+        route("POST", "/v1/chat/completions", 200, reply.clone()),
+        route("POST", "/v1/chat/completions", 200, reply),
+    ]);
+    let client = Client::new(
+        Endpoint {
+            base,
+            api: Api::OpenAi,
+            model: DEFAULT_MODEL.into(),
+        },
+        Settings::default(),
+    );
+    client.prime("Rules", "Who they are");
+    client.prime_ahead("Rules", "Who they are", "It is evening.");
+    let log = log.lock().unwrap();
+    let moments: Vec<_> = log
+        .iter()
+        .map(|(_, _, b)| b["messages"][1]["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(moments.len(), 2);
+    assert!(moments[0].starts_with("...") && moments[1] == "It is evening.");
+}
+
+#[test]
+fn a_shared_client_can_be_warmed_up_and_learns_what_the_server_takes() {
+    let reply = json!({"choices": [{"message": {"content": "{}"}}]});
+    let (base, _) = serve(vec![
+        route("GET", "/props", 200, json!({"default_generation_settings": {}})),
+        route("POST", "/v1/chat/completions", 200, reply),
+    ]);
+    let client = Client::new(
+        Endpoint {
+            base,
+            api: Api::OpenAi,
+            model: DEFAULT_MODEL.into(),
+        },
+        Settings::default(),
+    );
+    let asks_by_grammar = |c: &Client| c.request("", "", "").1.get("grammar").is_some();
+    assert!(!asks_by_grammar(&client));
+    client.warm_up();
+    assert!(asks_by_grammar(&client));
 }

@@ -57,6 +57,10 @@ pub struct SoulRules {
     pub courtship_attraction: f32,
     /// Mutual affection needed before a proposal.
     pub proposal_affection: f32,
+    /// Whether two men or two women can be a couple. In the game itself a
+    /// couple is a man and a woman; whoever builds on it may choose.
+    #[serde(default)]
+    pub same_sex_couples: bool,
     /// Desperation needed before theft is weighed against conscience.
     pub theft_desperation: f32,
     /// Ruler approval below which unrest grows.
@@ -117,6 +121,10 @@ pub struct BodyRules {
     pub wounds: usize,
     /// How much sooner somebody mends who is looked after.
     pub care: f32,
+    /// How much sooner a wound closes under a clean dressing.
+    pub dressing: f32,
+    /// How many days of mending a whole night in a bed is worth.
+    pub night: f32,
     /// How much an illness eases in a day once it has turned.
     pub recover: f32,
     /// Chance in a day to fall ill for no reason that shows, from being out
@@ -162,6 +170,8 @@ impl Default for BodyRules {
             fester: 0.05,
             wounds: 6,
             care: 0.6,
+            dressing: 0.6,
+            night: 1.5,
             recover: 0.11,
             chill: 0.0025,
             soaked: 0.03,
@@ -479,6 +489,7 @@ impl Default for SoulRules {
             yearly_birth_chance: 0.32,
             courtship_attraction: 0.45,
             proposal_affection: 0.62,
+            same_sex_couples: false,
             theft_desperation: 0.6,
             unrest_approval: 0.35,
             scheme_leak: 0.03,

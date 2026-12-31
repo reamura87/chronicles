@@ -34,6 +34,42 @@ fn k_broad(who: Persona) -> bool {
 }
 
 #[test]
+fn cinematic_gestures_keep_the_face_clear_without_interrupting_a_moving_hand() {
+    let mut ordinary = Showing::plain(Cue::Curious, 1., 0);
+    ordinary.apart = Some(1.4);
+    let filmed = Showing {
+        clear_face: true,
+        ..ordinary
+    };
+    let who = (0..128)
+        .map(person)
+        .find(|&who| choose(who, false, &ordinary, 0, None) == Some(HandToChin))
+        .unwrap();
+    assert_ne!(choose(who, false, &filmed, 0, None), Some(HandToChin));
+    let mut gestures = Gestures::default();
+    let first = gestures
+        .step(who, false, &ordinary, 0.01, |_| false)
+        .act
+        .unwrap();
+    assert_eq!(first.act, HandToChin);
+    let during = gestures
+        .step(who, false, &filmed, 0.1, |_| false)
+        .act
+        .unwrap();
+    assert_eq!((during.act, during.turn), (first.act, first.turn));
+    assert!(during.age > first.age);
+
+    let laugh = Showing {
+        clear_face: true,
+        ..Showing::plain(Cue::Laugh, 1., 0)
+    };
+    for k in 0..64 {
+        let choice = choose(person(k), false, &laugh, 0, None);
+        assert_ne!(choice, Some(CoverMouth));
+    }
+}
+
+#[test]
 fn the_seed_decides_what_a_feeling_does_with_somebody() {
     let mut own = std::collections::BTreeMap::new();
     for cue in [Cue::Laugh, Cue::Cry, Cue::Shy, Cue::Angry, Cue::Sad] {

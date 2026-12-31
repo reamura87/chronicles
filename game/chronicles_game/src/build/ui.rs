@@ -1,463 +1,503 @@
-//! Interactive Sims-like Architectural Blue-Paper ("Kertas Biru") drafting UI.
-//!
-//! Optimized with strict dirty-flag updates: zero per-frame string allocation
-//! or node mutation when the player is not actively editing the blueprint.
-
-use super::{BuildAction, BuildTool, Planner, Village, cell_click, edge_click};
-use bevy::prelude::*;
-use chronicles_build::{
-    FixtureKind, MAX_GRID, RoomKind, WallEdge, WallKind, style_for,
+//! The sheet round the plan: tools as pictures along the bottom, the looks of
+//! the house and what it takes on the right. Everything on it is changed only
+//! when something about the plan has changed.
+use super::{
+    BuildAction, Dial, Knob, Planner, Tool, Village, Yard, bill, materials::ITEMS, symbols,
 };
-use chronicles_mind::culture::culture;
-use chronicles_mind::lang::Lang;
+use crate::skin::Shows;
+use crate::{SimulationSession, direct, market, timber};
+use bevy::prelude::*;
+use chronicles_build::{FixtureKind, RoomKind};
+use chronicles_core::harvest::load::Load;
+use chronicles_mind::{culture::culture, lang::Lang};
 
 #[derive(Component)]
-pub(super) struct BlueprintRoot;
+pub(super) struct Sheet;
 
-#[derive(Component)]
-pub(super) struct GridCellBtn {
-    pub x: i8,
-    pub z: i8,
+#[derive(Component, Clone, Copy)]
+pub(super) struct Press(BuildAction);
+
+/// What a line of writing is about.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Says {
+    Tool,
+    Hint,
+    Status,
+    Name,
+    Of(Dial),
+    /// How much of a material it takes, and how much one has.
+    Need(usize),
+    Have(usize),
+    /// The same on the small card beside a staked plan.
+    Site,
+    Brought(usize),
 }
 
+/// The small card beside a staked plan, and how far it has come.
 #[derive(Component)]
-pub(super) struct GridCellLabel {
-    pub x: i8,
-    pub z: i8,
+pub(super) struct Card;
+
+#[derive(Component)]
+pub(super) struct Bar;
+
+const PAPER: Color = Color::srgba(0.030, 0.105, 0.215, 0.93);
+const LINE: Color = Color::srgba(0.55, 0.80, 1.0, 0.42);
+const KEY: Color = Color::srgba(0.10, 0.235, 0.41, 0.96);
+const OVER: Color = Color::srgba(0.17, 0.36, 0.59, 1.0);
+const HELD: Color = Color::srgba(0.86, 0.94, 1.0, 1.0);
+const GO: Color = Color::srgba(0.13, 0.47, 0.35, 1.0);
+const INK: Color = Color::srgb(0.90, 0.96, 1.0);
+const PALE: Color = Color::srgb(0.60, 0.76, 0.90);
+const GOOD: Color = Color::srgb(0.58, 0.95, 0.70);
+const BAD: Color = Color::srgb(1.0, 0.66, 0.52);
+const DARK: Color = Color::srgb(0.03, 0.12, 0.25);
+
+fn write(says: Says, size: f32, color: Color) -> impl Bundle {
+    let font = TextFont {
+        font_size: size,
+        ..default()
+    };
+    (says, Text::new(""), font, TextColor(color))
 }
 
-#[derive(Component)]
-pub(super) struct ActionBtn(pub BuildAction);
+fn square(side: f32) -> Node {
+    Node {
+        width: Val::Px(side),
+        height: Val::Px(side),
+        justify_content: JustifyContent::Center,
+        align_items: AlignItems::Center,
+        flex_shrink: 0.,
+        ..default()
+    }
+}
 
-#[derive(Component)]
-pub(super) struct InfoSummaryText;
+fn line(gap: f32) -> Node {
+    Node {
+        align_items: AlignItems::Center,
+        column_gap: Val::Px(gap),
+        ..default()
+    }
+}
 
-#[derive(Component)]
-pub(super) struct StatusBannerText;
+/// A piece of the sheet. It keeps clicks from the plot behind it.
+fn paper(node: Node) -> impl Bundle {
+    (
+        Node {
+            border: UiRect::all(Val::Px(1.5)),
+            padding: UiRect::all(Val::Px(12.)),
+            position_type: PositionType::Absolute,
+            ..node
+        },
+        BackgroundColor(PAPER),
+        BorderColor(LINE),
+        BorderRadius::all(Val::Px(8.)),
+        Interaction::default(),
+        bevy::ui::FocusPolicy::Block,
+    )
+}
 
-#[derive(Component)]
-pub(super) struct ToolStatusText;
+struct Pens<'a>(Option<&'a mut Assets<Image>>);
 
-const BLUE_PAPER_BG: Color = Color::srgba(0.04, 0.13, 0.25, 0.94);
-const PANEL_BG: Color = Color::srgba(0.05, 0.10, 0.17, 0.94);
-const BTN_BG: Color = Color::srgba(0.10, 0.24, 0.40, 0.96);
-const BTN_ACCENT: Color = Color::srgba(0.14, 0.48, 0.34, 0.98);
-const BTN_AI: Color = Color::srgba(0.18, 0.38, 0.62, 0.98);
-const BORDER_CYAN: Color = Color::srgba(0.38, 0.72, 0.96, 0.65);
+impl Pens<'_> {
+    fn key(&mut self, to: &mut ChildSpawnerCommands, action: BuildAction, side: f32) {
+        let picture = match action {
+            BuildAction::Take(t) => symbols::tool(t),
+            BuildAction::Do(k) => symbols::knob(k),
+            BuildAction::Turn(_, on) => symbols::knob(if on { Knob::More } else { Knob::Less }),
+        };
+        let picture = self.0.as_mut().map(|i| i.add(symbols::image(picture)));
+        to.spawn((
+            Button,
+            Press(action),
+            square(side),
+            BackgroundColor(KEY),
+            BorderRadius::all(Val::Px(6.)),
+        ))
+        .with_children(|b| {
+            let mut e = b.spawn(square(side * 0.74));
+            if let Some(p) = picture {
+                e.insert(ImageNode::new(p).with_color(INK));
+            }
+        });
+    }
+}
 
-pub(super) fn spawn(mut commands: Commands) {
+pub(super) fn spawn(mut commands: Commands, images: Option<ResMut<Assets<Image>>>) {
+    let mut images = images;
+    let mut pens = Pens(images.as_deref_mut());
     commands
         .spawn((
-            BlueprintRoot,
+            Sheet,
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Px(22.0),
-                top: Val::Px(22.0),
-                bottom: Val::Px(22.0),
-                column_gap: Val::Px(14.0),
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::FlexStart,
+                width: Val::Percent(100.),
+                height: Val::Percent(100.),
                 ..default()
             },
+            GlobalZIndex(30),
             Visibility::Hidden,
         ))
         .with_children(|root| {
-            // Left: Classic Prussian-blue architectural blueprint drafting sheet
-            root.spawn((
+            tools(root, &mut pens);
+            looks(root, &mut pens);
+            root.spawn(paper(Node {
+                left: Val::Px(20.),
+                top: Val::Px(20.),
+                column_gap: Val::Px(6.),
+                ..default()
+            }))
+            .with_children(|p| {
+                for k in [Knob::Close, Knob::Undo, Knob::Redo, Knob::Roof, Knob::Turn] {
+                    pens.key(p, BuildAction::Do(k), 40.);
+                }
+            });
+        });
+    commands
+        .spawn((
+            Card,
+            paper(Node {
+                right: Val::Px(22.),
+                top: Val::Percent(38.),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(8.),
+                ..default()
+            }),
+            GlobalZIndex(12),
+            Visibility::Hidden,
+        ))
+        .insert(Interaction::None)
+        .with_children(|c| {
+            c.spawn(write(Says::Site, 15., INK));
+            c.spawn(line(10.)).with_children(|row| {
+                for (k, item) in ITEMS.into_iter().enumerate() {
+                    material(row, item, Says::Brought(k), None);
+                }
+            });
+            c.spawn((
                 Node {
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(Val::Px(14.0)),
-                    row_gap: Val::Px(8.0),
-                    border: UiRect::all(Val::Px(2.0)),
+                    height: Val::Px(5.),
+                    width: Val::Percent(100.),
                     ..default()
                 },
-                BackgroundColor(BLUE_PAPER_BG),
-                BorderColor(BORDER_CYAN),
+                BackgroundColor(KEY),
+                BorderRadius::all(Val::Px(3.)),
             ))
-            .with_children(|sheet| {
-                sheet.spawn((
-                    Text::new("BLUE PAPER ARSITEKTUR  |  KLIK GRID UNTUK MERANCANG"),
-                    TextFont {
-                        font_size: 14.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.84, 0.95, 1.0)),
-                ));
-
-                // 10x10 interactive architectural grid
-                sheet
-                    .spawn(Node {
-                        flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(2.0),
-                        ..default()
-                    })
-                    .with_children(|grid| {
-                        for z in 0..MAX_GRID {
-                            grid.spawn(Node {
-                                flex_direction: FlexDirection::Row,
-                                column_gap: Val::Px(2.0),
-                                ..default()
-                            })
-                            .with_children(|row| {
-                                for x in 0..MAX_GRID {
-                                    row.spawn((
-                                        Button,
-                                        GridCellBtn { x, z },
-                                        Node {
-                                            width: Val::Px(34.0),
-                                            height: Val::Px(34.0),
-                                            justify_content: JustifyContent::Center,
-                                            align_items: AlignItems::Center,
-                                            border: UiRect::all(Val::Px(2.0)),
-                                            ..default()
-                                        },
-                                        BackgroundColor(Color::srgba(0.07, 0.20, 0.36, 0.92)),
-                                        BorderColor(Color::srgba(0.26, 0.54, 0.78, 0.38)),
-                                    ))
-                                    .with_children(|cell| {
-                                        cell.spawn((
-                                            GridCellLabel { x, z },
-                                            Text::new(""),
-                                            TextFont {
-                                                font_size: 11.0,
-                                                ..default()
-                                            },
-                                            TextColor(Color::WHITE),
-                                        ));
-                                    });
-                                }
-                            });
-                        }
-                    });
-
-                sheet.spawn((
-                    Text::new(
-                        "Legenda: H=Utama B=Kamar K=Dapur S=Belajar G=Gudang P=Beranda | Garis hijau=Pintu, biru=Jendela\n\
-                         Panah/WASD: Geser tapak di tanah | R: Putar arah perabot | Enter: Bangun | B/Esc: Tutup",
-                    ),
-                    TextFont {
-                        font_size: 11.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.66, 0.84, 0.98)),
-                ));
-            });
-
-            // Right: Architectural Inspector, Era/Culture selector, Tools & AI Composer
-            root.spawn((
+            .with_child((
+                Bar,
                 Node {
-                    width: Val::Px(360.0),
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(Val::Px(14.0)),
-                    row_gap: Val::Px(8.0),
-                    border: UiRect::all(Val::Px(2.0)),
+                    height: Val::Percent(100.),
+                    width: Val::Percent(0.),
                     ..default()
                 },
-                BackgroundColor(PANEL_BG),
-                BorderColor(BORDER_CYAN),
-            ))
-            .with_children(|panel| {
-                panel.spawn((
-                    Text::new("PANEL ARSITEK DESA (ERA & BUDAYA)"),
-                    TextFont {
-                        font_size: 14.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.92, 0.96, 1.0)),
-                ));
-
-                // Era / Culture / Roof selectors
-                btn_row(
-                    panel,
-                    &[
-                        ("< Era", BuildAction::PrevEra, BTN_BG),
-                        ("Era >", BuildAction::NextEra, BTN_BG),
-                        ("< Budaya", BuildAction::PrevCulture, BTN_BG),
-                        ("Budaya >", BuildAction::NextCulture, BTN_BG),
-                    ],
-                );
-                btn_row(
-                    panel,
-                    &[
-                        ("Ganti Atap", BuildAction::CycleRoof, BTN_BG),
-                        ("Preset Rumah", BuildAction::NextPreset, BTN_BG),
-                    ],
-                );
-
-                // AI Architect actions
-                btn_row(
-                    panel,
-                    &[
-                        ("Susun AI (Era)", BuildAction::AiAdapt, BTN_AI),
-                        ("Desain AI Baru", BuildAction::AiGenerate, BTN_AI),
-                        ("Ide LLM", BuildAction::AiLlm, BTN_AI),
-                    ],
-                );
-
-                // Sims-like Blueprint Drafting Tools
-                btn_row(
-                    panel,
-                    &[
-                        ("Ruang", BuildAction::SelectTool(BuildTool::Room), BTN_BG),
-                        ("Pintu/Jend", BuildAction::SelectTool(BuildTool::Wall), BTN_BG),
-                        ("Interior", BuildAction::SelectTool(BuildTool::Interior), BTN_BG),
-                        ("Eksterior", BuildAction::SelectTool(BuildTool::Exterior), BTN_BG),
-                        ("Hapus", BuildAction::SelectTool(BuildTool::Erase), BTN_BG),
-                    ],
-                );
-                btn_row(
-                    panel,
-                    &[
-                        ("< Item Alat", BuildAction::PrevItem, BTN_BG),
-                        ("Item Alat >", BuildAction::NextItem, BTN_BG),
-                        ("Bersihkan Denah", BuildAction::ClearAll, BTN_BG),
-                    ],
-                );
-
-                panel.spawn((
-                    ToolStatusText,
-                    Text::new(""),
-                    TextFont {
-                        font_size: 12.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.98, 0.90, 0.62)),
-                ));
-
-                panel.spawn((
-                    InfoSummaryText,
-                    Text::new(""),
-                    TextFont {
-                        font_size: 12.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.84, 0.91, 0.96)),
-                ));
-
-                panel.spawn((
-                    StatusBannerText,
-                    Text::new(""),
-                    TextFont {
-                        font_size: 12.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.55, 0.96, 0.68)),
-                ));
-
-                btn_row(
-                    panel,
-                    &[
-                        ("BANGUN SEKARANG (Enter)", BuildAction::StartBuild, BTN_ACCENT),
-                        ("Tutup (Esc)", BuildAction::Close, BTN_BG),
-                    ],
-                );
-            });
+                BackgroundColor(GOOD),
+                BorderRadius::all(Val::Px(3.)),
+            ));
         });
 }
 
-fn btn_row(parent: &mut ChildSpawnerCommands, buttons: &[(&str, BuildAction, Color)]) {
-    parent
-        .spawn(Node {
-            flex_direction: FlexDirection::Row,
-            column_gap: Val::Px(6.0),
-            flex_wrap: FlexWrap::Wrap,
-            ..default()
-        })
-        .with_children(|row| {
-            for &(label, action, color) in buttons {
-                row.spawn((
-                    Button,
-                    ActionBtn(action),
-                    Node {
-                        padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
-                        border: UiRect::all(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BackgroundColor(color),
-                    BorderColor(Color::srgba(0.62, 0.84, 1.0, 0.45)),
-                ))
-                .with_children(|b| {
-                    b.spawn((
-                        Text::new(label),
-                        TextFont {
-                            font_size: 11.5,
+fn material(
+    to: &mut ChildSpawnerCommands,
+    item: crate::inventory::ItemKind,
+    n: Says,
+    more: Option<Says>,
+) {
+    to.spawn(Node {
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::Center,
+        min_width: Val::Px(54.),
+        ..default()
+    })
+    .with_children(|c| {
+        c.spawn((Shows { item, pale: false }, square(46.)));
+        c.spawn(write(n, 15., INK));
+        if let Some(more) = more {
+            c.spawn(write(more, 11., PALE));
+        }
+    });
+}
+
+/// Rooms, walls and what is put in them.
+fn tools(root: &mut ChildSpawnerCommands, pens: &mut Pens) {
+    let groups: [Vec<Tool>; 4] = [
+        RoomKind::ALL.map(Tool::Room).to_vec(),
+        Tool::HANDS.to_vec(),
+        FixtureKind::INTERIOR.map(Tool::Thing).to_vec(),
+        FixtureKind::EXTERIOR.map(Tool::Thing).to_vec(),
+    ];
+    root.spawn(paper(Node {
+        left: Val::Px(20.),
+        bottom: Val::Px(20.),
+        flex_direction: FlexDirection::Column,
+        row_gap: Val::Px(8.),
+        ..default()
+    }))
+    .with_children(|p| {
+        p.spawn(line(12.)).with_children(|l| {
+            l.spawn(write(Says::Tool, 17., INK));
+            l.spawn(write(Says::Hint, 13., PALE));
+        });
+        p.spawn(line(12.)).with_children(|all| {
+            for (n, group) in groups.into_iter().enumerate() {
+                if n > 0 {
+                    all.spawn((
+                        Node {
+                            width: Val::Px(1.5),
+                            height: Val::Px(88.),
                             ..default()
                         },
-                        TextColor(Color::WHITE),
+                        BackgroundColor(LINE),
                     ));
+                }
+                let across = group.len().div_ceil(2);
+                all.spawn(Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(5.),
+                    ..default()
+                })
+                .with_children(|rows| {
+                    for part in group.chunks(across) {
+                        rows.spawn(line(5.)).with_children(|r| {
+                            for &t in part {
+                                pens.key(r, BuildAction::Take(t), 44.);
+                            }
+                        });
+                    }
                 });
             }
         });
+    });
 }
 
-/// Handle button clicks on the blue-paper grid and right-hand architect panel.
+/// Its age and looks, what it takes, and the stakes.
+fn looks(root: &mut ChildSpawnerCommands, pens: &mut Pens) {
+    root.spawn(paper(Node {
+        right: Val::Px(20.),
+        top: Val::Px(20.),
+        width: Val::Px(290.),
+        flex_direction: FlexDirection::Column,
+        row_gap: Val::Px(9.),
+        ..default()
+    }))
+    .with_children(|p| {
+        p.spawn(write(Says::Name, 18., INK));
+        for dial in [Dial::Era, Dial::Culture, Dial::Roof, Dial::Preset] {
+            p.spawn(Node {
+                justify_content: JustifyContent::SpaceBetween,
+                ..line(6.)
+            })
+            .with_children(|r| {
+                pens.key(r, BuildAction::Turn(dial, false), 28.);
+                r.spawn(write(Says::Of(dial), 14., INK));
+                pens.key(r, BuildAction::Turn(dial, true), 28.);
+            });
+        }
+        p.spawn(Node {
+            justify_content: JustifyContent::SpaceBetween,
+            ..line(6.)
+        })
+        .with_children(|r| {
+            for k in [Knob::New, Knob::Tidy, Knob::Idea, Knob::Clear] {
+                pens.key(r, BuildAction::Do(k), 44.);
+            }
+        });
+        p.spawn(Node {
+            justify_content: JustifyContent::SpaceBetween,
+            ..line(4.)
+        })
+        .with_children(|r| {
+            for (k, item) in ITEMS.into_iter().enumerate() {
+                material(r, item, Says::Need(k), Some(Says::Have(k)));
+            }
+        });
+        p.spawn(write(Says::Status, 13., GOOD));
+        p.spawn((
+            Button,
+            Press(BuildAction::Do(Knob::Stake)),
+            Node {
+                height: Val::Px(50.),
+                justify_content: JustifyContent::Center,
+                ..line(10.)
+            },
+            BackgroundColor(GO),
+            BorderRadius::all(Val::Px(6.)),
+        ))
+        .with_children(|b| {
+            if let Some(i) = pens.0.as_mut() {
+                let picture = i.add(symbols::image(symbols::knob(Knob::Stake)));
+                b.spawn((square(34.), ImageNode::new(picture).with_color(INK)));
+            }
+            b.spawn((
+                Text::new("Patok"),
+                TextFont {
+                    font_size: 18.,
+                    ..default()
+                },
+                TextColor(INK),
+            ));
+        });
+    });
+}
+
 pub(super) fn interact(
     mut planner: ResMut<Planner>,
-    mut village: ResMut<Village>,
-    grid_btns: Query<(&Interaction, &GridCellBtn), Changed<Interaction>>,
-    action_btns: Query<(&Interaction, &ActionBtn), Changed<Interaction>>,
+    village: Res<Village>,
+    control: Res<direct::Control>,
+    keys: Query<(&Interaction, &Press), Changed<Interaction>>,
 ) {
     if !planner.open {
         return;
     }
-
-    for (interaction, cell) in &grid_btns {
+    let mut any = false;
+    for (interaction, key) in &keys {
+        any = true;
         if *interaction == Interaction::Pressed {
-            if planner.tool == BuildTool::Wall {
-                edge_click(&mut planner, cell.x, cell.z);
-            } else {
-                cell_click(&mut planner, cell.x, cell.z);
-            }
+            planner.apply_action(key.0, &village, &control);
         }
     }
-
-    for (interaction, act) in &action_btns {
-        if *interaction == Interaction::Pressed {
-            planner.apply_action(act.0, &mut village);
-        }
+    if any {
+        planner.ui_dirty = true;
     }
 }
 
-/// Refresh blue-paper grid cell colors, wall border markers, and info text
-/// strictly when `planner.ui_dirty` is flagged.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn set(text: &mut Mut<Text>, now: String) {
+    if text.0 != now {
+        text.0 = now;
+    }
+}
+
+/// What the player carries, sawn boards among the wood.
+fn bag(
+    session: &SimulationSession,
+    player: &market::Player,
+    timber: Option<&timber::Timber>,
+) -> Load {
+    let load = session.0.world().harvest.load(&direct::actor(player.index));
+    load.plus(Load {
+        wood: timber.map_or(0, |t| t.planks),
+        ..Load::default()
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 pub(super) fn draw(
     mut planner: ResMut<Planner>,
     village: Res<Village>,
-    mut root_vis: Query<&mut Visibility, With<BlueprintRoot>>,
-    mut cells: Query<(&GridCellBtn, &mut BackgroundColor, &mut BorderColor)>,
-    mut labels: Query<(&GridCellLabel, &mut Text)>,
-    mut tool_text: Query<
-        &mut Text,
-        (
-            With<ToolStatusText>,
-            Without<GridCellLabel>,
-            Without<InfoSummaryText>,
-            Without<StatusBannerText>,
-        ),
-    >,
-    mut info_text: Query<
-        &mut Text,
-        (
-            With<InfoSummaryText>,
-            Without<GridCellLabel>,
-            Without<ToolStatusText>,
-            Without<StatusBannerText>,
-        ),
-    >,
-    mut status_text: Query<
-        &mut Text,
-        (
-            With<StatusBannerText>,
-            Without<GridCellLabel>,
-            Without<ToolStatusText>,
-            Without<InfoSummaryText>,
-        ),
-    >,
+    session: Res<SimulationSession>,
+    player: Res<market::Player>,
+    timber: Option<Res<timber::Timber>>,
+    mut sheet: Query<&mut Visibility, With<Sheet>>,
+    mut keys: Query<(&Press, &Interaction, &mut BackgroundColor, &Children)>,
+    mut pictures: Query<&mut ImageNode>,
+    mut texts: Query<(&Says, &mut Text, &mut TextColor)>,
 ) {
-    if let Ok(mut vis) = root_vis.single_mut() {
-        let want = if planner.open {
+    if let Ok(mut v) = sheet.single_mut() {
+        v.set_if_neq(if planner.open {
             Visibility::Visible
         } else {
             Visibility::Hidden
-        };
-        vis.set_if_neq(want);
+        });
     }
     if !planner.open || !planner.ui_dirty {
         return;
     }
     planner.ui_dirty = false;
-
-    let bp = &planner.draft;
-    let style = style_for(bp.era, bp.culture);
-
-    for (btn, mut bg, mut border) in &mut cells {
-        let room = bp.cells.get(&(btn.x, btn.z)).copied();
-        *bg = BackgroundColor(match room {
-            Some(RoomKind::Hall) => Color::srgba(0.18, 0.45, 0.72, 0.96),
-            Some(RoomKind::Bedroom) => Color::srgba(0.32, 0.34, 0.68, 0.96),
-            Some(RoomKind::Kitchen) => Color::srgba(0.56, 0.36, 0.22, 0.96),
-            Some(RoomKind::Study) => Color::srgba(0.18, 0.50, 0.54, 0.96),
-            Some(RoomKind::Storage) => Color::srgba(0.32, 0.36, 0.40, 0.96),
-            Some(RoomKind::Porch) => Color::srgba(0.24, 0.40, 0.30, 0.92),
-            None => Color::srgba(0.06, 0.17, 0.31, 0.90),
-        });
-        // Highlight if any edge of this cell holds a doorway (green), window (cyan), or solid wall (white).
-        let edges = [
-            WallEdge::north(btn.x, btn.z),
-            WallEdge::south(btn.x, btn.z),
-            WallEdge::west(btn.x, btn.z),
-            WallEdge::east(btn.x, btn.z),
-        ];
-        let has = |k: WallKind| edges.iter().any(|e| bp.walls.get(e) == Some(&k));
-        *border = BorderColor(if has(WallKind::Doorway) || has(WallKind::Arch) {
-            Color::srgba(0.32, 0.96, 0.58, 0.98)
-        } else if has(WallKind::Window) {
-            Color::srgba(0.46, 0.88, 1.0, 0.95)
-        } else if has(WallKind::Solid) {
-            Color::srgba(0.92, 0.96, 1.0, 0.88)
+    for (key, over, mut back, inside) in &mut keys {
+        let stake = key.0 == BuildAction::Do(Knob::Stake);
+        let held = match key.0 {
+            BuildAction::Take(t) => t == planner.tool,
+            BuildAction::Do(Knob::Roof) => !planner.roofless,
+            _ => false,
+        };
+        let color = if held {
+            HELD
+        } else if stake && planner.good {
+            GO
+        } else if *over != Interaction::None {
+            OVER
         } else {
-            Color::srgba(0.26, 0.54, 0.78, 0.28)
-        });
-    }
-
-    for (lbl, mut text) in &mut labels {
-        let mut s = String::new();
-        if let Some(r) = bp.cells.get(&(lbl.x, lbl.z)) {
-            s.push_str(r.short());
+            KEY
+        };
+        back.set_if_neq(BackgroundColor(color));
+        for &e in inside {
+            if let Ok(mut p) = pictures.get_mut(e) {
+                p.color = if held { DARK } else { INK };
+            }
         }
-        if let Some(f) = bp.fixtures.iter().find(|f| f.cell == (lbl.x, lbl.z)) {
-            s.push(fixture_glyph(f.kind));
-        }
-        text.0 = s;
     }
-
-    if let Ok(mut t) = tool_text.single_mut() {
-        t.0 = format!(
-            "Alat: {}  |  Item: {}  |  Arah: {:?}",
-            planner.tool.label_id(),
-            planner.active_item_label(),
-            planner.facing
-        );
-    }
-
-    if let Ok(mut t) = info_text.single_mut() {
-        let cult = culture(bp.culture);
-        let notes = bp.design_notes.join("\n");
-        t.0 = format!(
-            "Nama: {}\nZaman: {}  |  Budaya: {}\nAtap: {}  |  Durasi bangun: {:.0} dtk\n\
-             Tapak: ({}, {})  |  Bangunan desa: {}\n{notes}",
-            bp.name,
-            bp.era.name().get(Lang::Id),
-            cult.name.get(Lang::Id),
-            bp.roof.label_id(),
-            style.build_seconds,
-            bp.origin.x / 10,
-            bp.origin.z / 10,
-            village.ledger.len(),
-        );
-    }
-
-    if let Ok(mut t) = status_text.single_mut() {
-        t.0 = planner.status.clone();
+    let bp = &planner.draft;
+    let brought = planner
+        .editing
+        .and_then(|id| village.ledger.buildings.get(&id)?.stock)
+        .map_or(Load::default(), |s| s.brought);
+    let need = bill(bp).each();
+    let have = bag(&session, &player, timber.as_deref())
+        .plus(brought)
+        .each();
+    for (says, mut text, mut color) in &mut texts {
+        let (now, ink) = match *says {
+            Says::Tool => (planner.tool.name().into(), INK),
+            Says::Hint => (planner.tool.hint().into(), PALE),
+            Says::Status => (
+                planner.status.clone(),
+                if planner.good { GOOD } else { BAD },
+            ),
+            Says::Name => (bp.name.clone(), INK),
+            Says::Of(Dial::Era) => (bp.era.name().get(Lang::Id).into(), INK),
+            Says::Of(Dial::Culture) => (culture(bp.culture).name.get(Lang::Id).into(), INK),
+            Says::Of(Dial::Roof) => (bp.roof.label_id().into(), INK),
+            Says::Of(Dial::Preset) => (planner.preset.label_id().into(), INK),
+            Says::Need(k) => (
+                need[k].to_string(),
+                if have[k] >= need[k] { GOOD } else { INK },
+            ),
+            Says::Have(k) => (format!("punya {}", have[k]), PALE),
+            Says::Site | Says::Brought(_) => continue,
+        };
+        set(&mut text, now);
+        color.set_if_neq(TextColor(ink));
     }
 }
 
-fn fixture_glyph(kind: FixtureKind) -> char {
-    match kind {
-        FixtureKind::Bed => 't',
-        FixtureKind::Table => 'm',
-        FixtureKind::Chair => 'k',
-        FixtureKind::Hearth => 'a',
-        FixtureKind::Desk => 'd',
-        FixtureKind::Shelf => 'r',
-        FixtureKind::Rug => '~',
-        FixtureKind::Lamp => '*',
-        FixtureKind::Chest => 'c',
-        FixtureKind::PorchSteps => '^',
-        FixtureKind::Lantern => 'o',
-        FixtureKind::Planter => '+',
-        FixtureKind::Bench => '=',
-        FixtureKind::Chimney => '#',
+/// Beside a staked plan: what it takes and what is there.
+#[allow(clippy::type_complexity)] // Bevy system parameters
+pub(super) fn card(
+    planner: Res<Planner>,
+    village: Res<Village>,
+    yard: Res<Yard>,
+    mut card: Query<&mut Visibility, With<Card>>,
+    mut bar: Query<&mut Node, With<Bar>>,
+    mut texts: Query<(&Says, &mut Text, &mut TextColor)>,
+) {
+    let Ok(mut seen) = card.single_mut() else {
+        return;
+    };
+    let site = yard
+        .site
+        .filter(|_| !planner.open)
+        .and_then(|id| village.ledger.buildings.get(&id));
+    let stock = site.and_then(|r| Some((r, r.stock?)));
+    let Some((site, stock)) = stock else {
+        seen.set_if_neq(Visibility::Hidden);
+        return;
+    };
+    seen.set_if_neq(Visibility::Visible);
+    let (need, there) = (bill(&site.blueprint).each(), stock.brought.each());
+    if let Ok(mut b) = bar.single_mut() {
+        let wide = Val::Percent((site.progress * 100.).round());
+        if b.width != wide {
+            b.width = wide;
+        }
+    }
+    for (says, mut text, mut color) in &mut texts {
+        let (now, ink) = match *says {
+            Says::Site => (site.blueprint.name.clone(), INK),
+            Says::Brought(k) => (
+                format!("{}/{}", there[k], need[k]),
+                if there[k] >= need[k] { GOOD } else { INK },
+            ),
+            _ => continue,
+        };
+        set(&mut text, now);
+        color.set_if_neq(TextColor(ink));
     }
 }

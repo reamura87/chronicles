@@ -1,0 +1,9 @@
+# Goes along with whoever carries something through a town:
+#   --debug-005 --era klasik --seed 11 --capture-trailer=tools/trailer/errand.txt --wide
+0.0  keys F11 6
+0.7  key Insert
+12.0 errand 2.0 0.8 2.4
+30.0 rec errand
+46.0 errand -2.0 0.7 2.4
+60.0 cut
+60.3 end

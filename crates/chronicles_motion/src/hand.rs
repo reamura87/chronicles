@@ -382,6 +382,15 @@ impl Digits {
         d
     }
 
+    /// The little finger out of a loose fist, and hooked by `hooked`.
+    pub fn pinky(hooked: f32) -> Self {
+        let mut d = Self::fist();
+        let bend = |straight: f32, bent: f32| straight + (bent - straight) * hooked;
+        d.bend[4] = [bend(0.10, 0.34), bend(0.16, 1.02), bend(0.10, 0.55)];
+        d.bend[0] = [0.40, 0.50, 0.45];
+        d
+    }
+
     /// Finger and thumb nearly together, the others following.
     pub fn pinch() -> Self {
         Self::of(

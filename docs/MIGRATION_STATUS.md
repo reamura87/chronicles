@@ -19,8 +19,17 @@ The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust 
 - [x] Health changes and death are exposed as simulation commands/events
 - [x] Bevy 3D application entry point
 
+## Wildlife and animal interaction
+
+- [x] Nine procedural rigs with shared fur, feather, skin and eye PBR maps, indexed meshes and staggered animation.
+- [x] Local habitat selection, predator pursuit, flight, pet responses and spatial calls.
+- [x] Hunting with Alt and left click, a saved fatal injury, collapse, blood and a stationary carcass.
+- [ ] Long-term population dynamics, carcass harvesting and a weapon inventory for ranged hunting.
+
+See [fauna controls, references and scope](FAUNA.md).
+
 ## Current stage
-Stage 39 — Seeded procedural worlds with many living NPCs, world save files, crowd LOD, and `--debug-001` classic mode.
+Stage 46 — Upper floors, landmarks, robes and errands.
 
 The Rust workspace now has persistent character life state, physical conditions,
 biological-need satisfaction, settlement and population records, directed
@@ -701,6 +710,338 @@ Tests:
 - `cargo test --workspace` passes. `cargo clippy --workspace --all-targets -- -D warnings` reports only `manual_range_contains` in `hydro/lod.rs:37`, which predates this stage.
 - In the game (`--capture-talk`, RTX 3050 laptop, Qwen3-4B), Sena began both replies in 0.8–1.0 s after a 1.07 s pause. The first reply went calm, grateful, curious, a 0.6 s thought, then on.
 
+## Stage 62 — Kept designs, beginning anew, and who can be a couple
+
+- `studio/wardrobe.rs` keeps the last design and six others in `saves/characters.json`, written atomically and read with the same tolerance for older lists of sliders as a world. A damaged file is set aside as `characters.damaged.json`. Leaving the studio marks the world for saving; closing the window saves the world that is played. The first screen offers to go on with the world that was played last.
+- The character screen (`F4`) no longer writes over the look of whoever is played: closing it gives the world its era and its character back. A new look stays if it was made for the man or the woman that they are.
+- `anew.rs` in the game and `Society::begin_anew` in the mind crate make the player a stranger with nothing, for testing (`--debug-009`, `--debug-010`, or the settings). Age, looks and temperament stay. This is no rebirth: beginning again as a child among people one knows is not there yet. A world that saves by itself is copied to `world-<seed>.before-reset.json` first.
+- Couples are a man and a woman. `SoulRules::same_sex_couples` (off, and stored with each society) is the one switch for whoever builds on the game and wants it otherwise. With it off, an older save's couples of one sex become the closest of friends when it is loaded.
+- Whoever is played in a new town is chosen from the people of the wanted sex. Before, the sex of a resident was changed and their husband or wife stayed.
+
+## Stage 61 — Faces carved after portraits
+
+Owner request: Arthur, Luma and Selena are failed designs, the eyes were still the old template, and faces, light and bodies should come much closer to Crusader Kings 3. Only proportions and style were studied; no asset was copied.
+
+- **Face** (`face/rig.rs`): `carve` rebuilds sockets, nose, cheeks, jaw and chin; the squash that kept lips flat is gone; eyes open wider, the mouth is fuller, a man's jaw is square.
+- **Nose** (`carve`, `Skin::pigment`, `modelled`): a round tip, wings of their own with a groove round them, and dark nostrils told by how deep a vertex lies in the mesh, so the skin before them stays clean.
+- **Lips** (`lips` in `portrait.rs`): a clear edge, a darker upper lip, a lit lower one and fine creases that fade with distance.
+- **Born different** (`OWN_MEASURES` in `profile.rs`): nose, lips, brows, cheeks, jaw and chin start from a shape and measures of their own. The eyes do not: slant, narrowness, hood and curve are neutral at birth and are the player's to set in the studio (`everybody_is_born_with_ordinary_eyes`).
+- **Eyes** (`face/features.rs`, `portrait.rs`): the lower lid passes into the skin, dark corners and lid shade, a stronger lash line and lashes that curl. A heavy brow drawn down no longer sinks under the fold of the lid.
+- **Eyes again** (`SINK`, `ARCH` and `FOLD_AT` in `face/rig.rs`, `eyes` in `face/features.rs`): the opening was a lens with two equal halves. Its corners now lie 2.4 mm below the pupil, with a high arch above and a shallow one below, and the upper lid is a shell round the ball with a fold over it. The white is shaded by its distance from both lids and from the corners; the edge of the lower lid and the inner corner are red flesh.
+- **Head, nose and mouth again** (`carve`): half-widths by height follow what was measured on portraits, so a face narrows in one curve from the cheekbone to the chin. The tip of the nose is broad and round, its wings come down past small nostrils, the upper lip is fuller and the mouth about as long as measured.
+- **Skin** (`portrait.rs`): patchy blood, freckles, moles, stubble, finer relief and an oily shine. See "The carved face and its skin" in `FACE.md`.
+- **Hair** (`profile/hair.rs`, `profile.rs`, `face/hair.rs`): a lower and calmer hairline, heavier locks, fewer spikes, natural colours, and dark hair with dark skin. These change how newly born people look. Saved sliders keep their meaning.
+- **Outline of the head** (`deform` in `face/rig.rs`): a face was as wide at the jaw and the forehead as at the cheekbones. It is now an egg: narrower over the temples, narrowing evenly to a round chin that is its lowest point, with the edge of the jaw climbing to the ear. The neck is wider above the collar (`sturdy` in `face/skin.rs`). The test `a_face_narrows_from_its_cheekbones_to_its_chin` measures the outline.
+- **Noses, jaws and skin marks** (`profile/nose.rs`, `Face::finer` in `face/rig.rs`): everybody is born with one of eight kinds of nose, such as upturned, aquiline or drooping, and varies from there. Men have a firmer corner of the jaw, women fuller cheeks. Nineteen settings are new; `Edits` still reads every older save.
+- **Hairline** (`growth` in `portrait.rs`): roots, down and a soft shade on the skin join the hair to the forehead, and locks start under the scalp instead of above it.
+- **Hair in cords** (`cord` in `portrait.rs`, `Lock::draw` in `face/hair.rs`): a lock was a flat ribbon that frayed into single hairs. It is now rounder, broader and made of one to three cords, each round on its back, dark where it meets the next and with a blunt tip of its own. The cap under it has them too. Of hair that falls open the first locks follow the hairline (`Path::close`), so no scalp shows over the forehead, and all locks wind over and under each other. All of that is in the shader and adds no triangles. Brows have fewer and thicker hairs, and more people are born with lighter hair.
+- **Body and clothes**: sloping shoulders, wider hips on women, arms a little off the body, longer tunics for men, more bordered cloth.
+- **Light**: a warm key light from the side, less fill and a strong rim light in the studio. Trees outside no longer throw shadows on people there.
+- **DNA** (`profile/dna.rs`): reads ruler designer text into our sliders for test portraits.
+
+## Stage 60 — Faces that grow old
+
+Wrinkles were already written in the skin's shader but hardly ever drawn: `weep` took the first 3D camera it found, which could be the one of the water's reflections, and so held every face for far away. `tears.rs`, `blood.rs`, `travel.rs` and `sync_camera` now ask for the player's camera. Lines begin after thirty (`Profile::marks`), are deeper, lie in a soft shade and are joined by folds in the cheeks. The face sinks more from forty on, the skin pales and shows veins, and hair greys three years sooner. Saves are unchanged. See "Weight and years" in `BODY.md`.
+
+## Stage 59 — Painted people: bones, beards, woven cloth and light
+
+Owner request: characters still looked like MakeHuman, flat, without gradation or cinematic colour. They should look like those of Crusader Kings 3 or Where Winds Meet. Only the style was followed; nothing was copied from either game.
+
+- **Faces** (`face/rig.rs`): the softening of cheeks and jaw and the big eyes are taken back, and brow ridge, cheekbones, jaw corners, chin and nose are carved by `planes`, bolder for men and different by seed. The CC0 mesh is still the raw topology that the rig needs.
+- **Skin** (`face/skin.rs`): zones of colour for forehead, cheeks, nose, ears, hollows and beard shadow.
+- **Beards** (`profile/beard.rs`, `face/beard.rs`): nine kinds with a measure of length, by birth or in the studio's Hair section. They move with the jaw.
+- **Cloth** (`cloth.rs`, `wear/robe.rs`): zigzag, rings, key pattern, gold brocade and ermine, embroidered borders, belts with studs and a hanging end, deeper medieval dyes. No triangles or images are added for patterns.
+- **Light and colour**: warmer key light, less fill, cooler rim light and a dark backdrop in the studio; the film look also works there at about half strength; conversations keep their colour; `painted` in the face and cloth shaders deepens cool shade and warms light on people alone.
+- **Pictures**: `--capture-sculpt` also writes every beard and eight faces. `CHRONICLES_SHOTS=beard,face-1` limits it to the names that start so.
+- **Speed**: medieval village, RTX 3050 laptop, no other program compiling, mean of two runs: 59.9 FPS from above and 55.1 over the shoulder, against 57.9 and 56.0 before. Single runs over the shoulder ranged from 50.8 to 60.8 while this was tuned, so that difference is noise. After an update the driver compiles the longer skin shader once, and skin is missing for a few seconds of that first start.
+- **Not yet**: stone-age hides and modern clothes have no motifs.
+
+## Stage 58 — Finer faces, more hair, colour wheel and a man's chest
+
+Owner request: ambient occlusion and depth on characters, control of the nose, more hair styles, men in the Stone Age who do not have a woman's chest, eyes, cheeks, jaw and forehead that are shaped by value and not only by name, and colours chosen on a wheel. And before that: find where the frame rate went.
+
+- **Faces** (`profile/sculpt.rs`, `face/rig.rs`): 28 new measures from 0 to 100 for the eyes, nose, cheeks, jaw, chin, forehead, brow and ears. 50 is the face as born, so older saves look as they did. The studio has ten tabs in two rows; **T** draws the open page of the face by chance.
+- **Hair** (`profile/hair.rs`, `face/hair/flow.rs`): 16 more ready cuts, 33 in all, and three measures for hair of one's own: how high it is shorn, how tight it curls, how far it is combed back.
+- **Colour wheel** (`studio/wheel.rs`): hue and strength on a disc, light on a bar beside it, for skin, hair, eyes, lips and clothes. It is in the studio (**Colour**) and on the new-world screen, where **Ukir Wajah Rinci** opens the studio. Skin keeps to what skin can be.
+- **Occlusion** (`face/depth.rs`): how much sky each point of head and body sees is worked out once for men and once for women, and is in the colour of the skin. It costs nothing per frame.
+- **Bodies** (`body.rs`): a man's chest is one broad, flat plate and his waist goes in less. Women's hides of the Stone Age now cover the whole trunk. A surcoat no longer lets the shirt under it through above the belt.
+- **Speed** (medieval village, RTX 3050 laptop, no other program compiling, mean of two runs): 57.9 FPS from above and 56.0 over the shoulder; the build of the day before measured 58.9 and 54.3 (one run). While another build was compiling the same game measured 37.6 and 25.1. Hitches came from the far landscape, which was rebuilt in a single frame every 128 m (34-53 ms, and 23-36 ms for the ranges behind it); both are now prepared ahead (`landscape/vista.rs`, `daylight/peaks.rs`).
+- **Pictures**: `--capture-sculpt` writes the cuts, the measures and the wheel to `target/sculpt-preview`.
+- **Not yet**: the occlusion belongs to the body at rest and does not follow an arm that is raised. The wheel dyes the main cloth of an outfit, not each piece.
+
+## Stage 57 — Families, manners and the town's guard
+
+Owner request: give residents lore (family tree, family status, work), a way to talk with nobles, and soldiers who guard the town and go to war.
+
+- **Lore** (`chronicles_mind::lore`): every resident has grandparents, parents, brothers and sisters, a partner, children and in-laws, the dead among them with their years. The living ones are the real residents. Work has a level (apprentice, journeyman, master), years, and whoever taught it. A life has chapters with a year: birth, work, wedding, children, losses, joining the guard. Residents answer questions about all of it in both languages, with or without a language model.
+- **Family panel** (`talk/lineage.rs`): **F6** in a conversation. Pictures for the people, the bond, the work and each chapter; pointing at a chapter tells it. Strangers do not give names away.
+- **Manners** (`chronicles_mind::courtesy`): a noble expects their form of address, a greeting, formal words, and no orders or jokes about them. Slips cost respect and patience; when that runs out they end the conversation. Friends, kin and sweethearts may speak as they like, and nobody insists in a storm or with a fever. **F4** bows. A card at the side shows the form of address and the patience left. Whoever walks off without a goodbye is thought less of.
+- **The guard** (`chronicles_mind::army`, `talk/guard.rs`): 2 to 10 in arms by the size of the town, under a captain, by day and by night. They go from gate to gate, help against bandits, and fine a player who hurts somebody before their eyes.
+- **Serving**: ask the captain, a sergeant or whoever rules to take you in, or to let you go. A minute at a post is a day's watch, with pay, and leads up to sergeant.
+- **War**: another town has a reason, a horn sounds and says when they come. People go home, soldiers run to the gate, and two sides fight with the swords of stage 50. The attackers have families and names too, and those who get away come back. Losing costs half the treasury. Many of the beaten on the town's side only faint. While it lasts nobody stands about to chat.
+- **Dress** (`wear/robe.rs`): surcoats and iron helmets in the Middle Ages, cloaks and crested bronze helmets in the classical age, red for the town and green for whoever comes. Stone age people fight in their furs.
+- **To try**: `--debug-008` enlists the player and brings a war after 14 seconds. It saves in `saves/debug-008`. Film words: `war`, `arms`, `post N`, `captain`, `lord`.
+- **Speed** (medieval village, RTX 3050 laptop, mean of two runs each): from above 50.5 FPS without the garrison and 46.7 with it, over the shoulder 51.6 and 50.5. Runs of the same build differ by up to 6 FPS, so the cost is small but not exact. The whole game measured 57.4 and 61.8 before this stage; the garrison does not explain all of that difference. Stage 58 traced the rest.
+- **Not yet**: the player cannot send soldiers against another town, there are no siege engines, bows or cavalry, and the frame rate during a battle has not been measured.
+
+## Stage 56 — From acquaintance to spouse
+
+Owner request: use the cinematic conversations everywhere, think faster, keep words and voice together, a relationship system from acquaintance to marriage with a debug world of singles, more for two to do, and residents who begin the conversation.
+
+- **Cinematic everywhere** (`talk/cinematic.rs`, `everywhere`): the camera work, subtitles and black bars of the rehearsals now belong to every conversation. The panel gives way while somebody thinks or speaks and while the two do something that has pictures of its own.
+- **Thinking ahead** (`talk/foresee.rs`): when the player stops typing for 0.35 s the language model already begins on the line as it stands. If it is sent unchanged, the answer is on its way or there. If it changes, that work is thrown away. While the voice server is still starting, the mind's own reply comes after 1.2 s.
+- **Words and voice**: the player's line is spoken too, and the resident begins only after it. The letters go on following the sound.
+- **Seven steps** (`chronicles_mind::tie`): acquaintance, friend, best friend, smitten, sweetheart, betrothed, married. They are read from the bond that was there before, so old saves need nothing. Each step is asked for and can be refused, or put off when it comes too soon. Bonds can end (**Putus** in the menu). The row of pictures at the top shows where the two are; the next one beats (`talk/tie.rs`).
+- **Eight new things for two** (`chronicles_motion::together::court`): high five, little fingers, a flower, saying it, a ring on one knee, vows, foreheads and a dance with a turn. One leads into the next, such as from the ring into an embrace. Flower and ring are made by code (`talk/gift.rs`) and go from hand to hand; how far they leap when they do is tested.
+- **Faces**: whoever offers and whoever is asked show something else, and it changes as it goes on (`talk/stage.rs`, `moved`).
+- **Residents begin** (`talk/hail.rs`): they come over to say hello, because days have passed, for a joke, a compliment, out of worry, to have something out, to make peace, or to ask for the next step. Each does so once a day at most. They speak first once the player stands still beside them. **Enter** is no longer needed.
+- **Singles** (`--debug-007`): nobody is married or promised, and every adult can fall for the player. **F3** calls somebody over; in a conversation it makes them ready for the next step. It saves in `saves/debug-007`.
+- **Speed** (RTX 3050 laptop, Qwen3-4B, one take): first words 0.67 s after Enter, and 0.03 s when the player had paused before sending. The resident still takes a moment before speaking: 0.99 s and 0.49 s. The village of stage 55 runs at 55-57 FPS from above and 60-62 over the shoulder, as before.
+- **Not yet**: residents do not court each other with the new gestures, there is no wedding feast, a spouse does not move in, and rings are not worn afterwards.
+
+## Stage 55 — Horses and carriages
+
+Owner request: transport with horses and carriages, in detail and with PBR materials; horses with animation, inverse kinematics, sound and several colours; an ordinary wagon, a caravan with a roof and a royal carriage that one can ride in.
+
+- **The horse** (`crates/chronicles_horse`): muscles, tendons, veins and joints are rounded shapes joined into one smooth surface, from which the mesh is grown at start in three levels of detail. Mane, forelock and tail are thousands of locks. Black, white, bay, chestnut and dapple grey, each with its own markings by seed. Withers at 1.57 m.
+- **How it goes** (`gait.rs`): walk, trot, canter and gallop are one cycle whose feet fall at other moments, so each grows out of the one before. A hoof on the ground stays where it is and the leg over it is solved from the ground up, on slopes too. It also grazes, looks round, flicks its ears and tail, breathes, calls and rears.
+- **The rider** (`chronicles_motion::seat`): feet in the stirrups, hands on the reins, rising at the trot, leaning over the neck at a gallop. Getting on and off and changing seats are moves of their own, without a leap.
+- **Carriages** (`build/carriage.rs`): open wagon with its load, covered wagon with hoops and canvas, royal carriage with gilding, curtains, lanterns and a crown. Each has two horses, a turning front axle, wheels that roll as far as it goes, and a body on springs.
+- **Riding and driving** (`ride/`): W A S D by the camera, Shift, Ctrl, H and X; E gets on and off. The horse brakes for people and walls by itself. The wheel of wind shows that of the horse. Horses stand in the streets from the Bronze Age on, or on open ground nearby where the streets are full; before that a few run free. A save keeps them and who sits where; older saves load as before.
+- **Sound** (`soundscape/horse_audio.rs`): hooves by ground and gait, whinny, nicker, snort and rolling wheels, all worked out by code.
+- **Films**: `ride NAME`, `near NAME` and `park NAME YAW` in a `--capture-trailer` script.
+- Sources: [equine gaits](https://www.mdpi.com/2076-2615/9/10/763), [the whinny](https://link.springer.com/10.1038/srep09989), [conformation](https://extension.umn.edu/horse-care-and-management/conformation-horse).
+- **Not yet**: residents do not ride or drive, nobody rides pillion, and there is no trade in horses. The paces and the wind are set for play.
+- **Speed** (RTX 3050 laptop, 1600 x 900, medium, village of 32 houses, twelve horses and three carriages, two runs each): 57 FPS from above and 60 over the shoulder, against 58-61 and 61-65 without them. The horses' own work takes 0.14 ms a frame. Not measured while riding.
+- Tests: hooves do not slide, joints bend the way a horse's do, hair and tack face outwards, a rider gets up and down without a leap, a save keeps who sits where, and all systems can run beside each other.
+
+## Stage 54 — Sprinting
+
+Owner request: a sprint mode with a running animation.
+
+- **The mode** (`game/chronicles_game/src/sprint.rs`): Shift held while walking. The pace builds up to 2.6 times that of a walk, about 5.2 m/s, and falls back to it. A fresh runner lasts 14 s; the wind is back after 7 s standing or 12 s walking. Who has run out of it walks until 30 % is back.
+- **Not possible** while lying, with a load or a log, hand in hand, badly hurt, in a duel, or in water deeper than 45 cm. They slow the walk (`Control::pace`) or are told to it (`drags`, `laden`), and below 0.85 of the usual pace nobody sprints. Dragging a log now really slows the walk to 0.72: `together.rs` used to undo that in the next frame. A save does not keep the wind: it is full after loading.
+- **The body** (`chronicles_motion::run`): `fast` goes from 0 at 3.7 m/s to 1 at 5.1 m/s. With it the heel comes up to the seat, the knee is thrown higher, the foot is on the ground for less of the stride, hips and shoulders turn further, arms pump wider and the trunk leans more. The walk, the easy run and the sprint are blended by speed, so one goes over into the other.
+- **Meanwhile**: no gestures while running, and a set jaw; the tired face and the panting come after it. The lens opens by up to 7 degrees, and feet come down louder.
+- **Skirts** no longer let a thigh through: every drawn point of the cloth is kept off the legs (`skirt::Cloth::over`), not only the points of the coarse net.
+- **The wheel** of wind stands beside food, water and sleep, and only while there is less than all of it.
+- Tests: `sprint::tests`, `feet::a_sprint_throws_the_knees_and_leans_and_ends_well`, and `who_has_to_be_quick_runs` at 5.2 m/s.
+- **Speed** (RTX 3050 laptop, 1600 x 900, medium, village of 32 houses, walking): 61 FPS from above, 65 over the shoulder. Not measured during a sprint.
+- **Films** show the wheels with `CHRONICLES_FILM_WHEELS=1`.
+- The numbers for pace and wind are set for play, not taken from measurements of people.
+
+## Stage 53 — Continents, a thousand towns and open country
+
+Owner request: towns of six sizes with their nobles, in wide open country that fits the climate; and a new map for every seed, with at least a hundred towns on each continent, climates that follow latitude, and mountains one can climb.
+
+- **Six kinds of place** (`chronicles_mind::standing`): hamlet (baron), village (viscount), town (count), large town (duke), city (king), capital (emperor). A count ranks above a viscount. Other ages have titles of their own. About 10 to 320 houses, and walls from the town upwards. `chronicles_build::town` lays them out for a climate (`Clime`).
+- **Choice**: pictures in the opening screen, or `--rank` and `--climate`. Both are part of the seed (`realm.rs`), so a save needs no new field. Worlds without that mark keep their old land and town.
+- **Open country** (`country.rs`, `landscape/crops.rs`): fields, paddies, pastures, hay and roads round every town, neighbouring towns, and woods kept back from the fields. Three tiles away and more, `landscape/vista.rs` draws the worked land with points 2 m apart. `landscape/woods.rs` draws trees out to 680 m with a few triangles each; no difference in speed could be measured with and without them.
+- **Continents** (`planet/plates.rs`): masses, island arcs and polar caps from the seed. Warmth follows latitude and height, rain follows the trade winds and the lee of ranges. A cold height under a warm sky is alpine, never polar.
+- **Towns of the world**: 110 to 320 on each continent. Climate and geography give each its culture, name and building style. Every one stands where the atlas (`/`) shows it and is laid out when one comes near.
+- **Mountains**: what is seen far off and what is walked on have the same heights. `one_can_climb_the_mountains_of_a_new_world` walks up a range in every climate and allows no step above 3 m per metre.
+- **Films**: `place N` in a `--capture-trailer` script goes to town N of the atlas, `place Alpine` to a kind of land.
+- **Repairs outside people**: a town wall no longer breaks off at a ditch or misses a piece, glint on sea and rivers has no lattice, water without texture coordinates compiles, river silt lies only on banks, snow lies by temperature, and four unread river grids and the unread region fields are gone.
+- **Speed** (RTX 3050 laptop, 1600 × 900, medium): village with 32 houses 60 FPS; capitals with 276 and 286 houses 61-67 FPS from above and 42-59 FPS over the shoulder. Single frames of 40 to 140 ms still occur.
+- **Not made**: people, open doors and trade in the towns beyond the first one, and travel by ship or cart.
+
+## Stage 52 — One world: town, woods, caves and foraging in the ordinary game
+
+Owner request: the town, felling and caves were each shown by a debug mode of their own; `cargo run -p chronicles_game` was to have them all.
+
+- **Town**: every procedural world now has one (`WorldOptions.city`), from the opening screen (`creation.rs`) as well as with `--skip-creation`. Without `--seed`, and with the dice of the opening screen, the seed is one with room for a town (`town::new_seed`). A seed that is typed in is kept as it is.
+- **Felling**: trees round the town are felled, limbed, dragged and split as in `--debug-003`, with an axe that is made first (`5`, `6`). Stumps stay, and wood is parked by the tile when the player travels on, as in `--debug-004`. The boards count as wood for a building.
+- **Foraging** (`build/materials.rs`): `Loose` in `chronicles_core` also knows branches, stones and ripe fruit. They lie where the rules of the first night put them, are picked with `E` and are back after three days. Branches and stones go into the bag as wood and stone and are booked as brought, so the ledger still balances. Fruit is eaten on the spot and only when hungry.
+- **Caves**: the button with the cave in the corner, or `.`, points to the nearest mouth. Ore needs a pick (`0`).
+- **Saves**: `town` (the plan is drawn again from the seed, see `town::again`, and only the houses are stored), `cleared` (sites that went under houses and streets) and `wood` (`timber::Kept`). Before this, felled trees and boards were lost on loading. Saves without these fields keep the few houses they had.
+- **`--world`** takes the ordinary game for `--capture-trailer` and `--profile-gameplay`, which otherwise use the fixed valley.
+- **Still apart**: the siege (`--debug-006`), because its ruins are not saved, and the lonely first night (`--debug-004`), which is another way to begin.
+- Tests: `save::tests::{a_town_its_walls_and_its_felled_trees_come_back_from_a_save, worlds_saved_before_there_were_towns_keep_their_few_houses}`, `build::town::tests::{every_age_and_every_land_gets_a_place_to_live, trees_boulders_and_a_cave_lie_within_a_walk_of_the_town}`, `harvest::load::tests::loose_wood_and_stone_are_accounted_for`.
+
+## Stage 51 — Quicker talk, more different voices, and a model of the game's own
+
+**Reading ahead** (`Conversation::ahead`). Every brief now begins with what is known before the player's line: the talk so far and how things stand. The model reads that while the player types or the resident speaks. Only the line and what depends on it are left to read.
+
+**Short answers.** llama.cpp gets a grammar (`chronicles_voice::grammar`) without blanks, with each beat of the body as a row of values. Other servers still get the schema. Measured on an RTX 3050 with four lines:
+
+| | Before | Now |
+|---|---|---|
+| Reply begins | 0.52-0.69 s | 0.34-0.36 s |
+| Whole answer | 4.7-4.9 s | 2.0-3.2 s |
+| Tokens written | 198-217 | 83-140 |
+
+**Thinking** (`wits.rs`). Ordinary people think at most 0.9 s and the slow 1.6 s, instead of 2 s and 4.8 s. Once the first words are there, nobody waits longer than 0.3 s.
+
+**Voices** (`talk/voice/human.rs`, `timbre.rs`). By seed, each person has two mixtures of the five voices for different rows of the table, a third for rhythm, a wider range of size, pace and pauses, a habitual mood, and their own chest, throat, mouth, air and roughness. Age makes a voice slower, duller and shakier. The networks do no extra work.
+
+**One system** (`launch.rs`). The game always starts its own model, before looking at any other server, starts it again if it fails, and ends it with itself. `setup.ps1` installs both models. They stay outside the repository because of their size.
+
+**Limits.** Timbres are mixed from five recorded voices, so somebody may still sound related to somebody else. Rough voices are a little harder to understand. The first line right after a talk opens can wait about a second longer, while the dossier is still being read.
+
+## Stage 50 — Sword fights with bandits
+
+**Rules** (`talk/duel.rs`). A fight is its own mode. Everybody in it is in one act: guard, slash, backslash, thrust, parry, deflect, rebound, reel, draw or sheathe. When an edge arrives, `meets` decides whether it finds air, a ward, a blade held up too long, another cut, or a body. A ward raised in time throws the other blade back, and whoever is thrown back stands open. A thrust goes past a blade that is only held up. One bandit fights at a time and the others circle; after nine seconds or a fall another takes over.
+
+**Motion** (`chronicles_motion::sword`). Ten new acts as keyed paths of the hilt, the blade, the free hand, the trunk and the step, joined by smooth curves. Tests hold the reach, the lead of the edge, and the absence of jerks, also between any two acts and while walking.
+
+**Before the blows** (`talk/bandits.rs`). One of them walks over and politely asks for up to half of the purse. Cards and keys: 1 pays, 2 threatens, 3 attacks, 4 asks how it came to this. After 14 seconds without an answer, or when the player walks off, they attack. `Society::daunts` gives the chance of a threat from steadiness, manner, strength and practice against the number and nerve of the band. Whoever faints is robbed, not killed, and gets up again.
+
+**Their past** (`chronicles_mind::outlaw`). Each comes from a house with ancestors, had a father and a trade, and lost it to debt, hunger, banishment, war, raiders, or by going along with a sibling. It is in their life story, shapes their honesty and kindness, and is what they say.
+
+**On the screen.** A health bar above the three wheels, a small one over the opponent, the cards, and signs for the hands. The camera steps back and shows both fighters until the mouse turns it. No close shot of the dead and no message about a last breath.
+
+**Sound.** Swing, clash, hit and draw are synthesised in `timber_audio.rs`; the war cry is `Cry::War`, made from the bandit's own voice.
+
+**Limits.** Blades do not collide physically with bodies or trees. Only bandits fight this way; residents do not. The contract's picture on the board is still an axe.
+
+The camera of a fight stops at the town wall and its towers
+(`build::town::unwalled`), and leaves right before the lens are cut away.
+Camps keep 17 m from walls and prefer ground without shrubs. A bandit with no
+short way to the player looks for a longer one now and then; if nobody comes
+near for 14 s, the fight ends.
+
+## Stage 49 — Work, wages and a market that closes at night
+
+**Work** (`chronicles_mind::hire`). Whoever plays can ask a resident for work in their own words, or with F2 in a conversation, which lays a card for each trade on the board. Four trades: porter (three loads), gatherer (wood, stone, fibre or clay), smith (two pieces) and bandit hunter (three bandits). Who gives which work follows their trade and rank, and whether they can pay. Those who fear or resent the player refuse. The wage is a day's wage of that trade in that age, from the same table residents are paid by. It leaves the employer's household, or the treasury for a hunt, and is paid when the player comes back. One contract at a time. If the employer dies, somebody else answers for it. The contract is part of the society and is saved; older saves have none.
+
+**Doing it** (`build/chores.rs`, `build/hired.rs`). The player does the errands that residents do: E lifts a load at a store, E puts it down at a stall. At the forge every E is a blow, five for a piece. A small board at the upper left shows the trade, how much is done, the wage, and an arrow with the distance to the next place. Every town has a forge; in the Stone Age it is a stone among flint flakes. Trades a place has no room for are not offered.
+
+**Bandits** (`talk/bandits.rs`). They come with the contract, camp outside the town around a fire, and go for whoever hunts them or comes close. One strikes at a time, at the limbs. They rob, they do not kill. The coins come back when they fall. `Board::outlaws` puts them outside of the law: striking or killing one is no assault, no murder, leaves no witness with a grudge and does not haunt. Anybody else stays under it, also during a hunt.
+
+**The market** (`build/bazaar.rs`). Open from 8 to 18. Up to a quarter of the residents mind the stalls nearest to the square, others buy from them with their own coins. E at a stall with somebody behind it opens a board of pictures: three things to buy, raw goods to sell. Goods and coins change hands in one step in the ledger (`ResourceAction::Trade`) or not at all. What a trader has comes into town in the morning (`Supply`) and is counted as such. Prices are given for the scenario, as the starting coins are: a meal 3, a piece of material 1, a tool its material and a day of a toolmaker.
+
+**Night.** From 18 the tables are covered. From 19 to 5 everybody goes home, and nobody sets out to the well or to a stall.
+
+**Ways round a block.** Residents on their way to water or bed looked for the next step at every step. Where two ways round a block were nearly as long, some went back and forth between them without end. Now the whole way is planned once (`WalkArea::route_far` where the short search finds none).
+
+**Limits.** The bandits of a world are at most as many as fit below 44 residents, the dead included; after that no hunt is offered. A gatherer's goods go to the employer without a price. Residents do not hire each other this way.
+
+## Stage 48 — People who move like people
+
+Owner request: motion for residents and player as in a recording of a human, idles that differ from person to person, no flat faces, a walk and a face that suit mood and situation, breath, turns that nobody is simply rotated through, and a smooth way from every movement to every other. All of it is computed; no recording is played back.
+
+- **Turning** (`crates/chronicles_motion/src/swivel.rs`): a turn gathers way, has a top speed and slows down before it arrives. Eyes and head go first, then the shoulders, then hips and feet. Player, walkers, standing and stiff people have their own measure (`Manner`).
+- **From one thing to the next** (`person.rs`, `actor.rs`): setting off and stopping are changes with a glide of their own, also in the middle of a gesture. The hips used to jump 12 cm in 0.1 s whenever somebody began to walk; they now leave the leg they stood on by a spring. The learned layer fades instead of stopping, and leaves hands alone that rest somewhere.
+- **Breath**: it lifts shoulders and head in everybody at all times, and the whole back heaves in whoever has run or carried.
+- **Idles**: weight, hands, glances and small habits change more often and differ by seed. People look about while walking.
+- **Mood and situation** (`game/chronicles_game/src/talk/airs.rs`): when nothing in particular moves somebody, their face, bearing, step and gestures follow from what they do, lack and are, from the rain and the hour. A load sets the teeth and then tires. Gestures that leave the legs free go on in walking (`Act::strolls`).
+- **Two people**: whoever is touched holds still, and an arm that strikes swings its elbow round sooner. The knife test measures from 0.15 s after the hit instead of 0.10 s, and a kiss on cheek or brow may be 3.0 cm off instead of 2.6: which leg somebody stood on before now changes more often.
+- **Gowns** (`skirt.rs`): the cloth over a thigh no longer stands out like a shelf at the height of the hips in a brisk walk. The test against a leg left out how high a point was, so the knee pushed out all that hung straight above it. Now cloth is pushed by what is level with it. In front it stood up to 15 cm beyond a straight line from belt to knee at 1.9 m/s; it is 5 cm now (`tests/gown.rs`). The leg under the cloth also has a calf now: in the back swing skin used to show through the folds above the hem.
+- **Tests**: any movement to any other without a leap, the head leads into a turn, every activity shows on the face, rest and food are seen, a load wears out.
+
+## Stage 47 — A town under siege, a castle, and those who rule
+
+Owner request: buildings that turn to rubble by the laws of physics, a trebuchet to try it with, fire that spreads from part to part, sound, mass panic, rubble that hurts or kills only whom it really touches, blood without gore, castles or palaces with nobles, and European names. Speed comes first.
+
+- **What holds what** (`crates/chronicles_build/src/ruin.rs`): a house is a set of parts, each with a mass, a strength and what it rests on. A stone spends its energy in the walls it meets. Whatever has nothing left to rest on falls: hit in the middle, the top comes down and the foot of the house stays. Fire climbs from part to part, weakens what it burns, and is held back by rain.
+- **Rubble** (`rubble.rs`): pieces fall, turn, slide and come to rest on each other. A heap is no steeper than loose rubble lies and loses no volume. Whoever is struck is struck by a piece that touches the body in that step; mass and speed decide between a knock, a wound and death.
+- **In the game** (`game/chronicles_game/src/build/war.rs`, `war/{shards,engine,fume}.rs`): the house a stone is meant for is cut up on another thread while the stone still flies. At most 170 pieces are in the air, nine fires burn at a time and four give light. Settled pieces become one still mesh. Heaps are in the way of walkers, break street things and raise dust. The trebuchet is a small simulation of its own: a counterweight, an arm and a sling.
+- **What people notice** (`talk/blade/panic.rs`): everybody looks out of the eyes of their own figure, the way the head is turned, about 70° to either side, and walls are in the way. Every noise has a range: the throw 30 m, a hit 38 m, a collapse 30 m and more with its size, fire 11 to 21 m. Whoever is in range, or has it before their eyes, first turns to it and looks for one to two seconds, longer when a wall hides it. Only then do they cower or run, away from it. Whoever neither hears nor sees anything goes on with their day. Fear passes only to those who see somebody run or stand within 3 m of them, and they turn first as well. Two people look round per frame and three are asked about fear.
+- **Panic**: people cower, flee, take others along, end their chats and drop what they carry. A way out is looked for once, as straight legs, and not again at every step. Whoever does not get on for 0.9 s tries another side, and after six of them hides where they are. The player is hurt by stones but never killed by them.
+- **A burning stone** sets light to whatever still stands nearest to the hole and has something to burn. Soot goes over softly from part to part.
+- **Speed** (1600x900, medium, RTX 3050 laptop, seed 11, camera over the shoulder, under siege): 50, 58 and 50 pictures a second in the stone, classical and medieval age, and 95 of 100 pictures within 29 to 33 ms. Before, it was 38, 48 and 42, and 50 to 58 ms: rubble that settled made the whole town be measured anew (64 ms), and many faces were shaped in one picture. Now only the rubble is exchanged (`move_heaps`), and two faces are shaped per picture, by turns.
+- **A town that burns in the rain** (medieval, nine houses alight, same machine): 51 pictures a second from above and 85 over the shoulder, with nothing else compiling. What cost most was copying meshes to the graphics card. A burning house is drawn anew for its soot every 1.2 s near by and every 2.6 s farther off, but at once when three or more parts fall. In a crowd at most four garments and three heads of hair are renewed in one picture, whoever waited longest first; the player and whoever is spoken with always are. The ground under a skirt is asked for on a small grid instead of at every point, drops of blood ask only close to the floor, and rain outside the view does not ask at all.
+- **Memory** stays level at 3.0 to 3.2 GB over 72 s of that fire. Loose shards are dropped 20 s after a house has come to rest. On Windows a `llama-server` that the game started now ends with the game, also after a crash (`tie` in `chronicles_voice/src/launch.rs`); before, it stayed behind with 3 GB.
+- **Fire blooms**: the heart of a flame and its sparks are brighter than the screen can show, so the bloom of the camera (Settings, Bloom) spreads them. A soft light (`Kind::Halo` in `war/fume.rs`) lies on the walls round it, plain at night and faint by day. It is drawn, not a lamp: it does not cast shadows. About 0.1 ms on the card.
+- **Sound**: the throw, the hit, collapse, debris, creaking, fire and a crowd, all synthesised (`soundscape/synth.rs`, `timber_audio.rs`).
+- **Castle and palace** (`crates/chronicles_build/src/sacred.rs`, `game/chronicles_game/src/build/sacred.rs`): `Purpose::Keep` is a castle of stone with round corner towers, battlements, a gate with a portcullis and banners in the Middle Ages, and a palace with a painted pediment, gilded pilasters and hangings in the classical age. Both have a hall with a throne one can walk to.
+- **Nobles** (`roster.rs`, `folk.rs::nobility`, `wear/robe.rs`): up to five of those who rule live in the castle, with titles, brocade, ermine and a crown, a ring or a wreath of gold. They carry no loads.
+- **Names** (`chronicles_mind/src/culture.rs`): European first names. The three of the test village are Arthur, Selena and Luna. Old saves keep the names they have.
+- **To see it**: `--debug-006 --era klasik|pertengahan [--seed N]`. `,` shoots at the house in view, Shift+`,` a burning stone, Ctrl+`,` turns the bombardment on and off; it begins by itself after 14 s. `--burning-006` sets nine houses alight at once under a storm, and `--rain-004` with it makes that plain rain. Script words for the camera: `shoot x z [api]`, `siege`, `machine`, `keep`, `throne`, `noble`.
+- **Not done**: damage is not saved, and nobody builds a house up again.
+
+## Stage 46 — Upper floors, landmarks, robes and errands
+
+Owner request: enter the upper floors, clothes of the age, no plants in paving or houses, more to look at such as statues, a temple or a church, and people who shop, carry, deliver and talk, with smoother movement, all of it made by code and cheap.
+
+- **Upper floors** (`crates/chronicles_build/src/storeys.rs`, `game/chronicles_game/src/build/aloft.rs`): every house of more than one floor has a flight of stairs the player can climb. Each floor has walls, furniture and an area to walk in of its own, and the camera cuts away what lies above. Residents use the ground floor only.
+- **Clothes** (`game/chronicles_game/src/wear/robe.rs`): chiton, stola, peplos, palla, tunic, toga and chlamys in the classical age; kirtle, apron, surcoat, hood, cote, cowl, tabard and jerkin in the Middle Ages. Dyes, hems and folds follow the seed.
+- **Landmarks** (`crates/chronicles_build/src/sacred.rs`, `game/chronicles_game/src/build/{sacred,statue}.rs`): a temple with a statue of its god, braziers and figures in the pediment; a church of dressed stone with buttresses, a steeple, a bell, coloured glass, pews, an altar and candles. Both can be entered. Statues in five poses, riders, busts, obelisks, crosses, shrines, altars, sundials, benches and carved trunks stand in the streets.
+- **Errands** (`game/chronicles_game/src/build/chores.rs`): residents look over the wares and carry something home, move boxes and sacks between piles, bring things to a door, and mind a stall. What is bought comes into their hands off the table and is not there before. New acts `Lift`, `Carry`, `Shoulder`, `PutDown` and `Browse` in `chronicles_motion`. At most one way is looked for every 0.35 s for the whole town. Errands are not saved.
+- **Movement**: bodies at a distance still take a step every second or third frame, but their joints now glide between the steps instead of standing still in between.
+- **Plants**: paving and floors are kept clear. What still stood between the setts was no grass but flax to be picked for building (`materials.rs::patch`), which looked for water and walls only and now for paving too. Grass still grows on bare earth beside a house.
+- **Camera** (`sight.rs`, `cinema.rs`): steps are something a lens cannot go through, and in a tight room it looks past the shoulder only so far that the character stays in the picture.
+- **Long gowns** (`body_motion.rs`): a skirt below the knees goes on moving up to the second distance step. Before, legs came out through it.
+- **To see it**: `--debug-005 --era klasik --seed 11 --capture-trailer=tools/trailer/errand.txt --wide`. The script word `errand x y z` keeps the camera that far from somebody with a load.
+
+## Stage 45 — A town for every age
+
+Owner request: a debug mode that shows a town of each age, laid out by code, in a new world every time, with varied houses close together.
+
+- **Layout** (`crates/chronicles_build/src/town.rs`): the land says where one can walk, streets come first and houses fill the plots along them, each with its door to the street. The Stone Age has clans round fires, the classical age a grid round a forum, the Middle Ages crooked streets, a market and a wall with towers. Temples, churches, towers, halls and homes of one to four floors differ by seed. No town of stone stands on piles.
+- **World** (`game/chronicles_game/src/build/town.rs`): the best of up to 24 random worlds is taken. Bridges join the banks of a river: logs in the oldest days, arches of stone later. `hydro::Water::decks` keeps their tiles open to walkers. A house that nobody can walk to is taken away again.
+- **Mode**: `--debug-005 --era purba|klasik|pertengahan [--seed N]`, saved nowhere by itself. `;` is the next age, `'` another world. It starts at 11:00 with half the usual mist.
+- **Cost**: far houses are bare shells, near ones get their detail and lights only close by. Streets are meshes of 16 m made on another thread. `render_residents` looked for the way of every resident in every frame; now once per step. With a town cut in two by a river that took a classical town from 8 to 83 FPS. Measured on an RTX 3050 laptop at 1600x900, medium: 52 to 65 FPS in the Stone Age, 81 to 83 classical, 49 to 68 medieval.
+
+Upper floors and the clothes of the later ages came with Stage 46.
+
+## Stage 44 — Houses with structure, plans, and what they are made of
+
+Owner request: houses of the three ages in detail and with roughness, all of it made by code, a plan as detailed as in The Sims, material from the land before anything is built, houses everybody can enter, a camera that works indoors, and nobody walking through walls.
+
+- **Houses** (`game/chronicles_game/src/build/`): `frame.rs` lays out posts, bays and rafters; `walls.rs`, `roof.rs`, `hut.rs` and `home.rs` make them. A hunters' tent has bent poles, lashings and hides. A classical house has columns, a coffered ceiling, painted plaster and mosaics. A medieval one has an oak frame with pegs and braces, daub, leaded windows and tiles. Foundations and steps follow the ground.
+- **Surfaces** (`surface.rs`): 19 materials with colour, relief, roughness and hollows, painted into texture arrays on another thread at the start. One material draws every house, so rain and snow lie on all of them.
+- **Cost.** Meshes are made on another thread, a fine one near by and a coarse one from 46 to 58 m on. A finished house costs nothing per frame but its lights, which are off beyond 26 m.
+- **The plan** (`draft.rs`, `ui.rs`, `symbols.rs`): B shows the plot from above. Trees between the camera and the plot are left out. Rooms are dragged out, walls, doors and windows are set along edges, furniture cell by cell, and what the hand is about to do is already in the drawing. The signs on the buttons are drawn by code.
+- **Material** (`crates/chronicles_build/src/bill.rs`, `materials.rs`, `harvest/load.rs`): Enter only stakes the plan out. Clay lies along water and fibre on meadows; both grow back after three village days. E beside the stakes hands over what is lacking, sawn boards first. The house grows as far as the material reaches. B beside an unfinished plan draws it anew, and what it no longer takes comes back. An empty plan takes the stakes out.
+- **Walls** (`walk.rs`): walls, posts, rails and furniture block walkers and doors are open. Whoever stands in a wall after a load or when a house is done steps out to the nearest free place.
+- **Camera** (`sight.rs`, `cinema.rs`): it stops before walls, lintels, open doors and ceilings, looks past the shoulder in tight rooms, and turns to where there is room.
+
+Houses that were finished or begun before this stage need no material. Residents do not bring any yet.
+
+## Stage 43 — A tree that is felled, not swapped
+
+Owner request: a fallen tree with the bark and detail of the standing one, a truer fall and cut with the inside of the stump, a work wheel that stays off the character, and the unfinished work on speed and clouds.
+
+- **The same tree.** `vegetation/felled.rs` cuts the shape of the standing tree in two at the wound. Trunk, boughs and leaves keep their shapes and share the bark and leaf material of the wood around them. Stumps in saved worlds are made again from their own tree.
+- **The cut.** Every blow opens the trunk further where the player stands: hacked wood first, then a notch. The stump and the butt show heartwood, sapwood, year rings and cracks, with a torn hinge between them. `timber/grain.rs` works out the end grain and long grain, also for logs, the crack in a log and the planks.
+- **The fall.** `timber/topple.rs`: the tree creaks, leans away from the player, gathers speed, tears off its hinge, drops off the stump, bounces and lies still. Boughs trail behind and bend on the ground, leaves come down, and the thud has a sound of its own (`TreeThud`).
+- **Work wheel.** It hangs over the thing being worked, moves aside before it covers the character, and shrinks and goes as the player walks away (`hud.rs`).
+- **Speed.** Plants further off are drawn in fewer points and none are left out (3.88 to 0.83 million points over 49 chunks). Shadows of leaves come from lighter shapes on a render layer of their own.
+- **Clouds.** `sky.wgsl` and `daylight/fields.rs`: clouds with volume that light passes through, and a cumulonimbus with a tower and a ragged anvil.
+
+Measured on the development machine (RTX 3050 laptop, development build, 1600 x 900, High, detail 100 %, 320 m): the shoulder camera ran at 37 frames a second before and at 60 to 65 now, the camera from above at 125 to 130. Chunks built for the camera from above used to keep their heavy shadows, which held the shoulder camera at 50 after a change of view; they are now made again in the background. The slowest one frame in twenty still takes 23 to 30 ms, and a falling tree has not been measured by itself.
+
+`--debug-003 --capture-trailer=tools/trailer/tree.txt --wide` films one tree from the first blow to the planks.
+
+## Stage 42 — Three ages, a pick, and pictures for words
+
+Owner request: fewer eras to choose from without losing any, animations for picking up stones and for mining, a better inventory and crafting, a picture of every object made by code, and an interface that looks like the age.
+
+- **Three ages.** A new world is offered in the Stone Age, Classical Antiquity or the Middle Ages (`era::Age`). All ten eras are still there: `--era` and saved worlds take any of them, and `Era::age()` says which of the three an era belongs to.
+- **Mining.** A pick (key 0: a handle and a stone, or a branch, two stones and two fibres on the first night) breaks a boulder in three blows (`timber/quarry.rs`, `Act::Mine`). The two stones are booked when it breaks and picked up one after the other. Holding E by a boulder still works without a tool.
+- **Picking up.** `Act::Gather` goes down on bent knees, takes the thing where it lies, looks at it and puts it in the bag. Whatever is found on the first night goes through the same hand.
+- **Pictures.** `item_art.rs` makes one of each of the 14 things: a small solid given as a distance, lit and looked at once. Axe, pick, food and money differ by age.
+- **The interface.** Nodes say what they are for (`skin::Tone`, `skin::Ink`, `skin::Shows`) and `skin.rs` dresses them: slate with chalk and ochre, papyrus on rollers, or a book on a wooden board. `skin/paint.rs` works out the grounds. Everything is painted once per age on a thread of its own. The conversation, the character studio and the building plan keep their own look.
+- **Inventory.** Tiles with pictures and counts, recipes shown as what goes in and what comes out, and the thing picked out at the side.
+- **Work wheel.** `hud.rs` hangs a ring in the air above the tree, rock, log or find. It fills with the blows, closes when the thing gives way, and carries the picture of the tool and what to press; a cross means the tool is missing. One small shader (`hud/wheel.wgsl`).
+- **Pictures for words.** Food, water and sleep are three small wheels, whatever is gained flies up as a picture, and on the first night a strip shows the next tool, its parts and an arrow to the nearest one. Signs (`skin::Sign`) are drawn in chalk or ink. The panel with everything in words starts hidden; F6 shows it.
+- **Movement.** `skin::Spring`: buttons give way under the mouse, a slab is set down, papyrus unrolls, a book falls open, and tiles jump when something is added.
+
+`--ui-pictures` saves pictures of the interface in `target` and leaves.
+
+## Stage 41 — Moving under the player's fingers
+
+Owner request: walking and turning without the legs being pulled apart, a picture in time with the walk, and better, smoother chopping and expressions.
+
+- **Turning.** Short, quick steps below the hips while somebody comes round, and feet that never stay behind further than a leg can follow. Measured with keys changed in quick taps: the hips move up and down at 1.2 m/s at worst (5.2 before) and sink 0.15 m (0.34 before). The body trails the player's place by 0.23 m on a straight way (0.36 before).
+- **Camera.** It looks ahead by just what it lags behind, so whoever walks keeps their place in the picture.
+- **Chopping.** Felling, limbing and splitting are blows with a wind-up, a drive from the hips and a moment in which the blade sticks. They had hardly been seen: the learned motion took the arms, and a general rule stretched every blow after the first. Both now leave a blow alone.
+- **Expressions.** Two eases in a row instead of one, so no muscle starts with a jerk; the eyes come before the mouth and the blush last. Near faces move in 32 steps instead of 16.
+
+Tests: `chronicles_motion/tests/{player,axe}.rs`, `cinema::tests`, `face::tests`. `--debug-003 --capture-trailer=tools/trailer/chop.txt --wide` films a tree being felled and the turns after it.
+
+## Stage 40 — Hair of one's own
+
+Owner request: finer, smoother hair for the player and the residents, procedural and light, not picked from a list but varied and open to be made by hand.
+
+- `profile/hair.rs` (new): a design of twelve measures and a tone. Every resident nobody edited draws theirs from their seed. `like` turns each of the 17 older cuts into a starting point.
+- `face/hair/flow.rs` (new): lays the locks of a design, loose and tied.
+- Studio, Hair page: 18 rows, **R** for a design by chance. Older saves keep their cut.
+- `portrait.rs`: strands taper to points with gaps and shades between them, loose single hairs, and no more pattern from the atlas on the hair.
+
+Measured on the development machine (RTX 3050 laptop, development build): one long design has 15,600 vertices and is built in 1.9 ms, against 22,464 and 2.6 ms for a ready cut (long layers). Walking alone in the same world ran at 83 to 90 frames a second, against 82 to 83 before. Open: a crowd with the new hair has not been measured.
+
 ## Stage 39 — Seeded procedural worlds, living NPCs, world saves, crowd LOD, and `--debug-001`
 
 Owner request: default gameplay should generate a random seeded world without Aru/Sena/Luma, populated with many living NPCs that have their own daily lives, persist extra NPCs inside the world save file, prioritize optimization, and keep the classic Aru/Sena/Luma world behind `--debug-001`.
@@ -1055,7 +1396,7 @@ Indexed geometry shares the existing chunk mesh with the original triangles. Res
 
 The foliage atlas has eight additional procedural silhouettes on its last two rows. Folded blades carry a midrib, branching veins and small colour variations. Oak lobes, maple points, narrow willow leaves and five-petalled cherry blossoms share the same two-triangle layout. Both canopy detail levels use the same profiles. Pine and spruce keep their existing sprays.
 
-The landscape samples the local bank slope and long-term waterline for patches of silt, sedges, stone shelves and gravel. Water cells that straddle wet and dry samples receive a finer visual mesh following the original terrain diagonal. Shallow colours respond to the local depth. Bank scatter is decorative, and shoreline rendering leaves the simulation grid, save format and collision data unchanged.
+The landscape samples the local bank slope and long-term waterline for patches of silt, sedges (the stone shelves and gravel went in stage 68). Water cells that straddle wet and dry samples receive a finer visual mesh following the original terrain diagonal. Shallow colours respond to the local depth. Bank scatter is decorative, and shoreline rendering leaves the simulation grid, save format and collision data unchanged.
 
 ## Stage 32.11 — Open tree crowns and woodland lighting
 
@@ -1162,3 +1503,88 @@ The separate waist mesh uses a corrective shape driven by knee motion.
 Flat floor only. Stage 32 should sample terrain height and slope per foot.
 No general hand IK, cloth physics or facial animation. Expressions remain
 a later portrait task following the Godot NPCPortraitGenerator reference.
+
+## Stage 63 — A wardrobe of pieces
+
+- `profile/dress.rs` lists what can be worn: twelve ready sets for a man and for a woman in each age (`set_names`), 25 kinds of headwear, and pieces that change any set: sleeves, length of the skirt, what goes over it, pattern, belt, jewellery and a long cloak. Sliders 132 to 139 hold them. The middle of each means "as the set and the rank have it", so older saves look as they did (`clothes_of_older_saves_stay_what_they_were`).
+- `wear/robe.rs` cuts all new sets as a `Robe` with other measures (`Robe::more`). Clothes that are cut otherwise become the nearest robe when sleeves or a pattern are chosen (`Robe::like`). Men's clothes of the later ages are straight and go over trousers.
+- `wear/hat.rs` draws the headwear. Hair is pressed under a hat and left out under a hood or a veil (`Cover`); its mesh keeps its points, so nothing about its motion changes.
+- `wear/cloak.rs` sews a cloak to the body down to the belt; below it hangs from the net of the skirt and swings with it. `wear/jewel.rs` lays necklaces and brooches on the skin.
+- Residents draw their clothes and headwear at birth from their own seed (`Profile::born_dressed`). `Folk::dress` uses the same, so that how warm somebody is follows what is seen.
+- Hair that is combed back grows out of the skin strand by strand along the hairline (`Path::hairline` in `face/hair/flow.rs`).
+- `--capture-sculpt` with `CHRONICLES_SHOTS=set-,piece-,head-,nape-` photographs all of it, and `--era` says in which age.
+
+## Stage 64 — Fair hair, smooth skin and paint
+
+- **Lines round the eyes.** Fine relief on the skin was projected from the front, so that it was drawn out into streaks from the corner of the eye to the ear, and its directions came from each triangle, which broke it along every edge. Now `round_the_side` in `face/skin.rs` hands the shader the distance along the skin (`unrolled` there), and the directions (`level`) come from the rounded normal and a tangent that turns smoothly round the temples (`Paint::indexed_tangent`).
+- **The step before the ears.** `Face::carve` stopped widening the face where its front ends, which left a step of half a centimetre. It runs out behind the ears now (`the_sides_of_a_face_have_no_step_before_the_ears`).
+- **Fair, grey and white hair** deepens in its own colour in the shades instead of only getting darker (`steeped`), is darker at the roots and between the locks, and has a narrower and stronger band of light. Each lock is drawn as wisps within wisps. They fade out where a pixel cannot show them.
+- `profile/paint.rs` adds six settings, 140 to 145: the shade of the brows, streaks, the ends of the hair, paint round the eyes, paint on the face and its colour. The middle of each is what they were born with. `daub` in `portrait.rs` draws the paint. It costs nothing on bare skin.
+- Some residents of the oldest ages are painted from birth (`Profile::born_painted`).
+- `--capture-sculpt` with `CHRONICLES_SHOTS=hue-,lid-,daub-,tint-` photographs all of it.
+
+## Stage 65 — Riding through woods, a stranger's start, a sword and clear water
+
+- **The horse finds its way out.** `ride/drive.rs` knows the trunks round the horse (`Thicket`). When it gets no further for 0.3 s it plans a way for the whole length of the body, with steps on, back, to the side and turning (`Thicket::plan`), and follows it as long as the rider wants to go. A ridden horse is also no longer left behind when the world is loaded far from where the camera was.
+- **Trees have to be felled.** `E` at a standing tree gives no wood.
+- **A new world begins in the woods**, with nothing owned and nobody known. Such a person has no people and no faith (`Person::rootless`, `customs()`). Whoever goes on after death as another resident keeps what that resident has.
+- **A sword of one's own.** `Goods::swords`, `Ware::Sword`, and a recipe with flint for the stone age and with ore for later ages. It hangs at the hip, `1` draws it, and the buttons of the mouse cut and thrust anywhere. It strikes bandits and enemies of the town only.
+- **Nothing follows a killing any more:** no shot of the dead, no grey, blurred or doubled picture. Blood stays.
+- **Water.** The mirror takes the height of the nearest water, a river far above or below that height shows no picture that is not its own, and only the sea blends into the ring of sea outside. The waterline follows a rounded bank instead of the metre-wide triangles of the ground (`SMOOTH` in `water_view.rs`).
+
+## Stage 66 — Bandits, loot, justice and war between towns
+
+- **Bandits without an errand** (`talk/bandits.rs`). Bands stay in the country round the town and in the woods, whether or not anybody pays for their heads.
+- **Gear** (`gear.rs`, `gear/panel.rs`). A `Piece` keeps the settings of the body it changes, so what was taken from somebody looks on the player as it did on them. Guard against edge and point, weight and wear belong to the piece. The dead keep their shirt. Saved in `Folk::gear`. Nobody buys looted gear yet.
+- **Justice** (`talk/guard/justice.rs`, `talk/cell.rs`, `talk/cards.rs`, `chronicles_mind::crime`). Only what somebody saw is a crime. The watch comes with cards: pay, persuade, cell or resist. Bounty and reputation change prices, talk and who runs away.
+- **War** (`chronicles_mind::foreign`, `talk/guard/campaign.rs`). `Foreign` keeps the tie to every neighbour; a quarrel with the worst of them becomes a `Campaign`. Phases: Cries, Calls, Speaks, Marches, Field, Falls, Ram, Storm, Spoils, or Flight and Taken. It is fought at a fort of stakes (`campaign/fort.rs`) that the enemy leader puts up within the walking range of the home town, because residents cannot walk to another town. Leaders are taken, not killed. A saved war begins again with the call. If the player is far away it is decided by numbers.
+- **Banners** (`campaign/banner.rs`). Two colours and a figure from the name of each town, one mesh for a small and one for a large banner on each side.
+
+## Stage 67 — Trees at LOD MAX and a picture with depth
+
+- **`LodQuality::Max`** gives every tile within the render distance its full detail, the vista crowns of leaf sprays (`far_crown`) and the far woods rounder crowns. It is the dearest setting; the others are as they were.
+- **The film pass works in play** (`cinema/film.rs`, setting `Shader`: off, soft, rich). It reads the depth prepass for shade in corners and on the ground, draws shafts of a low sun, and parts light and shade into warm and cool. Portraits and the studio keep their neutral light.
+
+## Stage 68 — The edge of the town and stones for the taking
+
+- **Walking in over the edge of the town's land** (`direct.rs`, `Control::step`). The corner check asked whether the place one comes from lies within the bounds of the town, which it never does from outside, so nobody could enter on foot on any side. A step over the edge now checks only the corners that lie within. Test: `the_town_can_be_entered_from_every_side`.
+- **No stone for the looks alone.** The loose stones of river banks, cliffs, meadows, scree, mountain paths and outcrops are no longer drawn. `planet::rocks` puts real boulders into the open country instead, few in meadows and most on the heights. They block the way, are broken with a pick or by hand, stay away once taken and are valid in saves. Test: `every_stone_in_sight_can_be_taken`. Cliff faces and cave walls are ground and stay.
+
+## Stage 69 — Rivers in their beds, calm weather, friendlier talk and bandits who fight
+
+- **Rivers keep to the land** (`hydro/world.rs`, `Reach::settle`). A stream was the straight line between two nodes of the drainage 128 m apart, and stood as a dam over every hollow between them. It now looks at the ground at 17 places along its way and never runs much above it. Worlds from before the drainage was changed (`validating_old_sites`, `original`) keep the old line. Test: `no_river_stands_over_the_land_it_runs_through`.
+- **Weather** (`weather.rs`, `weather/front.rs`). One field of pressure serves the town and the land outside (`front::pressure`), and passes from one state to the next in 20 minutes instead of jumping every 90 seconds. The sky follows a change after 45 seconds and slowly. Fog comes between 4:30 and 8 only, by the clock people have (`Water::day`) and not by that of the water, is grey and leaves about 100 m of sight. The erosion of long ago keeps its own forcing (`bygone`).
+- **Talk.** "I don't know" and its like are read as `Analysis::shrugs`: the matter is dropped, and after a few of them, or when the patience is gone, the other one says goodbye. After `STAYS` seconds without a word from the player they go (`Session::departs`); whoever writes holds them back as before. The voice asks less, does not begin every line alike (`Conversation::freshly`) and always says goodbye (`reply::goodbye`). Villagers pass on only what can be called a topic (`Society::speakable`), and a greeting gets the answer that belongs to it.
+- **Bandits** (`talk/bandits.rs`). How far the player had run was measured from the place the band was walking to, so that a fight on their way ended in the same frame, with a jeer, again and again. It is measured from where they met. A drawn sword within 8 m is answered with swords.
+- **`Y`** in a conversation is a letter. `Ctrl+Y` or the button draws the knife there; outside of conversations it is still `Y`.
+- **Large towns have bandits too.** `camp` found no place that was 17 m from every house of a town with 200 of them, and no band ever came. It now looks as far as the corners of the land, and at last 8 m from the houses.
+- **Nobody is seen through.** The film pass read the depth of the prepass, which has no people in it, and laid the shade of the grass and walls behind them on them. It now reads the depth of the finished picture (`cinema/film.rs`). The blue shape of the player behind things (`silhouette.rs`) is drawn only from high above. The depth pass of skin and hair (`portrait.rs`) writes how they move, so that TAA no longer mixes them with what was behind them.
+
+## Stage 70 — Healing, loot for sale, singles, carts outside the gate and lines to choose from
+
+- **Bandages** (`harvest/craft.rs`, `Recipe::Bandage`). Two bundles of fibre make one, by hand, in every era. "Balut luka" in the inventory winds it about the wound that bleeds or hurts most (`Society::bind`). A bound wound closes faster and festers less (`BodyRules::dressing`).
+- **The healer** (`chronicles_mind::mend`, `talk/healer.rs`). Every place has one. "Obati lukaku" is answered with a treatment for coins, with the price if there are too few, or with who does it and where they are. **Sleep** in a bed heals as much as it rests (`Society::slept`, `BodyRules::night`).
+- **Loot** lies in the inventory as pictures, below the rest (the wheel turns the page), and is sold at the stalls for what it guards or cuts, less what is torn (`Piece::worth`).
+- **Singles.** Nobody under 24 begins a new world married, and about two fifths of the residents have nobody yet. Saved worlds keep their marriages.
+- **Carts wait outside of the gate** (`ride/caravan.rs`, `Berth`). They followed the merchant, who goes on foot, through streets a person fits through. The cart now stands beside the road outside of the town, follows the merchant from there and is left there again. At most two merchants of a town are under way (`ABROAD`) and nobody in the first two hours of a world. Test: `carts_keep_out_of_houses`.
+- **Three lines to choose from** (`talk/quick.rs`, `dialogue/options.rs`). While the answer is being spoken the language model writes three things the player might say next (`Voice::suggest`); it stops as soon as somebody types. `1` to `3` or a click says one. Without a model, or after 2.5 seconds, the mind has its own. A healer's first line is the treatment and its price.
+
+## Stage 71 — Streets that are walked, fields, children and people who notice
+
+- **Streets** (`chronicles_core::movement::lanes`, `Lanes`). Every square of the town is street, path or grass, and a way across the grass costs more than one along the street. Residents, porters and workers take the streets where they are not far out of the way (`life.rs`, `whole_way`). Test: `people_walk_in_the_streets`.
+- **Farming** (`chronicles_core::farm`, `build/farm.rs`). `Shift+K` takes the hoe and goes through grain, cabbage, flax and beans, `E` does what the bed before the player wants next (till, sow, water, weed, harvest), and `Delete` gives it up. Growth depends on water, weeds and weather. Harvest is food, fibre and seed. Up to three residents have fields of their own. The hours of growth and the yields are proposals, not measurements.
+- **Children** (`chronicles_mind::childhood`, `talk/brood.rs`). Up to three they are carried in a sling, up to ten they are children and until eighteen teenagers, with the stature and the head of their age (`Profile::childlike`, `Skeleton::head`). Residents' children come along by themselves once they are four, and a place whose people have none gets some, once (`Folk::raised`), in old saves as well.
+- **What does not happen to anybody under eighteen:** no romance, no marriage, no studio, no undressing and no sword or knife drawn on them. The body of a child has no grown build.
+- **Captivity** (`Bondage`). Bandits carry children off, and the player too if they are a child. Seven chapters with three ways each (defy, learn, care) shape will, craft and ties, and these the traits, values and memories of the grown up. It ends by escape, by ransom or when the band falls. It is told in words and nothing done to anybody is shown.
+- **War.** A child struck by falling stone is gone at once. No wound and no body is drawn (`blade/panic.rs`).
+- **People notice who passes** (`chronicles_mind::regard`, `talk/regard.rs`): a greeting by how they know the player, or a word about a wound, a drawn sword, work in the field, rain or the late hour. Children come over with questions (`Overture::Curious`). None of it needs a language model.
+
+## Stage 72 — Children who look like children, and a town without hitches
+
+- **Children** (`face/child.rs`, `Skeleton::{legged, level}`, `body.rs`, `childhood::legs`). Face and proportions follow the age instead of a grown body made smaller. The mesh keeps its grown layout (`Skeleton::bind`) and is stretched in the pose, so that marks, skirts and wounds stay where they belong.
+- **Babies** (`infant.rs`, `talk/brood.rs`). The blocks in the sling are replaced by a sleeping child with skin, face, hair and clothes, made on another thread.
+- **A way round is remembered** (`SpatialState::detour`). One resident who crossed the town searched the whole map again at every step, and the picture did the same once more: 75 ms each, twice a second. The corners found are kept until the goal is reached or something is built across them. Older saves lack the field and load.
+- **Newcomers** (`Cast::coming`) are made on other threads, 110 ms each before. The far mountains stay until the new ones are done. A face that is turned away from the camera is not made anew for a blink (`Pose::away`).
+- **Horses** that were never moved, as when a talk holds the world still, are put on the ground and no longer drawn at the middle of the scene.
+- **Speed** (medieval town, seed 3256427154205002185, 1600x900, medium, RTX 3050 laptop, development build, one or two runs each): from above 35 to 46 FPS, over the shoulder 24 to 39. 95 of 100 pictures come within 30 and 37 ms, before 145 and 164 ms. What is left is mostly cloth, hair and skin sent to the graphics card, and the card itself.
+

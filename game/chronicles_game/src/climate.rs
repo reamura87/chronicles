@@ -5,6 +5,7 @@ use std::f32::consts::TAU;
 use terrain::{land, Region, smooth};
 
 pub fn latitude(z: f32) -> f32 {
+    if !land().is_classic() {return planet::latitude(z.round() as i32);}
     let z = z.clamp(-128., 128.);
     if z < 0. {
         23. - 67. * z / 128.
@@ -256,7 +257,7 @@ mod tests {
         let mut thunder = 0;
         let mut subtropical = 0;
         for slot in 0..200 {
-            w.clock = slot * 180;
+            w.clock = slot * 2400;
             let f = weather::Front::new(&w);
             let p = Vec2::new(18., 78. - f.ocean.axis / 0.295);
             let q = Vec2::new(18., -13.);

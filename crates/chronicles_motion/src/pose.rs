@@ -134,14 +134,14 @@ impl Joint {
 impl Joints {
     /// Carries a rest point rigidly with `b`.
     pub fn carry(&self, s: &Skeleton, b: bone::Bone, p: Vec3) -> Vec3 {
-        self.all[b].place(s.rest[b], p)
+        self.all[b].place(s.bind[b], p)
     }
 
     /// The matrix that skins points in rest space, as translation, rotation
     /// and scale.
     pub fn skin(&self, s: &Skeleton, b: bone::Bone) -> (Vec3, Quat, Vec3) {
         let j = &self.all[b];
-        (j.at - j.turn * (j.scale * s.rest[b]), j.turn, j.scale)
+        (j.at - j.turn * (j.scale * s.bind[b]), j.turn, j.scale)
     }
 }
 
@@ -172,17 +172,17 @@ impl Pose {
         let mut out = [Joint {
             at: s.rest[PELVIS] + self.root,
             turn: self.core[PELVIS],
-            scale: Vec3::ONE,
+            scale: s.grow[PELVIS],
         }; bone::CORE];
         for b in LOIN..=HEAD {
             let last = out[b - 1];
             out[b] = Joint {
                 at: last.at + last.turn * (s.rest[b] - s.rest[b - 1]),
                 turn: (last.turn * self.core[b]).normalize(),
-                scale: Vec3::ONE,
+                scale: s.grow[b],
             };
         }
-        out[HEAD].scale = Vec3::splat(HEAD_SIZE);
+        out[HEAD].scale = Vec3::splat(HEAD_SIZE * s.head);
         out
     }
 
@@ -202,15 +202,15 @@ impl Pose {
         // A breath fills the ribs forward and sideways and the belly forward.
         let full = self.breath;
         // It is seen from across a room, under whatever else they do.
-        all[LOIN].scale = Vec3::new(1. + 0.016 * full, 1., 1. + 0.075 * full);
-        all[RIBS].scale = Vec3::new(1. + 0.040 * full, 1., 1. + 0.085 * full);
-        all[CHEST].scale = Vec3::new(1. + 0.026 * full, 1., 1. + 0.080 * full);
+        all[LOIN].scale *= Vec3::new(1. + 0.016 * full, 1., 1. + 0.075 * full);
+        all[RIBS].scale *= Vec3::new(1. + 0.040 * full, 1., 1. + 0.085 * full);
+        all[CHEST].scale *= Vec3::new(1. + 0.026 * full, 1., 1. + 0.080 * full);
         for side in 0..2 {
             let put = |all: &mut [Joint; COUNT], k: usize, at: Vec3, turn: Quat| {
                 all[bone::of(side, k)] = Joint {
                     at,
                     turn: turn.normalize(),
-                    scale: Vec3::ONE,
+                    scale: s.grow[bone::of(side, k)],
                 };
             };
             self.arm_joints(s, side, &trunk[CHEST], &mut all, put);

@@ -29,14 +29,17 @@ impl MaterialExtension for Reflection {
 pub fn setup(mut shaders: ResMut<Assets<Shader>>) {
     shaders.insert(
         LIGHT.id(),
-        Shader::from_wgsl(SOURCE, "chronicles_water.wgsl"),
+        Shader::from_wgsl(
+            SOURCE.replace("SEA_LEVEL", &format!("{:.5}", crate::terrain::WATER)),
+            "chronicles_water.wgsl",
+        ),
     );
 }
 
-const SOURCE: &str = r#"
+const SOURCE: &str = concat!(r#"
 #import bevy_pbr::{
     forward_io::{VertexOutput,FragmentOutput},
-    mesh_view_bindings::{globals,lights,view},
+    mesh_view_bindings::{globals,lights,view,fog},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{apply_pbr_lighting,main_pass_post_lighting_processing},
 }
@@ -65,20 +68,33 @@ fn impact(q:vec2<f32>,time:f32)->vec3<f32>{
 
 @fragment
 fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
-    var pbr=pbr_input_from_standard_material(in,front);
     let p=in.world_position.xyz;
+    // Bend both the albedo and normal coordinates by long, oblique
+    // waves. The five-metre repeat should not read as parallel bands.
+    var warped=in;
+    let swell=vec2<f32>(dot(p.xz,vec2<f32>(0.27,0.39)),dot(p.xz,vec2<f32>(0.51,-0.23)));
+#ifdef VERTEX_UVS_A
+    warped.uv+=0.092*sin(swell)+0.041*cos(swell.yx*1.67);
+#endif
+    var pbr=pbr_input_from_standard_material(warped,front);
     let t=globals.time;
     // Independent wave trains break up the broad reflected sky band. The
     // vertical coordinate lets the fine detail travel down cascades too.
     let q=vec2<f32>(p.x,p.z-0.71*p.y);
-    let a=dot(q,vec2<f32>(8.2,17.1))-2.6*t+1.6*sin(q.x*5.4+t);
-    let b=dot(q,vec2<f32>(-18.7,31.3))+3.1*t+sin(a);
-    let ripple=vec3<f32>(0.074*cos(b),0.0,0.063*sin(a)+0.034*cos(a+b));
+    // Uneven phases keep the crests from lining up into a lattice, and
+    // what is finer than a pixel fades instead of shimmering.
+    let near=1.-smoothstep(14.,60.,distance(view.world_position,p));
+    let drift=shelf_slope(q*0.61-vec2<f32>(0.11*t,0.07*t));
+    let a=dot(q,vec2<f32>(8.2,17.1))-2.6*t+1.6*sin(q.x*5.4+t)+3.1*drift.x;
+    let b=dot(q,vec2<f32>(-18.7,31.3))+3.1*t+sin(a)+3.7*drift.y;
+    let ripple=near*vec3<f32>(0.042*cos(b),0.0,0.039*sin(a)+0.021*cos(a+b));
     var drops=vec3<f32>(0.);
     if weather.x>0.01 && in.world_normal.y>0.72 {
         drops=weather.x*(impact(p.xz*1.41,weather.y)+impact(p.zx*2.15+11.72,weather.y+7.).yxz);
     }
-    let n=normalize(pbr.N+ripple+vec3<f32>(drops.x,0.,drops.y)*0.53);
+    // Foam and whitewater lose clarity. Use the perturbed normal for refraction.
+    pbr.material.specular_transmission*=1.-smoothstep(0.20,0.63,in.color.r);
+    let n=normalize(pbr.N+ripple+0.028*vec3<f32>(drift.x,0.,drift.y)+vec3<f32>(drops.x,0.,drops.y)*0.53);
     pbr.N=n;
     // Blood drifts in wisps that the current draws out and tears.
     var red=0.;
@@ -109,31 +125,41 @@ fn fragment(in:VertexOutput,@builtin(front_facing) front:bool)->FragmentOutput {
         let alignment=clamp(dot(ray,light.direction_to_light),0.,1.);
         sun+=light.color.rgb*view.exposure*(0.065*pow(alignment,32.)+0.64*pow(alignment,170.));
     }
-    let sheen=smoothstep(0.82,1.,0.51*sin(a)+0.49*cos(b))*smoothstep(0.28,0.84,ray.y);
+    let sheen=near*smoothstep(0.82,1.,0.51*sin(a)+0.49*cos(b))*smoothstep(0.28,0.84,ray.y);
     // Project through the mirrored eye. Waves disturb the reflected outline
     // independently of the much finer specular glints.
     let clip=view.clip_from_world*vec4<f32>(p.x,2.*plane-p.y,p.z,1.);
     let uv=0.5+0.5*clip.xy/max(0.001,clip.w);
     let warp=vec2<f32>(sin(a)+0.41*cos(b),cos(a*0.77)+0.36*sin(b));
-    let st=uv+0.0032*warp+0.014*n.xz;
+    let st=uv+(0.00135+0.0018*weather.x)*warp+0.009*n.xz;
     let border=min(st,1.-st);
     let edge=smoothstep(0.,0.035,min(border.x,border.y));
     let image=textureSample(scene,scene_sampler,st);
     let face=smoothstep(0.48,0.94,in.world_normal.y);
     let foam=smoothstep(0.27,0.64,in.color.r);
-    let mask=image.a*face*edge*(1.-foam)*step(0.,clip.w);
+    // A river falls away from the one height that the mirror was drawn for.
+    // What lies well above or below it would show a picture that is not its own.
+    let level=1.-smoothstep(0.25,0.9,abs(p.y-plane));
+    let mask=image.a*face*edge*level*(1.-foam)*step(0.,clip.w);
     let reflected=image.rgb/max(0.15,image.a)*vec3<f32>(0.83,0.91,0.96);
-    let scene_weight=mask*clamp(0.43+1.22*fresnel,0.,0.83)*(1.-0.62*red);
+    let scene_weight=mask*clamp(0.33+1.18*fresnel,0.,0.72)*(1.-0.62*red);
     let light=0.22+0.78*exposure;
     // The offscreen pass supplies albedo. Tint it and the reflected sky
     // with the same sun, moon and rim intensities as the visible banks.
     let tint=clamp(irradiance/vec3<f32>(8650.,6980.,5450.),vec3<f32>(0.054,0.081,0.16),vec3<f32>(1.12));
     let sky_light=sky*(0.041+fresnel+0.23*sheen)*light*tint*(1.-0.6*red);
-    let base=lit.rgb*(1.-fresnel)+sky_light*(1.-mask);
+    let base=lit.rgb*(1.-fresnel)+sky_light*vec3<f32>(0.71,0.96,0.93)*(1.-mask);
     let rings=vec3<f32>(0.33,0.55,0.64)*drops.z*(0.14+0.86*tint);
     lit=vec4<f32>(mix(base,reflected*tint,scene_weight)+sun*light*(1.-0.67*mask)+rings,lit.a);
     var out:FragmentOutput;
     out.color=main_pass_post_lighting_processing(pbr,lit);
+    // Blend in a broad circular band inside the 80 m simulation window.
+    // Keep river cascades, splashes and elevated lakes independent.
+    let fade=smoothstep(24.,39.,distance(p.xz,weather.zw))
+        *(1.-smoothstep(0.05,0.18,abs(p.y-(SEA_LEVEL))));
+    if fade>0. {
+        out.color=vec4<f32>(mix(out.color.rgb,shelf_light(p.xz),fade),out.color.a);
+    }
     return out;
 }
-"#;
+"#,include_str!("../shelf.wgsl"));

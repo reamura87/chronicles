@@ -94,6 +94,14 @@ impl Fare {
 #[serde(deny_unknown_fields)]
 pub(super) struct Folk {
     pub society: Society,
+    #[serde(default)]
+    pub warmth: cold::Warmth,
+    /// What everybody has on and carries that can be taken.
+    #[serde(default)]
+    pub gear: gear::Store,
+    /// What the player has done to people since the watch last heard of it.
+    #[serde(skip)]
+    pub crimes: Vec<(chronicles_mind::crime::Crime, usize)>,
     /// The mind behind each active resident, by resident index.
     minds: Vec<CharacterId>,
     errands: Vec<Errand>,
@@ -102,6 +110,48 @@ pub(super) struct Folk {
     /// The weather last reported to the minds. A load reports it afresh.
     #[serde(skip)]
     heard: Option<Conditions>,
+    /// Who is on an errand in town, by resident index.
+    #[serde(skip)]
+    pub works: Vec<Works>,
+    #[serde(default)]
+    tends: Vec<Option<GroundPoint>>,
+    /// It is dark, and everybody is at home; the market is closed.
+    #[serde(skip)]
+    pub dark: bool,
+    #[serde(skip)]
+    pub shut: bool,
+    /// There is war at the gate: whoever does not fight stays at home.
+    #[serde(skip)]
+    pub alert: bool,
+    /// Who of the garrison is on duty, by resident index.
+    #[serde(skip)]
+    pub duty: std::collections::BTreeSet<usize>,
+    /// Whether the children of this place have been looked for.
+    #[serde(default)]
+    pub raised: bool,
+    /// One real traveller and one log per merchant. The player never owns
+    /// knowledge from this field until a purchase is committed.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub caravans: std::collections::BTreeMap<CharacterId, chronicles_sim::caravan::Log>,
+    #[serde(default, skip_serializing_if = "chronicles_sim::caravan::commerce::Commerce::is_empty")]
+    pub commerce: chronicles_sim::caravan::commerce::Commerce,
+    /// Geography is stable, market prices are not. Rebuild after loading.
+    #[serde(skip)]
+    pub(crate) circuits: BTreeMap<CharacterId, planet::atlas::journal::caravan::Circuits>,
+    /// Unmet household meals, including any walk already under way.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provisions: BTreeMap<CharacterId, planet::atlas::journal::caravan::provisions::Search>,
+    #[serde(default)]
+    pub migration: planet::atlas::journal::caravan::migration::Migration,
+}
+
+/// Whether somebody is on an errand, and has something in their hands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Works {
+    #[default]
+    No,
+    Empty,
+    Laden,
 }
 
 impl Folk {
@@ -125,12 +175,27 @@ impl Folk {
             minds,
             errands: vec![Errand::default(); n],
             fare: vec![Fare::default(); n],
+            warmth: default(),
+            gear: default(),
+            crimes: default(),
             heard: None,
+            works: Vec::new(),
+            tends: Vec::new(),
+            dark: false,
+            shut: false,
+            alert: false,
+            duty: default(),
+            raised: false,
+            caravans: default(),
+            commerce: default(),
+            circuits: default(),
+            provisions: default(),
+            migration: default(),
         }
     }
 
     /// Clean `--debug-001` village fixture: keeps only the 3 active residents
-    /// (`Aru`, `Sena`, `Luma`) with no phantom jobs, horses, children, offscreen
+    /// (`Arthur`, `Selena`, `Luna`) with no phantom jobs, horses, children, offscreen
     /// relatives, favours, or pre-baked memories. All memories developed during
     /// play are stored in this world's save file (`saves/debug-001/player.json`).
     pub fn new_debug_001(engine: &SimulationEngine) -> Self {
@@ -169,10 +234,10 @@ impl Folk {
 
     /// Clean `--debug-002` midday 3-person scenario fixture:
     /// - Clock fixed at `12:00` (midday).
-    /// - `[0: Aru, 1: Sena, 2: Luma]` with zero phantom jobs, children, or memories.
-    /// - Aru <-> Luma: married spouse (`affection = 0.85`).
-    /// - Aru <-> Sena: friendly acquaintance (`affection = 0.25`, non-romantic).
-    /// - Luma <-> Sena: close friends (`affection = 0.65`).
+    /// - `[0: Arthur, 1: Selena, 2: Luna]` with zero phantom jobs, children, or memories.
+    /// - Arthur <-> Luna: married spouse (`affection = 0.85`).
+    /// - Arthur <-> Selena: friendly acquaintance (`affection = 0.25`, non-romantic).
+    /// - Luna <-> Selena: close friends (`affection = 0.65`).
     pub fn new_debug_002(engine: &SimulationEngine) -> Self {
         use chronicles_mind::bond::{Kin, Romance};
         let mut folk = Self::new_debug_001(engine);
@@ -251,14 +316,33 @@ impl Folk {
     }
 
     /// Build a `Folk` resource from a procedurally generated society & mind list.
-    pub fn from_procedural(society: Society, minds: Vec<CharacterId>) -> Self {
+    pub fn from_procedural(mut society: Society, minds: Vec<CharacterId>) -> Self {
         let n = minds.len();
+        if n > 3 {
+            // Whoever is played is the first, and is told nothing of it.
+            society.sure_healer(&minds[1..]);
+        }
         Self {
             society,
             minds,
             errands: vec![Errand::default(); n],
             fare: vec![Fare::default(); n],
+            warmth: default(),
+            gear: default(),
+            crimes: default(),
             heard: None,
+            works: Vec::new(),
+            tends: Vec::new(),
+            dark: false,
+            shut: false,
+            alert: false,
+            duty: default(),
+            raised: false,
+            caravans: default(),
+            commerce: default(),
+            circuits: default(),
+            provisions: default(),
+            migration: default(),
         }
     }
 
@@ -275,20 +359,173 @@ impl Folk {
     /// Rebuild lookups after a load and check that each resident has a mind.
     pub fn restored(mut self, expected: usize) -> Result<Self, &'static str> {
         self.society.after_load();
+        // Not where only the fixed cast of the test village lives.
+        if self.minds.len() > 3 {
+            let minds = self.minds.clone();
+            self.society.sure_healer(&minds);
+        }
         let distinct = self
             .minds
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
             .len();
-        if self.minds.len() != expected
+        if self
+            .warmth
+            .fire
+            .is_some_and(|f| !planet::bounds().open(f.at))
+            || self.minds.len() != expected
             || distinct != expected
-            || self.minds.iter().any(|id| self.society.get(id).is_none())
+            || self.minds.iter().any(|id| {
+                self.society
+                    .get(id)
+                    .is_none_or(|p| !p.body.nutrition.valid() || !p.body.cold.valid() || !(0.0..=1.0).contains(&p.body.ash))
+            })
         {
             return Err("Invalid village");
         }
         self.errands.resize(expected, Errand::default());
         self.fare.resize(expected, Fare::default());
         Ok(self)
+    }
+
+    /// Reuse the same outfit selection as the visible body, even off camera.
+    /// Inherited facial measurements do not change what they wear.
+    pub fn dress(&mut self, roster: &roster::Roster, edits: &studio::Edits) {
+        self.warmth.clothes.clear();
+        for (i, r) in roster.entries.iter().take(self.minds.len()).enumerate() {
+            let broad = if roster.procedural {
+                self.society.get(&self.minds[i]).map(|p| p.sex == Sex::Male)
+            } else {
+                None
+            };
+            let mut p = profile::Profile::founder_with_sex(roster.world_seed, &r.id, broad);
+            if roster.procedural {
+                p.era = roster.era;
+                if i > 0 && p.era > Era::Paleolithic {
+                    p.noble = self.nobility(i);
+                    p.arms = self.arms(i);
+                }
+            }
+            p.born_dressed();
+            if let Some(values) = edits.0.get(&r.id) {
+                p.dress_as(values);
+            }
+            if self.society.bandit(&self.minds[i]) {
+                self.gear.outfits(&r.id, p);
+            }
+            self.gear.dresses(&r.id, &mut p);
+            self.warmth.clothes.push(figure::insulation(p));
+        }
+        self.gear.warm = self.gear.turn;
+    }
+
+    /// Sample committed positions once per world tick, independently of the
+    /// camera, visibility and which resident is currently controlled.
+    pub fn exposure(
+        &mut self,
+        engine: &mut SimulationEngine,
+        control: &mut direct::Control,
+        roster: &roster::Roster,
+        player: usize,
+    ) {
+        control.wind.ash = 0.;
+        control.wind.lava = false;
+        control.wind.cold = default();
+        control.wind.hypothermia = 0.;
+        control.wind.warming = false;
+        control.wind.froze = false;
+        control.wind.fire = false;
+        control.wind.thick = false;
+        self.warmth.expire(control);
+        self.warmth.bandits = build::hired::camp_site(self, roster);
+        let front = weather::Front::new(&control.water);
+        let hours = 24. / engine.ticks_per_day().max(1) as f32;
+        for (i, resident) in roster.entries.iter().take(self.minds.len()).enumerate() {
+            let Some(state) = engine.world().spatial_state(&resident.id) else {
+                continue;
+            };
+            let p = state.position();
+            let g = IVec2::new(p.x.div_euclid(10), p.z.div_euclid(10));
+            let me = i == player;
+            let source = if me && control.cave.is_some() {
+                None
+            } else {
+                highlands::activity::Hazard::at(g, control.water.clock)
+            };
+            let id = &self.minds[i];
+            let Some(person) = self.society.get_mut(id) else {
+                continue;
+            };
+            let before = person.body.cold;
+            if !person.alive() {
+                if me {
+                    control.wind.froze =
+                        before.collapsed && before.critical >= self.society.rules.body.faint;
+                }
+                continue;
+            }
+            let sheltered = me && control.cave.is_some() || control.upstairs(i);
+            let clothes = self.warmth.clothes.get(i).copied().unwrap_or_default();
+            let (air, loss) = cold::sample(control, &front, p, sheltered, clothes);
+            let fire = if !sheltered && (me || air > 0.) {
+                self.warmth.heat(p)
+            } else {
+                0.
+            };
+            // Warm residents skip the heat index and the second mind lookup.
+            let person = if air > 0. || before.load > 0. || before.air > 0. {
+                if self.society.chill(id, air, loss * (1. - fire), hours) {
+                    if me {
+                        control.wind.froze = true;
+                    }
+                    // Solo skips the village scheduler.
+                    self.mirror(engine, i);
+                    continue;
+                }
+                self.society.get_mut(id).expect("active resident")
+            } else {
+                person
+            };
+            let cold = person.body.cold;
+            let air = source.map_or(0., |s| s.ash(g));
+            person.body.ash = sprint::Wind::breathe(person.body.ash, air, TICK_SECONDS);
+            let heat = if control.upstairs(i) {
+                0.
+            } else {
+                source.map_or(0., |s| s.heat(g))
+            };
+            if me {
+                control.wind.ash = person.body.ash;
+                control.wind.lava = heat > 0.;
+                control.wind.cold = cold;
+                control.wind.warming = cold.load < before.load;
+                control.wind.fire = fire > 0.;
+                control.wind.thick = clothes >= 1.;
+                control.wind.hypothermia = cold.hypothermia(&self.society.rules.nature);
+            }
+            let dose =
+                heat * TICK_SECONDS / chronicles_sim::wildlife::Casualty::COLLAPSE.as_secs_f32();
+            let burned = dose > 0. && self.society.lava_contact(id, dose);
+            if terrain::solo() {
+                // Solo skips the village scheduler. Avoid rebuilding the full
+                // wound ledger for reversible changes to body temperature.
+                if burned {
+                    self.mirror(engine, i);
+                } else if (before.load > 0. || cold.load > 0.)
+                    && let Some(person) = self.society.get(id)
+                    && let Ok(life) = engine.world().character_life(&resident.id)
+                {
+                    let health =
+                        (1. + 99. * person.body.strength(&self.society.rules)).round() as u8;
+                    if life.health != health && life.is_alive() {
+                        let _ = engine.execute(SimulationCommand::SetCharacterHealth {
+                            character: resident.id.clone(),
+                            health,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// One fixed tick, after the watershed: hear the weather, live a day at
@@ -337,23 +574,19 @@ impl Folk {
                     self.society.nourish(id, food, rest);
                 }
             }
-            self.society.tick_day();
+            crate::planet::atlas::journal::caravan::industry::daily(self, engine, control);
         }
         let rules = &self.society.rules.nature;
         let danger = self.society.nature.severity(rules).acute() >= rules.shelter_danger;
-        let shelters: Vec<GroundPoint> = village
-            .map(|v| {
-                v.ledger
-                    .completed_interior_spots()
-                    .into_iter()
-                    .map(|(_, p)| p)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // The walk area and its reachable interior points change together.
+        let shelters = village.map_or(&[][..], |_| control.roofs.shelters.as_slice());
         let count = self.minds.len();
         for i in 0..count {
             self.mirror(engine, i);
-            self.steer(engine, control, i, player, danger, &shelters);
+            if self.on_road(i) || (i != player && self.resettled(i)) {
+                continue;
+            }
+            self.steer(engine, control, i, player, danger, shelters);
             if i != player {
                 self.keep_pace(engine, &control.area, i);
             }
@@ -377,7 +610,7 @@ impl Folk {
 
     /// Keeps the world's own record of a resident's body true to the mind's,
     /// and tells either of a death the other knows of.
-    fn mirror(&mut self, engine: &mut SimulationEngine, i: usize) {
+    pub(crate) fn mirror(&mut self, engine: &mut SimulationEngine, i: usize) {
         let id = direct::actor(i);
         let Ok(life) = engine.world().character_life(&id) else {
             return;
@@ -400,7 +633,7 @@ impl Folk {
             (false, false) => return,
         }
         let mut orders = Vec::new();
-        let now = (1. + 99. * p.body.vigour).round() as u8;
+        let now = (1. + 99. * p.body.strength(&self.society.rules)).round() as u8;
         if now != health {
             orders.push(SimulationCommand::SetCharacterHealth {
                 character: id.clone(),
@@ -414,6 +647,10 @@ impl Folk {
             let at = has.entry(key).or_insert((HealthConditionKind::Injury, 1));
             at.1 = at.1.max(severity(w.depth * w.open));
         }
+        // A nutritional episode changes once a day. Reuse the world's
+        // existing key throughout the intervening movement ticks.
+        let nutrition = p.body.nutrition;
+        let mut hunger = (nutrition.illness > 0.).then(|| severity(nutrition.illness));
         if let Some(x) = &p.body.illness {
             let key = HealthConditionId(format!("illness-{}", x.day));
             has.insert(key, (HealthConditionKind::Illness, severity(x.level)));
@@ -421,24 +658,35 @@ impl Folk {
         if let Ok(known) = engine.world().health_conditions(&id) {
             for (key, c) in known {
                 let ours = key.0.starts_with("wound-") || key.0.starts_with("illness-");
-                let (character, condition_id) = (id.clone(), key.clone());
-                match has.remove(key) {
-                    Some((_, severity)) if c.is_active() && severity != c.severity => {
+                if !c.is_active() { continue; }
+                let level = if hunger.is_some()
+                    && key.0.strip_prefix("illness-hunger-").and_then(|s| s.parse().ok()) == Some(nutrition.onset)
+                {
+                    hunger.take()
+                } else {
+                    has.remove(key).map(|(_, level)| level)
+                };
+                match level {
+                    Some(severity) if severity != c.severity => {
                         orders.push(SimulationCommand::UpdateHealthConditionSeverity {
-                            character,
-                            condition_id,
+                            character: id.clone(),
+                            condition_id: key.clone(),
                             severity,
                         });
                     }
-                    None if ours && c.is_active() => {
+                    None if ours => {
                         orders.push(SimulationCommand::ResolveHealthCondition {
-                            character,
-                            condition_id,
+                            character: id.clone(),
+                            condition_id: key.clone(),
                         });
                     }
                     _ => {}
                 }
             }
+        }
+        if let Some(level) = hunger {
+            let key = HealthConditionId(format!("illness-hunger-{}", nutrition.onset));
+            has.insert(key, (HealthConditionKind::Illness, level));
         }
         orders.extend(has.into_iter().map(|(key, (kind, severity))| {
             SimulationCommand::AddHealthCondition {
@@ -462,8 +710,19 @@ impl Folk {
         self.society.condition(&self.minds[index])
     }
 
+    pub fn frost(&self, index: usize) -> (f32, f32) {
+        let Some(person) = self.minds.get(index).and_then(|id| self.society.get(id)) else {
+            return (0., 0.);
+        };
+        if !person.alive() {
+            return (0., 0.);
+        }
+        let cold = person.body.cold;
+        (cold.shiver(&self.society.rules.nature), cold.air)
+    }
+
     /// Steps of the world a tick that a resident goes.
-    fn pace(&self, index: usize) -> u32 {
+    pub(crate) fn pace(&self, index: usize) -> u32 {
         let body = self.condition(index);
         let (haste, brisk) = match self.errands[index] {
             Errand::Seek { haste, brisk, .. } => (haste, brisk),
@@ -489,12 +748,41 @@ impl Folk {
         }
     }
 
+    pub(crate) fn resettled(&self, i: usize) -> bool {
+        !self.migration.towns.is_empty()
+            && self.minds.get(i).and_then(|id| self.society.get(id))
+                .is_some_and(|p| self.migration.moved(p.household, &p.id))
+    }
+
+    pub fn travelling(&self, id: &CharacterId) -> bool {
+        self.journey(id).is_some()
+    }
+
+    pub(crate) fn journey(&self, id: &CharacterId) -> Option<&chronicles_sim::caravan::Journey> {
+        self.caravans.get(id).and_then(|log| log.current())
+            .or_else(|| self.provisions.get(id)?.journey())
+            .or_else(|| self.migration.journey(id))
+    }
+
+    pub(crate) fn on_road(&self, i: usize) -> bool {
+        (!self.caravans.is_empty() || !self.provisions.is_empty() || self.migration.walking())
+            && roster::with_active(|r| r.entries.get(i).is_some_and(|e| self.travelling(&e.id)))
+    }
+
     /// What keeps the residents from the trips their needs call for.
     pub fn kept(&self) -> needs::Kept {
         needs::Kept {
-            held: self.held(),
+            held: if self.dark {
+                (0..self.minds.len()).collect()
+            } else {
+                self.held()
+            },
+            shut: self.shut,
+            dark: self.dark,
             along: self.company(),
-            pace: (0..self.minds.len()).map(|i| self.pace(i)).collect(),
+            local_pace: (0..self.minds.len())
+                .map(|i| (!self.resettled(i)).then(|| self.pace(i)))
+                .collect(),
         }
     }
 
@@ -522,7 +810,7 @@ impl Folk {
     /// their bed calls them away before that is over: a visit to it would
     /// lead them back to where they broke off.
     pub fn company(&self) -> Vec<usize> {
-        let with = |&i: &usize| self.along(i) || self.seeking(i);
+        let with = |&i: &usize| self.along(i) || self.seeking(i) || self.on_road(i);
         (0..self.minds.len()).filter(with).collect()
     }
 
@@ -541,6 +829,19 @@ impl Folk {
         }
     }
 
+    /// They have all the time in the world.
+    pub fn stroll(&mut self, index: usize) {
+        if let Errand::Seek { haste, brisk, .. } = &mut self.errands[index] {
+            (*haste, *brisk) = (false, false);
+        }
+    }
+
+    /// Whether they go where they go on their own account, and nobody has to
+    /// send them back to their day: those outside of the law, and the watch.
+    pub fn bound(&self, index: usize) -> bool {
+        self.duty.contains(&index) || self.society.outlaw(&self.minds[index])
+    }
+
     /// Whether the weather is dangerous enough to send people under a roof.
     pub fn danger(&self) -> bool {
         let rules = &self.society.rules.nature;
@@ -549,7 +850,44 @@ impl Folk {
 
     /// Whether a resident is free of errands, so it may walk over to the player.
     pub fn free(&self, index: usize) -> bool {
+        self.without_errand(index) && !self.on_road(index)
+    }
+
+    pub fn without_errand(&self, index: usize) -> bool {
         self.errands[index] == Errand::Free
+    }
+
+    /// What the hands of a resident are about.
+    pub fn works(&self, index: usize) -> Works {
+        self.works.get(index).copied().unwrap_or_default()
+    }
+
+    /// Not of age: nobody to draw a sword on, to court or to undress.
+    pub fn minor(&self, index: usize) -> bool {
+        self.minds.get(index).is_some_and(|m| self.society.minor(m))
+    }
+
+    /// The first from `from` on who is of age.
+    pub fn grown_from(&self, from: usize, count: usize) -> usize {
+        let all = (0..count).map(|k| (from + k) % count.max(1));
+        all.into_iter().find(|&i| !self.minor(i)).unwrap_or(from)
+    }
+
+    pub fn lives(&self, index: usize) -> bool {
+        let mind = self.minds.get(index);
+        mind.and_then(|m| self.society.get(m)).is_some_and(|p| p.alive())
+    }
+
+    /// Where on their field somebody wants to be.
+    pub fn tended(&self, index: usize) -> Option<GroundPoint> {
+        self.tends.get(index).copied().flatten()
+    }
+
+    pub fn tend(&mut self, index: usize, at: Option<GroundPoint>) {
+        if self.tends.len() <= index {
+            self.tends.resize(index + 1, None);
+        }
+        self.tends[index] = at;
     }
 
     /// Whether a resident is walking up to the player.
@@ -580,6 +918,65 @@ impl Folk {
         to: GroundPoint,
     ) -> bool {
         self.set_out(engine, area, index, to, None)
+    }
+
+    /// Whatever has them, they drop it and run to `to`, if there is a way.
+    /// It is looked for once and not at every step: many run at a time.
+    pub fn bolt(
+        &mut self,
+        engine: &mut SimulationEngine,
+        area: &WalkArea,
+        index: usize,
+        to: GroundPoint,
+    ) -> bool {
+        self.bolt_by(engine, area, index, to, false)
+    }
+
+    /// Like [`Self::bolt`]; if `far` also by a way that leads a long way
+    /// round. Looking for one takes a while: not for every frame.
+    pub fn bolt_by(
+        &mut self,
+        engine: &mut SimulationEngine,
+        area: &WalkArea,
+        index: usize,
+        to: GroundPoint,
+        far: bool,
+    ) -> bool {
+        let id = direct::actor(index);
+        let from = engine.world().spatial_state(&id).map(|s| s.position());
+        let way = |from| {
+            if far {
+                area.route_far(from, to)
+            } else {
+                area.route(from, to, 48)
+            }
+        };
+        let Some(waypoints) = from.and_then(way) else {
+            return false;
+        };
+        if waypoints.is_empty() || index >= self.errands.len() {
+            return false;
+        }
+        self.take(engine, index);
+        if let Errand::Along { patrol } = &mut self.errands[index] {
+            self.errands[index] = Errand::Seek {
+                to,
+                patrol: patrol.take(),
+                haste: true,
+                brisk: false,
+                over: None,
+            };
+        }
+        let route = WalkingRoute {
+            waypoints,
+            units_per_tick: self.pace(index),
+            repeat: false,
+        };
+        let set_out = engine.execute(SimulationCommand::SetWalkingRoute {
+            character: id,
+            route: Some(route),
+        });
+        set_out.is_ok()
     }
 
     fn set_out(
@@ -627,11 +1024,84 @@ impl Folk {
         true
     }
 
+    /// Winds a bandage about the worst wound of whoever plays.
+    pub(crate) fn bandage(&mut self, engine: &mut SimulationEngine, me: usize) -> String {
+        let (id, who) = (direct::actor(me), self.mind(me).clone());
+        if engine.world().harvest.goods(&id).bandages == 0 {
+            return "Belum ada perban. Buat dari 2 serat.".into();
+        }
+        if !self.society.bind(&who) {
+            return "Tidak ada luka yang perlu dibalut.".into();
+        }
+        engine.use_bandage(&id);
+        self.mirror(engine, me);
+        "Lukamu terbalut dan akan lebih cepat sembuh.".into()
+    }
+
+    /// Somebody got up from a bed, after so much of a night. Whether it did
+    /// anything for what hurts them.
+    pub(crate) fn rests(&mut self, me: usize, share: f32) -> bool {
+        let who = self.mind(me).clone();
+        let ails = self.society.fee(&who).is_some();
+        self.society.slept(&who, share);
+        ails
+    }
+
     /// Whether a resident goes along with somebody.
     pub fn along(&self, index: usize) -> bool {
         self.errands
             .get(index)
             .is_some_and(|e| matches!(e, Errand::Along { .. }))
+    }
+
+    /// Whether they are of those who rule: 1 for a noble, 2 for a king or an
+    /// emperor and for whoever is married to one.
+    pub fn nobility(&self, index: usize) -> u8 {
+        use chronicles_mind::soul::Rank;
+        let rank = |id: &CharacterId| self.society.get(id).map(|p| p.rank);
+        let Some(p) = self.minds.get(index).and_then(|m| self.society.get(m)) else {
+            return 0;
+        };
+        let wed = p.spouse.as_ref().and_then(rank);
+        if p.rank == Rank::Sovereign || wed == Some(Rank::Sovereign) {
+            2
+        } else {
+            u8::from(p.rank == Rank::Noble)
+        }
+    }
+
+    /// Whether they are in arms: 1 to 3 for those who keep the watch, by how
+    /// high they stand, and 5 to 7 for those who came against the town.
+    pub fn arms(&self, index: usize) -> u8 {
+        let army = &self.society.army;
+        let Some(who) = self.minds.get(index) else {
+            return 0;
+        };
+        let own = army.men.get(who).map(|s| (s, 0));
+        let Some((s, side)) = own.or_else(|| army.foes.get(who).map(|s| (s, 4))) else {
+            return 0;
+        };
+        side + (s.grade as u8).max(1)
+    }
+
+    /// Somebody of the town was hurt or killed by `by`. Only what the player
+    /// does is kept, for the watch ([`crate::talk::guard`]).
+    pub(crate) fn wrongs(&mut self, by: &CharacterId, of: usize, kills: bool) {
+        use chronicles_mind::crime::Crime;
+        let whom = self.mind(of);
+        if self.society.player.as_ref() != Some(by)
+            || self.society.outlaw(whom)
+            || self.society.foe(whom)
+        {
+            return;
+        }
+        let watch = self.society.serves(whom).is_some();
+        let crime = match (kills, watch) {
+            (true, true) => Crime::Mutiny,
+            (true, false) => Crime::Murder,
+            _ => Crime::Assault,
+        };
+        self.crimes.push((crime, of));
     }
 
     /// Somebody takes a resident along, whatever it was about to do.
@@ -735,7 +1205,11 @@ impl Folk {
         self.society
             .get(&self.minds[index])
             .map_or_else(String::new, |p| {
-                format!("  |  {}", p.doing.name().get(Lang::En))
+                if p.body.nutrition.illness > 0. {
+                    format!("  |  {} · Malnutrisi {:.0}%", p.doing.name().get(Lang::En), 100. * p.body.nutrition.illness)
+                } else {
+                    format!("  |  {}", p.doing.name().get(Lang::En))
+                }
             })
     }
 
@@ -814,6 +1288,16 @@ impl Folk {
             self.errands[i] = Errand::Free;
             return;
         }
+        if self
+            .society
+            .get(&self.minds[i])
+            .is_some_and(|p| p.body.cold.collapsed)
+        {
+            if !self.along(i) {
+                self.take(engine, i);
+            }
+            return;
+        }
         let indoor_shelter = || {
             if roster::is_procedural() {
                 let own = home(i);
@@ -828,6 +1312,31 @@ impl Folk {
                 .min_by_key(|&p| p.distance_squared(at))
                 .unwrap_or_else(|| home(i))
         };
+        let cold_cover = |cold: chronicles_mind::body::Cold| {
+            // Finish warming before resuming a patrol. Never send somebody
+            // from a safe room back out to a different shelter.
+            if cold.load <= 0.
+                || (cold.load < self.society.rules.nature.shelter_danger
+                    && !matches!(self.errands[i], Errand::Cover { .. }))
+            {
+                return None;
+            }
+            if control.roofs.covers(at) || self.warmth.heat(at) >= 1. {
+                return Some(at);
+            }
+            if let Errand::Cover { at: goal, .. } = self.errands[i]
+                && area.open(goal)
+                && control.roofs.covers(goal)
+            {
+                return Some(goal);
+            }
+            shelters
+                .iter()
+                .copied()
+                .chain(self.warmth.firesides(at))
+                .filter(|&p| area.open(p))
+                .min_by_key(|&p| p.distance_squared(at))
+        };
         let goal = self
             .society
             .get(&self.minds[i])
@@ -840,6 +1349,7 @@ impl Folk {
                 Activity::Flee => Some(refuge(control, i)),
                 Activity::Shelter | Activity::Prepare => Some(indoor_shelter()),
                 _ if danger && !outdoors(p.place) => Some(indoor_shelter()),
+                _ if state.need_visit().is_none() => cold_cover(p.body.cold),
                 _ => None,
             });
         self.errands[i] = match (std::mem::take(&mut self.errands[i]), goal) {
@@ -1310,7 +1820,7 @@ mod tests {
         (engine, direct::Control::default(), folk)
     }
 
-    /// One fixed tick, in the order advance_simulation runs it, with Aru
+    /// One fixed tick, in the order advance_simulation runs it, with Arthur
     /// (resident 0) in the player's hands.
     fn tick(engine: &mut SimulationEngine, c: &mut direct::Control, folk: &mut Folk) {
         if needs::advance(engine, Some(&c.area)) {
@@ -1351,7 +1861,7 @@ mod tests {
             let broad = looks[&direct::actor(i)].broad;
             assert_eq!(mind.sex == Sex::Male, broad, "{}", mind.name);
         }
-        // Aru and Luma share the west bed, Sena sleeps east.
+        // Arthur and Luna share the west bed, Selena sleeps east.
         assert_eq!(minds[0].household, minds[2].household);
         assert_ne!(minds[0].household, minds[1].household);
     }
@@ -1395,6 +1905,268 @@ mod tests {
             let far = from.x.abs_diff(to.x) + from.z.abs_diff(to.z);
             assert!(ticks <= far / 14 + 4, "{from:?} to {to:?}: {ticks} ticks");
         }
+    }
+
+    #[test]
+    fn cold_reaches_both_residents_and_roofs_allow_recovery() {
+        terrain::elsewhere(Some(4217));
+        let (mut engine, mut c, mut folk) = village();
+        let roster = roster::Roster::classic();
+        let g = IVec2::new(7131206, -3863245);
+        let peak = GroundPoint {
+            x: g.x * 10,
+            z: g.y * 10,
+        };
+        let home = GroundPoint { x: 0, z: 0 };
+        c.origin = planet::origin(peak);
+        for (i, p) in [peak, peak, home].into_iter().enumerate() {
+            engine
+                .relocate_debug(&direct::actor(i), p, &planet::bounds())
+                .unwrap();
+        }
+        let half_hour = engine.ticks_per_day() / 48;
+        for _ in 0..half_hour {
+            folk.exposure(&mut engine, &mut c, &roster, 0);
+        }
+        assert!(c.wind.hypothermia > 0. && c.wind.warning().is_some());
+        assert_eq!(folk.frost(0), folk.frost(1));
+        assert!(folk.frost(1).0 > 0. && folk.condition(1).slow() > 0.);
+        assert_eq!(folk.frost(2), (0., 0.));
+        for i in 0..2 {
+            folk.mirror(&mut engine, i);
+            assert!(
+                engine
+                    .world()
+                    .character_life(&direct::actor(i))
+                    .unwrap()
+                    .health
+                    < 100
+            );
+        }
+        let saved = serde_json::to_vec(&folk).unwrap();
+        let restored = serde_json::from_slice::<Folk>(&saved)
+            .unwrap()
+            .restored(3)
+            .unwrap();
+        assert_eq!(folk.frost(1), restored.frost(1));
+        let mut village = build::Village::default();
+        // Build to one side, so only the resident going indoors is sheltered.
+        build::lava_preview(&mut village, g + IVec2::X * 16);
+        c.roofs.rebuild(&village.ledger);
+        let room = village.ledger.completed_interior_spots()[0].1;
+        assert!(c.roofs.covers(room) && !c.roofs.covers(peak));
+        c.area = planet::bounds();
+        let npc = folk.mind(1).clone();
+        folk.society.get_mut(&npc).unwrap().doing = Activity::Leisure;
+        folk.steer(&mut engine, &c, 1, 0, false, &c.roofs.shelters);
+        assert!(matches!(folk.errand(1), Errand::Cover { at, .. } if *at == room));
+        engine
+            .relocate_debug(&direct::actor(1), room, &planet::bounds())
+            .unwrap();
+        // Controlling somebody else must not exchange the two deficits.
+        for _ in 0..=half_hour * 2 {
+            folk.exposure(&mut engine, &mut c, &roster, 1);
+        }
+        assert_eq!(folk.frost(1), (0., 0.));
+        assert_eq!(c.wind.hypothermia, 0.);
+        assert!(folk.condition(0).weak > folk.condition(1).weak);
+        assert!(
+            folk.society
+                .get(folk.mind(0))
+                .unwrap()
+                .body
+                .illness
+                .is_none()
+        );
+        terrain::elsewhere(None);
+    }
+
+    #[test]
+    fn cold_protection_uses_the_actual_cloak_and_retains_breath() {
+        terrain::elsewhere(Some(4217));
+        let (_, mut c, mut folk) = village();
+        let roster = roster::Roster::classic();
+        let mut edits = studio::Edits::default();
+        let mut cast = figure::Cast::default();
+        let peak = GroundPoint {
+            x: 71312060,
+            z: -38632450,
+        };
+        c.origin = planet::origin(peak);
+        for i in 0..2 {
+            let id = &roster.entries[i].id;
+            let mut p = profile::Profile::founder(roster.world_seed, id);
+            p.sliders[profile::OUTFIT] = profile::set_slot(0);
+            p.sliders[profile::CLOAK] = 0;
+            edits.0.insert(id.clone(), p.sliders);
+            cast.profiles.insert(id.clone(), p);
+        }
+        folk.dress(&roster, &edits);
+        let base = folk.warmth.clothes.clone();
+        for (i, entry) in roster.entries.iter().enumerate().take(2) {
+            cold::dress(i, &cast, &mut edits);
+            let id = &entry.id;
+            let mut expected = cast.profiles[id].sliders;
+            expected[profile::CLOAK] = profile::slot(3, profile::CLOAKS.len());
+            assert_eq!(edits.0[id], expected);
+        }
+        let edits: studio::Edits =
+            serde_json::from_slice(&serde_json::to_vec(&edits).unwrap()).unwrap();
+        folk.dress(&roster, &edits);
+        for (i, &light) in base.iter().enumerate().take(2) {
+            let sample =
+                |layer| cold::sample(&c, &weather::Front::new(&c.water), peak, false, layer);
+            let (air, loss) = sample(folk.warmth.clothes[i]);
+            assert_eq!(air, 1.);
+            assert!(loss < sample(light).1);
+            assert_eq!(loss, 0.);
+        }
+        terrain::elsewhere(None);
+    }
+
+    #[test]
+    fn cold_collapse_rescue_and_death_reach_both_worlds() {
+        terrain::elsewhere(Some(4217));
+        let roster = roster::Roster::classic();
+        let peak = GroundPoint {
+            x: 71312060,
+            z: -38632450,
+        };
+        for rescued in [0, 1] {
+            let (mut engine, mut c, mut folk) = village();
+            engine.rescale_day(DAY).unwrap();
+            c.origin = planet::origin(peak);
+            for i in 0..2 {
+                engine
+                    .relocate_debug(&direct::actor(i), peak, &planet::bounds())
+                    .unwrap();
+            }
+            let hour = engine.ticks_per_day() / 24;
+            for _ in 0..hour * 4 / 5 {
+                folk.exposure(&mut engine, &mut c, &roster, 0);
+            }
+            assert!(c.wind.cold.collapsed && folk.condition(1).freezing);
+            assert!(folk.society.get(folk.mind(1)).unwrap().body.cold.critical > 0.);
+            let victim = 1 - rescued;
+            let away = GroundPoint {
+                x: peak.x + 60,
+                ..peak
+            };
+            engine
+                .relocate_debug(&direct::actor(victim), away, &planet::bounds())
+                .unwrap();
+            folk.warmth.fire = Some(cold::Fire {
+                at: peak,
+                until: c.water.clock + u64::from(hour),
+            });
+            let bytes = serde_json::to_vec(&folk).unwrap();
+            let mut folk = serde_json::from_slice::<Folk>(&bytes)
+                .unwrap()
+                .restored(3)
+                .unwrap();
+            for _ in 0..hour {
+                folk.exposure(&mut engine, &mut c, &roster, 0);
+            }
+            for i in 0..3 {
+                let alive = i != victim;
+                assert_eq!(folk.society.get(folk.mind(i)).unwrap().alive(), alive);
+                assert_eq!(
+                    engine
+                        .world()
+                        .character_life(&direct::actor(i))
+                        .unwrap()
+                        .is_alive(),
+                    alive
+                );
+            }
+            assert!(!folk.condition(rescued).freezing);
+            assert_eq!(folk.frost(rescued), (0., 1.));
+            assert_eq!(folk.frost(victim), (0., 0.));
+            c.water.clock += u64::from(hour);
+            folk.exposure(&mut engine, &mut c, &roster, 0);
+            assert!(folk.warmth.fire.is_none());
+            assert!(folk.frost(rescued).0 > 0.);
+        }
+        terrain::elsewhere(None);
+    }
+
+    #[test]
+    fn lava_hurts_player_and_npc_and_ash_clears_without_infection() {
+        terrain::elsewhere(Some(4217));
+        let (mut engine, mut c, mut folk) = village();
+        let roster = roster::Roster::classic();
+        let (hot, air, tick) = highlands::activity::test_flow();
+        c.water.clock = tick;
+        for (i, g) in [hot, hot, air].into_iter().enumerate() {
+            let p = GroundPoint {
+                x: g.x * 10,
+                z: g.y * 10,
+            };
+            engine
+                .relocate_debug(&direct::actor(i), p, &planet::bounds())
+                .unwrap();
+        }
+        for _ in 0..4 {
+            folk.exposure(&mut engine, &mut c, &roster, 0);
+        }
+        assert!(c.wind.lava);
+        for i in 0..2 {
+            folk.mirror(&mut engine, i);
+            let body = &folk.society.get(folk.mind(i)).unwrap().body;
+            assert_eq!(body.wounds.len(), 1);
+            assert_eq!(body.wounds[0].cause, chronicles_mind::body::Cause::Fire);
+            assert!(body.wounds[0].depth > 0.5);
+            assert!(
+                engine
+                    .world()
+                    .character_life(&direct::actor(i))
+                    .unwrap()
+                    .health
+                    < 100
+            );
+        }
+        assert!(folk.condition(2).cough > 0.);
+        assert!(
+            folk.society
+                .get(folk.mind(2))
+                .unwrap()
+                .body
+                .illness
+                .is_none()
+        );
+        c.water.clock += u64::from(DAY);
+        for _ in 0..16 {
+            folk.exposure(&mut engine, &mut c, &roster, 0);
+        }
+        assert!(!c.wind.lava);
+        assert_eq!(folk.condition(2).cough, 0.);
+        terrain::elsewhere(None);
+    }
+
+    #[test]
+    fn malnutrition_survives_saving_and_resolves_independently_of_infection() {
+        use chronicles_mind::{body::Ailment, work::STORE_DAYS};
+        let (mut engine, _, mut folk) = village();
+        let (id, mind) = (direct::actor(1), folk.mind(1).clone());
+        let rules = folk.society.rules.body.clone();
+        let body = &mut folk.society.get_mut(&mind).unwrap().body;
+        for day in 0..=STORE_DAYS {
+            body.nutrition.ration(0., &rules, i64::from(day));
+        }
+        assert!(folk.society.sicken(&mind, Ailment::Cold, 0.4));
+        folk.mirror(&mut engine, 1);
+        let mut folk: Folk = serde_json::from_str(&serde_json::to_string(&folk).unwrap()).unwrap();
+        let active = |sim: &SimulationEngine| sim.world().health_conditions(&id).unwrap()
+            .values().filter(|c| c.is_active()).count();
+        folk.mirror(&mut engine, 1);
+        assert_eq!(active(&engine), 2);
+        let body = &mut folk.society.get_mut(&mind).unwrap().body;
+        body.nutrition.ration(1., &rules, i64::from(STORE_DAYS) + 1);
+        assert_eq!(body.nutrition.illness, 0.);
+        folk.mirror(&mut engine, 1);
+        assert_eq!(active(&engine), 1);
+        let known = engine.world().health_conditions(&id).unwrap();
+        assert!(known.iter().any(|(key, c)| key.0.starts_with("illness-hunger-") && !c.is_active()));
     }
 
     #[test]
@@ -1464,7 +2236,7 @@ mod tests {
             let id = folk.mind(i).clone();
             folk.society.get_mut(&id).unwrap().doing = what;
         };
-        // Luma lies ill, and Aru, who is hers, is played by nobody here.
+        // Luna lies ill, and Arthur, who is hers, is played by nobody here.
         let id = folk.mind(2).clone();
         folk.society.get_mut(&id).unwrap().body.vigour = 0.5;
         let slow = folk.pace(2);
@@ -1596,7 +2368,11 @@ mod tests {
         for id in folk.minds_slice() {
             let p = folk.society.get(id).expect("active mind exists");
             assert!(p.job.is_none(), "{} should have no phantom job", p.name);
-            assert!(p.children.is_empty(), "{} should have no phantom children", p.name);
+            assert!(
+                p.children.is_empty(),
+                "{} should have no phantom children",
+                p.name
+            );
             assert!(
                 p.memory.said.is_empty()
                     && p.memory.topics.is_empty()
@@ -1612,11 +2388,12 @@ mod tests {
         }
         assert!(folk.society.favours.is_empty());
         assert!(folk.society.rumours.is_empty());
-        let expected_mins =
-            (daylight::Day::sample(engine.tick(), engine.ticks_per_day(), 0.).hour.rem_euclid(24.)
-                * 60.)
-                .floor() as u16
-                % 1440;
+        let expected_mins = (daylight::Day::sample(engine.tick(), engine.ticks_per_day(), 0.)
+            .hour
+            .rem_euclid(24.)
+            * 60.)
+            .floor() as u16
+            % 1440;
         assert_eq!(folk.society.clock_minutes, Some(expected_mins));
 
         let mut folk = folk;

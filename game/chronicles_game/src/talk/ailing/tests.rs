@@ -4,7 +4,7 @@ use crate::tests::{frame, keys, where_is};
 use chronicles_mind::body::{Ailment, Cause, Site};
 use core::f32::consts::FRAC_PI_8;
 
-/// Aru, who is played, his neighbour, and his wife.
+/// Arthur, who is played, his neighbour, and his wife.
 const ME: usize = 0;
 const SENA: usize = 1;
 const WIFE: usize = 2;
@@ -16,6 +16,7 @@ fn square(sena: (i32, i32), wife: (i32, i32)) -> App {
     app.init_resource::<Assets<Image>>()
         .init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<StandardMaterial>>();
+    app.world_mut().resource_mut::<hail::Hail>().quiet();
     let control = direct::Control::default();
     let mut session = app.world_mut().resource_mut::<SimulationSession>();
     for (who, (x, z)) in [(SENA, sena), (WIFE, wife)] {
@@ -208,6 +209,28 @@ fn the_player_can_look_after_somebody_who_has_fallen() {
     keys(&mut app, &[KeyCode::KeyA], 200);
     frame(&mut app, 33);
     assert_eq!(ailing(&app).tends(ME), None);
+}
+
+#[test]
+fn cold_collapse_cannot_be_roused_by_the_normal_faint_timer() {
+    let mut case = Case {
+        holds: 100.,
+        ..default()
+    };
+    case.now.faint = true;
+    case.now.freezing = true;
+    let step = |c: &mut Case, alive, dt| c.goes(7, (alive, true), WAITS, |_| 4, dt);
+    assert_eq!(step(&mut case, true, 0.), Some(News::Falls));
+    case.until = 0.;
+    assert_eq!(step(&mut case, true, 50.), None);
+    assert!(case.down.unwrap().lies());
+    let mut lost = case.clone();
+    assert_eq!(step(&mut lost, false, 0.), Some(News::Dies));
+    assert!(lost.down.unwrap().gone);
+    assert_eq!(step(&mut lost, false, 50.), None);
+    case.now = default();
+    assert_eq!(step(&mut case, true, 0.), Some(News::Stirs));
+    assert_eq!(step(&mut case, true, 50.), Some(News::Stands));
 }
 
 #[test]

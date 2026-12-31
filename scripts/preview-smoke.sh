@@ -6,7 +6,6 @@ export OMP_THREAD_LIMIT=1 MAGICK_THREAD_LIMIT=1
 mkdir -p preview-evidence
 binary="$PWD/target/debug/chronicles_game"
 "$binary" --profile-region | tee preview-evidence/profile.txt
-scratch=$(mktemp -d)
 # The HUD may appear before the terrain pipeline on software GPUs.
 # Check the right side of the scene, away from both the HUD and avatar.
 wait_landscape() {
@@ -37,11 +36,37 @@ crash() {
     "$binary" "$core" >preview-evidence/crash.txt 2>&1 || true
   grep -Ev '^\[New LWP' preview-evidence/crash.txt | head -90
 }
+finish() {
+  local code=$?
+  kill "$pid" 2>/dev/null || true
+  if (( code )); then
+    tail -40 preview-evidence/game.log
+    crash
+  fi
+  rm -rf "$scratch"
+}
+stop_preview() {
+  kill "$pid"
+  wait "$pid" || true
+}
+# Every part starts the game anew, so that one which fails hides no other.
+failed=()
+part() {
+  echo "=== $1"
+  set +e
+  ( set -e; scratch=$(mktemp -d); "$1" )
+  local code=$?
+  set -e
+  if (( code )); then
+    echo "=== $1 failed"
+    failed+=("$1")
+  fi
+}
 # The information panel starts hidden in play. Keep it open to read it.
 start_preview() {
 ( cd "$scratch" && exec nice -n 5 "$binary" --show-panel "$@" ) >>preview-evidence/game.log 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true; rm -rf "$scratch"; tail -40 preview-evidence/game.log; crash' EXIT
+trap finish EXIT
 for attempt in $(seq 1 60); do
   kill -0 "$pid"
   window=$(xdotool search --onlyvisible --pid "$pid" | head -1 || true)
@@ -86,10 +111,25 @@ expect_gone() {
   cat "preview-evidence/$1.txt"
   return 1
 }
+# Walk with key $2 in short steps until the panel shows $3. Held down, one
+# would be past it before the picture of it had been read.
+walk_until() {
+  for attempt in $(seq 1 40); do
+    read_hud "$1"
+    if grep -Eiq "$3" "preview-evidence/$1.txt"; then return; fi
+    xdotool keydown "$2"
+    sleep 1
+    xdotool keyup "$2"
+    sleep 2
+  done
+  cat "preview-evidence/$1.txt"
+  return 1
+}
 # Without a mode the game makes up a new world. These steps know the classic
 # village and its residents, and its view from above.
+village() {
 start_preview --debug-001 --no-film
-expect_hud direct 'Playing Aru'
+expect_hud direct 'Playing Arthur'
 xdotool keydown F3
 expect_hud terrain 'Terrain overview'
 sleep 2
@@ -120,7 +160,7 @@ xdotool keyup i
 xdotool key F2
 sleep 3
 expect_hud studio 'CHARACTER STUDIO'
-xdotool mousemove --window "$window" 247 187 mousedown 1
+xdotool mousemove --window "$window" 247 210 mousedown 1
 sleep 1
 xdotool mouseup 1
 sleep 2
@@ -149,7 +189,7 @@ sleep 1
 xdotool keydown i
 sleep 1
 xdotool key Tab
-expect_hud senaFace 'Inspect Sena'
+expect_hud senaFace 'Inspect Selena'
 xdotool keydown Shift_L
 expect_hud senaBody 'Full body'
 # Pose 4 puts the forward knee close to its maximum bend.
@@ -161,9 +201,9 @@ capture senaStep
 xdotool keyup Shift_L
 sleep 1
 xdotool key Tab
-expect_hud lumaFace 'Inspect Luma'
+expect_hud lumaFace 'Inspect Luna'
 xdotool key Tab
-expect_hud aruFace 'Inspect Aru'
+expect_hud aruFace 'Inspect Arthur'
 xdotool keyup i
 xdotool key space
 expect_hud iso 'Isometric'
@@ -171,47 +211,47 @@ xdotool keydown w
 expect_hud landmark 'Landmark boundary'
 xdotool keyup w
 xdotool key Tab
-expect_hud selectedSena 'Inspect Sena'
+expect_hud selectedSena 'Inspect Selena'
 xdotool key p
 expect_hud inspect 'Switch disables achievements'
-grep -Eiq 'Playing Aru' preview-evidence/inspect.txt
+grep -Eiq 'Playing Arthur' preview-evidence/inspect.txt
 grep -Eiq 'Achievements ON' preview-evidence/inspect.txt
 xdotool key Escape
 expect_gone cancelled 'Switch disables'
-xdotool key Return
-sleep 6
-expect_hud cancelled 'Playing Aru'
+grep -Eiq 'Playing Arthur' preview-evidence/cancelled.txt
 grep -Eiq 'Achievements ON' preview-evidence/cancelled.txt
 # A resident can temporarily be inside scenery on a legacy autonomous route.
 for attempt in $(seq 1 6); do
   xdotool key p
   expect_hud warning 'Switch disables achievements'
   xdotool key Return
-  expect_hud switched 'Playing Sena|Path blocked'
-  if grep -Eiq 'Playing Sena' preview-evidence/switched.txt; then break; fi
+  expect_hud switched 'Playing Selena|Path blocked'
+  if grep -Eiq 'Playing Selena' preview-evidence/switched.txt; then break; fi
 done
-grep -Eiq 'Playing Sena' preview-evidence/switched.txt
+grep -Eiq 'Playing Selena' preview-evidence/switched.txt
 grep -Eiq 'Achievements OFF' preview-evidence/switched.txt
 xdotool key space
 expect_hud frozen PAUSED
 xdotool key F5
 expect_hud playerSaved 'Saved at tick'
-test -s "$scratch/saves/player.json"
+test -s "$scratch/saves/debug-001/player.json"
 xdotool key F9
 expect_hud playerLoaded 'Loaded at tick'
 grep -Eiq 'PAUSED' preview-evidence/playerLoaded.txt
-grep -Eiq 'Playing Sena' preview-evidence/playerLoaded.txt
+grep -Eiq 'Playing Selena' preview-evidence/playerLoaded.txt
 grep -Eiq 'Achievements OFF' preview-evidence/playerLoaded.txt
-kill "$pid"
-wait "$pid" || true
+stop_preview
+}
+flora() {
 for group in upland wet; do
   start_preview --flora-preview "--$group"
   wait_landscape "$group"
-  kill "$pid"
-  wait "$pid" || true
+  stop_preview
 done
-start_preview --profile-crossing
-expect_hud westbank 'Playing Aru'
+}
+crossing() {
+start_preview --profile-crossing --no-film
+expect_hud westbank 'Playing Arthur'
 wait_landscape westbank
 echo 'crossing-start' >>preview-evidence/game.log
 xdotool keydown d
@@ -225,56 +265,38 @@ capture eastbank
 grep '^VmRSS:' "/proc/$pid/status" >>preview-evidence/profile.txt
 awk '/^crossing-start/ {ready=1} ready && /^frame / {print}' preview-evidence/game.log >preview-evidence/frames.txt
 grep -q '^frame 1 0 ' preview-evidence/frames.txt
-kill "$pid"
-wait "$pid" || true
-# Walk the west grove, gather both materials, then restore in a new process.
+stop_preview
+}
+# Walk the west grove, break a rock, then restore in a new process. A tree
+# takes an axe, which nobody has at the start.
+grove() {
 start_preview --harvest-preview
-expect_hud grove 'Chop tree'
+expect_hud grove 'Need an axe'
 wait_landscape grove
 xdotool keydown t
 expect_hud foliage 'Third person'
 wait_landscape foliage
 xdotool keyup t
 sleep 1
-xdotool keydown e
-expect_hud timber 'Tree felled'
-xdotool keyup e
-sleep 1
-capture timber
-xdotool keydown s
-expect_hud quarry 'Break rock'
-xdotool keyup s
-sleep 1
+# Round the tree, which stands in the way.
+walk_until around a 'X +[^0-9]{0,2}1[4-9][0-9]'
+walk_until quarry s 'Break rock'
 xdotool keydown e
 expect_hud stone 'Rock broken'
 xdotool keyup e
 xdotool key F5
 expect_hud gathered 'Saved at tick'
 test -s "$scratch/saves/grove/player.json"
-kill "$pid"
-wait "$pid" || true
+stop_preview
 start_preview --harvest-preview
-expect_hud fresh 'Chop tree'
+expect_hud fresh 'Need an axe'
 xdotool key F9
 expect_hud supplies 'Loaded at tick'
-grep -Eiq 'Wood +3 +.*Stone +2' preview-evidence/supplies.txt
+grep -Eiq 'Stone +2' preview-evidence/supplies.txt
 xdotool key 7
 expect_hud locked 'Need an axe'
 xdotool key 5
-expect_hud handle 'Made handle'
-xdotool key 6
-expect_hud axe 'Made stone axe'
-xdotool key 7
-expect_hud frame 'Made wall frame'
-xdotool key F5
-expect_hud crafted 'Saved at tick'
-kill "$pid"
-wait "$pid" || true
-start_preview --harvest-preview
-expect_hud newgrove 'Chop tree'
-xdotool key F9
-expect_hud workshop 'Loaded at tick'
-grep -Eiq 'Axe +1 .*Frame +1' preview-evidence/workshop.txt
+expect_hud handle 'Need more wood'
 xdotool key F4
 expect_hud survey 'Earthworks'
 xdotool key e
@@ -306,8 +328,9 @@ capture embankment
 xdotool key F4
 sleep 1
 capture grading
-kill "$pid"
-wait "$pid" || true
+stop_preview
+}
+water() {
 start_preview --water-preview --capture-water
 expect_hud channel 'Earthworks'
 # Keep unique rendered frames, not repeats from polling a software display.
@@ -330,8 +353,9 @@ xdotool key F5
 expect_hud watersaved 'Saved at tick'
 xdotool key F9
 expect_hud waterloaded 'Loaded at tick'
-kill "$pid"
-wait "$pid" || true
+stop_preview
+}
+market() {
 start_preview --market-preview
 expect_hud running RUNNING
 expect_hud clock 'Day clock'
@@ -366,7 +390,7 @@ expect_hud paused PAUSED
 xdotool key 4
 sleep 1
 xdotool key Tab
-expect_hud selected 'SELECTED.*Sena'
+expect_hud selected 'SELECTED.*Selena'
 grep -Eiq 'Speed.*4[xX]' preview-evidence/selected.txt
 # A software renderer may need multiple seconds to present a frame.
 # Keep the input held until the paused scene changes, bounded by eight polls.
@@ -384,3 +408,10 @@ echo "Mean camera difference: $delta"
 awk -v d="$delta" 'BEGIN {exit !(d > 0.001)}'
 xdotool key space
 expect_hud resumed RUNNING
+}
+
+for name in village flora crossing grove water market; do part "$name"; done
+if (( ${#failed[@]} )); then
+  echo "Failed: ${failed[*]}"
+  exit 1
+fi

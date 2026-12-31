@@ -1,13 +1,22 @@
 use bevy::render::view::RenderLayers;
 mod gathering;
+mod cave;
+mod first_night;
 mod inventory;
+mod gear;
 mod timber;
+mod item_art;
+mod skin;
+mod hud;
 mod hydro;
+mod highlands;
 mod water_view;
 
 #[derive(Resource)]
 struct WaterSurvey;
 mod terrain;
+mod realm;
+mod country;
 mod geology;
 mod relief;
 mod breeze;
@@ -28,6 +37,7 @@ mod ground_art;
 mod hamlet;
 mod build;
 mod creation;
+mod anew;
 mod roster;
 mod life;
 mod settings;
@@ -37,6 +47,7 @@ mod overlay;
 mod studio;
 mod surface;
 mod profile;
+mod gameplay_bench;
 mod figure;
 mod viewpoint;
 mod cinema;
@@ -46,6 +57,9 @@ mod identity;
 mod save;
 mod market;
 mod needs;
+mod sprint;
+mod cold;
+mod ride;
 mod folk;
 mod talk;
 mod vision;
@@ -72,21 +86,21 @@ struct ResidentPreview {
 const RESIDENTS: [ResidentPreview; 3] = [
     ResidentPreview {
         id: "chr_preview_001",
-        name: "Aru",
+        name: "Arthur",
         birth_year: 1998,
         position: GroundPoint { x: 0, z: 0 },
         waypoints: &[GroundPoint { x: -35, z: 0 }, GroundPoint { x: 5, z: 0 }],
     },
     ResidentPreview {
         id: "chr_preview_002",
-        name: "Sena",
+        name: "Selena",
         birth_year: 2001,
         position: GroundPoint { x: 20, z: 8 },
         waypoints: &[GroundPoint { x: 40, z: 8 }, GroundPoint { x: 15, z: 8 }],
     },
     ResidentPreview {
         id: "chr_preview_003",
-        name: "Luma",
+        name: "Luna",
         birth_year: 1996,
         position: GroundPoint { x: -20, z: 8 },
         waypoints: &[
@@ -166,8 +180,7 @@ fn preview_engine_at_hour(market_day: bool, start_hour: u32) -> SimulationEngine
 }
 
 fn place_debug_002_pair(simulation: &mut SimulationEngine, control: &direct::Control) {
-    use chronicles_core::BiologicalNeedKind::{Food, Sleep, Water};
-    // Stand Luma (2) and Sena (1) face-to-face right in front of Aru (0, 0),
+    // Stand Luna (2) and Selena (1) face-to-face right in front of Arthur (0, 0),
     // spaced 1.6m apart with clear space behind them for the group arc & camera.
     for (idx, pos) in [
         (1, GroundPoint { x: -8, z: -14 }),
@@ -181,8 +194,13 @@ fn place_debug_002_pair(simulation: &mut SimulationEngine, control: &direct::Con
             route: None,
         });
     }
-    // Keep all three residents comfortable at midday so needs::plan never sends
-    // Sena or Luma off to debug-001 need sites even after a conversation ends.
+    settle_debug_village(simulation);
+}
+
+/// The regular village starts with an urgent trip to the well. Dialogue
+/// rehearsals start after everyone has had a chance to eat, drink and rest.
+fn settle_debug_village(simulation: &mut SimulationEngine) {
+    use chronicles_core::BiologicalNeedKind::{Food, Sleep, Water};
     for idx in 0..3 {
         let character = direct::actor(idx);
         for kind in [Food, Water, Sleep] {
@@ -196,6 +214,10 @@ fn place_debug_002_pair(simulation: &mut SimulationEngine, control: &direct::Con
 }
 
 fn main() {
+    if let Some(path)=std::env::args().skip_while(|a|a!="--export-atlas").nth(1) {
+        planet::atlas::export(path);
+        return;
+    }
     if std::env::args().any(|a|a=="--profile-portrait") {
         figure::portrait_cost();
         return;
@@ -223,6 +245,7 @@ fn main() {
             f.tick_with_village(&mut eng, &ctrl, 0, Some(&v));
             folk_ns += tf.elapsed().as_nanos();
             let tl = std::time::Instant::now();
+            planet::atlas::journal::caravan::advance(&mut eng, &r, &mut f, &ctrl, 0);
             life::tick_lives(&mut eng, &r, &f, &ctrl, Some(&v), 0);
             life_ns += tl.elapsed().as_nanos();
             let tn = std::time::Instant::now();
@@ -260,6 +283,10 @@ fn main() {
         climate::report();
         return;
     }
+    if let Some(mode) = std::env::args().find(|a| matches!(a.as_str(), "--fauna-preview" | "--capture-fauna")) {
+        fauna::gallery::run(mode == "--capture-fauna");
+        return;
+    }
     if std::env::args().any(|a|a=="--flora-preview") {
         App::new().add_plugins(DefaultPlugins)
             .insert_resource(ClearColor(Color::srgb(0.71,0.84,0.86)))
@@ -274,10 +301,29 @@ fn main() {
     let patrol = std::env::args().any(|arg| arg == "--patrol");
     let legacy = std::env::args().any(|arg| arg == "--market-preview");
     let debug_001 = terrain::is_debug_001();
+    // Every procedural world has a town; only the first night is alone.
+    let shown = build::town::wanted();
+    let fresh = anew::wanted();
+    let city = !patrol && !legacy && !debug_001 && !terrain::solo();
+    if city {
+        let (rank, belt) = realm::asked();
+        // Few enough to get to know them all.
+        let rank = rank.or((talk::unwed() || talk::guarded()).then_some(chronicles_mind::standing::Standing::Village));
+        let given = std::env::args().any(|a| a.starts_with("--seed"));
+        terrain::set_seed(if given {
+            realm::begin(terrain::land().0, rank, belt)
+        } else {
+            build::town::new_seed(rank, belt)
+        });
+    }
     let (resident_count, start_era) = {
         let mut args = std::env::args().skip(1);
         let mut count = roster::DEFAULT_PROCEDURAL_NPCS;
-        let mut era = chronicles_mind::era::Era::Paleolithic;
+        let mut era = if talk::unwed() || talk::guarded() || fresh.is_some() {
+            chronicles_mind::era::Era::Medieval
+        } else {
+            chronicles_mind::era::Era::Paleolithic
+        };
         while let Some(arg) = args.next() {
             if arg == "--residents"
                 && let Some(raw) = args.next()
@@ -295,7 +341,7 @@ fn main() {
     };
     let open_creation = !patrol
         && !legacy
-        && !debug_001
+        && !debug_001 && !terrain::solo() && !shown && fresh.is_none()
         && !talk::films()
         && !std::env::args().any(|a| {
             a == "--skip-creation" || a.starts_with("--capture") || a.starts_with("--profile")
@@ -311,35 +357,153 @@ fn main() {
         },
     );
     let mut app = App::new();
+    let benchmark=(terrain::solo() || city) && std::env::args().any(|a|a=="--profile-gameplay")
+        && !std::env::args().any(|a|a.starts_with("--capture"));
+    let wardrobe = studio::Wardrobe::found();
     if !patrol && !legacy && !debug_001 {
-        let (active_roster, proc_sim, mut proc_ctrl, mut proc_village, proc_folk) =
+        // Whoever was designed last goes into the woods or the town.
+        let last = wardrobe.last().filter(|_| fresh.is_some()).cloned();
+        let (active_roster, proc_sim, mut proc_ctrl, mut proc_village, mut proc_folk) =
             roster::build_procedural_world_with_options(roster::WorldOptions {
                 seed: terrain::land().0,
                 era: start_era,
                 culture: None,
-                resident_count,
-                player_name: None,
-                player_male: None,
+                resident_count: if terrain::solo() { 1 } else { resident_count },
+                player_name: last.as_ref().map(|d| d.name.clone()),
+                player_male: last.as_ref().map(|d| d.male),
+                city,
             });
         println!(
-            "Procedural World | Seed {} | {:?} | {:?} | {} warga | {} rumah | F4: Dunia Baru | Gunakan --debug-001 untuk Aru/Sena/Luma",
+            "Procedural World | Seed {} | {:?} | {:?} | {} warga | {} rumah | F4: Dunia Baru | Gunakan --debug-001 untuk Arthur/Selena/Luna",
             active_roster.world_seed,
             active_roster.era,
             active_roster.culture,
             active_roster.entries.len(),
             proc_village.ledger.len(),
         );
+        if talk::unwed() {
+            talk::unwed_all(&mut proc_folk);
+            println!("Debug 007 | Semua lajang | Enter bicara, 0 di menu Tab = langkah hubungan berikutnya | F3 di luar obrolan: panggil seseorang, F3 di dalam obrolan: ia siap melangkah");
+        }
+        if talk::guarded() {
+            println!("Debug 008 | Kau calon prajurit kota | Musuh datang ke gerbang setelah 14 detik | Enter bicara, di sana F6 silsilah, F4 membungkuk pada bangsawan");
+        }
         if std::env::args().any(|arg| arg == "--build-preview") {
             build::seed_preview(&mut proc_village);
             build::rebuild_walk_area(&mut proc_ctrl, &proc_village);
         }
+        let quartz = std::env::args().any(|arg| arg == "--crystal-004");
+        let preview_deposit = quartz || std::env::args().any(|arg| arg == "--ore-004");
+        let highland = terrain::solo() && std::env::args().any(|arg| arg == "--highlands-004");
+        let preview_cave = terrain::solo()
+            && std::env::args().any(|arg| arg == "--cave-004" || arg == "--mouth-004");
+        if terrain::solo() {
+            let mut timber = timber::Timber::default();
+            timber.night = proc_ctrl.arrival.take();
+            timber.preview_pick = (preview_cave || highland) && preview_deposit;
+            app.insert_resource(timber);
+            app.add_systems(Update, (first_night::stream,first_night::draw).chain().after(planet::rebase));
+            if std::env::args().any(|a|a=="--capture-004") {
+                app.add_systems(Last,first_night::capture);
+                if highland && (highlands::preview().fire || highlands::preview().coat) {
+                    app.add_systems(PreUpdate, first_night::warm_preview.after(bevy::input::InputSystem));
+                }
+                if highland && highlands::preview().snow && highlands::preview().walk {
+                    app.add_systems(PreUpdate, highlands::snow::walk_preview.after(bevy::input::InputSystem));
+                }
+            }
+            println!("Debug 004 | Malam pertama | --seed {} | E ambil, J inventori, 5/6/7 buat kapak", active_roster.world_seed);
+        }
         simulation = proc_sim;
+        if highland && !preview_cave && !preview_deposit
+            && let Some(p) = highlands::massif::Summit::preview() {
+            let pos=GroundPoint{x:p.x*10,z:p.y*10};
+            simulation.relocate_debug(&direct::actor(0),pos,&planet::bounds()).expect("highland preview");
+            proc_ctrl.origin=planet::origin(pos);
+            let s=proc_ctrl.surface(p).site;
+            let mode=highlands::preview();
+            if mode.cold {
+                // Preview half a game hour at this site's actual temperature.
+                let id=proc_folk.mind(0).clone();
+                let (air,loss)=cold::sample(&proc_ctrl,&weather::Front::new(&proc_ctrl.water),pos,false,0.);
+                proc_folk.society.chill(&id,air,loss,if mode.faint {0.85} else {0.5});
+                if let Some(person)=proc_folk.society.get(&id) {
+                    proc_ctrl.wind.cold=person.body.cold;
+                    proc_ctrl.wind.hypothermia=proc_ctrl.wind.cold.hypothermia(&proc_folk.society.rules.nature);
+                }
+            }
+            if mode.hut && let Some(peak) = highlands::massif::Summit::at(p)
+                && let Some((_,flow)) = highlands::activity::overlook(peak) {
+                build::lava_preview(&mut proc_village,flow);
+            }
+            if highlands::filming() && s.summit.ice <= 0.5 && !mode.trail && !mode.thaw && !mode.lava && !mode.ash && (mode.aerial || (!mode.snow && !mode.scree && !mode.foothill)) {
+                app.insert_resource(highlands::Aerial);
+            }
+            println!("Highlands 004 | {p:?} | {:.1} m | {:?} | ice {:.2} melt {:.2} ash {:.2} lava {:.2}",s.bed,highlands::massif::Summit::at(p).map(|s|s.form),s.summit.ice,s.summit.melt,s.summit.ash,s.summit.lava);
+            if mode.snow || mode.scree || mode.foothill {
+                let local=proc_ctrl.local(pos);
+                let ground=proc_ctrl.own_ground(local.x,local.y);
+                let depth=highlands::snow::underfoot(&proc_ctrl,p);
+                let habitat=highlands::habitat(&proc_ctrl,p,s);
+                println!("Player 004 | ground {ground:.2} m | snow {:.0}% | powder {:.1} cm | air {:.1} C | scree {:.2} grass {:.2} forest {:.2}",s.snow()*100.,depth*100.,hydro::world::climate_at(p.x,p.y,s,proc_ctrl.water.clock).temp,habitat.scree,habitat.grass,habitat.forest);
+            }
+        } else if (preview_cave || highland)
+            && let Some(v) = highland.then(cave::Cave::highland).flatten().or_else(|| cave::nearby(GroundPoint{x:0,z:0})) {
+            let outside = highland && !preview_cave && !preview_deposit;
+            let (v,pos)=if outside {
+                (v,v.point(-1.5,0.))
+            } else if std::env::args().any(|arg|arg=="--deep-004") {
+                (v.layer(2),v.waypoint(Vec2::new(-9.,4.)))
+            } else if std::env::args().any(|arg|arg=="--middle-004") {
+                (v.layer(1),v.waypoint(Vec2::new(4.,0.)))
+            } else {
+                (v,v.point(if std::env::args().any(|arg|arg=="--mouth-004"){2.}else{20.},0.))
+            };
+            let pos = if preview_deposit { v.preview_deposit(quartz).unwrap_or(pos) } else { pos };
+            simulation.relocate_debug(&direct::actor(0),pos,&planet::bounds()).expect("cave preview");
+            proc_ctrl.cave=(!outside).then_some(v);
+            proc_ctrl.origin=planet::origin(pos);
+            if highland {
+                println!("Highlands 004 | {:?} | {:.1} m | {:?}",v.mouth,planet::site(v.mouth.x,v.mouth.y).bed,v.axis);
+            }
+        }
+        if benchmark {gameplay_bench::install(&mut app);}
+        if city {
+            if shown {
+                println!("Debug 005 | Kota {:?} | --seed {} | ; zaman berikutnya | ' dunia lain", active_roster.era, active_roster.world_seed);
+            }
+            if talk::films() {
+                if let Some(p)=talk::film_place() {
+                    simulation.relocate_debug(&direct::actor(0),p,&planet::bounds()).expect("a place to film");
+                    proc_ctrl.origin=planet::origin(p);
+                }
+                app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                    std::time::Duration::from_secs_f64(1./talk::REEL)));
+                app.add_plugins(talk::Trailer);
+            }
+        }
         let mut initial_weather = weather::Weather::default();
         initial_weather.start_clear(simulation.tick() + 360);
+        if highland && highlands::preview().snow && std::env::args().any(|arg|arg=="--snowfall-004") {
+            initial_weather.preview_snow();
+        }
+        if let Some(d) = last {
+            println!("Debug 009/010 | {} memulai tanpa kenalan dan tanpa harta", d.name);
+            app.insert_resource(studio::Edits([(direct::actor(0), d.look)].into()));
+        } else if highland && highlands::preview().cold {
+            // Control the starting insulation in the cold fixtures. A random
+            // winter parka could otherwise warm the subject from frame one.
+            let id = active_roster.entries[0].id.clone();
+            let broad = proc_folk.society.get(proc_folk.mind(0)).map(|p| p.sex == chronicles_mind::soul::Sex::Male);
+            let mut p = profile::Profile::founder_with_sex(active_roster.world_seed, &id, broad);
+            p.era = active_roster.era;
+            p.sliders[profile::OUTFIT] = profile::set_slot(if p.broad { 0 } else { 2 });
+            app.insert_resource(studio::Edits([(id, p.sliders)].into()));
+        }
         app.insert_resource(active_roster)
             .insert_resource(save::Slot {
-                directory: "saves".into(),
-                autosave: true,
+                directory: if let Some(start) = fresh { start.directory() } else if talk::guarded() { "saves/debug-008" } else if talk::unwed() { "saves/debug-007" } else if shown { "saves/debug-005" } else if terrain::solo() { "saves/debug-004" } else { "saves" }.into(),
+                autosave: !benchmark && fresh.is_none() && !shown && !talk::films() && !std::env::args().any(|arg|arg=="--cave-004" || arg=="--mouth-004" || arg=="--highlands-004" || arg=="--ui-pictures" || arg.starts_with("--capture")),
                 dirty: false,
                 message: String::new(),
             })
@@ -351,25 +515,27 @@ fn main() {
                 terrain::land().0,
                 start_era,
                 resident_count,
-            ))
+            ).with(wardrobe.last(), open_creation.then(|| save::newest(std::path::Path::new("saves"))).flatten()))
             .insert_resource(market::Player {
                 index: 0,
                 trip: travel::Trip::Hold,
-                feedback: String::new(),
+                feedback: String::new(), closed: false,
             })
             .insert_resource(proc_ctrl);
     } else if !patrol && !legacy {
-        roster::Roster::classic().activate();
-        app.init_resource::<roster::Roster>();
+        let mut few = roster::Roster::classic();
+        if std::env::args().any(|a| a == "--era") {few.era = start_era;}
+        few.activate();
+        app.insert_resource(few);
         let pure_debug_002 = terrain::is_debug_002();
         let pure_debug_003 = terrain::is_debug_003();
         simulation.rescale_day(DAY).expect("valid world clock");
         if pure_debug_002 {
-            println!("Debug 002 (Midday 3-Person Talk: Aru + Luma & Sena) | 12:00 | Dekati Luma/Sena lalu tekan Enter untuk gabung");
+            println!("Debug 002 (Midday 3-Person Talk: Arthur + Luna & Selena) | 12:00 | Dekati Luna/Selena lalu tekan Enter untuk gabung");
         } else if pure_debug_003 {
             println!("Debug 003 (Woodcutting & Axe Combat) | 08:00 | Klik Kiri: Tebang/Bersihkan/Belah | G: Tarik Log | E: Simpan Papan | Y: Tebas NPC dengan Kapak");
         } else {
-            println!("Debug 001 (Aru/Sena/Luma) | World seed {} | one hour per day at 1x",terrain::land().0);
+            println!("Debug 001 (Arthur/Selena/Luna) | World seed {} | one hour per day at 1x",terrain::land().0);
         }
         let mut player=direct::initialize(&mut simulation);
         let mut control=direct::Control::default();
@@ -400,7 +566,7 @@ fn main() {
             app.add_plugins(talk::Preview{capture:std::env::args().any(|arg|arg=="--capture-talk"||arg=="--capture-plea"||arg=="--capture-expressions"),plea,faces});
             app.insert_resource(save::Slot{directory:"saves/talk-preview".into(),..default()});
         }
-        if std::env::args().any(|arg|matches!(arg.as_str(),"--capture-hair"|"--capture-body"|"--capture-studio"|"--capture-portrait"|"--capture-tongue")) {
+        if std::env::args().any(|arg|matches!(arg.as_str(),"--capture-hair"|"--capture-sculpt"|"--capture-body"|"--capture-studio"|"--capture-portrait"|"--capture-tongue")) {
             app.insert_resource(save::Slot{directory:"saves/hair-preview".into(),..default()});
             app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
                 std::time::Duration::from_secs_f64(1./30.)));
@@ -410,6 +576,8 @@ fn main() {
                 app.add_systems(PreUpdate,studio::capture_portrait.after(bevy::input::InputSystem));
             }else if std::env::args().any(|arg|arg=="--capture-studio"){
                 app.add_systems(PreUpdate,studio::capture_studio.after(bevy::input::InputSystem));
+            }else if std::env::args().any(|arg|arg=="--capture-sculpt"){
+                app.add_systems(PreUpdate,studio::capture_sculpt.after(bevy::input::InputSystem));
             }else {
                 app.add_systems(PreUpdate,studio::capture_hair.after(bevy::input::InputSystem));
             }
@@ -461,7 +629,7 @@ fn main() {
         let at_sea=std::env::args().any(|arg|arg=="--ocean-preview");
         let river=std::env::args().any(|arg|arg=="--river-preview");
         if river || at_sea || std::env::args().any(|arg|arg=="--expedition-preview") {
-            let p=if river {hydro::world::preview()}else if at_sea {GroundPoint{x:12_000,z:0}} else {planet::expedition()};
+            let p=if river {hydro::world::preview()}else if at_sea {planet::ocean_preview()} else {planet::expedition()};
             simulation.relocate_debug(&direct::actor(player.index),p,&planet::bounds()).expect("expedition start");
             control.origin=planet::origin(p);
             let path=if river {"saves/river-preview"}else if at_sea {"saves/ocean-preview"}else{"saves/expedition-preview"};
@@ -515,6 +683,10 @@ fn main() {
             let _ = &mut chats;
             app.insert_resource(chats);
             app.insert_resource(folk_res);
+            if talk::cinematic::enabled(std::env::args()) {
+                talk::cinematic::install_group(&mut app);
+                player.feedback = "Sinematik · Enter untuk bergabung dengan Selena dan Luna".into();
+            }
         } else if pure_debug_001 && !has_preview_slot {
             let mut initial_weather = weather::Weather::default();
             initial_weather.start_clear(simulation.tick() + 360);
@@ -526,6 +698,10 @@ fn main() {
                 message: String::new(),
             });
             app.insert_resource(folk::Folk::new_debug_001(&simulation));
+            if talk::cinematic::enabled(std::env::args()) {
+                talk::cinematic::install(&mut app, &mut simulation, &control, player.index);
+                player.feedback = "Sinematik · Enter untuk bicara · F2 untuk bertanya tentang pekerjaan".into();
+            }
         } else {
             app.insert_resource(folk::Folk::new(&simulation));
         }
@@ -543,9 +719,10 @@ fn main() {
     }
     if !legacy && !patrol {
         app.add_systems(Startup,skiff::setup).add_systems(Update,skiff::follow.after(direct::follow));
+        app.add_systems(Update,(cave::display,cave::guide).after(planet::rebase));
         app.add_systems(PreUpdate,biome::cycle.after(bevy::input::InputSystem))
             .init_resource::<landscape::Chunks>()
-            .add_systems(Update,(landscape::stream,landscape::cull_chunks.after(landscape::stream).after(viewpoint::sync),
+            .add_systems(Update,(landscape::stream.after(viewpoint::sync),landscape::cull_chunks.after(landscape::stream),landscape::sort_plants.after(landscape::stream),
                 vegetation::stream.after(landscape::stream),
                 vegetation::fall::animate.after(vegetation::stream),
                 vegetation::windfall::animate.after(vegetation::stream),
@@ -553,17 +730,39 @@ fn main() {
     }
 
     // Deterministic capture for software rendering, independent of wall-clock FPS.
-    if std::env::args().any(|arg|arg=="--capture-water") {
+    if std::env::args().any(|arg|arg=="--capture-water" || arg=="--capture-004") {
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f64(1./24.)));
     }
     if talk::films() {
         app.add_plugins(DefaultPlugins.set(talk::film_window()));
+    } else if std::env::args().any(|a|a=="--capture-004") {
+        // The fixed-frame snapshot must not race the first compilation of
+        // the skin, foliage and HDR pipelines on a cold driver cache.
+        app.add_plugins(DefaultPlugins.set(bevy::render::RenderPlugin {
+            synchronous_pipeline_compilation:true, ..default()
+        }));
     } else {
         app.add_plugins(DefaultPlugins);
     }
     if !legacy && !patrol {
-        app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature,fauna::FaunaPlugin,silhouette::PlayerOutline,talk::Scene,cinema::Theatre));
+        vegetation::install_shadow_culling(&mut app);
+        // A growing vertex slab copies all of its resident meshes. Many small
+        // terrain uploads used to trigger copies of hundreds of MiB mid-turn.
+        if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render.insert_resource(bevy::render::mesh::allocator::MeshAllocatorSettings {
+                min_slab_size: 8 * 1024 * 1024,
+                max_slab_size: 64 * 1024 * 1024,
+                growth_factor: 8.,
+                ..default()
+            });
+        }
+        app.add_plugins((highlands::display::Volcanism,figure::vapour::Condensation));
+        app.add_plugins((water_view::mirror::Reflections,daylight::Cycle,weather::Atmosphere,soundscape::Nature,fauna::FaunaPlugin,ride::Riding,silhouette::PlayerOutline,talk::Scene,cinema::Theatre));
+        // Pictures of single things keep their own light and their own pace.
+        if !std::env::args().any(|a| a.starts_with("--capture") && !a.starts_with("--capture-trailer")) {
+            talk::cinematic::everywhere(&mut app);
+        }
     }
     app.add_systems(PostUpdate,figure::announce.after(bevy::asset::AssetEvents));
     app.add_plugins(MaterialPlugin::<breeze::Foliage>::default())
@@ -586,14 +785,28 @@ fn main() {
         .init_resource::<ResidentSelection>()
         .insert_resource(CameraRig {
             target: Vec3::new(0.0, 0.0, 0.0),
-            distance: if legacy || patrol || std::env::args().any(|arg|arg=="--water-preview") {13.} else {19.},
+            distance: if terrain::solo(){9.} else if legacy || patrol || std::env::args().any(|arg|arg=="--water-preview") {13.} else {19.},
         })
+        .insert_resource(wardrobe)
         .init_resource::<PreviewVision>()
-        .add_systems(Startup, (setup_scene, studio::spawn, studio::spawn_generator, studio::spawn_sound, vision::spawn_screen, needs::sync_site_props, timber::spawn_prompt))
+        .add_systems(Startup, (setup_scene, studio::spawn, studio::spawn_generator, studio::spawn_sound, studio::spawn_wheel, studio::spawn_wardrobe, vision::spawn_screen, needs::sync_site_props))
         .add_plugins(PreviewControls)
+        .add_plugins(bevy::core_pipeline::experimental::taa::TemporalAntiAliasPlugin)
         .add_plugins(settings::SettingsPlugin)
-        .add_plugins(inventory::InventoryPlugin)
-        .add_plugins(creation::CreationPlugin)
+        .add_plugins((skin::SkinPlugin, hud::HudPlugin))
+        .add_plugins((inventory::InventoryPlugin,gear::GearPlugin))
+        .add_plugins((creation::CreationPlugin, anew::AnewPlugin))
+        .add_systems(Last, save::leave.run_if(on_event::<AppExit>))
+        .init_resource::<planet::atlas::journal::Journal>()
+        .add_systems(Update, (
+            (
+                planet::atlas::show,
+                planet::atlas::journal::observe,
+                planet::atlas::journal::show,
+            ).chain().after(planet::rebase).after(save::handle),
+            // The old previews have no land around them, and so no woods.
+            landscape::woods::show.run_if(resource_exists::<landscape::Chunks>),
+        ))
         .add_plugins(overlay::Overlay)
         .run();
 }
@@ -605,12 +818,16 @@ fn legacy_controls(mode: Option<Res<direct::Control>>) -> bool { mode.is_none() 
 
 impl Plugin for PreviewControls {
     fn build(&self, app: &mut App) {
+        if std::env::args().any(|arg|arg=="--passes") {
+            app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+            gameplay_bench::stages::install(app);
+        }
         app.add_plugins((talk::Conversations, build::VillageBuild));
         app.add_systems(PreUpdate,studio::listen.after(bevy::input::InputSystem).before(bevy::ui::UiSystem::Focus));
         app.init_resource::<roster::Roster>()
             .init_resource::<timber::Timber>()
             .init_resource::<Assets<bevy::render::mesh::skinning::SkinnedMeshInverseBindposes>>()
-            .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Generator>().init_resource::<studio::Desk>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<figure::blood::Spilt>().init_resource::<Assets<portrait::Portrait>>().init_resource::<Assets<cloth::Cloth>>().init_resource::<Assets<figure::blood::liquid::Blood>>();
+            .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Wardrobe>().init_resource::<studio::Generator>().init_resource::<studio::Desk>().init_resource::<studio::Mixer>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<figure::blood::Spilt>().init_resource::<Assets<portrait::Portrait>>().init_resource::<Assets<cloth::Cloth>>().init_resource::<Assets<figure::blood::liquid::Blood>>();
         let reset = std::env::args().any(|a| a == "--reset");
         if reset {
             app.add_systems(Startup, save::reset_world_save);
@@ -625,7 +842,7 @@ impl Plugin for PreviewControls {
                     .run_if(resource_exists::<Assets<Mesh>>)
                     .run_if(resource_exists::<Assets<StandardMaterial>>),
                 save::handle,
-                (studio::input,studio::generate,studio::sound,gathering::cancel_on_overlay).chain().run_if(resource_exists::<direct::Control>),
+                (studio::input,studio::generate,studio::sound,studio::mix,studio::press,studio::keep,gathering::cancel_on_overlay).chain().run_if(resource_exists::<direct::Control>),
                 (
                     toggle_pause,
                     change_speed,
@@ -644,7 +861,8 @@ impl Plugin for PreviewControls {
                 (render_residents,direct::interpolate.run_if(resource_exists::<direct::Control>)).chain(),
                 viewpoint::look.run_if(resource_exists::<direct::Control>),
                 (figure::animate,direct::follow.run_if(resource_exists::<direct::Control>)).chain(),
-                timber::step
+                (timber::step,timber::quarry::show).chain()
+                    .after(planet::rebase)
                     .after(figure::animate)
                     .run_if(resource_exists::<direct::Control>)
                     .run_if(resource_exists::<Assets<Mesh>>)
@@ -657,7 +875,7 @@ impl Plugin for PreviewControls {
                 needs::update_supply_display,
                 direct::refresh.run_if(resource_exists::<direct::Control>),
                 refresh_hud.run_if(legacy_controls),
-                (viewpoint::hint,studio::draw,studio::draw_generator,studio::draw_sound).chain().run_if(resource_exists::<direct::Control>),
+                (viewpoint::hint,studio::draw,studio::draw_generator,studio::draw_sound,studio::draw_wheel,studio::draw_wardrobe).chain().run_if(resource_exists::<direct::Control>),
             )
                 .chain(),
         );
@@ -671,8 +889,19 @@ fn setup_scene(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     commands.spawn((
-        Camera3d::default(),
+        Camera3d {
+            // The film pass reads how far off everything is, people too.
+            depth_texture_usages:(bevy::render::render_resource::TextureUsages::RENDER_ATTACHMENT
+                | bevy::render::render_resource::TextureUsages::TEXTURE_BINDING).into(),
+            ..default()
+        },
+        Camera { hdr:true, ..default() },
+        // Single-sample HDR avoids multisampling all the depth and grass passes.
+        Msaa::Off,
+        settings::PlayerCamera,
+        bevy::render::view::ColorGrading::default(),
         bevy::core_pipeline::prepass::DepthPrepass,
+        bevy::render::experimental::occlusion_culling::OcclusionCulling,
         DistanceFog {
             color:Color::srgba(0.36,0.476,0.56,0.53),
             directional_light_color:Color::srgba(1.,0.845,0.60,0.11),
@@ -695,8 +924,9 @@ fn setup_scene(
     ));
 
     commands.spawn((
-        RenderLayers::layer(0).with(1),
+        RenderLayers::layer(0).with(1).with(landscape::SHADE),
         daylight::KeyLight,
+        bevy::pbr::VolumetricLight,
         DirectionalLight {
             color: Color::srgb(1.,0.889,0.723),
             illuminance: 8_100.0,
@@ -755,21 +985,21 @@ fn setup_scene(
             studio::HudBox,
             Node {
                 position_type: PositionType::Absolute,
-                top: Val::Px(16.0),
+                top: Val::Px(if terrain::solo() { 36.0 } else { 16.0 }),
                 left: Val::Px(16.0),
-                padding: UiRect::all(Val::Px(14.0)),
+                padding: UiRect::axes(Val::Px(24.0), Val::Px(20.0)),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.035, 0.045, 0.04, 0.90)),
+            skin::Tone::Board,
         ))
         .with_children(|parent| {
             parent.spawn((
                 Text::new("THE CHRONICLES  |  SIMULATION PREVIEW"),
                 TextFont {
-                    font_size: 15.0,
+                    font_size: if terrain::solo() { 13.0 } else { 15.0 },
                     ..default()
                 },
-                TextColor(Color::srgb(0.88, 0.91, 0.84)),
+                skin::Ink::Main,
                 SimulationHud,
             ));
         });
@@ -835,7 +1065,7 @@ fn control_camera(
 
 }
 
-fn sync_camera(rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camera3d>>) {
+fn sync_camera(rig: Res<CameraRig>, mut camera: Query<&mut Transform, water_view::mirror::MainCamera>) {
     if let Ok(mut transform) = camera.single_mut() {
         let offset = Vec3::new(0.54, 0.54, 0.77) * rig.distance;
         transform.translation = rig.target + offset;
@@ -845,10 +1075,12 @@ fn sync_camera(rig: Res<CameraRig>, mut camera: Query<&mut Transform, With<Camer
 
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn advance_simulation(
+    mut animals: Query<&mut fauna::Animal>,
     mut motor: Option<ResMut<direct::Control>>,
     mut folk: Option<ResMut<folk::Folk>>,
     village: Option<Res<build::Village>>,
-    roster: Option<Res<roster::Roster>>,
+    mut roster: Option<ResMut<roster::Roster>>,
+    edits: Option<Res<studio::Edits>>,
     mut player: ResMut<market::Player>,
     mut vision: ResMut<PreviewVision>,
     time: Res<Time>,
@@ -857,6 +1089,12 @@ fn advance_simulation(
     mut session: ResMut<SimulationSession>,
     talk: Option<Res<talk::Talk>>,
 ) {
+    // Refresh only on roster, save or outfit changes, even when the next
+    // world tick is still several frames away.
+    if let (Some(f), Some(r), Some(e)) = (folk.as_deref_mut(), roster.as_ref(), edits.as_ref())
+        && (r.is_changed() || e.is_changed() || f.gear.warm != f.gear.turn || f.warmth.clothes.len() != r.entries.len()) {
+        f.dress(r,e);
+    }
     // A conversation holds the world still.
     if session.0.is_paused() || talk.is_some_and(|t| t.still()) {
         return;
@@ -878,6 +1116,11 @@ fn advance_simulation(
         if needs::advance(&mut session.0,motor.as_ref().map(|m|&m.area)) {
             if let Some(c)=motor.as_deref_mut() {
                 let changed=c.water.simulate(&mut c.earth,&mut c.motion,&c.removed);
+                if let (Some(f), Some(r)) = (folk.as_deref_mut(), roster.as_deref()) {
+                    f.warmth.settlement(r,village.as_ref().and_then(|v|v.town.as_ref()));
+                    f.exposure(&mut session.0, c, r, player.index);
+                }
+                fauna::expose(&mut session.0, c.water.clock, &mut animals);
                 if let Some(s)=session.0.world().spatial_state(&direct::actor(player.index)) {
                     c.advance_water_lod(s.position());
                 }
@@ -885,9 +1128,18 @@ fn advance_simulation(
                     c.area=direct::area_with_buildings(&c.removed,&c.earth,&c.water,&c.building_obstacles);
                 }
             }
+            if terrain::solo() {
+                vision.sample_tick(&mut session.0);
+                session.0.drain_events();
+                continue;
+            }
             if let (Some(f), Some(c)) = (folk.as_deref_mut(), motor.as_deref()) {
                 f.tick_with_village(&mut session.0, c, player.index, village.as_deref());
-                if let Some(r) = roster.as_deref() {
+                if let Some(r) = roster.as_mut() {
+                    planet::atlas::journal::caravan::advance(&mut session.0, r, f, c, player.index);
+                    if f.migration.refresh {
+                        planet::atlas::journal::caravan::migration::refresh(r,f,c,&session.0);
+                    }
                     life::tick_lives(&mut session.0, r, f, c, village.as_deref(), player.index);
                 }
             }
@@ -902,13 +1154,19 @@ fn advance_simulation(
     }
 }
 
+/// When, from where, to where, and the step that follows from it.
+type NextStep = (u64, GroundPoint, Option<GroundPoint>, GroundPoint);
+
 /// Smooth only the presentation. Pausing freezes the accumulator, while
 /// sight, observations and HUD positions use completed integer steps.
 fn render_residents(
     motor:Option<Res<direct::Control>>,
+    folk: Option<Res<folk::Folk>>,
     session: Res<SimulationSession>,
     accumulator: Res<TickAccumulator>,
     mut visuals: Query<(&ResidentVisual, &mut Transform)>,
+    // A way through a town is long to find, and stays the same for a tick.
+    mut ways: Local<std::collections::BTreeMap<CharacterId, NextStep>>,
 ) {
     let fraction = (accumulator.0 / TICK_SECONDS).clamp(0.0, 1.0);
     for (resident, mut transform) in &mut visuals {
@@ -916,7 +1174,22 @@ fn render_residents(
             continue;
         };
         let from = state.position();
-        let to = state.next_position_in(motor.as_ref().map(|m|&m.area));
+        if let Some(c) = motor.as_deref()
+            && let Some(j) = folk.as_ref().and_then(|f| f.journey(&resident.0).or_else(||f.migration.street(&resident.0)))
+            && j.position() == from
+        {
+            let at = c.local(j.previous_at(session.0.tick())).lerp(c.local(from), fraction);
+            transform.translation.x = at.x;
+            transform.translation.z = at.y;
+            continue;
+        }
+        let key = (session.0.tick(), from, state.destination());
+        let known = ways.get(&resident.0).filter(|w| (w.0, w.1, w.2) == key).map(|w| w.3);
+        let to = known.unwrap_or_else(|| {
+            let to = state.next_position_in(motor.as_ref().map(|m|&m.area));
+            ways.insert(resident.0.clone(), (key.0, key.1, key.2, to));
+            to
+        });
         let start = Vec2::new(scene_units(from.x), scene_units(from.z));
         let end = Vec2::new(scene_units(to.x), scene_units(to.z));
         let point = if let Some(c)=motor.as_deref(){c.local(from).lerp(c.local(to),fraction)}
@@ -1155,6 +1428,19 @@ mod tests {
         assert_eq!(needs::activity(engine.world().spatial_state(&aru).unwrap()), "Seeking food");
     }
 
+    /// Runs this game on the thread of its own test. Who lives here, the seed
+    /// of the land and the age are kept per thread in tests, and on a thread
+    /// of the pool lies what another test left there.
+    pub(crate) fn alone(app: &mut App) {
+        use bevy::ecs::schedule::ScheduleLabel;
+        for label in [First.intern(), PreStartup.intern(), Startup.intern(), PostStartup.intern(),
+            PreUpdate.intern(), Update.intern(), PostUpdate.intern(), Last.intern()] {
+            app.edit_schedule(label, |s| {
+                s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
+            });
+        }
+    }
+
     fn controls() -> App {
         let mut app = App::new();
         app.insert_resource(SimulationSession(preview_engine(false)))
@@ -1166,6 +1452,7 @@ mod tests {
             .init_resource::<PreviewVision>()
             .init_resource::<TickAccumulator>()
             .add_plugins(PreviewControls);
+        alone(&mut app);
         app.world_mut().spawn((Text::default(), SimulationHud));
         app.world_mut().spawn((Camera3d::default(),RenderLayers::default()));
         app
@@ -1435,7 +1722,7 @@ mod tests {
         let text = hud(&mut app);
         assert!(text.contains("Loaded at tick 4"));
         assert!(text.contains("PAUSED   Speed: 4x"));
-        assert!(text.contains("Playing Sena"));
+        assert!(text.contains("Playing Selena"));
         assert_eq!(app.world().resource::<SimulationSession>().0.tick(), 4);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1577,8 +1864,8 @@ mod tests {
         assert_eq!(app.world().resource::<market::Player>().trip, travel::Trip::Auto);
         for _ in 0..19 { frame(&mut app, 500); }
         let world = app.world().resource::<SimulationSession>().0.world();
-        // Aru's normal student policy can buy autonomously, but the
-        // former pending trip cannot charge Sena or purchase twice.
+        // Arthur's normal student policy can buy autonomously, but the
+        // former pending trip cannot charge Selena or purchase twice.
         assert_eq!(world.resources.purchases().len(), 1);
         assert_eq!(world.resources.purchases()[0].buyer, CharacterId::from(RESIDENTS[0].id));
         assert_eq!(world.resources.balance(&CharacterId::from(RESIDENTS[1].id)), Some(3));
@@ -1622,7 +1909,7 @@ mod tests {
         assert!(app.world().resource::<SimulationSession>().0.world().resources.purchases().is_empty());
         keys(&mut app, &[KeyCode::Space, KeyCode::KeyS], 1000);
         assert_eq!(where_is(&app, 0), GroundPoint { x: 10, z: 0 });
-        assert!(hud(&mut app).contains("Playing Aru"));
+        assert!(hud(&mut app).contains("Playing Arthur"));
     }
 
     #[test]
@@ -1646,6 +1933,46 @@ mod tests {
             keys(&mut app,&[KeyCode::KeyW],500);
             assert_eq!(where_is(&app,0),at);
         }
+    }
+
+    /// Who has left the land round the town can walk back in on every side.
+    #[test]
+    fn the_town_can_be_entered_from_every_side() {
+        let mut app = direct_app();
+        let me = direct::actor(0);
+        let wide = planet::bounds();
+        let mut ways = [0; 4];
+        for (side, ways) in ways.iter_mut().enumerate() {
+            for k in -12..=12 {
+                let (out, along) = (terrain::LIMIT + 1, k * 100 + 3);
+                let (at, by) = match side {
+                    0 => ((-out, along), Vec2::X),
+                    1 => ((out, along), Vec2::NEG_X),
+                    2 => ((along, -out), Vec2::Y),
+                    _ => ((along, out), Vec2::NEG_Y),
+                };
+                let from = GroundPoint { x: at.0, z: at.1 };
+                for by in [by, by + 0.8 * by.perp()] {
+                    let on = |p: GroundPoint| p.x.abs().max(p.z.abs()) <= terrain::LIMIT;
+                    app.world_mut().resource_scope(|w, mut c: Mut<direct::Control>| {
+                        let engine = &mut w.resource_mut::<SimulationSession>().0;
+                        engine.relocate_debug(&me, from, &wide).unwrap();
+                        c.off = Vec2::ZERO;
+                        c.roam(0, engine, by * 3.);
+                    });
+                    let p = where_is(&app, 0);
+                    let c = app.world().resource::<direct::Control>();
+                    if on(p) && !c.on_sea(p) {
+                        assert!(c.area.open(p), "through something at {p:?}");
+                        *ways += 1;
+                    }
+                }
+            }
+        }
+        // Water and cliffs may be in the way here and there, and a coast
+        // takes up a whole side.
+        println!("ways in: {ways:?}");
+        assert!(ways.iter().filter(|n| **n > 12).count() >= 3, "{ways:?}");
     }
 
     #[test]
@@ -1745,7 +2072,7 @@ mod tests {
         keys(&mut app, &[KeyCode::KeyP], 0);
         keys(&mut app, &[KeyCode::Tab], 0);
         keys(&mut app, &[KeyCode::Enter], 0);
-        assert!(hud(&mut app).contains("Playing Aru"));
+        assert!(hud(&mut app).contains("Playing Arthur"));
         assert!(hud(&mut app).contains("Achievements ON"));
     }
 
@@ -1755,7 +2082,7 @@ mod tests {
         let dir = slot_directory(&mut app, "identity");
         keys(&mut app, &[KeyCode::Tab], 0);
         confirm_player(&mut app);
-        assert!(hud(&mut app).contains("Playing Sena"));
+        assert!(hud(&mut app).contains("Playing Selena"));
         assert!(hud(&mut app).contains("Coins 3"));
         keys(&mut app, &[KeyCode::KeyD], 250);
         assert_eq!(where_is(&app, 1), GroundPoint { x: 25, z: 8 });
@@ -1765,13 +2092,13 @@ mod tests {
         let mut other = direct_app();
         other.world_mut().resource_mut::<save::Slot>().directory = dir.clone();
         keys(&mut other, &[KeyCode::F9], 0);
-        assert!(hud(&mut other).contains("Playing Sena"));
-        assert!(hud(&mut other).contains("Inspect Luma"));
+        assert!(hud(&mut other).contains("Playing Selena"));
+        assert!(hud(&mut other).contains("Inspect Luna"));
         assert!(hud(&mut other).contains("Achievements OFF"));
         assert_eq!(where_is(&app, 1), where_is(&other, 1));
         keys(&mut other, &[KeyCode::Tab], 0);
         confirm_player(&mut other);
-        assert!(hud(&mut other).contains("Playing Aru"));
+        assert!(hud(&mut other).contains("Playing Arthur"));
         assert!(hud(&mut other).contains("Achievements OFF"));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1788,7 +2115,7 @@ mod tests {
         assert!(hud(&mut app).contains("Choose a living descendant"));
         app.world_mut().resource_mut::<ResidentSelection>().0 = 1;
         confirm_player(&mut app);
-        assert!(hud(&mut app).contains("Playing Sena"));
+        assert!(hud(&mut app).contains("Playing Selena"));
         assert!(hud(&mut app).contains("Achievements ON"));
         assert_eq!(app.world().resource::<direct::Control>().history.last, identity::Transition::Descendant);
     }
@@ -1818,7 +2145,7 @@ mod tests {
     fn grandson_through_deceased_child_can_continue_and_reload() {
         let mut app = direct_app();
         let dir = slot_directory(&mut app, "descendant");
-        // Luma -> Aru -> Sena. Start by switching voluntarily to Luma.
+        // Luna -> Arthur -> Selena. Start by switching voluntarily to Luna.
         app.world_mut().resource_mut::<ResidentSelection>().0 = 2;
         confirm_player(&mut app);
         for (parent, child) in [(2, 0), (0, 1)] {
@@ -1834,7 +2161,7 @@ mod tests {
         let mut restored = direct_app();
         restored.world_mut().resource_mut::<save::Slot>().directory = dir.clone();
         keys(&mut restored, &[KeyCode::F9], 0);
-        assert!(hud(&mut restored).contains("Playing Sena"));
+        assert!(hud(&mut restored).contains("Playing Selena"));
         let history = restored.world().resource::<direct::Control>().history;
         assert_eq!(history.last, identity::Transition::Descendant);
         assert!(history.disabled);
@@ -1873,7 +2200,7 @@ mod tests {
         app.init_resource::<Assets<Image>>().init_resource::<Assets<Mesh>>().init_resource::<Assets<StandardMaterial>>();
         keys(&mut app,&[],0);
         let world=app.world_mut();
-        assert_eq!(world.resource::<Assets<Image>>().len(),4);
+        assert_eq!(world.resource::<Assets<Image>>().len(),4+build::signs());
         assert_eq!(world.query::<&figure::Pose>().iter(world).count(),3);
         // Seven meshes per resident (including the welded skin), excluding hidden blueprint ghosts, village site props, and timber props.
         assert_eq!(world.query_filtered::<&Mesh3d,(Without<build::GhostVisual>, Without<needs::VillageSiteProp>, Without<timber::TimberVisual>)>().iter(world).count(),21);
@@ -2102,6 +2429,39 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Mountains are land like any other: whoever walks on gets over them.
+    #[test]
+    fn one_can_climb_the_mountains_of_a_new_world() {
+        let of=|k:usize|realm::begin(70+k as u64*37,None,Some(realm::Belt::ALL[k]));
+        for k in 0..5 {
+            terrain::elsewhere(Some(of(k)));
+            let g=planet::continents::Globe::new(terrain::land());
+            // The steepest side of the range behind the first town.
+            let in_=|r:i32|IVec2::new((-g.coast[0]*r as f32) as i32,(-g.coast[1]*r as f32) as i32);
+            let high=|r:i32|{let p=in_(r);planet::site(p.x,p.y).bed};
+            let from=(3000..13_000).step_by(40).max_by(|a,b|(high(a+160)-high(*a)).total_cmp(&(high(b+160)-high(*b)))).unwrap();
+            assert!(high(from+160)-high(from)>50.,"{k}: only {} m",high(from+160)-high(from));
+            let mut sim=preview_engine(true);
+            direct::initialize(&mut sim);
+            let mut c=direct::Control::default();
+            let start=GroundPoint{x:in_(from).x*10,z:in_(from).y*10};
+            let who=direct::actor(0);
+            sim.relocate_debug(&who,start,&planet::bounds()).unwrap();
+            c.origin=planet::origin(start);
+            let mut last=high(from);
+            for _ in 0..160 {
+                let way=Vec2::new(-g.coast[0],-g.coast[1]);
+                c.roam(0,&mut sim,way*10.);
+                let p=sim.world().spatial_state(&who).unwrap().position();
+                let h=planet::site(p.x.div_euclid(10),p.z.div_euclid(10)).bed;
+                assert!((h-last).abs()<3.,"{k}: a cliff of {} m",h-last);
+                last=h;
+            }
+            assert!(last-high(from)>25.,"{k}: got {} m up",last-high(from));
+        }
+        terrain::elsewhere(None);
+    }
+
     #[test]
     fn cylindrical_world_allows_a_complete_east_and_west_lap() {
         let mut sim=preview_engine(true);
@@ -2208,9 +2568,24 @@ mod tests {
         keys(&mut a,&[KeyS],1250);
         let tree=GroundPoint{x:-127,z:26};
         assert_eq!(where_is(&a,0),GroundPoint{x:-131,z:14});
-        assert!(hud(&mut a).contains("Chop tree"));
+        assert!(hud(&mut a).contains("Need an axe"));
+        // Bare hands get no wood from a tree that stands.
+        keys(&mut a,&[KeyE],2400);
+        assert_eq!(harvest_bag(&a,0).wood,0);
+        assert!(!a.world().resource::<direct::Control>().area.open(tree));
         keys(&mut a,&[F5],0);
-        keys(&mut a,&[KeyE],1200);
+        {
+            let node=chronicles_core::harvest::NodeId {
+                seed:terrain::land().0,x:tree.x,z:tree.z,source:chronicles_core::harvest::Source::Tree};
+            let sites=a.world().resource::<direct::Control>().sites.clone();
+            let engine=&mut a.world_mut().resource_mut::<SimulationSession>().0;
+            engine.gather(&direct::actor(0),node,&sites).unwrap();
+            let mut control=a.world_mut().resource_mut::<direct::Control>();
+            let control=&mut *control;
+            control.removed.insert(node);
+            control.area=direct::area_with_buildings(&control.removed,&control.earth,&control.water,&control.building_obstacles);
+        }
+        keys(&mut a,&[],100);
         assert_eq!(harvest_bag(&a,0).wood,3);
         assert!(a.world().resource::<direct::Control>().area.open(tree));
         keys(&mut a,&[KeyS],3000);
@@ -2259,9 +2634,9 @@ mod tests {
             assert!(n.sleep >= 90, "resident {idx} sleep too low: {}", n.sleep);
         }
 
-        assert!(matches!(chats.side(2), Some((_, 1))), "expected Luma & Sena conversing");
-        assert!(folk_res.along(1), "Sena must be held in Errand::Along");
-        assert!(folk_res.along(2), "Luma must be held in Errand::Along");
+        assert!(matches!(chats.side(2), Some((_, 1))), "expected Luna & Selena conversing");
+        assert!(folk_res.along(1), "Selena must be held in Errand::Along");
+        assert!(folk_res.along(2), "Luna must be held in Errand::Along");
 
         // Advance 20 ticks of the exact simulation loop while conversing: both stay put.
         for _ in 0..20 {

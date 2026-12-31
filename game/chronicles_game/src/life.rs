@@ -19,10 +19,29 @@ pub enum DailyPhase {
     Evening,
 }
 
+/// The hour of the world, from 0 to 23.
+pub fn hour(engine: &SimulationEngine) -> i32 {
+    let period = u64::from(engine.ticks_per_day().max(1));
+    ((engine.tick() % period) * 24 / period) as i32
+}
+
+/// It is dark, and everybody is at home.
+pub fn night(engine: &SimulationEngine) -> bool {
+    !(5..19).contains(&hour(engine))
+}
+
+/// Traders stand at their stalls.
+pub fn market_hours(engine: &SimulationEngine) -> bool {
+    (8..18).contains(&hour(engine))
+}
+
 impl DailyPhase {
     pub fn personal(engine: &SimulationEngine, shift_offset: i8) -> Self {
-        let period = u64::from(engine.ticks_per_day().max(1));
-        let world_hour = ((engine.tick() % period) * 24 / period) as i32;
+        let world_hour = hour(engine);
+        // Early risers and late ones alike are home when it is dark.
+        if night(engine) {
+            return Self::Sleep;
+        }
         let local_hour = (world_hour + i32::from(shift_offset)).rem_euclid(24);
         match local_hour {
             6..=7 => Self::Morning,
@@ -137,6 +156,23 @@ fn claim_free_spot(
     None
 }
 
+/// The whole way to what they need, unless it is as good as straight. Looked
+/// for again at every step, it led some of them back and forth round a block
+/// without end.
+fn whole_way(
+    at: GroundPoint,
+    goal: GroundPoint,
+    control: &direct::Control,
+    who: usize,
+    looks: bool,
+) -> Vec<GroundPoint> {
+    let area = &control.area;
+    let way = control.lanes.route(area, at, goal, who as u64);
+    let way = way.or_else(|| area.route(at, goal, 48));
+    let way = way.or_else(|| looks.then(|| area.route_far(at, goal)).flatten());
+    way.filter(|w| w.len() > 2).unwrap_or_default()
+}
+
 /// Steer staggered procedural NPCs toward distinct personal destinations without clumping.
 pub(super) fn tick_lives(
     engine: &mut SimulationEngine,
@@ -150,9 +186,11 @@ pub(super) fn tick_lives(
         return;
     }
     let tick = engine.tick();
+    // Whoever is on an errand in town goes their own way.
+    let idle = |i: usize| !folk.resettled(i) && folk.free(i) && folk.works(i) == folk::Works::No;
     // Stagger updates: at most ~1/16 of NPCs re-plan on any tick to avoid frame spikes.
     let any_due = (0..roster.entries.len()).any(|i| {
-        i != player && (tick + i as u64) % 16 == 0 && folk.free(i)
+        i != player && (tick + i as u64) % 16 == 0 && idle(i)
     });
     if !any_due {
         return;
@@ -187,13 +225,36 @@ pub(super) fn tick_lives(
     let total = roster.entries.len().max(1);
 
     for (i, entry) in roster.entries.iter().enumerate() {
-        if i == player || (tick + i as u64) % 16 != 0 || !folk.free(i) {
+        if i == player || (tick + i as u64) % 16 != 0 || !idle(i) {
             continue;
         }
         let Some(state) = engine.world().spatial_state(&entry.id) else {
             continue;
         };
-        if !identity::alive(engine, &entry.id) || state.need_visit().is_some() {
+        if !identity::alive(engine, &entry.id) {
+            continue;
+        }
+        if let Some(visit) = state.need_visit() {
+            use chronicles_core::VisitPhase;
+            let at = state.position();
+            let far = at.distance_squared(entry.home) > 60 * 60;
+            let goal = match visit.phase {
+                _ if far && night(engine) => entry.home,
+                VisitPhase::Seeking => visit.site.position,
+                VisitPhase::Returning => visit.origin,
+            };
+            let looks = (tick / 16 + i as u64) % 8 == 0;
+            let waypoints = whole_way(at, goal, control, i, looks);
+            if !waypoints.is_empty() {
+                let _ = engine.execute(SimulationCommand::SetWalkingRoute {
+                    character: entry.id.clone(),
+                    route: Some(WalkingRoute {
+                        waypoints,
+                        units_per_tick: needs::PACE,
+                        repeat: false,
+                    }),
+                });
+            }
             continue;
         }
         // Let residents finish an in-progress multi-leg journey before re-evaluating.
@@ -210,6 +271,9 @@ pub(super) fn tick_lives(
 
         let slot = slot_for(engine, i);
         let phase = DailyPhase::personal(engine, entry.shift_offset);
+        // Whoever is on the way home does not wait for others to step aside.
+        let near = (entry.home.x - at.x).abs().max((entry.home.z - at.z).abs()) < 40;
+        let crowded_here = crowded_here && (phase != DailyPhase::Sleep || near);
         let desired = if crowded_here {
             // Immediately step aside from an overlapping neighbor.
             at
@@ -223,6 +287,7 @@ pub(super) fn tick_lives(
                         entry.home
                     }
                 }
+                _ if folk.tended(i).is_some() => folk.tended(i).unwrap_or(at),
                 DailyPhase::Work => {
                     if entry.role == roster::LifeRole::Builder
                         && let Some(rect) = active_rect
@@ -290,7 +355,15 @@ pub(super) fn tick_lives(
         if goal == at || !control.area.open(goal) {
             continue;
         }
-        if let Some(waypoints) = control.area.route(at, goal, 32)
+        let mut way = control.lanes.route(&control.area, at, goal, i as u64);
+        if way.is_none() {
+            way = control.area.route(at, goal, 32);
+        }
+        // Home is worth a longer look, for one of them at a time.
+        if way.is_none() && phase == DailyPhase::Sleep && (tick / 16 + i as u64) % 8 == 0 {
+            way = control.area.route_far(at, goal);
+        }
+        if let Some(waypoints) = way
             && !waypoints.is_empty()
         {
             let _ = engine.execute(SimulationCommand::SetWalkingRoute {

@@ -284,7 +284,7 @@ mod tests {
         let sites_arc = sites();
         let mut dry = (0..12)
             .map(|slot| {
-                w.clock = slot * 180;
+                w.clock = slot * 2400;
                 weather::Front::new(&w)
             })
             .find(|f| {

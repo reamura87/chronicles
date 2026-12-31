@@ -1,4 +1,5 @@
 use super::*;
+use chronicles_mind::era::Era;
 use chronicles_motion::{
     bone,
     marks::{Sheet, Skin},
@@ -27,7 +28,12 @@ fn dressed() -> Vec<Profile> {
     let all = people().into_iter().flat_map(|p| {
         let mut bare = p;
         bare.sliders[profile::OUTFIT] = 100;
-        [p, bare]
+        bare.era = Era::Modern;
+        let old = Profile {
+            era: Era::Classical,
+            ..p
+        };
+        [p, bare, old]
     });
     all.collect()
 }
@@ -193,7 +199,11 @@ fn belt_and_skirt_lie_over_every_body() {
                         let by = 1000. * (skin - worn) * out;
                         worst = (
                             by * 0.001,
-                            format!("{by:.1} mm, {what} at {y:.3} of {} {life:?}", p.broad),
+                            format!(
+                                "{by:.1} mm, {what} at {y:.3} of {} {life:?} in {}",
+                                p.broad,
+                                p.set_name()
+                            ),
                         );
                     }
                 };
@@ -332,6 +342,20 @@ fn no_clothes_hide_an_ear() {
         let all = head(&skin);
         wear::hide(&mut skin, p);
         assert!(all > 1000);
-        assert_eq!(head(&skin), all, "{:?}", p.outfit());
+        assert_eq!(head(&skin), all, "{}", p.set_name());
+    }
+}
+
+#[test]
+fn lines_come_after_thirty_and_deepen_with_the_years() {
+    for seed in [0, 7 << 33, 128 << 33, 255 << 33] {
+        let p = Profile {
+            seed,
+            ..people()[0]
+        };
+        let marks = [20, 32, 45, 60, 80, 100].map(|y| p.lived((0, y)).marks());
+        assert_eq!(marks[..2], [0.; 2]);
+        assert!(marks.windows(2).all(|m| m[0] <= m[1]), "{marks:?}");
+        assert!(marks[2] > 0.15 && marks[4] > 0.8, "{marks:?}");
     }
 }

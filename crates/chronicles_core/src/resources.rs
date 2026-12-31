@@ -8,7 +8,11 @@ use chronicles_time::GameDate;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::harvest::stall::Ware;
 use crate::{BiologicalNeedKind, GroundPoint, NeedSite, WorldError, WorldState};
+
+/// How near two have to stand to trade, in decimetres.
+pub const TRADE_REACH: i64 = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourceKind {
@@ -73,6 +77,19 @@ pub enum ResourceAction {
     UseSite { character: CharacterId, site: NeedSite },
     /// One initial endowment. Existing accounts cannot be overwritten.
     OpenWallet { character: CharacterId, balance: u64 },
+    /// Coins go from one purse to another: wages, or what is taken. The purse
+    /// of the dead can still be emptied.
+    Pay { from: CharacterId, to: CharacterId, amount: u64 },
+    /// Coins from outside of this ledger: what a household, or the treasury
+    /// of the town, gives out. The caller takes them from there.
+    Earn { character: CharacterId, amount: u64 },
+    /// Goods from outside, as [`ResourceAction::Restock`] is for sites.
+    Supply { character: CharacterId, ware: Ware, quantity: u32 },
+    /// Deliver goods from the carrier's bag into the receiving settlement.
+    Deliver { character: CharacterId, ware: Ware, quantity: u32, gate: GroundPoint },
+    /// Goods for coins, `price` for all of them, between two who stand
+    /// together.
+    Trade { buyer: CharacterId, seller: CharacterId, ware: Ware, quantity: u32, price: u64 },
     /// Reserve food from the seller's bag in a local stall.
     ListFood { seller: CharacterId, quantity: u32, price: u64, radius: u32 },
     /// The buyer confirms a quote, never sets the price.
@@ -218,6 +235,16 @@ impl ResourceLedger {
         self.sites.get(&at.x).and_then(|row| row.get(&at.z)).copied().unwrap_or_default()
     }
 
+    /// Meals from the owner's own ground. False if their bag is full.
+    pub(crate) fn reap(&mut self, owner: &CharacterId, meals: u32) -> bool {
+        let mut bag = self.carried(owner);
+        let fits = bag.add(ResourceKind::Food, meals).is_ok();
+        if fits {
+            self.bags.insert(owner.clone(), bag);
+        }
+        fits
+    }
+
     pub fn carried(&self, character: &CharacterId) -> Inventory {
         self.bags.get(character).copied().unwrap_or_default()
     }
@@ -230,6 +257,14 @@ impl ResourceLedger {
     pub fn next_sequence(&self) -> Result<u64, ResourceError> {
         self.last.as_ref().map_or(0, |last| last.sequence)
             .checked_add(1).ok_or(ResourceError::SequenceConflict)
+    }
+
+    /// No coin and nothing in the bag.
+    pub(crate) fn empty_hands(&mut self, id: &CharacterId) {
+        self.bags.remove(id);
+        if let Some(coins) = self.wallets.get_mut(id) {
+            *coins = 0;
+        }
     }
 
     pub(crate) fn remove_owner(&mut self, id: &CharacterId) {
@@ -343,6 +378,72 @@ impl WorldState {
         Ok(())
     }
 
+    /// Coins from one purse to the other, or nothing.
+    fn pay(&mut self, from: &CharacterId, to: &CharacterId, amount: u64) -> Result<(), ResourceError> {
+        let debit = self.resources.balance(from).ok_or(ResourceError::MissingWallet)?
+            .checked_sub(amount).ok_or(ResourceError::InsufficientFunds)?;
+        let credit = self.resources.balance(to).ok_or(ResourceError::MissingWallet)?
+            .checked_add(amount).ok_or(ResourceError::Overflow)?;
+        if from != to {
+            self.resources.wallets.insert(from.clone(), debit);
+            self.resources.wallets.insert(to.clone(), credit);
+        }
+        Ok(())
+    }
+
+    /// How many of it somebody carries.
+    pub fn wares(&self, owner: &CharacterId, ware: Ware) -> u32 {
+        match ware {
+            Ware::Food => self.resources.carried(owner).food,
+            _ => self.harvest.wares(owner, ware),
+        }
+    }
+
+    fn trade(
+        &mut self,
+        buyer: &CharacterId,
+        seller: &CharacterId,
+        ware: Ware,
+        quantity: u32,
+        price: u64,
+    ) -> Result<(), ResourceError> {
+        if buyer == seller {
+            return Err(ResourceError::SelfTrade);
+        }
+        if quantity == 0 {
+            return Err(ResourceError::EmptyQuantity);
+        }
+        let mut places = [GroundPoint { x: 0, z: 0 }; 2];
+        for (party, at) in [buyer, seller].into_iter().zip(&mut places) {
+            self.require_resource_owner(party)?;
+            *at = self.spatial_state(party).ok_or(ResourceError::WrongPosition)?.position();
+        }
+        let far = |a: i32, b: i32| i64::from(a) - i64::from(b);
+        let (dx, dz) = (far(places[0].x, places[1].x), far(places[0].z, places[1].z));
+        if dx * dx + dz * dz > TRADE_REACH * TRADE_REACH {
+            return Err(ResourceError::OutsideMarket);
+        }
+        if self.wares(seller, ware) < quantity {
+            return Err(ResourceError::SoldOut);
+        }
+        if self.wares(buyer, ware).checked_add(quantity).is_none() {
+            return Err(ResourceError::Overflow);
+        }
+        self.pay(buyer, seller, price)?;
+        // Nothing below can fail: both bags were looked at.
+        if ware == Ware::Food {
+            let mut from = self.resources.carried(seller);
+            let mut to = self.resources.carried(buyer);
+            from.food -= quantity;
+            to.food += quantity;
+            self.resources.bags.insert(seller.clone(), from);
+            self.resources.bags.insert(buyer.clone(), to);
+        } else {
+            self.harvest.pass(seller, buyer, ware, quantity);
+        }
+        Ok(())
+    }
+
     fn buy_food(
         &mut self,
         buyer: &CharacterId,
@@ -433,6 +534,51 @@ impl WorldState {
                     return Err(ResourceError::DuplicateWallet);
                 }
                 self.resources.wallets.insert(character.clone(), *balance);
+            }
+            ResourceAction::Pay { from, to, amount } => {
+                self.require_resource_owner(to)?;
+                self.pay(from, to, *amount)?;
+            }
+            ResourceAction::Earn { character, amount } => {
+                self.require_resource_owner(character)?;
+                let purse = self.resources.balance(character).ok_or(ResourceError::MissingWallet)?
+                    .checked_add(*amount).ok_or(ResourceError::Overflow)?;
+                self.resources.wallets.insert(character.clone(), purse);
+            }
+            ResourceAction::Supply { character, ware, quantity } => {
+                self.require_resource_owner(character)?;
+                if *quantity == 0 {
+                    return Err(ResourceError::EmptyQuantity);
+                }
+                if *ware == Ware::Food {
+                    let mut bag = self.resources.carried(character);
+                    bag.add(ResourceKind::Food, *quantity)?;
+                    self.resources.bags.insert(character.clone(), bag);
+                } else if !self.harvest.bring(character, *ware, *quantity) {
+                    return Err(ResourceError::Overflow);
+                }
+            }
+            ResourceAction::Deliver { character, ware, quantity, gate } => {
+                self.require_resource_owner(character)?;
+                if self.spatial_state(character).is_none_or(|s| s.position() != *gate) {
+                    return Err(ResourceError::WrongPosition);
+                }
+                if *quantity == 0 {
+                    return Err(ResourceError::EmptyQuantity);
+                }
+                if self.wares(character, *ware) < *quantity {
+                    return Err(ResourceError::Insufficient);
+                }
+                if *ware == Ware::Food {
+                    let mut bag = self.resources.carried(character);
+                    bag.take(ResourceKind::Food, *quantity)?;
+                    self.resources.bags.insert(character.clone(), bag);
+                } else if !self.harvest.ship(character, *ware, *quantity) {
+                    return Err(ResourceError::Overflow);
+                }
+            }
+            ResourceAction::Trade { buyer, seller, ware, quantity, price } => {
+                self.trade(buyer, seller, *ware, *quantity, *price)?;
             }
             ResourceAction::ListFood { seller, quantity, price, radius } => {
                 self.require_resource_owner(seller)?;
@@ -579,6 +725,37 @@ mod tests {
         assert_eq!(world.biological_needs(&id("a")).unwrap().water, 100);
         assert_eq!(world.resources.carried(&id("b")), Inventory::default());
         assert_eq!(world.biological_needs(&id("b")).unwrap().food, 0);
+    }
+
+    #[test]
+    fn trade_moves_goods_and_coins_together_or_not_at_all() {
+        let mut world = setup();
+        let (a, b) = (id("a"), id("b"));
+        for (who, balance) in [(&a, 8), (&b, 0)] {
+            apply(&mut world, ResourceAction::OpenWallet { character: who.clone(), balance }).unwrap();
+        }
+        for (ware, quantity) in [(Ware::Food, 3), (Ware::Wood, 4), (Ware::Axe, 1), (Ware::Clay, 2)] {
+            apply(&mut world, ResourceAction::Supply { character: b.clone(), ware, quantity }).unwrap();
+        }
+        assert!(world.harvest_valid());
+        let trade = |ware, quantity, price| ResourceAction::Trade {
+            buyer: a.clone(), seller: b.clone(), ware, quantity, price,
+        };
+        apply(&mut world, trade(Ware::Food, 1, 3)).unwrap();
+        apply(&mut world, trade(Ware::Axe, 1, 4)).unwrap();
+        assert_eq!((world.wares(&a, Ware::Food), world.wares(&b, Ware::Food)), (1, 2));
+        assert_eq!((world.wares(&a, Ware::Axe), world.wares(&b, Ware::Axe)), (1, 0));
+        assert_eq!((world.resources.balance(&a), world.resources.balance(&b)), (Some(1), Some(7)));
+        let before = serde_json::to_string(&world).unwrap();
+        assert_eq!(apply(&mut world, trade(Ware::Wood, 1, 2)), Err(ResourceError::InsufficientFunds));
+        assert_eq!(apply(&mut world, trade(Ware::Axe, 1, 0)), Err(ResourceError::SoldOut));
+        assert_eq!(serde_json::to_string(&world).unwrap(), before);
+        apply(&mut world, ResourceAction::Earn { character: a.clone(), amount: 5 }).unwrap();
+        apply(&mut world, ResourceAction::Pay { from: a.clone(), to: b.clone(), amount: 6 }).unwrap();
+        assert_eq!((world.resources.balance(&a), world.resources.balance(&b)), (Some(0), Some(13)));
+        assert!(world.harvest_valid());
+        let back: WorldState = serde_json::from_str(&serde_json::to_string(&world).unwrap()).unwrap();
+        assert!(back.harvest_valid());
     }
 
     #[test]

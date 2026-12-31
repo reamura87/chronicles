@@ -1,0 +1,13 @@
+# Debug 001. Watch the speaker's jaw and the listener's shoulder in one take.
+# The reply depends on the resident. No model or voice server is required.
+0.0  scale 1
+0.0  keys F11 6
+0.7  key Insert
+0.8  at 0 60
+1.2  bring 1 -9 -5
+1.6  key Enter
+1.7  wait talk
+2.0  rec acting-talk
+2.1  say Apa kabarmu hari ini?
+9.8  cut
+10.1 end

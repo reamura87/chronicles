@@ -416,6 +416,7 @@ pub fn may_court(a: &Person, b: &Person, today: GameDate, rules: &SoulRules) -> 
         && b.alive()
         && a.age(today) >= rules.adult_age
         && b.age(today) >= rules.adult_age
+        && rules.pairs(a.sex, b.sex)
         && a.spouse.is_none()
         && b.spouse.is_none()
         && !a.is_player

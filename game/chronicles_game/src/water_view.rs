@@ -9,6 +9,25 @@ pub mod mirror;
 mod wakes;
 pub(super) use wakes::{Obstacles,Stone};
 const N:usize=6;
+
+/// How much each of four neighbours in a row counts between the middle two.
+/// Rounds the metre lattice off, where straight lines would show its steps.
+const SMOOTH: [[f32; 4]; N + 1] = {
+    let mut out = [[0.; 4]; N + 1];
+    let mut k = 0;
+    while k <= N {
+        let t = k as f32 / N as f32;
+        let (t2, t3) = (t * t, t * t * t);
+        out[k] = [
+            (1. - 9. * t + 15. * t2 - 7. * t3) / 18.,
+            (16. - 36. * t2 + 21. * t3) / 18.,
+            (1. + 9. * t + 27. * t2 - 21. * t3) / 18.,
+            (7. * t3 - 6. * t2) / 18.,
+        ];
+        k += 1;
+    }
+    out
+};
 type Heights=[[f32;N+1];N+1];
 type Shallows=std::collections::BTreeMap<(i32,i32),Heights>;
 
@@ -96,7 +115,7 @@ impl<'a> Frame<'a> {
     fn raw_depth(&self, x: i32, z: i32) -> f32 {
         let g=self.c.global(x,z);
         if !planet::home(g.x,g.y) {return self.c.surface(g).site.water;}
-        let x=terrain::wrap(x);
+        let x=terrain::basin_x(g.x);
         if x.abs().max(z.abs()) > hydro::EXTENT {
             return self.c.water.depth(x, z);
         }
@@ -116,7 +135,7 @@ impl<'a> Frame<'a> {
     fn raw_current(&self, x: i32, z: i32) -> Vec2 {
         let g=self.c.global(x,z);
         if !planet::home(g.x,g.y) {return self.c.surface(g).flow;}
-        let x=terrain::wrap(x);
+        let x=terrain::basin_x(g.x);
         if terrain::land().ocean(x as f32,z as f32)<0. {return Vec2::new(5.,-14.);}
         if x.abs().max(z.abs())>hydro::EXTENT {return Vec2::ZERO;}
         let [u,v]=self.c.motion.flux.get(index(x,z)).copied().unwrap_or_default();
@@ -151,13 +170,41 @@ impl<'a> Frame<'a> {
         let speed = (flux.length() / 70.).min(1.);
         let dir = flux.normalize_or_zero();
         let phase = 2.8 * p.dot(dir) - self.time * 4.;
-        let a = p.x * 1.12 + p.y * 1.75 - self.time * 1.7;
-        let b = p.x * 2.23 - p.y * 0.94 + self.time * 1.23;
+        // Bent by longer waves, or the crests would cross in a lattice.
+        let long = (p.x * 0.31 - p.y * 0.47 + self.time * 0.21).sin();
+        let slow = (p.x * 0.23 + p.y * 0.19 - self.time * 0.13 + 1.3 * long).sin();
+        let a = p.x * 1.12 + p.y * 1.75 - self.time * 1.7 + 2.3 * slow;
+        let b = p.x * 2.23 - p.y * 0.94 + self.time * 1.23 + 1.9 * long;
         let wave = (a.sin() + b.sin()) * 0.009 + phase.sin() * 0.028 * speed;
         let h = if d > 0. {
             bed + d + wave.clamp(-d * 0.4, d * 0.4) + 0.002
         } else {
-            bed - 0.024
+            // Project the wet plane into the bank. A dry corner just below
+            // its own bed would pull the water up a whole cell of hillside.
+            let g = self.c.global(x,z);
+            let shore = if planet::home(g.x,g.y) {
+                terrain::land().ocean(g.x as f32,g.y as f32) < 3.
+            } else {
+                bed < terrain::WATER + 1.35 && !self.c.surface(g).channel
+            };
+            if shore {
+                (terrain::WATER + 0.002).min(bed - 0.006)
+            } else {
+                // Share a single bank height among all six incident faces.
+                // On raised riverbanks a dry vertex following the bed made
+                // a row of metre-high triangles out of the water surface.
+                let mut sum=0.;
+                let mut weight=0.;
+                for (dx,dz) in [(1,0),(-1,0),(0,1),(0,-1),(-1,1),(1,-1)] {
+                    let d=self.depth(x+dx,z+dz);
+                    if d>0.0005 {
+                        let w=d.min(0.2);
+                        sum+=w*(self.bed(x+dx,z+dz)+d);
+                        weight+=w;
+                    }
+                }
+                if weight>0. { (sum/weight).min(bed-0.006) } else { bed-0.024 }
+            }
         };
         let n = Vec3::new(
             -0.11 * a.cos() - 0.15 * speed * dir.x * phase.cos(),
@@ -165,8 +212,8 @@ impl<'a> Frame<'a> {
             -0.10 * b.cos() - 0.15 * speed * dir.y * phase.cos(),
         )
         .normalize();
-        let shallow = Vec3::new(0.115, 0.358, 0.234);
-        let deep = Vec3::new(0.018, 0.134, 0.166);
+        let shallow = Vec3::new(0.104, 0.251, 0.182);
+        let deep = Vec3::new(0.017, 0.107, 0.128);
         let mut c = shallow.lerp(deep, (d * 2.1).min(1.))
             + Vec3::splat(0.016 * (1. + a.cos() * b.sin()) + 0.066 * speed * phase.sin().max(0.));
         if x.abs()<=terrain::HALF && z < -R && (p.y - terrain::land().fall_z()).abs() <= 2. {
@@ -253,6 +300,9 @@ impl<'a> Frame<'a> {
     // terrain diagonal. The displacement fades on fully wet or dry edges,
     // so neighbouring metre cells meet even at a change of resolution.
     fn shallows(&self,out:&mut Batch,corners:[(Vec3,Vec3,Vec3);4],bed:[f32;4],rocks:&[(&Stone,Vec2)])->Heights {
+        let (x0,z0)=(corners[0].0.x.round() as i32,corners[0].0.z.round() as i32);
+        let around:[[f32;4];4]=std::array::from_fn(|j|std::array::from_fn(|i|
+            self.bed(x0+i as i32-1,z0+j as i32-1)));
         let point=|i:usize,j:usize| {
             let u=i as f32/N as f32;
             let v=j as f32/N as f32;
@@ -272,12 +322,19 @@ impl<'a> Frame<'a> {
                 let coarse=terrain::land().noise(p.x,p.z,0.49,529);
                 let grain=terrain::land().noise(p.x,p.z,0.17,530);
                 let ripple=0.006*(p.x*7.+p.z*11.-self.time*1.9).sin();
+                // The ground is drawn in flat metre-wide triangles, and level
+                // water would meet them in a saw. Follow the rounded bank.
+                let mut round=0.;
+                for (row,b) in around.iter().zip(SMOOTH[j]) {
+                    round+=b*row.iter().zip(SMOOTH[i]).map(|(h,a)|h*a).sum::<f32>();
+                }
+                p.y+=blend*(floor-round).clamp(-0.3,0.3);
                 p.y+=blend*((coarse-0.5)*0.071+(grain-0.5)*0.039+ripple);
                 let depth=(p.y-floor).max(0.);
                 // 0.318 is a sediment colour channel, not 1/π.
                 #[allow(clippy::approx_constant)]
                 let bottom=Vec3::new(0.081,0.118,0.069).lerp(Vec3::new(0.318,0.309,0.163),grain);
-                let pool=Vec3::new(0.056,0.259,0.185)*(0.76+0.39*coarse);
+                let pool=Vec3::new(0.058,0.196,0.146)*(0.76+0.39*coarse);
                 let shallow=bottom.lerp(pool,terrain::smooth(depth*8.));
                 // A few broken highlights near the bank, fading away in
                 // deeper water. Use continuous world phases across seams.
@@ -497,7 +554,8 @@ fn water_material(images:&mut Assets<Image>)->StandardMaterial {
     StandardMaterial{
         base_color_texture:Some(texture(albedo,TextureFormat::Rgba8UnormSrgb)),
         normal_map_texture:Some(texture(normals,TextureFormat::Rgba8Unorm)),
-        perceptual_roughness:0.34,reflectance:0.38,cull_mode:None,..default()
+        perceptual_roughness:0.26,reflectance:0.38,cull_mode:None,
+        ior:1.333, thickness:0.31,..default()
     }
 }
 
@@ -513,12 +571,12 @@ pub fn draw(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<light::Water>>,
     mut images: ResMut<Assets<Image>>,
-    reflection: Res<mirror::Target>,
+    (reflection, footprint): (Res<mirror::Target>, Option<ResMut<mirror::Footprint>>),
     weather: Res<weather::Weather>,
     surface: Query<&Mesh3d, With<Surface>>,
     mut dry: Local<bool>,
     mut cache_state: Local<(f32, Option<(i32, i32)>)>,
-    spilt: Option<Res<figure::blood::Spilt>>,
+    (spilt,settings): (Option<Res<figure::blood::Spilt>>,Option<Res<settings::Settings>>),
 ) {
     let center = terrain::focus(&rig, view.as_deref());
     let empty = c.dry_window(center);
@@ -560,20 +618,31 @@ pub fn draw(
         .flat_map(|o| &o.0)
         .filter(|s| s.base.xz().distance_squared(focus) < 32. * 32.);
     let mut mesh = if empty {Batch::default().mesh()} else {frame.mesh(center, stones)};
+    if let Some(mut footprint)=footprint {footprint.update(&mesh);}
     // Rebuilt every frame, so the main world never needs to keep a copy.
     // Render-world-only meshes are moved into the renderer instead of cloned.
     mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-    let rain=if weather.rain()>0.01 {Vec4::new(weather.rain(),weather.time,0.,0.)}else{Vec4::ZERO};
+    // Reuse the last two weather lanes for the origin of the ocean ring.
+    let at=daylight::shelf_center(center);
+    let rain=if weather.rain()>0.01 {Vec4::new(weather.rain(),weather.time,at.x,at.z)}
+        else {Vec4::new(0.,0.,at.x,at.z)};
     let murk=spilt.map(|s|s.rows()).unwrap_or_default();
+    let transmission=if settings.is_some_and(|s|s.lod_quality>=settings::LodQuality::High) {0.36} else {0.};
     if let Ok(handle) = surface.single() {
-        if materials.iter().any(|(_,m)|m.extension.weather!=rain || m.extension.murk!=murk) {
-            for (_,m) in materials.iter_mut(){m.extension.weather=rain;m.extension.murk=murk;}
+        if materials.iter().any(|(_,m)|m.extension.weather!=rain || m.extension.murk!=murk || m.base.specular_transmission!=transmission) {
+            for (_,m) in materials.iter_mut(){
+                m.extension.weather=rain;
+                m.extension.murk=murk;
+                m.base.specular_transmission=transmission;
+            }
         }
         meshes.insert(handle.0.id(), mesh);
         // Insert reports Added; flag Modified too so the old GPU allocation is freed.
         let _ = meshes.get_mut(&handle.0);
     } else {
-        let material=light::Water{base:water_material(&mut images),extension:light::Reflection {
+        let mut base=water_material(&mut images);
+        base.specular_transmission=transmission;
+        let material=light::Water{base,extension:light::Reflection {
             scene:reflection.0.clone(),plane:terrain::WATER,weather:rain,murk,
         }};
         commands.spawn((Surface,Mesh3d(meshes.add(mesh)),MeshMaterial3d(materials.add(material)),

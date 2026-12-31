@@ -259,12 +259,12 @@ pub fn generate(
         editor.wear(last);
     }
     let here = (who, editor.expression);
-    if editor.section != 0 || desk.typing.as_ref().is_some_and(|t| t.at != here) {
+    if !editor.facial() || desk.typing.as_ref().is_some_and(|t| t.at != here) {
         desk.finish(&seeds);
     }
     desk.hover = None;
     let mut again = false;
-    if editor.section == 0 {
+    if editor.facial() {
         let window = windows.single().ok();
         let layout = Layout::new(window);
         let point = window
@@ -588,7 +588,7 @@ pub fn draw_generator(
         return;
     }
     let state = Shown {
-        open: editor.open && editor.section == 0 && !editor.eye_detail(),
+        open: editor.open && editor.facial() && !editor.eye_detail(),
         who,
         face: editor.expression,
         whole: editor.full,
@@ -813,7 +813,7 @@ pub fn draw_generator(
 }
 
 /// Take the generator through its paces in the real window, with a fixed
-/// step: the seeds Sena was born with, others drawn and typed, and a small
+/// step: the seeds Selena was born with, others drawn and typed, and a small
 /// window. Screenshots go under the build directory.
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub(crate) fn capture_generator(
@@ -934,7 +934,7 @@ mod tests {
         );
     }
 
-    /// The studio opened on Aru, with a window and a mouse.
+    /// The studio opened on Arthur, with a window and a mouse.
     fn studio() -> App {
         let mut app = direct_app();
         app.init_resource::<Assets<Image>>()
@@ -1140,7 +1140,7 @@ mod tests {
         for key in [Digit1, Digit2, Digit3] {
             keys(&mut app, &[key], 0);
         }
-        // Everyone shows the chosen face; only Sena's has changed.
+        // Everyone shows the chosen face; only Selena's has changed.
         assert_eq!(mood(&mut app, 0), before[0]);
         assert_ne!(mood(&mut app, 1), before[1]);
         assert_eq!(mood(&mut app, 2), before[2]);
@@ -1183,7 +1183,12 @@ mod tests {
         use KeyCode::*;
         let mut app = studio();
         click(&mut app, face_of(Cue::Love));
-        keys(&mut app, &[PageDown], 16);
+        // It stays on all the pages of the face, and the hair comes next.
+        for _ in 0..6 {
+            assert!(app.world().resource::<Editor>().facial());
+            keys(&mut app, &[PageDown], 16);
+        }
+        assert!(!app.world().resource::<Editor>().facial());
         for key in [Digit5, KeyR, Delete, KeyZ] {
             keys(&mut app, &[key], 16);
         }
@@ -1235,14 +1240,14 @@ mod tests {
         let title = |e: &Element| matches!(e, Element::Title);
         let status = |e: &Element| matches!(e, Element::Status);
         let box_ = |e: &Element| matches!(e, Element::Name(Seed));
-        assert!(find(&all, title).ends_with("Aru  /  all born with"));
+        assert!(find(&all, title).ends_with("Arthur  /  all born with"));
         keys(&mut app, &[Digit9], 16);
         let all = texts(&mut app);
         assert_eq!(find(&all, box_), "9_");
         keys(&mut app, &[Enter], 16);
         let all = texts(&mut app);
         assert_eq!(find(&all, box_), "000009");
-        assert!(find(&all, title).ends_with("Aru  /  1 changed"));
+        assert!(find(&all, title).ends_with("Arthur  /  1 changed"));
         let born = born_with(&app, 0, Cue::Smile);
         assert_eq!(find(&all, status), format!("born with {born:06}"));
         // Under it are the two kinds that seed takes, whole, and its habits.

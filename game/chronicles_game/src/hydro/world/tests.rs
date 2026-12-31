@@ -175,9 +175,51 @@ fn dry_manual_weather_and_clock_history_are_bounded() {
     );
     let p = example();
     let s = planet::site(p.x, p.y);
-    assert_eq!(sky(p.x, p.y, s, 0, Pattern::Drought), Kind::Clear);
+    assert_eq!(sky(p.x, p.y, s, 0, Pattern::Drought, daylight::Day::sample(0, DAY, 0.)), Kind::Clear);
     assert!(matches!(
-        sky(p.x, p.y, s, 0, Pattern::Monsoon),
+        sky(p.x, p.y, s, 0, Pattern::Monsoon, daylight::Day::sample(0, DAY, 0.)),
         Kind::Rain | Kind::Storm
     ));
+}
+
+#[test]
+fn no_river_stands_over_the_land_it_runs_through() {
+    let (mut seen, mut high) = (0, 0);
+    for seed in [3256427154205002185, 3256512559615013838, 4217, 77] {
+        terrain::elsewhere(Some(seed));
+        let epoch = Epoch::default();
+        let mut worst = (0_f32, IVec2::ZERO);
+        for z in (-420..=420).step_by(7) {
+            for x in (-420..=420).step_by(7) {
+                let p = IVec2::new(x, z);
+                if p.abs().max_element() <= HALF_SAFE {
+                    continue;
+                }
+                let site = planet::site(x, z);
+                let s = epoch.at(x, z);
+                if site.ocean || site.summit.lift > 0. || !(s.channel || s.flood) {
+                    continue;
+                }
+                seen += 1;
+                let over = (s.site.bed + s.site.water).max(s.site.bed) - site.bed.max(WATER);
+                high += i32::from(over > 1.);
+                if over > worst.0 {
+                    worst = (over, p);
+                }
+            }
+        }
+        println!("seed {seed}: {:.2} m over the land at {}", worst.0, worst.1);
+        // On a hillside its lower bank stands out a little.
+        assert!(worst.0 < 2., "seed {seed}: {worst:?}");
+    }
+    terrain::elsewhere(None);
+    println!("{high} of {seen} places more than a metre over it");
+    assert!(seen > 300 && high * 50 < seen, "{high} of {seen}");
+    let base = example();
+    let clock = std::time::Instant::now();
+    let all: Vec<Basin> = (0..8)
+        .map(|k| Basin::new(base + IVec2::X * SPAN * k, Epoch::default()))
+        .collect();
+    let each = clock.elapsed().as_secs_f32() * 1000. / all.len() as f32;
+    println!("{each:.1} ms for a basin of {} streams", all[0].reaches.len());
 }

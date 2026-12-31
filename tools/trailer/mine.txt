@@ -1,0 +1,11 @@
+# Aru breaks a boulder with a pick and picks up the pieces. Needs --debug-003.
+0.0  keys F11 6
+0.7  key Insert
+0.8  rock
+1.0  cam 0.5 0.42 8 0.5 0.42 8 1
+2.0  rec mine
+2.2  click
+3.5  click
+4.8  click
+11.0 cut
+11.2 end

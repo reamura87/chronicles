@@ -7,12 +7,12 @@ use chronicles_motion::math::turn;
 use chronicles_motion::together::Deed;
 use std::sync::atomic::AtomicU32;
 
-/// Aru, who is played, and the two who talk.
+/// Arthur, who is played, and the two who talk.
 const ME: usize = 0;
 const SENA: usize = 1;
 const LUMA: usize = 2;
 
-/// The village with bodies in it. Sena and Luma stand six metres from each
+/// The village with bodies in it. Selena and Luna stand six metres from each
 /// other, and the player so many tenths of a metre from the middle.
 fn square(player: i32) -> App {
     let mut app = village();
@@ -212,7 +212,7 @@ fn the_player_comes_first() {
     frame(&mut app, 16);
     meet(&mut app);
     until(&mut app, 2., |_| false);
-    // The player walks up to Luma and speaks to her.
+    // The player walks up to Luna and speaks to her.
     let at = where_is(&app, LUMA);
     let area = direct::Control::default().area;
     let to = GroundPoint {
@@ -238,7 +238,7 @@ fn the_player_comes_first() {
     until(&mut app, 4., |app| {
         !app.world().resource::<folk::Folk>().along(SENA)
     })
-    .expect("Sena still waits for her");
+    .expect("Selena still waits for her");
     assert!(app.world().resource::<Talk>().session.is_some());
 }
 
@@ -377,7 +377,7 @@ fn nobody_speaks_of_somebody_who_stands_by() {
 #[test]
 fn man_and_wife_go_to_the_water_hand_in_hand() {
     let mut app = square(-30);
-    // The player is Sena now, and far away. The other two want for nothing.
+    // The player is Selena now, and far away. The other two want for nothing.
     let area = direct::Control::default().area;
     app.world_mut().resource_mut::<market::Player>().index = SENA;
     let mut session = app.world_mut().resource_mut::<SimulationSession>();

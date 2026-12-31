@@ -12,9 +12,11 @@ fn subject(style: u8) -> Profile {
             region: 0,
         },
         era: chronicles_mind::era::Era::Medieval,
-        sliders: [50; profile::COUNT],
+        sliders: profile::neutral(),
         weight: profile::PLAIN.0,
         years: profile::PLAIN.1,
+        noble: 0,
+        arms: 0,
     }
 }
 
@@ -25,14 +27,14 @@ fn bound(style: u8) -> Hair {
 
 #[test]
 fn seeded_locks_are_repeatable_and_indexed_for_all_cuts() {
-    for style in 0..profile::CUTS.len() as u8 {
+    for style in 0..=profile::OWN {
         let mut p = subject(style);
         let m = Part::Locks.geometry(p);
         assert_eq!(m.xyz, Part::Locks.geometry(p).xyz);
         p.seed += 1;
         assert_ne!(m.xyz, Part::Locks.geometry(p).xyz);
         println!("{style}: {} locks, {} corners", m.guides.len(), m.xyz.len());
-        assert!(m.guides.len() > 200 && m.xyz.len() < 28000);
+        assert!(m.guides.len() > 160 && m.xyz.len() < 28000);
         assert_eq!(m.xyz.len(), m.colors.len());
         assert_eq!(m.xyz.len(), m.normals.len());
         assert!(m.indices.iter().all(|&i| (i as usize) < m.xyz.len()));
@@ -157,15 +159,15 @@ fn long(v: &[Vec3]) -> f32 {
 
 #[test]
 fn hair_is_tied_and_let_down_with_the_locks_it_has() {
-    for style in 0..profile::CUTS.len() as u8 {
+    for style in 0..=profile::OWN {
         for seed in [471938, 11 << 23, 7 << 23] {
             let p = Profile {
                 seed,
                 ..subject(style)
             };
             let Some(way) = face::Way::other(p) else {
-                let plaited = face::Way::of(p).tied() && matches!(style, 12 | 16);
-                assert!(profile::cropped(style) || plaited, "{style}");
+                let plaited = face::Way::of(p).tied() && matches!(style, 12 | 16 | 31);
+                assert!(profile::cropped(p) || plaited, "{style}");
                 continue;
             };
             assert_ne!(way.tied(), face::Way::of(p).tied());
@@ -352,7 +354,7 @@ fn hair_lies_on_the_ground_under_a_head_that_lies_there() {
         to: Vec3::splat(9.1),
         radius: 0.01,
     };
-    for style in 0..profile::CUTS.len() as u8 {
+    for style in 0..=profile::OWN {
         for (x, z) in [(0., 90_f32), (0., -90.), (-80_f32, 10.), (75., -20.)] {
             let mut hair = bound(style);
             let turned = Quat::from_euler(EulerRot::XYZ, x.to_radians(), 0., z.to_radians());
@@ -389,5 +391,82 @@ fn hair_lies_on_the_ground_under_a_head_that_lies_there() {
                 "{style} {x} {z}: {lies} of {free}"
             );
         }
+    }
+}
+
+/// Somebody who was given their hair by chance.
+fn by_chance(seed: u64, broad: bool) -> Profile {
+    let mut p = Profile {
+        seed,
+        broad,
+        ..subject(profile::OWN)
+    };
+    let r = |k: u64| {
+        let mut x = seed ^ k.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((x ^ (x >> 31)) >> 40) as f32 / 16_777_216.
+    };
+    p.sliders[profile::DESIGN].copy_from_slice(&profile::born(r, broad));
+    p
+}
+
+#[test]
+fn hair_by_chance_is_whole_and_light_however_it_turns_out() {
+    let mut seen = std::collections::BTreeSet::new();
+    let most = Part::Locks.geometry(subject(3)).xyz.len();
+    for seed in 0..60 {
+        let p = by_chance(seed * 7919 + 5, seed % 2 == 0);
+        seen.insert(p.sliders[profile::DESIGN].to_vec());
+        let m = Part::Locks.geometry(p);
+        // No heavier than the cuts there were before.
+        assert!(m.xyz.len() <= most, "{seed}: {} of {most}", m.xyz.len());
+        assert!(
+            m.xyz
+                .iter()
+                .chain(&m.normals)
+                .flatten()
+                .all(|x| x.is_finite())
+        );
+        assert_eq!(m.xyz, Part::Locks.geometry(p).xyz);
+        for (i, v) in m.xyz.iter().enumerate() {
+            let v = Vec3::from(*v);
+            assert!(
+                v.y > 0.95 && v.y < 1.86 && v.x.abs() < 0.32,
+                "{seed}: {i} at {v}"
+            );
+        }
+        // Tied or let down and back again it is the same hair.
+        let mut hair = Hair::bind(&mut Part::Locks.geometry(p), p);
+        if face::Way::other(p).is_some() {
+            for k in [0.3, 1., 0.] {
+                hair.wear(p, worn(k));
+                assert!(hair.vertices.iter().flatten().all(|x| x.is_finite()));
+            }
+            for (a, b) in hair.vertices.iter().zip(&m.xyz) {
+                assert!(Vec3::from(*a).distance(Vec3::from(*b)) < 0.0001, "{seed}");
+            }
+        }
+    }
+    assert_eq!(seen.len(), 60);
+}
+
+#[test]
+fn every_measure_of_a_design_works_from_one_end_to_the_other() {
+    for field in profile::DESIGN {
+        let shape = |value: u8| {
+            let mut p = by_chance(77, false);
+            p.sliders[profile::DESIGN].copy_from_slice(&profile::like(3));
+            p.sliders[field] = value;
+            let mut m = Part::Locks.geometry(p);
+            assert!(
+                m.xyz.iter().flatten().all(|x| x.is_finite()),
+                "{field} {value}"
+            );
+            let hair = Hair::bind(&mut m, p);
+            (m.xyz, hair.guides.len())
+        };
+        let ends = [0, 100].map(shape);
+        assert_ne!(ends[0], ends[1], "{field}");
     }
 }

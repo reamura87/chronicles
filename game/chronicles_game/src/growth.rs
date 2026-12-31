@@ -52,9 +52,13 @@ impl Piece {
 /// The weight and the years of resident `i` as they are drawn now, or the
 /// same as before if nobody would see the difference.
 pub(super) fn lived(folk: Option<&folk::Folk>, i: usize, shown: (i8, u8)) -> (i8, u8) {
-    let Some(c) = folk.map(|f| f.condition(i)).filter(|c| c.years >= 18.) else {
+    let Some(c) = folk.map(|f| f.condition(i)) else {
         return shown;
     };
+    if c.years < 18. {
+        // Children are seen to grow, and neither fat nor wasted.
+        return (0, (c.years.max(0.) as u8).min(17));
+    }
     let weight = (100. * c.weight).clamp(-100., 100.);
     let near = (weight - f32::from(shown.0)).abs() < 3.;
     (
@@ -150,6 +154,11 @@ pub(crate) fn grow(
             None if pose.study => continue,
             None => {
                 let to = from.lived(lived(Some(folk), i, (from.weight, from.years)));
+                if to.years != from.years && (from.young() || to.young()) {
+                    // Another height and other proportions: made from the start.
+                    cast.invalidate();
+                    continue;
+                }
                 if to == from {
                     continue;
                 }

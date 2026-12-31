@@ -243,7 +243,7 @@ pub(super) fn arrive(engine: &mut SimulationEngine, player: &mut market::Player)
 pub(super) fn point(
     mouse: Option<Res<ButtonInput<MouseButton>>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    cameras: Query<(&Camera, &GlobalTransform), water_view::mirror::MainCamera>,
     selection: Res<ResidentSelection>,
     mut player: ResMut<market::Player>,
     mut session: ResMut<SimulationSession>,

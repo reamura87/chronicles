@@ -534,7 +534,7 @@ fn place(engine: &SimulationEngine, i: usize) -> Option<GroundPoint> {
 
 /// Brings two residents together now and then, and sees them through what
 /// they have to say to each other.
-#[allow(clippy::too_many_arguments)] // Bevy system parameters
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 pub(super) fn tend(
     mut chats: ResMut<Chats>,
     mut folk: ResMut<folk::Folk>,
@@ -542,11 +542,12 @@ pub(super) fn tend(
     mut together: ResMut<Together>,
     talk: Res<Talk>,
     control: Res<direct::Control>,
-    (player, editor, ailing, alarm): (
+    (player, editor, ailing, alarm, blade): (
         Res<market::Player>,
         Res<studio::Editor>,
         Res<ailing::Ailing>,
         Res<alarm::Alarm>,
+        Option<Res<blade::Blade>>,
     ),
     (day, speed): (Option<Res<daylight::Day>>, Option<Res<SimulationSpeed>>),
     (sound, voices, settings): (
@@ -576,14 +577,16 @@ pub(super) fn tend(
         }
     };
     let limit = roster::len().min(folk.minds_slice().len());
+    let flees = |i: usize| blade.as_deref().is_some_and(|b| b.flees(i).is_some());
     let gone = |engine: &SimulationEngine, i: usize| {
         i >= limit
             || i == me
             || partner == Some(i)
             || ailing.busy(i)
+            || flees(i)
             || !identity::alive(engine, &direct::actor(i))
     };
-    let stop_all_invalid = chat_disabled || folk.danger();
+    let stop_all_invalid = chat_disabled || folk.danger() || folk.alert;
     let who = chats.talk.as_ref().map(|t| t.who);
     if let Some(who) = who.or(chats.coming.as_ref().map(|c| c.who))
         && (who.iter().any(|&i| gone(engine, i)) || stop_all_invalid)
@@ -633,8 +636,9 @@ pub(super) fn tend(
     // Somebody who was saved on their way to another one has forgotten why.
     let count = roster::len().min(folk.minds_slice().len());
     for i in 0..count {
-        let ours = chats.holds(i) || ailing.helps(i) || alarm.runs(i) || together.leads(i);
-        if folk.seeking(i) && talk.caller != Some(i) && !ours {
+        let ours = chats.holds(i) || ailing.helps(i) || alarm.runs(i) || together.leads(i) || flees(i);
+        // Bandits go after somebody on their own account.
+        if folk.seeking(i) && talk.caller != Some(i) && !ours && !folk.bound(i) {
             folk.release(engine, area, i);
         }
     }
@@ -831,7 +835,7 @@ pub(super) fn tend(
     }
 
     let (quiet_gap, stops_prob, far_limit, max_active) = if procedural {
-        (10.0_f32, 0.78_f32, 38.0_f32, 3_usize)
+        (7.0_f32, 0.78_f32, 38.0_f32, 4_usize)
     } else {
         (QUIET, STOPS, FAR, 1_usize)
     };
@@ -847,11 +851,12 @@ pub(super) fn tend(
     chats.look = LOOK;
     chats.looks += 1;
     // The world's own clock counts, also while the sun is held in place.
-    if day.is_some_and(|d| d.light < 0.15) || folk.danger() {
+    if day.is_some_and(|d| d.light < 0.15) || folk.danger() || folk.alert {
         return;
     }
     let well = |i: usize| identity::alive(engine, &direct::actor(i)) && !ailing.busy(i);
-    let free = |i: usize| i != me && folk.free(i) && !chats.holds(i) && !together.busy(i) && well(i);
+    let laden = |i: usize| folk.works(i) == folk::Works::Laden;
+    let free = |i: usize| i != me && !laden(i) && folk.free(i) && !chats.holds(i) && !together.busy(i) && well(i);
     let draw = |part: u64| {
         unit(
             folk.society.seed ^ chats.looks,

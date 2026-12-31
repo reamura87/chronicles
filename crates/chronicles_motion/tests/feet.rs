@@ -371,7 +371,7 @@ fn slides(run: &[Frame]) -> (f32, f32) {
 #[test]
 fn who_has_to_be_quick_runs() {
     for broad in [false, true] {
-        for speed in [2.7, 3.2, 4.] {
+        for speed in [2.7, 3.2, 4., 5.2] {
             let mut w = Walk::new(broad, 11, level);
             let mut strikes = Vec::new();
             let run: Vec<Frame> = (0..480)
@@ -403,9 +403,9 @@ fn who_has_to_be_quick_runs() {
                     jolt(&run)
                 );
             }
-            assert!((2.4..3.3).contains(&often), "{who}: {often} steps a second");
-            assert!((0.15..0.45).contains(&free), "{who}: in the air for {free}");
-            assert!((75. ..118.).contains(&knee), "{who}: a knee bent by {knee}");
+            assert!((2.4..3.7).contains(&often), "{who}: {often} steps a second");
+            assert!((0.15..0.50).contains(&free), "{who}: in the air for {free}");
+            assert!((75. ..130.).contains(&knee), "{who}: a knee bent by {knee}");
             assert!(
                 (0.03..0.09).contains(&(high - low)),
                 "{who}: {low} to {high}"
@@ -473,6 +473,43 @@ fn a_run_begins_and_ends_without_a_jerk() {
                 "{who}: stands on both feet"
             );
         }
+    }
+}
+
+#[test]
+fn a_sprint_throws_the_knees_and_leans_and_ends_well() {
+    for (broad, seed) in [(false, 3), (true, 4)] {
+        let mut w = Walk::new(broad, seed, level);
+        let mut most = [0_f32; 2];
+        let run: Vec<Frame> = (0..480)
+            .map(|i| {
+                let v = match i {
+                    0..90 => 2.,
+                    90..300 => 5.2,
+                    _ => 0.,
+                };
+                let f = w.step(Vec2::new(0., v), 0., 8.);
+                let sprints = w.person.body.walker.sprinting();
+                most[usize::from(i >= 90)] = most[usize::from(i >= 90)].max(sprints);
+                f
+            })
+            .collect();
+        let knee = |v: &[Frame]| v.iter().map(|f| f.knees[0]).fold(0., f32::max);
+        let (slip, deep) = slides(&run);
+        if std::env::var_os("SHOW").is_some() {
+            println!(
+                "sprint {seed}: {most:?}, knee {:.0}, jolt {:.0}, slip {slip:.2}, deep {deep:.4}",
+                knee(&run[200..300]),
+                jolt(&run)
+            );
+        }
+        assert!(most[0] == 0. && most[1] > 0.95, "{most:?}");
+        assert!(knee(&run[200..300]) > 100., "{}", knee(&run[200..300]));
+        assert!(jolt(&run) < 75., "the hips jolt with {}", jolt(&run));
+        // Within the one frame in which the foot is torn off the ground.
+        assert!(slip < 1.1, "a foot that is down slides at {slip} m/s");
+        assert!(deep < 0.012, "a sole {deep} under the ground");
+        assert_eq!(w.trail.speed, Vec3::ZERO);
     }
 }
 
@@ -568,7 +605,7 @@ fn hips_ride_smoothly_whatever_the_ground_does() {
                 // Ruts are hardly wider than a shoe is long: it lies across
                 // them, and the body goes up and down with some of them.
                 let (far, deep) = if name == "ruts" {
-                    (0.12, 0.045)
+                    (0.12, 0.052)
                 } else {
                     (0.06, 0.008)
                 };

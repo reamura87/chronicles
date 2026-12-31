@@ -9,8 +9,9 @@ use super::passage::Passage;
 use super::situation::{verb, why_doing};
 use super::{Conversation, Speaker};
 use crate::act::Act;
-use crate::conscience::Stage;
-use crate::culture::{culture, faith};
+use crate::conscience::Stage as Judged;
+use crate::childhood::Stage;
+use crate::culture::faith;
 use crate::era::{Era, TECHNOLOGIES};
 use crate::lang::Lang;
 use crate::memory::Source;
@@ -37,9 +38,12 @@ with the person's real reason, news gets a reaction;
 distracted, warm, teasing, wary or blunt as the moment calls for;
 - stay strictly grounded in what the player actually said, the immediate moment, or a topic the player previously brought up;
 - NEVER volunteer unmentioned proper names, houses, ancestors, family legends, house feuds, rulers, taxes, offscreen villagers, village rumours, or children unless the player explicitly asks about or mentions them first;
-- follow and develop whatever topic the player brings up — respond directly from this person's era, trade, rank, and worldview with a concrete thought, opinion, or follow-up question, and remember it for future talks;
+- follow and develop whatever topic the player brings up — respond directly from this person's era, trade, rank, and worldview with a concrete thought or opinion, and remember it for future talks;
 - when the player opens with a simple greeting, reply naturally and briefly without dumping lore or unasked topics; let the player steer the conversation (or gently revisit a topic the player previously introduced);
-- sometimes ask questions back, change the subject or decline to answer;
+- this is a chat and no interview: most replies end without a question, and never two questions in a row. Tell a small thing of your own instead;
+- when the player does not know, does not care or answers shortly, let the matter drop at once and never come back to it;
+- somebody they have only just met gets plain friendliness: no accusations, tests, riddles, omens or secrets, and no claim that something strange was seen or heard unless the dossier says so;
+- begin each reply differently, never with \"Maka\" or \"So\", and do not say the player's words back to them;
 - never list options, explain game mechanics, or summarise their own feelings in clinical terms.
 
 Stay inside the person's world:
@@ -81,7 +85,7 @@ Also return your own reading of the player's line, judged as this listener would
 The reply is what the person says aloud, with its face tags written in it as above. The gesture is a brief \
 third-person stage direction in the reply's language (for example 'lowers her eyes'), or empty: something \
 small they do with their eyes, face or hands while they stand there, for they do not sit, lie down or walk. \
-Also fill body with 0-1 compact physical beat (use empty [] for short replies under 7 words; at most 1 beat otherwise) synced to the reply so the neural body animates naturally: each object has w (0-based word index in reply), tone (2-3 words max like 'warm open palms' or 'wary lean back'), and 1-decimal numbers energy (0..1), open (-1..1), reach (0..1), lean (-1..1), tension (0..1), height (-1..1), asym (-1..1).";
+Also fill body with 0-1 compact physical beat (use empty [] for short replies under 7 words; at most 1 beat otherwise) synced to the reply so the neural body animates naturally: a beat is w (0-based word index in reply), tone (2-3 words max like 'warm open palms' or 'wary lean back'), and 1-decimal numbers energy (0..1), open (-1..1), reach (0..1), lean (-1..1), tension (0..1), height (-1..1), asym (-1..1), in that order.";
 
 /// The fixed instructions for every voice request.
 pub fn system() -> &'static str {
@@ -99,6 +103,15 @@ pub fn system() -> &'static str {
             .replace("{ACTS}", &keys.join(", "))
             .replace("{CUES}", &faces.join(" "))
     })
+}
+
+fn noun(age: u32, female: bool) -> &'static str {
+    match (Stage::of(age), female) {
+        (Stage::Grown, true) => "woman",
+        (Stage::Grown, false) => "man",
+        (_, true) => "girl",
+        (_, false) => "boy",
+    }
 }
 
 fn level(x: f32) -> &'static str {
@@ -165,7 +178,7 @@ fn years(society: &Society, year: i64) -> String {
 /// Stable facts about the person for one conversation.
 pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     let era = society.era;
-    let c = culture(npc.culture);
+    let c = npc.customs();
     let f = faith(npc.faith);
     let today = society.date;
     let mut s = String::with_capacity(4096);
@@ -176,12 +189,36 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
         "{}, a {}-year-old {} of {}, in the {} (year {}).",
         npc.name,
         npc.age(today),
-        if female { "woman" } else { "man" },
+        noun(npc.age(today), female),
         c.people.en,
         era.name().en,
         today.year
     );
-    let title = npc.rank.title(era).en;
+    match Stage::of(npc.age(today)) {
+        Stage::Infant | Stage::Child => {
+            let _ = writeln!(
+                s,
+                "A small child: short simple words, curious, literal, easily distracted; plays, asks why, \
+                 looks up to grown ups. Never romantic, never worldly."
+            );
+        }
+        Stage::Teen => {
+            let _ = writeln!(
+                s,
+                "Half grown: wants to be taken seriously, sometimes sulky or bold, unsure underneath. \
+                 Still a child in the eyes of everybody. Never romantic with the player."
+            );
+        }
+        Stage::Grown => {}
+    }
+    if let Some(b) = &npc.bondage {
+        let _ = writeln!(
+            s,
+            "Held captive and made to work for the last {} days; wants to go home, is careful who hears it.",
+            (society.day - b.since).max(1)
+        );
+    }
+    let title = society.title_of(npc).en;
     let _ = writeln!(s, "Standing: {title}.");
     if let Some(office) = society.realm.office_of(&npc.id) {
         let _ = writeln!(s, "Holds the office of {}.", office.title(era).en);
@@ -334,7 +371,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
     }
 
     let _ = writeln!(s, "\n## The player");
-    let p_title = player.rank.title(era).en;
+    let p_title = society.title_of(player).en;
     let bond = npc.bonds.get(&player.id).cloned().unwrap_or_default();
     let knows_name = bond.familiarity > 0.15 || !npc.memory.about(&player.id, 1).is_empty();
     let _ = writeln!(
@@ -346,11 +383,7 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             "a stranger whose name they do not know"
         },
         player.age(today),
-        if player.sex == crate::soul::Sex::Female {
-            "woman"
-        } else {
-            "man"
-        },
+        noun(player.age(today), player.sex == crate::soul::Sex::Female),
         society
             .realm
             .office_of(&player.id)
@@ -359,6 +392,12 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
                 o.title(era).en
             ))
     );
+    if player.rootless {
+        s.push_str(
+            "The player was raised among no people and follows no faith. The customs, rites and \
+             sayings of this place are new to them; never assume that they know or share them.\n",
+        );
+    }
     let gap = status(society, player) - status(society, npc);
     let _ = writeln!(
         s,
@@ -454,15 +493,15 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             .map(|v| format!(" against {}", society.name_of(v)))
             .unwrap_or_default();
         let stage = match g.stage {
-            Stage::Shock => "still shaken by it".to_owned(),
-            Stage::Questioning => "questioning whether it is true and why it happened".to_owned(),
-            Stage::Brooding => "brooding over it".to_owned(),
-            Stage::Weighing => "weighing what to do about it".to_owned(),
-            Stage::Committed => format!(
+            Judged::Shock => "still shaken by it".to_owned(),
+            Judged::Questioning => "questioning whether it is true and why it happened".to_owned(),
+            Judged::Brooding => "brooding over it".to_owned(),
+            Judged::Weighing => "weighing what to do about it".to_owned(),
+            Judged::Committed => format!(
                 "has decided to {}",
                 g.response.map_or("act", |r| r.describe(Lang::En))
             ),
-            Stage::Resolved => "has put it behind them".to_owned(),
+            Judged::Resolved => "has put it behind them".to_owned(),
         };
         let _ = writeln!(
             s,
@@ -470,18 +509,14 @@ pub fn dossier(society: &Society, npc: &Person, player: &Person) -> String {
             format!("{:?}", g.deed).to_lowercase()
         );
     }
-    let player_name_low = player.name.to_lowercase();
-    let thoughts: Vec<&str> = if player_name_low.is_empty() {
-        Vec::new()
-    } else {
-        npc.thoughts
-            .iter()
-            .rev()
-            .filter(|t| t.en.to_lowercase().contains(&player_name_low))
-            .take(2)
-            .map(|t| t.en.as_str())
-            .collect()
-    };
+    let thoughts: Vec<&str> = npc
+        .thoughts
+        .iter()
+        .rev()
+        .filter(|t| line_mentions_name(&crate::lang::tokenize(&t.en), &player.name))
+        .take(2)
+        .map(|t| t.en.as_str())
+        .collect();
     if !thoughts.is_empty() {
         let _ = writeln!(s, "Recent thoughts: {}", thoughts.join(" / "));
     }
@@ -608,20 +643,15 @@ fn describe_clock(minutes: u16) -> (String, &'static str) {
     (format!("{h:02}:{m:02}"), phase)
 }
 
-/// Where and how the listener is, and how they feel toward the player.
+/// Where and how the listener is, and how they feel toward the player. No
+/// line of the player's changes it, so it can be read ahead (see [`ahead`]).
 fn situation(
     society: &Society,
     conv: &Conversation,
     npc: &Person,
     player: &Person,
-    patience: f32,
-    flags: SituationFlags,
 ) -> String {
-    let include_why = flags.why;
-    let include_favour = flags.favour;
-    let include_weather = flags.weather;
     let mut s = String::with_capacity(2048);
-    let era = society.era;
     let clock_part = society
         .clock_minutes
         .map(|mins| {
@@ -629,29 +659,6 @@ fn situation(
             format!(", {hhmm} ({phase})")
         })
         .unwrap_or_default();
-    if include_why {
-        let _ = writeln!(
-            s,
-            "Day {}, {}-{:02}-{:02}{clock_part}. {} is {} at the {}{}.",
-            society.day,
-            society.date.year,
-            society.date.month,
-            society.date.day,
-            npc.name,
-            npc.doing.name().en.to_lowercase(),
-            npc.place.name(era).en.to_lowercase(),
-            match conv.audience {
-                x if x > 0.6 => ", with many people around",
-                x if x > 0.2 => ", with a few people nearby",
-                _ => ", alone with the player",
-            }
-        );
-        let _ = writeln!(
-            s,
-            "Why they are doing it: {}",
-            why_doing(society, npc).say(Lang::En)
-        );
-    } else {
         let _ = writeln!(
             s,
             "Day {}, {}-{:02}-{:02}{clock_part}. {}.",
@@ -665,61 +672,23 @@ fn situation(
                 _ => "Alone with the player",
             }
         );
-    }
-    if include_weather && society.nature.reported {
-        let r = &society.rules.nature;
-        let weather = crate::nature::describe(&society.nature, r, Lang::En);
-        let n = &society.nature;
-        let mut line = format!("Weather: {}", weather.en);
-        if n.dry_days >= 3 {
-            let roughly = match n.dry_days {
-                0..=6 => "a few days",
-                7..=10 => "about a week",
-                11..=17 => "about two weeks",
-                18..=24 => "about three weeks",
-                25..=45 => "about a month",
-                _ => "months",
-            };
-            line.push_str(&format!(", no rain for {roughly} ({} days)", n.dry_days));
-        }
-        let rain = matches!(
-            n.now.sky,
-            crate::nature::Sky::Rain | crate::nature::Sky::Storm
-        );
-        let after_drought = n.ongoing.as_ref().map_or_else(
-            || {
-                n.history.last().is_some_and(|d| {
-                    d.hazard == crate::nature::Hazard::Drought
-                        && d.ended.is_some_and(|e| society.day - e <= 3)
-                })
-            },
-            |d| d.hazard == crate::nature::Hazard::Drought,
-        );
-        if rain && after_drought {
-            line.push_str("; the rain has just come back after the drought: relief and joy");
-        }
-        if let Some((h, _)) = society.nature.warning(r) {
-            line.push_str(&format!("; signs of a coming {}", h.plural(Lang::En)));
-        }
-        if let Some(d) = society.nature.history.last().filter(|d| d.great(r)) {
-            let ago = society.day - d.ended.unwrap_or(d.began);
-            let when = match ago {
-                0..=1 => "just yesterday".to_owned(),
-                2..=13 => format!("{ago} days ago"),
-                14..=59 => format!("{} weeks ago", ago / 7),
-                60..=729 => format!("{} months ago", ago / 30),
-                _ => format!("{} years ago", ago / 365),
-            };
-            line.push_str(&format!(
-                "; everyone remembers {} ({when})",
-                d.name(r, Lang::En)
-            ));
-        }
-        let _ = writeln!(s, "{line}.");
-    }
     let mood = npc.affect.dominant().map_or("calm".to_owned(), |(e, x)| {
         format!("{} {}", strength(x), e.name().en.to_lowercase())
     });
+    let name = &society.record;
+    if name.bounty > 0 || name.repute < 35 || name.repute > 75 {
+        let known = match name.repute {
+            ..15 => "is feared and shunned as a criminal",
+            15..35 => "has a bad name; people are wary and curt",
+            35..=75 => "is a face like others",
+            _ => "is well liked and praised",
+        };
+        let _ = write!(s, "In town {} {known}", player.name);
+        if name.bounty > 0 {
+            let _ = write!(s, " and is wanted by the watch, {} coins", name.bounty);
+        }
+        let _ = writeln!(s, ".");
+    }
     let (need, urgency) = npc.needs.most_urgent(&npc.need_weights());
     let _ = writeln!(
         s,
@@ -821,14 +790,90 @@ fn situation(
     let _ = writeln!(
         s,
         "Patience for this talk: {}.",
-        match patience {
-            p if p > 6.0 => "plenty",
-            p if p > 3.0 => "some",
-            p if p > 1.0 => "wearing thin",
-            _ => "gone",
-        }
+        patience_word(conv.patience)
     );
-    if include_favour
+    s
+}
+
+fn patience_word(patience: f32) -> &'static str {
+    match patience {
+        p if p > 6.0 => "plenty",
+        p if p > 3.0 => "some",
+        p if p > 1.0 => "wearing thin",
+        _ => "gone",
+    }
+}
+
+/// What of the situation matters only for some lines.
+fn matters(
+    society: &Society,
+    conv: &Conversation,
+    npc: &Person,
+    flags: SituationFlags,
+) -> String {
+    let mut s = String::new();
+    if flags.why {
+        let _ = writeln!(
+            s,
+            "{} is {} at the {}. Why they are doing it: {}",
+            npc.name,
+            npc.doing.name().en.to_lowercase(),
+            npc.place.name(society.era).en.to_lowercase(),
+            why_doing(society, npc).say(Lang::En)
+        );
+    }
+    if flags.weather && society.nature.reported {
+        let r = &society.rules.nature;
+        let weather = crate::nature::describe(&society.nature, r, Lang::En);
+        let n = &society.nature;
+        let mut line = format!("Weather: {}", weather.en);
+        if n.dry_days >= 3 {
+            let roughly = match n.dry_days {
+                0..=6 => "a few days",
+                7..=10 => "about a week",
+                11..=17 => "about two weeks",
+                18..=24 => "about three weeks",
+                25..=45 => "about a month",
+                _ => "months",
+            };
+            line.push_str(&format!(", no rain for {roughly} ({} days)", n.dry_days));
+        }
+        let rain = matches!(
+            n.now.sky,
+            crate::nature::Sky::Rain | crate::nature::Sky::Storm
+        );
+        let after_drought = n.ongoing.as_ref().map_or_else(
+            || {
+                n.history.last().is_some_and(|d| {
+                    d.hazard == crate::nature::Hazard::Drought
+                        && d.ended.is_some_and(|e| society.day - e <= 3)
+                })
+            },
+            |d| d.hazard == crate::nature::Hazard::Drought,
+        );
+        if rain && after_drought {
+            line.push_str("; the rain has just come back after the drought: relief and joy");
+        }
+        if let Some((h, _)) = society.nature.warning(r) {
+            line.push_str(&format!("; signs of a coming {}", h.plural(Lang::En)));
+        }
+        if let Some(d) = society.nature.history.last().filter(|d| d.great(r)) {
+            let ago = society.day - d.ended.unwrap_or(d.began);
+            let when = match ago {
+                0..=1 => "just yesterday".to_owned(),
+                2..=13 => format!("{ago} days ago"),
+                14..=59 => format!("{} weeks ago", ago / 7),
+                60..=729 => format!("{} months ago", ago / 30),
+                _ => format!("{} years ago", ago / 365),
+            };
+            line.push_str(&format!(
+                "; everyone remembers {} ({when})",
+                d.name(r, Lang::En)
+            ));
+        }
+        let _ = writeln!(s, "{line}.");
+    }
+    if flags.favour
         && let Some(f) = conv.favour.and_then(|id| crate::favour::get(society, id))
     {
         let _ = writeln!(
@@ -872,7 +917,46 @@ fn line_mentions_name(tokens: &[String], name: &str) -> bool {
     })
 }
 
-/// The volatile part: the scene, the relationship now, the talk so far and the new line.
+/// The talk so far and how things stand, before the player's next line. Every
+/// [`moment`] begins with exactly this, so a voice can read it into its cache
+/// while the player is still typing, and has only the line itself left to
+/// read when it comes.
+pub fn ahead(society: &Society, conv: &Conversation, npc: &Person, player: &Person) -> String {
+    // The oldest lines are dropped four at a time. The others stay where they
+    // are for some turns and need not be read again.
+    let start = conv.lines.len().saturating_sub(8) / 4 * 4;
+    let mut s = String::with_capacity(4096);
+    if !conv.lines.is_empty() {
+        let _ = writeln!(s, "Conversation so far:");
+        for line in &conv.lines[start..] {
+            let who = match line.speaker {
+                Speaker::Player => "Player",
+                Speaker::Npc => npc.name.as_str(),
+            };
+            if line.gesture.is_empty() {
+                let _ = writeln!(s, "{who}: {}", line.text);
+            } else {
+                let _ = writeln!(s, "{who}: ({}) {}", line.gesture, line.text);
+            }
+        }
+        s.push('\n');
+    }
+    s.push_str(&situation(society, conv, npc, player));
+    let _ = writeln!(
+        s,
+        "Keep it crisp and natural: 1 short sentence (or at most 2 brief sentences, under 22 words) directly answering the player — no filler, no forced metaphors, and no unmentioned work, animals, weather, or background details."
+    );
+    if society.era < Era::Industrial && conv.lang == Lang::Id {
+        let _ = writeln!(
+            s,
+            "Use Indonesian suited to the {}, not modern slang.",
+            society.era.name().en
+        );
+    }
+    s
+}
+
+/// The volatile part: the talk so far, the relationship now and the new line.
 pub fn moment(
     society: &Society,
     conv: &Conversation,
@@ -947,34 +1031,9 @@ pub fn moment(
             ],
         );
     let include_weather = society.nature.reported && (severe_weather || asks_weather);
-    let mut s = situation(
-        society,
-        conv,
-        npc,
-        player,
-        conv.patience - j.patience_cost,
-        SituationFlags {
-            why: include_why,
-            favour: include_favour,
-            weather: include_weather,
-        },
-    );
-    let start = conv.lines.len().saturating_sub(8);
+    let mut s = ahead(society, conv, npc, player);
     if conv.lines.is_empty() {
         let _ = writeln!(s, "\nThe player approaches and speaks first.");
-    } else {
-        let _ = writeln!(s, "\nConversation so far:");
-        for line in &conv.lines[start..] {
-            let who = match line.speaker {
-                Speaker::Player => "Player",
-                Speaker::Npc => npc.name.as_str(),
-            };
-            if line.gesture.is_empty() {
-                let _ = writeln!(s, "{who}: {}", line.text);
-            } else {
-                let _ = writeln!(s, "{who}: ({}) {}", line.gesture, line.text);
-            }
-        }
     }
     if a.text.is_empty() {
         let _ = writeln!(
@@ -994,6 +1053,20 @@ pub fn moment(
         );
     }
     let _ = writeln!(s, "\nWhat the simulation noticed:");
+    s.push_str(&matters(
+        society,
+        conv,
+        npc,
+        SituationFlags {
+            why: include_why,
+            favour: include_favour,
+            weather: include_weather,
+        },
+    ));
+    let left = patience_word(conv.patience - j.patience_cost);
+    if left != patience_word(conv.patience) {
+        let _ = writeln!(s, "- After this line their patience is {left}.");
+    }
     let _ = writeln!(
         s,
         "- Speech heard as {}; this listener expects {} speech from the player.",
@@ -1237,6 +1310,11 @@ pub fn moment(
     mentioned_people.truncate(3);
 
     let mut recalled_lines: Vec<String> = Vec::new();
+    if let Some(told) =
+        crate::lore::asked(&a.text, a.question).and_then(|ask| society.tells(npc, ask, Lang::En))
+    {
+        recalled_lines.push(format!("What they can answer to that: {told}"));
+    }
     if asks_ancestors && let Some(house) = society.houses.get(npc.house as usize) {
         recalled_lines.push(format!(
             "Of {} (family honour {}).",
@@ -1444,7 +1522,20 @@ pub fn moment(
             && e.deed.spec().harm >= 0.6
             && e.certainty >= 0.7
     });
-    let extracted_topic = crate::memory::extract_topic(&a.text, &a.tokens);
+    let topical = society.without_names(&a.tokens);
+    let extracted_topic = crate::memory::extract_topic(&a.text, &topical);
+    let mine = |l: &&super::Line| l.speaker == Speaker::Npc;
+    let asked = conv
+        .lines
+        .iter()
+        .rev()
+        .find(mine)
+        .is_some_and(|l| l.text.contains('?'));
+    let just_met = npc
+        .bonds
+        .get(&player.id)
+        .is_none_or(|b| b.familiarity < 0.15 && b.regard() > -0.1)
+        && j.asks.is_none();
     let only_greet_or_bye = !a.acts.is_empty()
         && a.acts.iter().all(|(x, _)| {
             matches!(
@@ -1459,7 +1550,13 @@ pub fn moment(
             "- Fresh witnessed trauma dominates this conversation: react to what {} did; do NOT bring up casual topics or earlier small talk.",
             player.name
         );
-    } else if let Some(t) = npc.memory.matching_topic(&player.id, &a.tokens) {
+    } else if a.shrugs {
+        let _ = writeln!(
+            s,
+            "- The player does not know or does not care. DROP IT for good: no question, no second try, no hint. \
+             Say lightly that it does not matter, and at most add one small plain remark about something else."
+        );
+    } else if let Some(t) = npc.memory.matching_topic(&player.id, &topical) {
         let when = super::reply::ago(Some((society.day - t.last_day).max(0)), Lang::En);
         let earlier_npc = if t.npc_thought.is_empty() {
             String::new()
@@ -1468,13 +1565,13 @@ pub fn moment(
         };
         let _ = writeln!(
             s,
-            "- Continuing remembered topic \"{}\" ({when}): earlier {} said \"{}\"{earlier_npc}. Build on this naturally with a new thought, detail, or question.",
+            "- Continuing remembered topic \"{}\" ({when}): earlier {} said \"{}\"{earlier_npc}. Build on this naturally with a new thought or detail.",
             t.label, player.name, t.player_said
         );
     } else if let Some((label, _)) = extracted_topic {
         let _ = writeln!(
             s,
-            "- New topic from the player (\"{label}\"): engage directly with \"{label}\" from {}'s era and background, and develop it with a concrete opinion, detail, or follow-up question.",
+            "- New topic from the player (\"{label}\"): engage directly with \"{label}\" from {}'s era and background, and develop it with a concrete opinion or detail.",
             npc.name
         );
     } else if only_greet_or_bye {
@@ -1522,6 +1619,28 @@ pub fn moment(
             "- Stay directly on the player's line and the ongoing thread; do NOT pivot to unrelated topics or unmentioned people."
         );
     }
+    let dropped = conv
+        .lines
+        .iter()
+        .any(|l| l.speaker == Speaker::Player && super::analyze::shrugs(&l.text));
+    if dropped && !a.shrugs {
+        let _ = writeln!(
+            s,
+            "- Earlier in this talk the player had nothing to say to something they were asked: do not come back to that."
+        );
+    }
+    if asked && !j.ends {
+        let _ = writeln!(
+            s,
+            "- They asked something last time. This reply must NOT contain a question."
+        );
+    }
+    if just_met && !j.ends {
+        let _ = writeln!(
+            s,
+            "- The two hardly know each other: easy, friendly small talk, as with a new neighbour. No prying, no demands, nothing mysterious."
+        );
+    }
     let children_mentioned = conv
         .lines
         .iter()
@@ -1542,7 +1661,7 @@ pub fn moment(
     {
         let _ = writeln!(
             s,
-            "- Do NOT volunteer unmentioned proper names, house names, ancestors, family legends, feuds, rulers, taxes, or offscreen villagers — stay strictly on what the player raised."
+            "- Do NOT volunteer unmentioned proper names, ancestors, legends, feuds, rulers, taxes, or villagers."
         );
     }
     if is_romantic {
@@ -1554,13 +1673,13 @@ pub fn moment(
     if !asks_weather && !severe_weather {
         let _ = writeln!(
             s,
-            "- Do NOT mention rain, weather, rivers, floods, or water metaphors unless the player brings them up."
+            "- Do NOT mention rain, weather, rivers, or water metaphors unasked."
         );
     }
-    if !asks_work {
+    if !asks_work && !just_met {
         let _ = writeln!(
             s,
-            "- Do NOT bring up jobs, trades, livestock, horses, farming, markets, or daily chores unless the player mentions them or it is a remembered shared topic."
+            "- Do NOT bring up jobs, trades, livestock, horses, farming, or chores unless it is a remembered shared topic."
         );
     }
     if asks_time && let Some(mins) = society.clock_minutes {
@@ -1691,7 +1810,7 @@ pub fn moment(
             );
         }
         None if j.ends => {
-            let _ = writeln!(s, "They want to excuse themselves and leave now (pamit).");
+            let _ = writeln!(s, "They leave now. This is their last line: a short goodbye with a plain everyday reason (pamit). No question, no new subject.");
         }
         None => {}
     }
@@ -1710,18 +1829,7 @@ pub fn moment(
     if a.lang == Lang::Id {
         let _ = writeln!(
             s,
-            "CRITICAL LANGUAGE RULE: Write every single spoken word (outside English [face] tags) strictly in natural, fluent Indonesian. NEVER mix English words or sentences into an Indonesian reply."
-        );
-    }
-    let _ = writeln!(
-        s,
-        "Keep it crisp and natural: 1 short sentence (or at most 2 brief sentences, under 22 words) directly answering the player — no filler, no forced metaphors, and no unmentioned work, animals, weather, or background details."
-    );
-    if era < Era::Industrial && a.lang == Lang::Id {
-        let _ = writeln!(
-            s,
-            "Use Indonesian suited to the {}, not modern slang.",
-            era.name().en
+            "CRITICAL LANGUAGE RULE: every spoken word (outside the English [face] tags) in natural, fluent Indonesian; NEVER mix in English. Join the possessive as people do: \"namamu\", \"rumahmu\", never \"nama kau\"."
         );
     }
     s
@@ -1734,30 +1842,39 @@ pub fn opening(society: &Society, conv: &Conversation, npc: &Person, player: &Pe
     let include_weather = society.nature.reported
         && (society.nature.severity(&society.rules.nature).acute() >= 0.45
             || society.nature.ongoing.is_some());
-    let mut s = situation(
+    let mut s = situation(society, conv, npc, player);
+    s.push_str(&matters(
         society,
         conv,
         npc,
-        player,
-        conv.patience,
         SituationFlags {
             why: false,
             favour: true,
             weather: include_weather,
         },
-    );
+    ));
     let lang = conv.lang;
     let plea = conv
         .favour
         .and_then(|id| crate::favour::get(society, id))
         .map(|f| f.plea.clone());
-    let accuses = conv.accuses(society);
-    let _ = writeln!(
+    if let Some(o) = conv.overture {
+        let _ = writeln!(
+            s,
+            "\nThey have come up to the player on their own: {}. Nobody has spoken yet: {} speaks first.",
+            o.describe(),
+            npc.name
+        );
+    }
+    let accuses = conv.accuses(society).filter(|_| conv.overture.is_none());
+    if conv.overture.is_none() {
+        let _ = writeln!(
         s,
         "\nThey have come up to the player on their own{}. Nobody has spoken yet: {} speaks first.",
         if accuses.is_some() { "" } else { " to ask it" },
         npc.name
-    );
+        );
+    }
     match plea {
         Some(crate::favour::Plea::Matchmaking { .. }) => {
             let _ = writeln!(
@@ -1778,6 +1895,11 @@ pub fn opening(society: &Society, conv: &Conversation, npc: &Person, player: &Pe
         let _ = writeln!(
             s,
             "Open the conversation in 1-2 crisp sentences (under 28 words), without a greeting, still out of breath. Do not answer for the player."
+        );
+    } else if conv.overture.is_some() {
+        let _ = writeln!(
+            s,
+            "Open the conversation in 1-2 crisp sentences (under 24 words), as this person would, and end with something the player can answer. Do not answer for the player."
         );
     } else {
         let _ = writeln!(
@@ -1816,6 +1938,48 @@ mod tests {
     use super::*;
     use crate::culture::CultureKey;
     use crate::dialogue::reply::address;
+
+    #[test]
+    fn a_moment_begins_with_what_was_read_ahead_and_little_is_left() {
+        let mut s = Society::generate(7, Era::Medieval, CultureKey::RiverCurrent, 40, Lang::Id);
+        let player = s.add_player("Aru", crate::soul::Sex::Male, 27, crate::soul::Rank::Commoner, None);
+        // A neighbour; one of those who rule would be busy correcting the form.
+        let me = s.get(&player).unwrap();
+        let npc = s
+            .living()
+            .find(|p| p.id != player && p.age(s.date) >= 18 && s.courtly(p, me).is_none())
+            .unwrap()
+            .id
+            .clone();
+        let mut conv = Conversation::begin(&mut s, &npc, 0.0).unwrap();
+        let mut before = String::new();
+        for (i, line) in [
+            "Selamat pagi. Bagaimana kabarmu hari ini?",
+            "Hujannya deras sekali ya. Apa sawahmu aman?",
+            "Kenapa kamu bekerja sepagi ini?",
+            "Boleh aku bantu memperbaiki atap rumahmu besok?",
+            "Terima kasih sudah mau bicara.",
+            "Aku senang berteman denganmu.",
+            "Sampai jumpa.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let known = conv.ahead(&s);
+            let ready = conv.prepare(&s, line);
+            assert!(ready.moment.starts_with(&known), "{line}");
+            assert!(ready.moment[known.len()..].contains(line));
+            let left = ready.moment.len() - known.len();
+            assert!(left < 1900, "{left} letters to read for {line}");
+            // The talk itself only grows, until its beginning is dropped.
+            if (1..5).contains(&i) {
+                let talk = |t: &str| t.split("\n\n").next().unwrap().to_owned();
+                assert!(talk(&known).starts_with(&talk(&before)) || i == 1, "{known}");
+            }
+            before = known;
+            conv.commit(&mut s, ready, None);
+        }
+    }
 
     #[test]
     fn brief_enforces_concise_replies_and_includes_npc_background() {
@@ -2345,6 +2509,32 @@ mod tests {
             !prep.moment.contains("revisit their remembered talk"),
             "casual topic leaked during fresh murder trauma:\n{}",
             prep.moment
+        );
+    }
+
+    #[test]
+    fn dossier_does_not_match_short_player_name_inside_ordinary_words() {
+        let mut s = Society::generate(5, Era::Medieval, CultureKey::RiverCurrent, 10, Lang::En);
+        let player_id = s.add_player(
+            "Al",
+            crate::soul::Sex::Male,
+            25,
+            crate::soul::Rank::Commoner,
+            Some("farmer"),
+        );
+        let npc_id = s.living().find(|p| p.id != player_id).unwrap().id.clone();
+        let day = s.day;
+        s.get_mut(&npc_id).unwrap().thoughts.push(crate::person::Thought {
+            day,
+            en: "A final rural harvest looks calm.".into(),
+            id: "Panen pedesaan terakhir tampak tenang.".into(),
+        });
+        let npc = s.get(&npc_id).unwrap();
+        let player = s.get(&player_id).unwrap();
+        let text = dossier(&s, npc, player);
+        assert!(
+            !text.contains("Recent thoughts:"),
+            "short name matched substring inside ordinary words:\n{text}"
         );
     }
 }

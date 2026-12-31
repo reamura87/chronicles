@@ -59,6 +59,22 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
     } else if keys.just_pressed(KeyCode::F10) {
         view.survey=(view.survey+1)%6;
     }
+    // Reproducible scenery view for the existing automated screenshot run.
+    static SCENERY:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    if *SCENERY.get_or_init(||terrain::solo() && std::env::args().any(|a|a=="--capture-004")
+        && std::env::args().any(|a|a=="--scenery-004")) {view.survey=6;}
+    static FOREST:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    if *FOREST.get_or_init(||terrain::solo() && std::env::args().any(|a|a=="--capture-004")
+        && std::env::args().any(|a|a=="--forest-004")) {view.survey=7;}
+    static VISTA:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    if *VISTA.get_or_init(||terrain::solo() && std::env::args().any(|a|a=="--capture-004")
+        && std::env::args().any(|a|a=="--vista-004")) {view.survey=8;}
+    static COVERAGE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    if *COVERAGE.get_or_init(||terrain::solo() && std::env::args().any(|a|a=="--capture-004")
+        && std::env::args().any(|a|a=="--coverage-004")) {view.survey=9;}
+    static RANGE:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    if *RANGE.get_or_init(||terrain::solo() && std::env::args().any(|a|a=="--capture-004")
+        && std::env::args().any(|a|a=="--range-004")) {view.survey=10;}
     view.overview=mode==Mode::Iso && keys.pressed(KeyCode::F3);
     view.blink_preview=mode==Mode::Portrait && keys.pressed(KeyCode::KeyB);
     if mode!=Mode::Portrait {
@@ -122,7 +138,7 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
             view.yaw-=motion.delta.x*0.0026;
             tilt+=motion.delta.y*0.0021;
         }
-        view.pitch=(view.pitch+tilt).clamp(-0.22,1.15);
+        view.pitch=(view.pitch+tilt).clamp(-1.32,1.15);
     }
 }
 
@@ -149,6 +165,12 @@ fn boom(focus: Vec3, ray: Vec3, requested: f32) -> f32 {
 }
 
 impl View {
+    /// As if somebody had turned the wheel over a place, for photographs.
+    pub fn closer(&mut self,steps:f32,at:Vec2) {
+        let shot=self.shot();
+        self.framing[shot]=default();
+        self.framing[shot].scroll(steps,at,0.);
+    }
     fn shot(&self)->usize {
         if self.eye_detail {3} else if self.full_length {1} else if self.hair_panel {2} else {0}
     }
@@ -158,7 +180,7 @@ impl View {
             2=>(terrain::land().river(110.),110.),
             3=>(-55.,-21.),
             4=>(-18.,9.),
-            5=>(terrain::land().river(13.)-1.5,13.),
+            5|6=>(terrain::land().river(13.)-1.5,13.),
             _=>return None,
         };
         Some(Vec3::new(x,terrain::land().height(x,z)+if self.survey==1 {3.7} else {1.8},z))
@@ -187,14 +209,18 @@ pub fn sync((control,survey,cut,cinema,settings,mut held):(Res<direct::Control>,
     mut camera:Query<(&mut Transform,&mut Projection),water_view::mirror::MainCamera>,
 ) {
     let Ok((mut t,mut projection))=camera.single_mut() else {return};
-    let cam_far=settings.as_deref().map_or(1000.,settings::Settings::camera_far);
+    let cam_far=settings.as_deref().map_or(daylight::SKY_RADIUS+1000.,settings::Settings::camera_far);
     // A conversation takes the camera for its own shot. Its far plane stops
     // where its fog closes, so the world behind is not drawn at all.
     if let Some(c)=cut.as_deref() && let Some((shot,fov))=c.shot {
         *t=shot;
         match &mut *projection {
-            Projection::Perspective(p) => {p.fov=fov; p.far=c.far;}
-            other => *other=Projection::Perspective(PerspectiveProjection {fov,near:0.035,far:c.far,..default()}),
+            Projection::Perspective(p) => {
+                p.fov=fov;
+                p.far=c.far;
+                if let Some(near)=c.near {p.near=near;}
+            }
+            other => *other=Projection::Perspective(PerspectiveProjection {fov,near:c.near.unwrap_or(0.035),far:c.far,..default()}),
         }
         *held=true;
         return;
@@ -204,12 +230,63 @@ pub fn sync((control,survey,cut,cinema,settings,mut held):(Res<direct::Control>,
         *projection=Projection::Perspective(PerspectiveProjection {fov: 41_f32.to_radians(), near:0.035, ..default()});
     }
     if view.mode==Mode::Iso && !view.overview && view.survey==0 && survey.is_none()
-        && let Some((shot,fov))=cinema.and_then(|c|c.shot) {
+        && let Some((shot,fov,near))=cinema.and_then(|c|c.shot.map(|s|(s.0,s.1,c.past.max(0.05)))) {
         *t=shot;
         match &mut *projection {
-            Projection::Perspective(p)=>{p.fov=fov;p.near=0.05;p.far=cam_far;}
-            other=>*other=Projection::Perspective(PerspectiveProjection {fov,near:0.05,far:cam_far,..default()}),
+            Projection::Perspective(p)=>{p.fov=fov;p.near=near;p.far=cam_far;}
+            other=>*other=Projection::Perspective(PerspectiveProjection {fov,near,far:cam_far,..default()}),
         }
+        return;
+    }
+    if control.cave.is_none() && view.mode==Mode::Iso && highlands::filming() {
+        let g=control.global(rig.target.x.round() as i32,rig.target.z.round() as i32);
+        if let Some((shot,fov))=highlands::capture(&control,rig.target,g) {
+            *t=shot;
+            *projection=Projection::Perspective(PerspectiveProjection {fov,near:0.045,far:cam_far,..default()});
+            return;
+        }
+    }
+    if let Some(v)=control.cave && view.mode==Mode::Iso {
+        let center=rig.target+Vec3::Y*1.54;
+        let along=v.axis.as_vec2()*if v.level==1 {-1.} else {1.};
+        let ray=Vec3::new(along.x,-0.065,along.y).normalize();
+        let eye=control.cave_camera(center,center-ray*4.15);
+        *t=Transform::from_translation(eye).looking_to(ray,Vec3::Y);
+        *projection=Projection::Perspective(PerspectiveProjection {fov:1.15,near:0.035,far:cam_far,..default()});
+        return;
+    }
+    if view.survey==10 {
+        let inland= -terrain::land().geo().coast_dir;
+        let eye=rig.target+Vec3::Y*38.;
+        *t=Transform::from_translation(eye).looking_to(Vec3::new(inland.x,0.06,inland.y),Vec3::Y);
+        *projection=Projection::Perspective(PerspectiveProjection {fov:0.84,near:0.1,far:cam_far,..default()});
+        return;
+    }
+    if view.survey==9 {
+        // Look across the diagonal seam, including cells still being streamed.
+        let eye=rig.target+Vec3::Y*118.;
+        *t=Transform::from_translation(eye).looking_to(Vec3::new(1.,-0.70,-1.),Vec3::Y);
+        *projection=Projection::Perspective(PerspectiveProjection {fov:1.02,near:0.1,far:cam_far,..default()});
+        return;
+    }
+    if view.survey==8 {
+        let eye=rig.target+Vec3::Y*16.;
+        *t=Transform::from_translation(eye).looking_at(eye+Vec3::new(1.,0.08,-0.28),Vec3::Y);
+        *projection=Projection::Perspective(PerspectiveProjection {fov:0.94,near:0.05,far:cam_far,..default()});
+        return;
+    }
+    if view.survey==7 {
+        let eye=rig.target+Vec3::new(1.8,0.,2.1);
+        let eye=eye.with_y(control.earth.height(eye.x,eye.z)+1.18);
+        *t=Transform::from_translation(eye).looking_at(eye+Vec3::new(-0.58,0.16,-1.),Vec3::Y);
+        *projection=Projection::Perspective(PerspectiveProjection {fov:1.15,near:0.05,far:cam_far,..default()});
+        return;
+    }
+    if view.survey==6 && let Some(point)=view.landmark() {
+        let eye=point+Vec3::new(-2.6,0.,3.8);
+        let eye=eye.with_y(control.earth.height(eye.x,eye.z)+1.15);
+        *t=Transform::from_translation(eye).looking_at(point-Vec3::Y*0.89,Vec3::Y);
+        *projection=Projection::Perspective(PerspectiveProjection {fov:1.09,near:0.05,far:cam_far,..default()});
         return;
     }
     if view.mode==Mode::Iso {
@@ -269,14 +346,14 @@ pub fn sync((control,survey,cut,cinema,settings,mut held):(Res<direct::Control>,
         for i in 1..=32 {
             let d=limit*i as f32/32.;
             let p=focus+ray*d;
-            if p.y<control.floor(p.x,p.z,true)+0.18 {
+            if control.cave.is_none() && p.y<control.floor(p.x,p.z,true)+0.18 {
                 reach=(d-limit/32.).max(0.12);
                 break;
             }
         }
         reach
     };
-    let eye=focus+ray*reach;
+    let eye=control.cave_camera(focus,focus+ray*reach);
     let tangent=20.5_f32.to_radians().tan();
     let direction=basis_direction(lens.offset,tangent);
     *t=Transform::from_translation(eye).with_rotation(rotation*direction);
@@ -308,8 +385,8 @@ impl Backdrop {
             .iter().map(|&[x,y,_]| {
                 let far=Vec2::new(x/8.6,(y-0.5)/5.6).length();
                 let light=(-far*far).exp();
-                let floor=0.030*(-((y+4.6)/1.9).powi(2)).exp();
-                (Vec3::new(0.038,0.041,0.048)+Vec3::new(0.150,0.150,0.156)*light+floor).extend(1.).to_array()
+                let floor=0.012*(-((y+4.6)/1.9).powi(2)).exp();
+                (Vec3::new(0.0075,0.0080,0.0100)+Vec3::new(0.046,0.041,0.037)*light+floor).extend(1.).to_array()
             }).collect();
         m.insert_attribute(Mesh::ATTRIBUTE_COLOR,colors);
         m
@@ -335,11 +412,11 @@ pub fn lighting(view:Res<View>,cinema:Option<Res<cinema::Cinema>>,settings:Optio
         fog.falloff=FogFalloff::Linear {start,end};
     }
     lens.clear_color=if portrait {
-        ClearColorConfig::Custom(Color::srgb(0.20,0.21,0.225))
+        ClearColorConfig::Custom(Color::srgb(0.085,0.088,0.098))
     } else {ClearColorConfig::Default};
     if let Ok(id)=fill.single()
         && let Ok((mut light,mut transform))=lights.get_mut(id) {
-        light.illuminance=if portrait {1700.} else {0.};
+        light.illuminance=if portrait {820.} else {0.};
         transform.rotation=camera.rotation*Quat::from_rotation_y(0.40)*Quat::from_rotation_x(0.10);
     }
 }
@@ -361,7 +438,10 @@ impl CameraCull {
         view: &View,
         editor: Option<&studio::Editor>,
     ) -> Option<Self> {
-        if !matches!(camera.1, Projection::Perspective(_))
+        let Projection::Perspective(lens)=camera.1 else {return None;};
+        let forward=camera.0.forward();
+        // A steep lens includes ground behind the horizontal eye plane.
+        if forward.xz().length() <= (lens.fov*0.5).tan()*forward.y.abs()+0.05
             || view.portrait()
             || view.overview
             || view.survey != 0
@@ -391,7 +471,7 @@ impl CameraCull {
 /// While somebody is looked at closely all of the sun's shadow map goes to
 /// them, so that single strands of their hair cast shadows.
 #[allow(clippy::too_many_arguments)]
-pub fn shade(view:Res<View>, selection:Res<ResidentSelection>, camera:Query<&Transform,water_view::mirror::MainCamera>,
+pub fn shade(view:Res<View>, selection:Res<ResidentSelection>, camera:Query<(&Transform,&Projection),water_view::mirror::MainCamera>,
     roots:Query<(&ResidentVisual,&Transform)>,
     (settings, talk): (Option<Res<settings::Settings>>, Option<Res<talk::Talk>>),
     mut sun:Query<(&mut DirectionalLight,&mut CascadeShadowConfig),With<daylight::KeyLight>>,
@@ -401,7 +481,7 @@ pub fn shade(view:Res<View>, selection:Res<ResidentSelection>, camera:Query<&Tra
     let face=roots.iter().find(|(r,_)|r.0==active).map(|(_,t)|t.translation+Vec3::Y*1.6*t.scale.y);
     if let (true,Some(face),Ok(camera))=(view.portrait(),face,camera.single()) {
         if before.is_none() {*before=Some((light.shadow_depth_bias,config.clone()));}
-        let far=camera.translation.distance(face);
+        let far=camera.0.translation.distance(face);
         let bounds=vec![far+0.35,far+2.4];
         if config.bounds.len()!=2 || (config.bounds[0]-bounds[0]).abs()>0.005 {
             config.minimum_distance=(far-0.5).max(0.05);
@@ -417,13 +497,17 @@ pub fn shade(view:Res<View>, selection:Res<ResidentSelection>, camera:Query<&Tra
             let quality = settings
                 .as_deref()
                 .map_or(settings::LodQuality::Medium, |s| s.lod_quality);
-            let desired: &[f32] = match quality {
+            // Orthographic slices all cover the same screen area. Keep a single
+            // tight map around the play plane instead of drawing three passes.
+            let iso=matches!(camera.single(),Ok((_,Projection::Orthographic(_)))) && !view.overview;
+            let desired: &[f32] = if iso { &[52.] } else { match quality {
                 settings::LodQuality::Low => &[14.0, 48.0],
                 settings::LodQuality::Medium => &[12.0, 32.0, 72.0],
                 settings::LodQuality::High => &[14.0, 42.0, 105.0],
-            };
+                settings::LodQuality::Max => &[14.0, 46.0, 130.0],
+            }};
             if config.bounds.as_slice() != desired {
-                config.minimum_distance = 0.1;
+                config.minimum_distance = if iso { 10. } else { 0.1 };
                 config.overlap_proportion = 0.2;
                 config.bounds = desired.to_vec();
             }
@@ -450,11 +534,17 @@ pub fn hint(view:Res<View>, cinema:Option<Res<cinema::Cinema>>, mut hud:Query<&m
 
 pub fn isolate(view:Res<View>, selection:Res<ResidentSelection>,
     mut cameras:Query<&mut RenderLayers,water_view::mirror::MainCamera>,
+    mut lamps:Query<&mut RenderLayers,(With<daylight::KeyLight>,Without<Camera3d>)>,
     mut roots:Query<(&ResidentVisual,&mut Visibility,&figure::Pose)>) {
     // Props remain in the world. Only the inspection lens excludes them.
     let layers=RenderLayers::layer(usize::from(view.mode==Mode::Portrait));
     for mut camera in &mut cameras {
         if *camera!=layers { *camera=layers.clone(); }
+    }
+    // What is not in the picture throws no shade into it either.
+    let cast=if view.mode==Mode::Portrait {layers} else {RenderLayers::layer(0).with(1).with(landscape::SHADE)};
+    for mut lamp in &mut lamps {
+        if *lamp!=cast {*lamp=cast.clone();}
     }
     let inspected=direct::actor(selection.0);
     for (resident,mut visible,pose) in &mut roots {

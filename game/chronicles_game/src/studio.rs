@@ -3,6 +3,7 @@ use super::*;
 use chronicles_mind::dialogue::perform::Cue;
 use profile::{COUNT, Values};
 use std::collections::BTreeMap;
+mod gallery;
 mod generator;
 mod irises;
 mod life;
@@ -11,12 +12,18 @@ mod panel;
 mod sound;
 #[cfg(test)]
 mod tests;
+mod wardrobe;
+mod wheel;
+pub(super) use gallery::capture_sculpt;
 pub(super) use generator::capture_generator;
 pub use generator::{Generator, draw_generator, generate, spawn_generator};
 pub(super) use irises::capture_eyes;
 pub(super) use moves::Move;
 pub use panel::{draw, spawn};
 pub use sound::{Desk, capture_voice, draw_sound, listen, sound, spawn_sound};
+pub use wardrobe::{Design, Wardrobe, draw_wardrobe, keep, press, spawn_wardrobe};
+pub(crate) use wheel::{Host, build, height};
+pub use wheel::{Mixer, draw_wheel, mix, spawn_wheel};
 
 /// Render a repeatable comparison of face controls on the same resident.
 #[allow(clippy::too_many_arguments)]
@@ -444,6 +451,7 @@ pub(super) fn capture_portrait(
                     let mut v = cast.profiles[&id].sliders;
                     v[CUPID_BOW] = 50;
                     v[LIP_COLOUR] = [0, 17, 33, 50, 67, 83, 100][sample];
+                    editor.section(6);
                     editor.row = editor
                         .fields()
                         .iter()
@@ -536,38 +544,51 @@ impl<'de> serde::Deserialize<'de> for Edits {
         let saved = BTreeMap::<CharacterId, Vec<u8>>::deserialize(deserializer)?;
         let mut edits = Self::default();
         for (id, source) in saved {
-            if !matches!(
-                source.len(),
-                profile::LEGACY_COUNT
-                    | profile::BODY_COUNT
-                    | profile::FACE_COUNT
-                    | profile::CONTOUR_COUNT
-                    | profile::ORBIT_COUNT
-                    | profile::CORNER_COUNT
-                    | profile::LIP_FORM_COUNT
-                    | profile::TINT_COUNT
-                    | COUNT
-            ) || source.iter().any(|&v| v > 100)
-            {
-                return Err(D::Error::custom("invalid appearance"));
-            }
-            let mut values = [50; COUNT];
-            values[..source.len()].copy_from_slice(&source);
-            if source.len() == profile::LEGACY_COUNT {
-                values[6] = profile::cut_slot(profile::choice(source[6], 5));
-            }
-            if source.len() < profile::ORBIT_COUNT {
-                // Old saves may have an intermediate value between detents.
-                let shape = values[profile::EYE_SHAPE];
-                let previous = profile::choice(shape, 5) * 2;
-                if profile::choice(shape, profile::EYES.len()) != previous {
-                    values[profile::EYE_SHAPE] = profile::slot(previous, profile::EYES.len());
-                }
-            }
+            let values = revive(&source).ok_or_else(|| D::Error::custom("invalid appearance"))?;
             edits.0.insert(id, values);
         }
         Ok(edits)
     }
+}
+
+/// The looks in a save of any age, with everything that came later in its
+/// middle place. None if it was never such a list.
+fn revive(source: &[u8]) -> Option<Values> {
+    if !matches!(
+        source.len(),
+        profile::LEGACY_COUNT
+            | profile::BODY_COUNT
+            | profile::FACE_COUNT
+            | profile::CONTOUR_COUNT
+            | profile::ORBIT_COUNT
+            | profile::CORNER_COUNT
+            | profile::LIP_FORM_COUNT
+            | profile::TINT_COUNT
+            | profile::OUTFIT_COUNT
+            | profile::TONE_COUNT
+            | profile::DYED_COUNT
+            | profile::BEARD_COUNT
+            | profile::HEADWEAR_COUNT
+            | profile::DRESS_COUNT
+            | COUNT
+    ) || source.iter().any(|&v| v > 100)
+    {
+        return None;
+    }
+    let mut values = profile::neutral();
+    values[..source.len()].copy_from_slice(source);
+    if source.len() == profile::LEGACY_COUNT {
+        values[6] = profile::cut_slot(profile::choice(source[6], 5));
+    }
+    if source.len() < profile::ORBIT_COUNT {
+        // Old saves may have an intermediate value between detents.
+        let shape = values[profile::EYE_SHAPE];
+        let previous = profile::choice(shape, 5) * 2;
+        if profile::choice(shape, profile::EYES.len()) != previous {
+            values[profile::EYE_SHAPE] = profile::slot(previous, profile::EYES.len());
+        }
+    }
+    Some(values)
 }
 
 #[derive(Resource, Default)]
@@ -589,6 +610,8 @@ pub struct Editor {
     drag: Option<usize>,
     /// Which of the [`moves`] the person here goes through.
     movement: usize,
+    /// Whoever is here is a woman, and has no use for the rows of a beard.
+    woman: bool,
 }
 fn adult(session: &SimulationSession, folk: Option<&folk::Folk>, index: usize) -> bool {
     if index >= roster::len() {
@@ -611,7 +634,7 @@ fn adult(session: &SimulationSession, folk: Option<&folk::Folk>, index: usize) -
 
 impl Editor {
     pub(super) fn eye_detail(&self) -> bool {
-        self.open && self.section == 0 && !self.full && self.inspect
+        self.open && self.facial() && !self.full && self.inspect
     }
     /// Both panels own wheel input within their bounds, including the gaps between rows.
     pub(super) fn canvas_position(&self, window: &Window) -> Option<Vec2> {
@@ -623,7 +646,7 @@ impl Editor {
             if panel::Layout::new(Some(window)).contains(pos - panel::ORIGIN) {
                 return None;
             }
-            if self.section == 0 {
+            if self.facial() {
                 let right = generator::Layout::new(Some(window));
                 if right.contains(pos - right.origin()) {
                     return None;
@@ -631,6 +654,16 @@ impl Editor {
             }
         }
         Some(pos)
+    }
+    /// One of the pages that shape the face is open.
+    pub(super) fn facial(&self) -> bool {
+        panel::facial(self.section)
+    }
+    /// Open on the first page, for whoever is made for a new world.
+    pub(super) fn begin(&mut self) {
+        self.open = true;
+        self.expression = 0;
+        self.section(0);
     }
     pub(super) fn hair_panel(&self) -> bool {
         self.open && self.section == 2
@@ -655,7 +688,11 @@ impl Editor {
         self.wear((self.expression as i32 + by).rem_euclid(all) as usize);
     }
     fn fields(&self) -> &'static [usize] {
-        panel::SECTIONS[self.section].1
+        let all = panel::SECTIONS[self.section].1;
+        let beards = [profile::BEARD, profile::BEARD_LENGTH];
+        all.strip_suffix(&beards)
+            .filter(|_| self.woman)
+            .unwrap_or(all)
     }
     fn section(&mut self, n: usize) {
         self.section = n;
@@ -663,7 +700,8 @@ impl Editor {
         self.row = 0;
         self.drag = None;
         self.wheel = 0.;
-        self.full = n == 1 || n == 3 || n == 0 && self.expression != 0 && !self.close;
+        self.full = matches!(n, 1 | 3 | panel::DRESS)
+            || panel::facial(n) && self.expression != 0 && !self.close;
         if n == 2 {
             self.hide_hair = false;
         }
@@ -671,7 +709,7 @@ impl Editor {
     /// Everybody wears this face from now on. The first one brings the whole
     /// person into view, and the plain face goes back to the head.
     pub(crate) fn wear(&mut self, face: usize) {
-        if self.section == 0 && (face == 0) != (self.expression == 0) {
+        if self.facial() && (face == 0) != (self.expression == 0) {
             self.full = face != 0 && !self.close;
         }
         self.expression = face;
@@ -680,7 +718,7 @@ impl Editor {
     /// See the whole person or, beside the face's sliders, the face alone.
     fn frame(&mut self, full: bool) {
         self.full = full;
-        if self.section == 0 && self.expression != 0 {
+        if self.facial() && self.expression != 0 {
             self.close = !full;
         }
     }
@@ -713,7 +751,8 @@ pub fn closed(editor: Res<Editor>) -> bool {
 
 #[test]
 fn study_requires_a_known_adult_on_the_preview_date() {
-    let mut engine = SimulationEngine::new(GameDate::new(2026, 1, 1).unwrap(), terrain::land().0, 4);
+    let mut engine =
+        SimulationEngine::new(GameDate::new(2026, 1, 1).unwrap(), terrain::land().0, 4);
     for (i, day) in [2, 1].into_iter().enumerate() {
         engine
             .execute(SimulationCommand::AddCharacter(Character {
@@ -733,14 +772,44 @@ fn study_requires_a_known_adult_on_the_preview_date() {
 fn choice_count(i: usize) -> Option<usize> {
     match i {
         6 => Some(profile::CUTS.len()),
+        profile::MADE => Some(profile::MAKES.len()),
+        profile::TIE => Some(profile::TIES.len()),
         profile::TEXTURE => Some(profile::SKINS.len()),
         profile::EYE_SHAPE => Some(profile::EYES.len()),
         profile::LIP_SHAPE => Some(profile::LIP_SHAPES.len()),
         profile::IRIS => Some(profile::IRIS_STOPS),
         profile::BROW => Some(profile::BROWS.len()),
-        profile::OUTFIT => Some(profile::OUTFITS[0].len()),
+        profile::BEARD => Some(profile::BEARDS.len()),
+        profile::NOSE_SHAPE => Some(profile::NOSES.len()),
+        profile::SCAR => Some(profile::SCARS.len()),
+        profile::DYE_LOT => Some(profile::DYE_LOTS.len()),
         moves::FIELD => Some(moves::CHOICES),
-        _ => life::choices(i),
+        _ => profile::dress_stops(i).or_else(|| life::choices(i)),
+    }
+}
+
+/// Whoever moves a measure of the hair goes on from the cut they had, and
+/// whoever picks a ready cut has that.
+fn dressing(looks: &mut Values, before: &profile::Profile) {
+    let was = &before.sliders;
+    if looks[6] != was[6] {
+        looks[profile::MADE] = 50;
+    }
+    if looks[profile::NOSE_SHAPE] != was[profile::NOSE_SHAPE] {
+        profile::pick_nose(looks);
+    }
+    let own = profile::style(looks) == profile::OWN;
+    let moved = profile::DESIGN
+        .chain(profile::TRIM)
+        .filter(|&i| looks[i] != was[i]);
+    let moved: Vec<_> = moved.map(|i| (i, looks[i])).collect();
+    if before.style != profile::OWN && (own || !moved.is_empty()) {
+        looks[profile::MADE] = 0;
+        looks[profile::DESIGN].copy_from_slice(&profile::like(before.style as usize));
+        looks[profile::TRIM].copy_from_slice(&profile::trimmed(before.style.into()));
+        for (i, value) in moved {
+            looks[i] = value;
+        }
     }
 }
 
@@ -769,7 +838,10 @@ pub fn input(
     mouse: Option<Res<ButtonInput<MouseButton>>>,
     windows: Query<&Window>,
     time: Res<Time>,
-    (settings, creation): (Option<Res<settings::Settings>>, Option<Res<creation::Creation>>),
+    (settings, creation): (
+        Option<Res<settings::Settings>>,
+        Option<Res<creation::Creation>>,
+    ),
     mut editor: ResMut<Editor>,
     mut selection: ResMut<ResidentSelection>,
     cast: Res<figure::Cast>,
@@ -778,9 +850,7 @@ pub fn input(
     mut folk: Option<ResMut<folk::Folk>>,
     scroll: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
 ) {
-    if settings.as_deref().is_some_and(|s| s.open)
-        || creation.as_deref().is_some_and(|c| c.open)
-    {
+    if settings.as_deref().is_some_and(|s| s.open) || creation.as_deref().is_some_and(|c| c.open) {
         return;
     }
     let count = roster::len().max(1);
@@ -804,6 +874,19 @@ pub fn input(
     if !editor.open {
         return;
     }
+    // Nobody who is not of age stands here.
+    if let Some(f) = &folk {
+        let grown = f.grown_from(selection.0, count);
+        if grown != selection.0 {
+            selection.0 = grown;
+        }
+    }
+    let here = cast.profiles.get(&direct::actor(selection.0));
+    let woman = here.is_some_and(|p| !p.broad);
+    if woman != editor.woman {
+        editor.woman = woman;
+        (editor.first, editor.row, editor.drag) = (0, 0, None);
+    }
     let dt = time.delta_secs().min(0.1);
     if keys.just_pressed(KeyCode::KeyW) {
         editor.gust_timer = 1.4;
@@ -814,6 +897,9 @@ pub fn input(
     if keys.just_pressed(KeyCode::Tab) {
         editor.anatomy = None;
         selection.0 = (selection.0 + 1) % count;
+        if let Some(f) = &folk {
+            selection.0 = f.grown_from(selection.0, count);
+        }
         editor.drag = None;
         return;
     }
@@ -877,8 +963,9 @@ pub fn input(
     let page = i32::from(keys.just_pressed(KeyCode::PageDown))
         - i32::from(keys.just_pressed(KeyCode::PageUp));
     if page != 0 {
-        let next = (editor.section as i32 + page).rem_euclid(panel::SECTIONS.len() as i32);
-        editor.section(next as usize);
+        let at = panel::ORDER.iter().position(|&s| s == editor.section);
+        let next = (at.unwrap_or(0) as i32 + page).rem_euclid(panel::ORDER.len() as i32);
+        editor.section(panel::ORDER[next as usize]);
     }
     let rows = layout.rows;
     editor.scroll(0, rows);
@@ -944,6 +1031,38 @@ pub fn input(
         }
     }
     editor.movement = profile::choice(values.movement, moves::CHOICES);
+    dressing(&mut values.looks, p);
+    if editor.facial() && keys.just_pressed(KeyCode::KeyT) {
+        // The page that is open by chance, most of it not far from the middle.
+        let chance = time.elapsed().as_nanos() as u64 ^ p.seed;
+        for &i in editor.fields() {
+            let some = |k| chronicles_motion::math::unit(chance, (i * 4 + k) as u64);
+            values.looks[i] = match (i, choice_count(i)) {
+                // What they do with the mouth just now is no part of the face.
+                (14 | 15, _) => continue,
+                // Few have a scar, or paint on their face.
+                (profile::SCAR, _) if some(1) > 0.2 => 0,
+                (profile::PAINT | profile::LID_PAINT, _) if some(1) > 0.2 => 50,
+                (_, Some(n)) => profile::slot((some(0) * n as f32) as usize % n, n),
+                _ => (100. * (some(0) + some(1) + some(2)) / 3.).round() as u8,
+            };
+        }
+    }
+    if editor.hair_panel() && keys.just_pressed(KeyCode::KeyR) {
+        // Another design by chance. The colour stays.
+        let chance = time.elapsed().as_nanos() as u64 ^ p.seed;
+        let made = profile::born(
+            |k| {
+                let mut x = chance ^ k.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                (x >> 40) as f32 / 16_777_216.
+            },
+            p.broad,
+        );
+        values.looks[profile::MADE] = 0;
+        values.looks[profile::DESIGN].copy_from_slice(&made);
+    }
     if values.looks != p.sliders {
         edits.0.insert(id, values.looks);
     }
@@ -968,6 +1087,7 @@ pub(super) fn capture_studio(
     mut frame: Local<u32>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut selection: ResMut<ResidentSelection>,
+    mut editor: ResMut<Editor>,
     mut exit: EventWriter<AppExit>,
     mut last: Local<Option<KeyCode>>,
 ) {
@@ -982,7 +1102,16 @@ pub(super) fn capture_studio(
             selection.0 = 1;
             Some(F2)
         }
-        122 | 174 => Some(PageDown),
+        // The body, the skin, the hair and the clothes.
+        n @ (122 | 167 | 174 | 274) => {
+            editor.section(match n {
+                122 => 1,
+                167 => 10,
+                174 => 2,
+                _ => panel::DRESS,
+            });
+            None
+        }
         124 | 128 | 132 | 136 | 140 | 144 | 146 | 148 | 150 | 152 | 154 => Some(ArrowDown),
         126 | 130 | 134 | 138 | 142 | 176 | 178 | 180 | 208 | 230 | 250 => Some(ArrowRight),
         182 => {
@@ -1022,10 +1151,12 @@ pub(super) fn capture_studio(
         116 => "face",
         141 => "body",
         165 => "scroll",
+        172 => "skin",
         204 => "cut-1",
         226 => "cut-2",
         245 => "cut-3",
         273 => "cut-4",
+        279 => "dress",
         320 => "return",
         _ => return,
     };
@@ -1033,6 +1164,95 @@ pub(super) fn capture_studio(
     commands
         .spawn(Screenshot::primary_window())
         .observe(save_to_disk(format!("target/studio-preview/{name}.png")));
+}
+
+/// Three designs made by hand and others by chance, from the front, the side
+/// and behind: `--capture-hair --designs`.
+fn lineup(
+    commands: &mut Commands,
+    frame: u32,
+    (keys, selection): (&mut ButtonInput<KeyCode>, &mut ResidentSelection),
+    (edits, cast): (&mut Edits, &figure::Cast),
+    exit: &mut EventWriter<AppExit>,
+) {
+    use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+    // Colour and tone, then the design.
+    const MADE: [(usize, [u8; 2], profile::Design); 9] = [
+        (0, [100, 4], [62, 88, 95, 27, 16, 55, 6, 62, 14, 34, 85, 0]),
+        (1, [100, 40], [55, 8, 40, 60, 90, 45, 14, 74, 6, 30, 75, 14]),
+        (0, [62, 10], [42, 74, 30, 92, 96, 90, 6, 66, 24, 62, 60, 0]),
+        (1, [55, 80], [38, 12, 40, 78, 84, 60, 80, 60, 6, 45, 60, 0]),
+        (
+            0,
+            [22, 40],
+            [40, 55, 40, 30, 30, 70, 100, 60, 20, 35, 50, 0],
+        ),
+        (1, [30, 50], [30, 60, 60, 34, 80, 30, 25, 60, 6, 40, 60, 29]),
+        (0, [10, 50], [60, 10, 40, 30, 60, 40, 15, 60, 6, 40, 50, 71]),
+        (1, [75, 60], [50, 62, 20, 45, 76, 30, 20, 60, 6, 40, 60, 57]),
+        (0, [40, 30], [30, 40, 60, 40, 66, 50, 30, 60, 6, 40, 60, 43]),
+    ];
+    const EACH: u32 = 12;
+    const COUNT: u32 = 12;
+    const TURN: u32 = 46;
+    const PASS: u32 = EACH * COUNT + TURN;
+    if frame == 2 {
+        keys.press(KeyCode::F2);
+        keys.press(KeyCode::Insert);
+    } else if frame == 3 {
+        keys.release(KeyCode::F2);
+        keys.release(KeyCode::Insert);
+    }
+    let Some(now) = frame.checked_sub(70) else {
+        return;
+    };
+    let (pass, at) = (now / PASS, now % PASS);
+    if pass == 3 {
+        exit.write(AppExit::Success);
+        return;
+    }
+    if at >= EACH * COUNT {
+        match at - EACH * COUNT {
+            0 => keys.press(KeyCode::KeyA),
+            t if t == [22, 40, 1][pass as usize] => keys.release(KeyCode::KeyA),
+            _ => {}
+        }
+        return;
+    }
+    let sample = at / EACH;
+    let made = MADE.get(sample as usize);
+    let who = made.map_or(sample as usize % 2, |m| m.0);
+    if at % EACH == 0 {
+        selection.0 = who;
+        let id = direct::actor(who);
+        let mut v = cast.profiles[&id].sliders;
+        v[profile::MADE] = 0;
+        let design = if let Some((_, colour, design)) = made {
+            [v[7], v[profile::TONE]] = *colour;
+            *design
+        } else {
+            let r = |k: u64| {
+                let mut x =
+                    (u64::from(sample) + 11).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (k << 17);
+                x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                ((x ^ (x >> 31)) >> 40) as f32 / 16_777_216.
+            };
+            v[7] = (90. * r(90)) as u8;
+            v[profile::TONE] = (100. * r(91)) as u8;
+            profile::born(r, who == 0)
+        };
+        v[profile::DESIGN].copy_from_slice(&design);
+        edits.0.insert(id, v);
+    } else if at % EACH == EACH - 2 {
+        let _ = std::fs::create_dir_all("target/hair-preview");
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(format!(
+                "target/hair-preview/{}-{sample:02}.png",
+                ["front", "side", "back"][pass as usize]
+            )));
+    }
 }
 
 /// Exercise the normal studio controls with a fixed step. Save screenshots
@@ -1043,10 +1263,21 @@ pub(super) fn capture_hair(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut selection: ResMut<ResidentSelection>,
     mut editor: ResMut<Editor>,
+    (mut edits, cast): (ResMut<Edits>, Res<figure::Cast>),
     mut exit: EventWriter<AppExit>,
 ) {
     use bevy::render::view::screenshot::{Screenshot, save_to_disk};
     *frame += 1;
+    if std::env::args().any(|arg| arg == "--designs") {
+        lineup(
+            &mut commands,
+            *frame,
+            (&mut keys, &mut selection),
+            (&mut edits, &cast),
+            &mut exit,
+        );
+        return;
+    }
     if std::env::args().any(|arg| arg == "--capture-body") {
         // Everybody is photographed in the same posture.
         editor.movement = 1;

@@ -15,6 +15,7 @@ use super::{
     spell,
     strain::Strain,
     stream::{Compressor, Meter, Script, limit},
+    timbre::{self, Timbre},
 };
 use chronicles_motion::math::unit;
 use chronicles_speech::{self as model, Feeling};
@@ -145,46 +146,95 @@ pub(super) struct Blend {
     /// The part each voice of their sex has in it. Sums to one, but a part
     /// may be a little less than nothing: away from that voice.
     share: [f32; 5],
+    /// Another mixture, for some rows of the voice's table, and which.
+    other: [f32; 5],
+    rows: u64,
+    /// Whose rhythm they speak in.
+    beat: [f32; 5],
     /// Larger and smaller people: pitch and throat together.
     tune: f32,
+    /// How fast they speak, and how much of the way they have at ease.
+    haste: f32,
+    ease: f32,
+    /// A feeling that never quite leaves their voice: somebody cheerful, or
+    /// gruff, or plaintive.
+    habit: (Feeling, f32),
+    old: f32,
 }
 
 impl Blend {
     pub(super) fn of(speaker: &Speaker) -> Self {
-        let low = speaker.seed >> 63 != 0;
+        // The voice of a boy breaks at about fourteen. Before that he speaks
+        // as high as a girl.
+        let man = speaker.seed >> 63 != 0;
+        let low = man && speaker.age >= 14.;
         let mut rng = DeterministicRng::from_key(speaker.seed, b"npc.voice.blend");
         let mut draw = || rng.next_f64() as f32;
         // Whoever has a high voice in the other engines has one here too.
-        let (middle, wide) = if low { (116_f32, 0.29) } else { (234., 0.20) };
+        let (middle, wide) = if man { (116_f32, 0.29) } else { (234., 0.20) };
         let place = ((speaker.base / middle).ln() / wide).clamp(-1., 1.);
         let voices = &HEARD[usize::from(low)];
         let mean = voices.iter().map(|v| v[0].ln()).sum::<f32>() / 5.;
-        let mut share = voices.map(|v| {
-            let own = -(-draw().clamp(1e-4, 0.9999).ln()).ln();
-            (0.8 * own + 10. * place * (v[0].ln() - mean)).exp()
-        });
-        let sum: f32 = share.iter().sum();
-        // Most people are not in the middle of all the others.
-        for s in &mut share {
-            *s = 0.2 + 1.6 * (*s / sum - 0.2);
-        }
-        let steps = place + 0.5 * (2. * draw() - 1.);
+        let mut mixture = |far: f32| {
+            let mut share = voices.map(|v| {
+                let own = -(-draw().clamp(1e-4, 0.9999).ln()).ln();
+                (0.8 * own + 10. * place * (v[0].ln() - mean)).exp()
+            });
+            let sum: f32 = share.iter().sum();
+            // Most people are not in the middle of all the others.
+            for s in &mut share {
+                *s = 0.2 + far * (*s / sum - 0.2);
+            }
+            share
+        };
+        let (share, other, beat) = (mixture(1.6), mixture(1.6), mixture(1.5));
+        let rows = DeterministicRng::from_key(speaker.seed, b"npc.voice.rows").next_u64();
+        let old = timbre::old(speaker);
+        // Women's voices sink with the years, and men's rise a little.
+        let years = if low { 0.8 } else { -1.6 } * old;
+        // A child is smaller, and so is the throat.
+        let young = ((18. - speaker.age) / if low { 4. } else { 13. }).clamp(0., 1.);
+        let steps = 1.6 * place + 0.9 * (2. * draw() - 1.) + years + if low { 2.5 } else { 4.8 } * young;
+        use Feeling::*;
+        let habits = [Joy, Sorrow, Anger, Surprise, Ease];
+        let habit = habits[(draw() * 5.).min(4.) as usize];
         Self {
             low,
             share,
+            other,
+            rows,
+            beat,
             tune: (steps / 12.).exp2(),
+            haste: speaker.duration.powf(-2.8).clamp(0.8, 1.24) * (1. - 0.13 * old),
+            ease: 0.3 + 0.4 * draw(),
+            habit: (habit, 0.30 * draw()),
+            old,
         }
+    }
+
+    /// The table of numbers their voice is made from, before any feeling.
+    fn voice(&self, voices: &[model::Voice], share: [f32; 5]) -> model::Voice {
+        let of = |share: [f32; 5]| model::Voice::mix(voices.iter().zip(share));
+        let mut own = of(share);
+        own.graft(&of(self.other), |row| self.rows >> (row % 64) & 1 != 0);
+        own.keep_time(&of(self.beat));
+        own
+    }
+
+    /// Both mixtures together.
+    fn whole(&self) -> [f32; 5] {
+        std::array::from_fn(|i| 0.5 * (self.share[i] + self.other[i]))
     }
 
     fn heard(&self, i: usize) -> f32 {
         let voices = &HEARD[usize::from(self.low)];
-        self.share.iter().zip(voices).map(|(s, v)| s * v[i]).sum()
+        self.whole().iter().zip(voices).map(|(s, v)| s * v[i]).sum()
     }
 
     pub(super) fn hertz(&self) -> f32 {
         let voices = &HEARD[usize::from(self.low)];
         let ln: f32 = self
-            .share
+            .whole()
             .iter()
             .zip(voices)
             .map(|(s, v)| s * v[0].ln())
@@ -200,7 +250,10 @@ impl Blend {
             ("Brightness", share(self.heard(1))),
             ("Warmth", share(self.heard(2))),
             ("Liveliness", share(self.heard(3))),
-            ("Pace", share((1.11 - speaker.duration) / 0.22)),
+            (
+                "Pace",
+                share((1.11 - speaker.duration) / 0.22 - 0.4 * self.old),
+            ),
         ]
     }
 
@@ -228,12 +281,13 @@ impl Blend {
     }
 }
 
-/// What the feelings that were learned from actors have in this one.
-fn feelings(cue: Cue, strength: f32) -> [(Feeling, f32); 3] {
+/// What the feelings that were learned from actors have in this one. Nobody
+/// who talks is quite without a manner: `ease` is how much of it is theirs.
+fn feelings(cue: Cue, strength: f32, ease: f32) -> [(Feeling, f32); 3] {
     use Cue::*;
     use Feeling::*;
     let k = strength.clamp(0., 1.);
-    let of = |a, x, b, y| [(a, x * k), (b, y * k), (Ease, EASE * (1. - k))];
+    let of = |a, x, b, y| [(a, x * k), (b, y * k), (Ease, ease * (1. - k))];
     match cue {
         Smile | Grateful | Proud => of(Joy, 0.9, Surprise, 0.),
         Laugh => of(Joy, 0.75, Surprise, 0.),
@@ -255,12 +309,9 @@ fn feelings(cue: Cue, strength: f32) -> [(Feeling, f32); 3] {
         Surprised => of(Surprise, 1., Joy, 0.),
         Curious => of(Surprise, 0.35, Ease, 0.3),
         Pain => of(Fear, 0.65, Anger, 0.45),
-        _ => of(Ease, EASE, Sorrow, 0.),
+        _ => of(Ease, ease, Sorrow, 0.),
     }
 }
-
-/// Nobody who talks is quite without a manner.
-const EASE: f32 = 0.5;
 
 /// Whether a feeling breaks up what is said, and how much longer the silences
 /// are. The model hardly pauses. Actors are silent for a twelfth of the time
@@ -406,6 +457,7 @@ pub(super) struct Human {
     ear: Ear,
     shown: f32,
     strain: Strain,
+    timbre: Timbre,
     /// The pain that whoever wrote the line knows of.
     hurt: f32,
 }
@@ -431,7 +483,7 @@ impl Human {
             mouth: Mouth::new(*speaker),
             // The game counts letters by the clock; a person hardly hurries
             // twice as much for twice the number.
-            pace: (pace / 38.).powf(0.45).clamp(0.85, 1.15) / speaker.duration,
+            pace: (pace / 38.).powf(0.45).clamp(0.85, 1.15) * blend.haste,
             seed: speaker.seed,
             making: None,
             sound: VecDeque::with_capacity(OUT * 2),
@@ -446,6 +498,7 @@ impl Human {
             ear: Ear::new(blend.hertz()),
             shown: at as f32,
             strain: Strain::new(speaker.seed, blend.hertz()),
+            timbre: Timbre::of(speaker),
             hurt: 0.,
         }
     }
@@ -524,7 +577,7 @@ impl Human {
             0.
         };
         let hurt = self.hurt.max(pain);
-        self.strain.set(hurt);
+        self.strain.set(hurt.max(self.timbre.rasp));
         let (cue, strength, _) = phrase.cue;
         let low = self.blend.low;
         let first = if low { 5 } else { 0 };
@@ -546,10 +599,15 @@ impl Human {
         let pace = 1.05 * haste * self.pace / m.tempo.powf(tempo) / tune / (1. + 0.10 * hurt);
         let key = DeterministicRng::from_key(self.seed, phrase.text.as_bytes()).next_u64();
         let speech = with(|engine| {
-            let voices = engine.voices()[first..].iter().zip(shares);
-            let felt = feelings(cue, strength);
-            let felt = acts.map(|a| felt.map(|(f, share)| (a.of(f, low), share)));
-            let voice = model::Voice::mix(voices.chain(felt.into_iter().flatten()));
+            let own = self.blend.voice(&engine.voices()[first..first + 5], shares);
+            let felt = feelings(cue, strength, self.blend.ease);
+            // What they are always like is heard when nothing stirs them.
+            let (habit, much) = self.blend.habit;
+            let felt = felt
+                .into_iter()
+                .chain([(habit, much * (1. - strength.min(1.)))]);
+            let felt = felt.filter_map(|(f, share)| Some((acts?.of(f, low), share)));
+            let voice = model::Voice::mix(std::iter::once((&own, 1.)).chain(felt));
             engine.begin(&phrase.text, &voice, pace, key)
         })?;
         let each = self.step * speech.frames() as f32;
@@ -746,7 +804,8 @@ impl Human {
             .unwrap_or(((m.ends.1 * RATE) as usize).min(m.raw.len()));
         let step = f64::from(RATE) / OUT as f64 * f64::from(m.tune);
         let start = f64::from(m.begun.unwrap_or(0.)) * f64::from(RATE);
-        let shake = m.phrase.manner.tremor;
+        // So do the years.
+        let shake = m.phrase.manner.tremor.max(0.3 * self.blend.old);
         let shape = kernel();
         while (m.read as usize) + TAPS / 2 < end || m.end.is_some() && (m.read as usize) < end {
             let at = m.read;
@@ -761,6 +820,7 @@ impl Human {
             } else {
                 0.
             };
+            x = self.timbre.pass(x);
             x *= m.gain * (1. - 0.10 * shake * (1. + sway));
             x = self.strain.pass(x);
             let push = 1. + 0.45 * self.strain.much();
@@ -879,7 +939,7 @@ impl Human {
             Break::Full | Break::Shout | Break::Question => 0.30,
             Break::Trail => 0.48,
         } * p.manner.pause
-            * self.speech.speaker.pause
+            * self.speech.speaker.pause.powf(1.8)
             * acting()
                 .and_then(|_| broken(p.cue.0, p.cue.1))
                 .unwrap_or(1.);
@@ -1253,7 +1313,18 @@ mod tests {
                 assert_eq!(blend, Blend::of(&speaker));
                 assert_ne!(blend, Blend::of(&Speaker::numbered(n + 1, low)));
                 assert!((blend.share.iter().sum::<f32>() - 1.).abs() < 1e-3);
-                assert!(blend.share.iter().all(|s| (-0.2..1.5).contains(s)));
+                for share in [blend.share, blend.other, blend.beat] {
+                    assert!((share.iter().sum::<f32>() - 1.).abs() < 1e-3);
+                    assert!(share.iter().all(|s| (-0.2..1.5).contains(s)));
+                }
+                // Both mixtures are heard, whoever it is.
+                let rows = (blend.rows & ((1 << 50) - 1)).count_ones();
+                assert!((8..=42).contains(&rows), "{rows}");
+                // The years take a voice further along the same way.
+                let aged = Blend::of(&speaker.aged(78.));
+                assert_eq!(aged.share, blend.share);
+                assert_eq!(aged.hertz() > blend.hertz(), low);
+                assert!(aged.haste < blend.haste);
                 for cue in Cue::ALL {
                     let mood = blend.mood(cue, 1.);
                     assert!((mood.iter().sum::<f32>() - 1.).abs() < 1e-3, "{cue:?}");
@@ -1300,7 +1371,7 @@ mod tests {
     fn feelings_are_never_acted_beyond_what_stays_clear() {
         for cue in Cue::ALL {
             for k in [0., 0.5, 1.] {
-                let all: f32 = feelings(cue, k).iter().map(|f| f.1).sum();
+                let all: f32 = feelings(cue, k, 0.7).iter().map(|f| f.1).sum();
                 assert!((0.2..=1.41).contains(&all), "{cue:?} {k}: {all}");
             }
         }

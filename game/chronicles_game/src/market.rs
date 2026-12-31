@@ -23,6 +23,8 @@ pub(super) struct Player {
     pub index: usize,
     pub trip: super::travel::Trip,
     pub feedback: String,
+    /// The market is closed.
+    pub closed: bool,
 }
 
 pub(super) fn start(engine: &mut SimulationEngine) {
@@ -48,7 +50,16 @@ pub(super) fn start(engine: &mut SimulationEngine) {
         let kind = ResourceKind::Food;
         needs::order(engine, ResourceAction::Restock { position, kind, quantity: 4 });
         needs::order(engine, ResourceAction::Collect { character: vendor.clone(), position, kind, quantity: 4 });
-        needs::order(engine, ResourceAction::ListFood { seller: vendor, quantity: 3, price: 3, radius: 100 });
+        use chronicles_core::harvest::stall::Ware;
+        use chronicles_sim::caravan::commerce::HOME;
+        let seed = roster::world_seed();
+        let price = if roster::is_procedural() && crate::realm::folded(seed) {
+            crate::planet::atlas::journal::caravan::opening_market(seed, HOME)
+                .map_or(Ware::MEAL, |depot| depot.price(Ware::Food, 0))
+        } else {
+            Ware::MEAL
+        };
+        needs::order(engine, ResourceAction::ListFood { seller: vendor, quantity: 3, price, radius: 100 });
     }
 }
 
@@ -71,7 +82,7 @@ fn quote<'a>(engine: &SimulationEngine, seller: &'a CharacterId) -> Option<Known
 /// Only the farmer knows the garden. Other residents still plan water and
 /// rest visits, but cannot bypass the market through a free food fixture.
 pub(super) fn include_food(
-    engine: &mut SimulationEngine, index: usize, player: usize, garden: NeedSite,
+    engine: &mut SimulationEngine, index: usize, player: usize, garden: NeedSite, open: bool,
 ) -> bool {
     if index == player {
         return false;
@@ -81,7 +92,7 @@ pub(super) fn include_food(
         return false;
     }
     let Some(seller) = vendor_id() else { return false };
-    let offer = quote(engine, &seller);
+    let offer = quote(engine, &seller).filter(|_| open);
     let role = role_of(index);
     let harvest = role == FoodRole::Farmer && engine.world().resources.available(&garden);
     match engine.meal_choice(&actor, role, harvest, offer) {
@@ -124,6 +135,10 @@ pub(super) fn input(
     }
     if super::travel::keys(&keyboard, engine, &mut player, selection.0) { return; }
     let buy = keyboard.just_pressed(KeyCode::KeyM);
+    if buy && player.closed {
+        player.feedback = "Market is closed".into();
+        return;
+    }
     if !buy && !keyboard.just_pressed(KeyCode::KeyC) {
         return;
     }

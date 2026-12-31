@@ -20,6 +20,11 @@ macro_rules! string_id {
     };
 }
 
+/// Seeded habitat slot. Independent of the order in which a client loads meshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AnimalId(pub u64);
+
 string_id!(CharacterId);
 string_id!(EventId);
 string_id!(BeliefId);

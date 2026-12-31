@@ -14,7 +14,7 @@
 //!
 //! Facets and adaptations are drawn once, keyed by the person, so they never
 //! change on reload. Experience changes dreads, composure and the story.
-use crate::culture::{FaithForm, culture, faith};
+use crate::culture::{FaithForm, faith};
 use crate::lang::{Bi, Lang};
 use crate::nature::Hazard;
 use crate::person::Person;
@@ -509,7 +509,7 @@ impl Psyche {
         let facets = Facets::derive(seed, key, &p.traits, rules.facet_spread);
         let f = |x: Facet| facets.get(x);
         let v = &p.values;
-        let c = culture(p.culture);
+        let c = p.customs();
         let secular = faith(p.faith).form == FaithForm::Secular;
 
         let own = p.traits.conscientiousness * 0.3

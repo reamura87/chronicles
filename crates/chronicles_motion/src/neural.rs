@@ -211,7 +211,14 @@ impl BodyIntent {
             Act::ChopTree => Self { valence: 0.05, arousal: 0.78, dominance: 0.62, openness: 0.55, toward: 0.42, reach: 0.78, height: 0.25, tempo: 1.38, symmetry: 0.65, tension: 0.80, ..Self::neutral() },
             Act::LimbTree => Self { valence: 0.05, arousal: 0.62, dominance: 0.35, openness: 0.35, toward: 0.55, reach: 0.66, height: -0.42, tempo: 1.18, symmetry: 0.60, tension: 0.68, ..Self::neutral() },
             Act::SplitLog => Self { valence: 0.05, arousal: 0.82, dominance: 0.70, openness: 0.40, toward: 0.48, reach: 0.82, height: 0.45, tempo: 1.42, symmetry: 0.88, tension: 0.84, ..Self::neutral() },
+            Act::Mine => Self { valence: 0.05, arousal: 0.80, dominance: 0.66, openness: 0.40, toward: 0.50, reach: 0.80, height: 0.30, tempo: 1.40, symmetry: 0.80, tension: 0.84, ..Self::neutral() },
+            Act::Guard | Act::Slash | Act::Backslash | Act::Thrust | Act::Parry | Act::Deflect | Act::Rebound | Act::Reel | Act::DrawSword | Act::Sheathe => Self { valence: -0.10, arousal: 0.86, dominance: 0.60, openness: 0.20, toward: 0.40, reach: 0.70, height: 0.20, tempo: 1.45, symmetry: -0.40, tension: 0.80, ..Self::neutral() },
+            Act::Gather => Self { valence: 0.12, arousal: 0.32, dominance: 0.05, openness: 0.10, toward: 0.55, reach: 0.60, height: -0.60, tempo: 0.90, symmetry: -0.40, tension: 0.22, ..Self::neutral() },
             Act::DragLog => Self { valence: -0.05, arousal: 0.52, dominance: 0.30, openness: -0.15, toward: 0.55, reach: 0.40, height: -0.22, tempo: 0.72, symmetry: 0.85, tension: 0.74, ..Self::neutral() },
+            Act::Lift | Act::PutDown => Self { arousal: 0.50, dominance: 0.20, toward: 0.50, reach: 0.60, height: -0.55, tempo: 0.85, symmetry: 0.90, tension: 0.60, ..Self::neutral() },
+            Act::Carry => Self { arousal: 0.42, dominance: 0.20, toward: 0.25, reach: 0.40, height: 0.0, tempo: 0.80, symmetry: 0.92, tension: 0.55, ..Self::neutral() },
+            Act::Shoulder => Self { arousal: 0.42, dominance: 0.25, toward: 0.15, reach: 0.45, height: 0.50, tempo: 0.80, symmetry: -0.70, tension: 0.55, ..Self::neutral() },
+            Act::Browse => Self { valence: 0.20, arousal: 0.30, openness: 0.15, toward: 0.45, reach: 0.60, height: -0.05, tempo: 0.80, symmetry: -0.45, tension: 0.15, ..Self::neutral() },
             Act::Tell => Self { valence: 0.12, arousal: 0.52, dominance: 0.20, openness: 0.48, toward: 0.24, reach: 0.58, height: 0.16, tempo: 1.08, symmetry: 0.15, tension: 0.24, ..Self::neutral() },
         };
         // Modulate by strength & mood context so variations occupy a continuous manifold.
@@ -1366,6 +1373,11 @@ impl NeuralStepper {
         }
     }
 
+    /// Whether anything of it still shows.
+    pub fn shows(&self) -> bool {
+        self.initialized && self.weight > 0.012
+    }
+
     pub fn reset(&mut self) {
         self.initialized = false;
         self.weight = 0.0;
@@ -1572,6 +1584,11 @@ fn decode_into_aim(
     // smoothly blended across idle <-> talking via `talk_blend` with minimal accents.
     let talk_k = (0.30 * f32::from(drive.talking) + 0.50 * intent.reach + 0.30 * beat).clamp(0.0, 1.0);
     for side in 0..2 {
+        if matches!(aim.hands[side], Hold::On(_)) {
+            // A hand on the hip, behind the back or at the chin has a place
+            // to be. Only arms that hang are led.
+            continue;
+        }
         let sx = bone::sign(side);
         let sym_gain = if side == 0 {
             (1.0 - 0.30 * intent.symmetry).clamp(0.50, 1.12)
@@ -1853,8 +1870,9 @@ mod tests {
                     }
                     prev_wrists[side] = wrist_at;
                     let hand_rel = inv_chest * (wrist_at - chest.at);
+                    // Who stands about in silence may well fold them there.
                     assert!(
-                        hand_rel.z > -0.05,
+                        ei == 3 || hand_rel.z > -0.05,
                         "hand behind back at intent {ei} frame {frame} side {side}: z={:.3}",
                         hand_rel.z
                     );

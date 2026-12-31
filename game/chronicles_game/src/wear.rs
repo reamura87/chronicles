@@ -6,13 +6,25 @@
 //! lies under it is not drawn at all: dressed people cost no more triangles
 //! than bare ones.
 use super::*;
-use crate::cloth::Fabric;
+use crate::cloth::{Fabric, Motif};
 use chronicles_motion::{bone, skin};
 use face::ramp;
 use std::collections::HashMap;
 
+#[path = "wear/robe.rs"]
+mod robe;
+use robe::Robe;
+#[path = "wear/cloak.rs"]
+mod cloak;
+#[path = "wear/hat.rs"]
+pub(super) mod hat;
+#[path = "wear/jewel.rs"]
+mod jewel;
+pub(super) use cloak::hung;
+use jewel::{ahead, disc, stone};
+
 /// A set of clothes. Which one somebody wears is settled at birth.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Outfit {
     /// A sleeveless dress to the calf with a sash and a lace hem.
     Dress,
@@ -38,30 +50,99 @@ pub(super) enum Outfit {
     FurShawl,
     /// Paleolithic sleeveless fur-trimmed rawhide vest & shin-wrapped leggings.
     HunterHide,
+    /// A gown or a tunic of the classical or the medieval age.
+    Robe(Robe),
 }
 
 impl Outfit {
     pub fn of(p: Profile) -> Self {
-        let pick = match p.outfit() {
-            k @ 0..=1 => k,
-            2 => usize::from(p.cloth) % 3,
-            k => k - 1,
+        let own = Self::cut(p);
+        let chosen = |field| p.piece(field).is_some();
+        let robe = match own {
+            Self::Robe(robe) => robe,
+            // Other sleeves or another cloth need another cut of the same.
+            _ if chosen(profile::SLEEVES)
+                || chosen(profile::PATTERN)
+                || matches!(p.piece(profile::OVER), Some(13 | 15))
+                || chosen(profile::SKIRT) && !own.falls() =>
+            {
+                Robe::like(own)
+            }
+            _ => return own,
         };
+        Self::Robe(robe.altered(p))
+    }
+
+    /// The set of clothes itself, before anything about it is changed.
+    fn cut(p: Profile) -> Self {
+        // The studio chooses among all of them.
+        let pick = p.set().unwrap_or(usize::from(p.cloth) % 3);
+        if pick >= 4 && p.noble == 0 && p.arms == 0 {
+            return Self::Robe(Robe::more(p.era, p.broad, pick - 4).adorned(p));
+        }
+        let pick = pick % 4;
         if p.era == chronicles_mind::era::Era::Paleolithic {
             let all = if p.broad {
-                [Self::FurShawl, Self::HunterHide, Self::PeltWrap, Self::HideTunic]
+                [
+                    Self::FurShawl,
+                    Self::HunterHide,
+                    Self::PeltWrap,
+                    Self::HideTunic,
+                ]
             } else {
-                [Self::PeltWrap, Self::HideTunic, Self::FurShawl, Self::HunterHide]
+                [
+                    Self::PeltWrap,
+                    Self::HideTunic,
+                    Self::FurShawl,
+                    Self::HunterHide,
+                ]
             };
             return all[pick];
+        }
+        if let Some(robe) = Robe::court(p).or_else(|| Robe::arms(p)) {
+            return Self::Robe(robe.adorned(p));
+        }
+        if let Some(robe) = Robe::of(p.era, p.broad, pick) {
+            return Self::Robe(robe.adorned(p));
         }
         let all = if p.broad {
             [Self::Shirt, Self::Vest, Self::Tunic, Self::Open]
         } else {
             [Self::Dress, Self::Pleats, Self::Tiers, Self::Short]
         };
-        // The studio chooses among all four, birth among the first three.
         all[pick]
+    }
+
+    /// Fraction of one layer of still, dry air protected by the garment.
+    pub(super) fn insulation(self, p: Profile) -> f32 {
+        if cloak::worn(p) {
+            return 1.;
+        }
+        let base: f32 = match self {
+            Self::HunterHide | Self::Tunic | Self::Tiers => 1.,
+            Self::HideTunic | Self::PeltWrap | Self::Vest | Self::Dress => 0.5,
+            Self::Robe(robe) => return robe.insulation(),
+            _ => 0.,
+        };
+        if p.piece(profile::OVER).is_some() {
+            base.max(Robe::like(self).altered(p).insulation())
+        } else {
+            base
+        }
+    }
+
+    /// Whether what it consists of hangs from the waist.
+    fn falls(self) -> bool {
+        matches!(
+            self,
+            Self::Dress
+                | Self::Pleats
+                | Self::Tiers
+                | Self::PeltWrap
+                | Self::HideTunic
+                | Self::FurShawl
+                | Self::Robe(_)
+        )
     }
 
     /// Jeans that sit on the hips, under a bare belly.
@@ -75,14 +156,20 @@ impl Outfit {
             Self::PeltWrap | Self::HideTunic | Self::FurShawl | Self::HunterHide
         )
     }
+
+    /// Low shoes, held by a thong.
+    fn thonged(self) -> bool {
+        self.is_prehistoric() || matches!(self, Self::Robe(robe) if !robe.boots())
+    }
 }
 
-/// Whether what they wear hangs from the waist.
+fn falls(p: Profile) -> bool {
+    Outfit::of(p).falls()
+}
+
+/// Whether anything they wear hangs from the waist, a skirt or a cloak.
 pub(super) fn skirted(p: Profile) -> bool {
-    matches!(
-        Outfit::of(p),
-        Outfit::Dress | Outfit::Pleats | Outfit::Tiers | Outfit::PeltWrap | Outfit::HideTunic | Outfit::FurShawl
-    )
+    falls(p) || cloak::worn(p)
 }
 
 /// The lower edge of the short top.
@@ -167,10 +254,12 @@ struct Skin<'a> {
     begin: Vec<u32>,
     /// The way out for cloth, which does not follow every fold of the skin.
     out: Vec<Vec3>,
+    /// How open to the light each of them is.
+    open: &'static [f32],
 }
 
 impl<'a> Skin<'a> {
-    fn new(m: &'a Paint) -> Self {
+    fn new(m: &'a Paint, broad: bool) -> Self {
         let n = m.arm.len();
         let at: Vec<At> = (0..n)
             .map(|i| {
@@ -230,6 +319,7 @@ impl<'a> Skin<'a> {
             near,
             begin,
             out,
+            open: &face::openness(broad).skin,
         }
     }
 
@@ -297,7 +387,9 @@ impl<'a> Skin<'a> {
                     x: a.x + (b.x - a.x) * t,
                     y: a.y + (b.y - a.y) * t,
                 };
-                out.colors.push((cut.dye)(&place).extend(1.).to_array());
+                let open = self.open[i] + (self.open[j] - self.open[i]) * t;
+                out.colors
+                    .push(face::tint((cut.dye)(&place), open).extend(1.).to_array());
                 let [uv, plain] = threads(place.p, place.n, cut.code);
                 out.uv.push(uv);
                 out.plain.push(plain);
@@ -467,8 +559,21 @@ struct Dyes {
     leather: Vec3,
 }
 
+/// The colour that is seen most of what they wear.
+pub(super) fn cloth(p: Profile) -> Vec3 {
+    Dyes::of(p).main
+}
+
 impl Dyes {
     fn of(p: Profile) -> Self {
+        let mut all = Self::born(p);
+        if let Some(mix) = p.dyed(profile::Dye::Clothes) {
+            all.main = mixed(p, profile::Dye::Clothes, mix);
+        }
+        all
+    }
+
+    fn born(p: Profile) -> Self {
         if p.era == chronicles_mind::era::Era::Paleolithic {
             let [main, light, dark] = [
                 // Buckskin/rawhide, burnt ochre, wolf grey-brown, dark mammoth fur, pale tanned hide.
@@ -477,8 +582,8 @@ impl Dyes {
                 [0x6f6253, 0xb8a894, 0x2f2923],
                 [0x594230, 0xa88a6a, 0x2a1d14],
                 [0xb28b5e, 0xdcc6a3, 0x563d28],
-            ][usize::from(p.cloth) % 5]
-                .map(tone);
+            ][p.dye_lot()]
+            .map(tone);
             let leather = Palette::new(p).leather * Vec3::new(0.76, 0.68, 0.56);
             return Self {
                 main,
@@ -487,15 +592,43 @@ impl Dyes {
                 leather,
             };
         }
-        let [main, light, dark] = [
+        let modern = [
             // Rose, ivory and plum; sage; wine; dusk blue; honey.
             [0xd9a3a0, 0xefe4d8, 0x5a3c46],
             [0xa9b79b, 0xf0ead9, 0x3a463c],
             [0xb0575c, 0xf1e6da, 0x33272d],
             [0x8fa6c4, 0xeceae6, 0x2c3344],
             [0xd4b07c, 0xf3e9d6, 0x4a382a],
-        ][usize::from(p.cloth) % 5]
-            .map(tone);
+        ];
+        let robed = robe::aged(p.era);
+        let all = match p.noble {
+            1.. if robed => robe::COURT,
+            _ if robed => Robe::dyes(p.era),
+            _ => modern,
+        };
+        // Purple is for the crown alone.
+        let which = if p.noble > 1 && robed { 0 } else { p.dye_lot() };
+        let [main, light, dark] = if robed && p.arms > 0 && p.noble == 0 {
+            // One colour for all of them, so that everybody knows whose they are.
+            {
+                let [dye, linen, mail] = robe::ARMS[usize::from(p.arms > 4)];
+                // In the Middle Ages the colour goes over the mail.
+                if p.era == chronicles_mind::era::Era::Medieval {
+                    [mail, linen, dye]
+                } else {
+                    [dye, linen, mail]
+                }
+                .map(tone)
+            }
+        } else {
+            all[which].map(tone)
+        };
+        // Men wear the same colours deeper.
+        let main = if p.broad && !robed {
+            [0x6d3a40, 0x55634a, 0x742c33, 0x3d5575, 0x8f6a38].map(tone)[p.dye_lot()]
+        } else {
+            main
+        };
         let leather = Palette::new(p).leather;
         Self {
             main,
@@ -509,7 +642,7 @@ impl Dyes {
 /// Everything that is cut to the body, and the boots.
 pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
     let mut m = Paint::default();
-    let s = Skin::new(skin);
+    let s = Skin::new(skin, p.broad);
     let d = Dyes::of(p);
     let outfit = Outfit::of(p);
     // Just under what is tied round the waist.
@@ -518,6 +651,7 @@ pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
     let one = |c: Vec3| move |_: &At| c;
     let code = |f: Fabric| f.code(f, 0.);
     match outfit {
+        Outfit::Robe(robe) => robe.sew(&s, &mut m, p, &d, low),
         Outfit::Dress => {
             s.sew(
                 &mut m,
@@ -761,7 +895,15 @@ pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
         }
         Outfit::PeltWrap => {
             // Diagonal one-shoulder draped animal-hide tunic with raw organic edge & sinew stitching.
-            let diag = |a: &At| a.y - (1.335 - 0.62 * a.p.x);
+            // A man wears it as a band over the shoulder; a woman's goes all
+            // the way down from there to the belt.
+            let diag = |a: &At| {
+                if p.broad {
+                    a.y - (1.335 - 0.62 * a.p.x)
+                } else {
+                    1.385 - 0.42 * a.p.x - a.y
+                }
+            };
             s.sew(
                 &mut m,
                 &Cut {
@@ -769,7 +911,9 @@ pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
                         let edge = diag(a).min(armhole(a, 0.25)).min(a.y - low);
                         edge - 0.008 * wave(a.p, 11.)
                     },
-                    ease: &|a| 0.0065 + 0.0045 * wave(a.p, 3.).max(0.) + 0.004 * bell(diag(a) / 0.032),
+                    ease: &|a| {
+                        0.0065 + 0.0045 * wave(a.p, 3.).max(0.) + 0.004 * bell(diag(a) / 0.032)
+                    },
                     taut: 18,
                     dye: &|a| {
                         let rim = bell(diag(a) / 0.022);
@@ -800,7 +944,8 @@ pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
                             * ramp((a.y - 1.24) / 0.03)
                             * ((a.y * 140.0).sin().abs());
                         let patch = 0.90 + 0.16 * wave(a.p * 2.1, 8.0);
-                        d.main.lerp(d.light, 0.25 * (1. - a.y.min(1.38) + 1.04))
+                        d.main
+                            .lerp(d.light, 0.25 * (1. - a.y.min(1.38) + 1.04))
                             .lerp(d.dark, lace * 0.55)
                             * patch
                     },
@@ -812,7 +957,13 @@ pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
         }
         Outfit::FurShawl => {
             // Iconic Paleolithic hunter diagonal beast-fur shoulder pelt slung across chest & back.
-            let strap_line = |a: &At| a.y - (1.350 + 0.68 * a.p.x);
+            let strap_line = |a: &At| {
+                if p.broad {
+                    a.y - (1.350 + 0.68 * a.p.x)
+                } else {
+                    1.385 + 0.42 * a.p.x - a.y
+                }
+            };
             s.sew(
                 &mut m,
                 &Cut {
@@ -871,7 +1022,9 @@ pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
                 &mut m,
                 &Cut {
                     on: &|a| (tie(p) + 0.030 - a.y).min(a.y - 0.280).min(armhole(a, 0.3)),
-                    ease: &|a| 0.0052 + 0.0028 * wave(a.p, 6.).max(0.) + 0.002 * rings(a.p, a.y, 130.),
+                    ease: &|a| {
+                        0.0052 + 0.0028 * wave(a.p, 6.).max(0.) + 0.002 * rings(a.p, a.y, 130.)
+                    },
                     taut: 12,
                     dye: &|a| {
                         let tie_band = if a.y < 0.56 {
@@ -879,7 +1032,9 @@ pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
                         } else {
                             0.0
                         };
-                        d.dark.lerp(d.light, 0.22).lerp(d.leather * 0.7, tie_band * 0.65)
+                        d.dark
+                            .lerp(d.light, 0.22)
+                            .lerp(d.leather * 0.7, tie_band * 0.65)
                     },
                     code: Fabric::Leather.code(Fabric::Leather, 0.0),
                     thick: 0.005,
@@ -887,7 +1042,13 @@ pub(super) fn dress(p: Profile, skin: &Paint) -> Paint {
             );
         }
     }
+    if !matches!(outfit, Outfit::Robe(_)) && p.piece(profile::OVER).is_some() {
+        Robe::like(outfit).altered(p).cover(&s, &mut m, &d, low);
+    }
+    cloak::sew(&s, &mut m, p, &d);
     boots(&mut m, p, &d);
+    jewel::sew(&s, &mut m, p);
+    hat::put(&s, &mut m, p, &d);
     m
 }
 
@@ -947,7 +1108,8 @@ fn socks(s: &Skin, m: &mut Paint, top: f32, dye: Vec3) {
 fn trousers(s: &Skin, m: &mut Paint, p: Profile, dye: Vec3, cloth: Fabric) {
     // Up to under the belt. Jeans lie closer than what goes with a tunic.
     let (top, jeans) = (tie(p) + 0.037, Outfit::of(p).bare());
-    let full = if jeans { 0.42 } else { 1. };
+    let hose = matches!(Outfit::of(p), Outfit::Robe(_));
+    let full = if jeans || hose { 0.42 } else { 1. };
     s.sew(
         m,
         &Cut {
@@ -1128,70 +1290,81 @@ pub(super) fn hide(skin: &mut Paint, p: Profile) {
     let covered = |a: &At| -> bool {
         let y = a.y;
         let limb = a.arm > 0.5;
-        let boots = !limb && y < if outfit.is_prehistoric() { 0.112 } else { 0.155 };
+        let boots = !limb && y < if outfit.thonged() { 0.112 } else { 0.155 };
         // No collar comes up to the ears, though they lie further out than it.
-        let top = y < 1.52 && match outfit {
-            Outfit::Dress => {
-                neckline(a, 0.079, 1.318, 1.385).min(armhole(a, 0.26)) > IN + 0.012 && y > 1.0
-            }
-            Outfit::Pleats => {
-                neckline(a, 0.071, 1.372, 1.424) > IN && if limb { y > 1.232 + IN } else { y > 1.0 }
-            }
-            Outfit::Tiers => {
-                let up = ((y - 1.262) / 0.150).clamp(0., 1.);
-                let front = (0.142 - 0.098 * up.powf(0.80) - a.x) * 0.8;
-                let front = front.min(neckline(a, 0.066, 1.400, 1.440));
-                let back = 1.236 - y;
-                armhole(a, 0.30).min(if a.p.z > 0.02 { front } else { back }) > IN && y > 1.0
-            }
-            Outfit::Shirt => {
-                let v = (a.x - (y - 1.262) * 0.42) * 0.92;
-                neckline(a, 0.070, 1.392, 1.432) > IN
-                    && (v > IN || a.p.z < 0.)
-                    && if limb { y > 1.020 + IN } else { y > 1.0 }
-            }
-            Outfit::Tunic => {
-                neckline(a, 0.062, 1.408, 1.440) > IN && if limb { y > 0.872 + IN } else { y > 1.0 }
-            }
-            Outfit::Short => {
-                neckline(a, 0.092, 1.334, 1.392) > IN
-                    && y > if limb { 1.262 } else { HEM + 0.010 } + IN
-            }
-            Outfit::Open => {
-                neckline(a, 0.074, 1.395, 1.424)
-                    .min(armhole(a, 0.30))
-                    .min(-opening(a))
-                    > IN + 0.006
-                    && y > 1.082 + IN
-            }
-            Outfit::Vest => neckline(a, 0.092, 1.338, 1.405).min(armhole(a, 0.31)) > IN && y > 1.0,
-            Outfit::PeltWrap => {
-                (y - (1.335 - 0.62 * a.p.x)).min(armhole(a, 0.25)) > IN + 0.014 && y > 1.0
-            }
-            Outfit::HideTunic => {
-                neckline(a, 0.088, 1.320, 1.390).min(armhole(a, 0.24)) > IN + 0.012 && y > 1.0
-            }
-            Outfit::FurShawl => {
-                (y - (1.350 + 0.68 * a.p.x)).min(armhole(a, 0.26)) > IN + 0.014 && y > 1.0
-            }
-            Outfit::HunterHide => {
-                let v_open = if a.p.z > 0.02 && y > 1.24 {
-                    (a.x - (y - 1.24) * 0.36) * 0.90
-                } else {
-                    1.0
-                };
-                neckline(a, 0.082, 1.355, 1.405)
-                    .min(armhole(a, 0.28))
-                    .min(v_open)
-                    > IN + 0.010
-                    && y > 1.035 + IN
-            }
-        };
+        let top = y < 1.52
+            && match outfit {
+                Outfit::Robe(robe) => robe.top(a) > IN + 0.010 && (limb || y > 1.0),
+                Outfit::Dress => {
+                    neckline(a, 0.079, 1.318, 1.385).min(armhole(a, 0.26)) > IN + 0.012 && y > 1.0
+                }
+                Outfit::Pleats => {
+                    neckline(a, 0.071, 1.372, 1.424) > IN
+                        && if limb { y > 1.232 + IN } else { y > 1.0 }
+                }
+                Outfit::Tiers => {
+                    let up = ((y - 1.262) / 0.150).clamp(0., 1.);
+                    let front = (0.142 - 0.098 * up.powf(0.80) - a.x) * 0.8;
+                    let front = front.min(neckline(a, 0.066, 1.400, 1.440));
+                    let back = 1.236 - y;
+                    armhole(a, 0.30).min(if a.p.z > 0.02 { front } else { back }) > IN && y > 1.0
+                }
+                Outfit::Shirt => {
+                    let v = (a.x - (y - 1.262) * 0.42) * 0.92;
+                    neckline(a, 0.070, 1.392, 1.432) > IN
+                        && (v > IN || a.p.z < 0.)
+                        && if limb { y > 1.020 + IN } else { y > 1.0 }
+                }
+                Outfit::Tunic => {
+                    neckline(a, 0.062, 1.408, 1.440) > IN
+                        && if limb { y > 0.872 + IN } else { y > 1.0 }
+                }
+                Outfit::Short => {
+                    neckline(a, 0.092, 1.334, 1.392) > IN
+                        && y > if limb { 1.262 } else { HEM + 0.010 } + IN
+                }
+                Outfit::Open => {
+                    neckline(a, 0.074, 1.395, 1.424)
+                        .min(armhole(a, 0.30))
+                        .min(-opening(a))
+                        > IN + 0.006
+                        && y > 1.082 + IN
+                }
+                Outfit::Vest => {
+                    neckline(a, 0.092, 1.338, 1.405).min(armhole(a, 0.31)) > IN && y > 1.0
+                }
+                Outfit::PeltWrap => {
+                    (y - (1.335 - 0.62 * a.p.x)).min(armhole(a, 0.25)) > IN + 0.014 && y > 1.0
+                }
+                Outfit::HideTunic => {
+                    neckline(a, 0.088, 1.320, 1.390).min(armhole(a, 0.24)) > IN + 0.012 && y > 1.0
+                }
+                Outfit::FurShawl => {
+                    (y - (1.350 + 0.68 * a.p.x)).min(armhole(a, 0.26)) > IN + 0.014 && y > 1.0
+                }
+                Outfit::HunterHide => {
+                    let v_open = if a.p.z > 0.02 && y > 1.24 {
+                        (a.x - (y - 1.24) * 0.36) * 0.90
+                    } else {
+                        1.0
+                    };
+                    neckline(a, 0.082, 1.355, 1.405)
+                        .min(armhole(a, 0.28))
+                        .min(v_open)
+                        > IN + 0.010
+                        && y > 1.035 + IN
+                }
+            };
         let seat = !limb && a.arm < 0.2 && y < waist && y > 0.745 + IN;
         let legs = !limb
             && match outfit {
                 Outfit::Pleats => y < 0.560 - IN,
-                Outfit::Dress | Outfit::Tiers | Outfit::PeltWrap | Outfit::HideTunic | Outfit::FurShawl => false,
+                Outfit::Robe(robe) => robe.hose() && y < waist,
+                Outfit::Dress
+                | Outfit::Tiers
+                | Outfit::PeltWrap
+                | Outfit::HideTunic
+                | Outfit::FurShawl => false,
                 Outfit::HunterHide => y > 0.280 + IN && y < waist,
                 _ => y < waist,
             };
@@ -1235,6 +1408,7 @@ impl Fall {
     pub fn of(p: Profile) -> Self {
         let kind = Outfit::of(p);
         let (hem, flare) = match kind {
+            Outfit::Robe(robe) => robe.hem().into(),
             Outfit::Dress => (0.395, 0.082),
             Outfit::Pleats => (0.735, 0.046),
             Outfit::PeltWrap => (0.605, 0.052),
@@ -1242,11 +1416,19 @@ impl Fall {
             Outfit::FurShawl => (0.665, 0.040),
             _ => (0.590, 0.064),
         };
+        let hem = match kind {
+            Outfit::Robe(_) => hem,
+            _ => robe::length(p).unwrap_or(hem),
+        };
+        // To the same place on a child's legs, which are shorter.
+        let belt = tie(p) + 0.034;
+        let hem = belt - (p.level(belt) - p.level(hem));
         Self { hem, flare, kind }
     }
 
     fn code(self) -> f32 {
         match self.kind {
+            Outfit::Robe(robe) => robe.code(),
             Outfit::Dress => Fabric::Satin.code(Fabric::Lace, 0.060),
             Outfit::Pleats => Fabric::Leather.code(Fabric::Leather, 0.),
             Outfit::PeltWrap | Outfit::HideTunic | Outfit::FurShawl => {
@@ -1263,6 +1445,7 @@ impl Fall {
         // It lies flat where it is held.
         let free = 0.16 + 0.84 * ramp(down * (1.1 - self.hem) / 0.11);
         free * match self.kind {
+            Outfit::Robe(robe) => robe.fold(a, down),
             Outfit::Dress => {
                 // Gathers that open into wide folds, and a frill at the hem.
                 let wide = (a * 11. + 1.1 * (a * 3.).sin() + 0.8 * v).sin();
@@ -1285,9 +1468,7 @@ impl Fall {
                 let overlap = (a * 5. + 0.8 * (a * 2.).sin()).sin();
                 let rough = (a * 17. + 1.4 * v).sin();
                 let fringe = ramp((down - 0.84) / 0.16) * (a * 34.).sin().abs();
-                0.0135 * down.powf(0.8) * overlap
-                    + 0.0042 * rough
-                    + 0.0055 * fringe
+                0.0135 * down.powf(0.8) * overlap + 0.0042 * rough + 0.0055 * fringe
             }
             _ => {
                 let tier = (down * 3.).min(2.999);
@@ -1326,6 +1507,11 @@ pub(super) const PLEATS: [usize; 2] = [168, 27];
 /// The way the cloth of the skirt hangs without its folds, `u` round and `v`
 /// up from the hem: over the hips, and from there down.
 pub(super) fn skirt(p: Profile) -> impl Fn(f32, f32) -> Vec3 {
+    skirt_to(p, cloak::reach(p))
+}
+
+/// The same down to another height.
+fn skirt_to(p: Profile, hem: f32) -> impl Fn(f32, f32) -> Vec3 {
     const LEVELS: usize = 9;
     let top = tie(p) + 0.034;
     let fall = Fall::of(p);
@@ -1343,7 +1529,7 @@ pub(super) fn skirt(p: Profile) -> impl Fn(f32, f32) -> Vec3 {
         rings.push(ring);
     }
     move |u, v| {
-        let (a, y) = (TAU * u, fall.hem + (top - fall.hem) * v);
+        let (a, y) = (TAU * u, hem + (top - hem) * v);
         let t = ((top - y) / step).clamp(0., LEVELS as f32 - 1.001);
         let k = t as usize;
         let (r, s) = (round(&rings[k], a), round(&rings[k + 1], a));
@@ -1387,7 +1573,16 @@ pub(super) fn round(far: &[f32; PULLS], a: f32) -> f32 {
 
 /// The skirt with its folds. It is written anew whenever it moves.
 pub(super) fn hang(m: &mut Paint, p: Profile) {
-    let (d, fall, lies) = (Dyes::of(p), Fall::of(p), skirt(p));
+    let (d, fall) = (Dyes::of(p), Fall::of(p));
+    if falls(p) {
+        pleat(m, p, &d, fall);
+    }
+    cloak::hang(m, p, &d);
+    m.blend.resize(m.xyz.len(), body::LOOSE);
+}
+
+fn pleat(m: &mut Paint, p: Profile, d: &Dyes, fall: Fall) {
+    let lies = skirt_to(p, fall.hem);
     let long = tie(p) + 0.034 - fall.hem;
     let dye = match fall.kind {
         Outfit::Pleats => d.dark,
@@ -1406,9 +1601,12 @@ pub(super) fn hang(m: &mut Paint, p: Profile) {
             }
             _ => 0.84 + 13. * fold,
         };
+        let dye = match fall.kind {
+            Outfit::Robe(robe) => robe.hang(d, TAU * u, v * long, 1. - v),
+            _ => dye,
+        };
         (at + out * fold, dye * shade.clamp(0.45, 1.12), v * long)
     });
-    m.blend.resize(m.xyz.len(), body::LOOSE);
 }
 
 /// Boots (or low sinew-lashed rawhide moccasins in the Paleolithic era).
@@ -1416,13 +1614,13 @@ fn boots(m: &mut Paint, p: Profile, d: &Dyes) {
     let start = m.xyz.len();
     let leather = Fabric::Leather.code(Fabric::Leather, 0.);
     let brass = Fabric::Metal.code(Fabric::Metal, 0.);
-    let prehistoric = Outfit::of(p).is_prehistoric();
-    let (width, length) = if p.broad { (0.97, 1.03) } else { (0.83, 0.93) };
+    let prehistoric = Outfit::of(p).thonged();
+    let (width, length) = if p.broad { (0.90, 1.0) } else { (0.83, 0.93) };
     let tall = match Outfit::of(p) {
         Outfit::Dress => 0.175,
         Outfit::Pleats => 0.215,
         Outfit::Tiers => 0.160,
-        o if o.is_prehistoric() => 0.125,
+        o if o.thonged() => 0.125,
         _ => 0.245,
     };
     let [_, _, _, calf] = body::build(p).limbs();
@@ -1552,7 +1750,18 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
     let first = m.xyz.len();
     let lies = strap(p);
     let brass = Fabric::Metal.code(Fabric::Metal, 0.);
-    if outfit.is_prehistoric() {
+    let robe = match outfit {
+        Outfit::Robe(r) => Some(r),
+        _ => None,
+    };
+    let kind = p.piece(profile::BELT).unwrap_or(match robe {
+        _ if outfit.is_prehistoric() => 1,
+        Some(r) if !r.belt() => usize::from(r.hide()),
+        Some(r) if r.studs() => 4,
+        None if outfit == Outfit::Dress => 2,
+        _ => 3,
+    });
+    if kind < 2 {
         // Thick twisted rawhide/hemp waist cord strung with carved pale bone beads.
         let leather = Fabric::Leather.code(Fabric::Leather, 0.);
         let cord = d.dark * 0.85;
@@ -1567,7 +1776,8 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
             )
         });
         let bone = tone(0xe8dec6);
-        for k in 0..7 {
+        let beads = 7 * kind;
+        for k in 0..beads {
             let u = 0.90 + k as f32 * 0.032;
             let center = lies(u.rem_euclid(1.0), 0.5);
             let out = center.with_y(0.).normalize_or(Vec3::Z);
@@ -1582,7 +1792,7 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
                 )
             });
         }
-    } else if outfit == Outfit::Dress {
+    } else if kind == 2 {
         // A sash with soft creases, tied in front with a bow.
         let satin = Fabric::Satin.code(Fabric::Satin, 0.);
         let dye = d.main * 0.80;
@@ -1597,12 +1807,57 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
                 edge + 0.012,
             )
         });
-        bow(m, lies(0.965, 0.5), dye, satin);
+        bow(m, lies(0.965, 0.5), dye, satin, !p.broad);
     } else {
         let leather = Fabric::Leather.code(Fabric::Leather, 0.);
-        sheet(m, [72, 8], leather, |u, v| {
-            (lies(u, v), d.leather * 1.1, 0.046 * v.min(1. - v))
-        });
+        let (studded, plates) = (kind == 4, kind == 5);
+        let strap = if studded {
+            Fabric::Leather.woven(Motif::Studs, 0.)
+        } else {
+            leather
+        };
+        if plates {
+            // Square plates of gold with a stone in every other one.
+            let shine = Fabric::Satin.code(Fabric::Satin, 0.);
+            let gem = [tone(0xa3142a), tone(0x1d3f9e), tone(0x17704a)][(p.seed % 3) as usize];
+            sheet(m, [264, 12], shine, |u, v| {
+                let t = u * 24.;
+                let (x, y) = ((t.fract() - 0.5).abs() * 2., (2. * v - 1.).abs());
+                let edge = ramp((0.90 - x) / 0.10);
+                let stone = t as usize % 2 == 0 && x.hypot(y) < 0.44;
+                let rim = x.max(y) > 0.70;
+                let dye = if stone {
+                    gem
+                } else {
+                    tone(if rim { 0xf0c866 } else { 0xb98a34 })
+                };
+                let at = lies(u, v);
+                let up = 0.0045 * edge + if stone { 0.003 } else { 0. };
+                let out = at.with_y(0.).normalize_or(Vec3::Z);
+                (at + out * up, d.leather.lerp(dye, edge), 1.)
+            });
+        } else {
+            sheet(m, [72, 8], strap, |u, v| {
+                (lies(u, v), d.leather * 1.1, 0.046 * v.min(1. - v))
+            });
+        }
+        if studded {
+            // What is left of the strap hangs down beside the buckle.
+            let from = lies(0.035, 0.45);
+            sheet(m, [6, 16], leather, |u, v| {
+                let down = 1. - v;
+                let point = (1. - ramp((down - 0.90) / 0.10)).max(0.15);
+                let wide = (u - 0.5) * 0.030 * point;
+                let p = Vec3::new(
+                    from.x + 0.010 * down + wide,
+                    from.y - 0.135 * down,
+                    from.z + 0.006 + 0.010 * (1. - (1. - down).powi(3)),
+                );
+                let stud = bell((u - 0.5) / 0.16) * bell(((v * 6.).fract() - 0.5) / 0.16);
+                let dye = d.leather * 1.1;
+                (p, dye.lerp(tone(0xd8ab52), stud), 0.030 * u.min(1. - u))
+            });
+        }
         let [low, mid, high] = [0., 0.5, 1.].map(|v| lies(0., v));
         sheet(m, [36, 6], brass, |u, v| {
             // A frame with rounded corners.
@@ -1635,13 +1890,15 @@ pub(super) fn girdle(m: &mut Paint, p: Profile) {
 }
 
 /// Two loops, two ends and a knot.
-fn bow(m: &mut Paint, at: Vec3, dye: Vec3, code: f32) {
+fn bow(m: &mut Paint, at: Vec3, dye: Vec3, code: f32, loops: bool) {
     for side in [-1., 1.] {
+        // Tied in a plain knot there are only the two ends.
+        let open = if loops { 1. } else { 0.05 };
         sheet(m, [18, 5], code, |u, v| {
             let t = PI * u;
             let wide = (v - 0.5) * (0.010 + 0.034 * t.sin());
             let p = Vec3::new(
-                side * 0.062 * t.sin() * (1. - 0.25 * (2. * u - 1.).abs()),
+                side * 0.062 * open * t.sin() * (1. - 0.25 * (2. * u - 1.).abs()),
                 0.013 * (2. * t).sin() - 0.012 * t.sin() + wide,
                 0.009 + 0.017 * t.sin() * (0.35 + 0.65 * u) - 0.10 * wide * wide.signum(),
             );
@@ -1705,6 +1962,7 @@ pub(super) fn strap(p: Profile) -> impl Fn(f32, f32) -> Vec3 {
     let off = match Outfit::of(p) {
         Outfit::Dress | Outfit::Tiers => 0.0125,
         Outfit::Pleats => 0.0165,
+        Outfit::Robe(_) => 0.0190,
         _ => 0.0150,
     };
     move |u, v| {
@@ -1715,4 +1973,100 @@ pub(super) fn strap(p: Profile) -> impl Fn(f32, f32) -> Vec3 {
         // Under a belly it goes down in front.
         at.with_y(build.trunk(at).y)
     }
+}
+
+#[test]
+fn hides_cover_the_trunk_of_every_woman() {
+    let engine = preview_engine(true);
+    let mut p = profile::generate(engine.world(), profile::SEED)[&direct::actor(1)];
+    p.broad = false;
+    p.era = chronicles_mind::era::Era::Paleolithic;
+    for set in 0..profile::SETS {
+        p.sliders[profile::OUTFIT] = profile::set_slot(set);
+        let skin = Part::Face.geometry(p);
+        let cloth = dress(p, &skin);
+        for x in [-0.08_f32, 0.08] {
+            for y in [1.16_f32, 1.21, 1.26, 1.29] {
+                let near =
+                    |v: &[f32; 3]| v[2] > 0.02 && Vec2::new(v[0] - x, v[1] - y).length() < 0.022;
+                assert!(cloth.xyz.iter().any(near), "{:?} at {x} {y}", Outfit::of(p));
+            }
+        }
+    }
+}
+
+/// Every ready set of every age and every piece that can be changed about it
+/// is whole, is bound to the body and looks like nothing else that is there.
+#[test]
+fn everything_that_can_be_worn_is_whole() {
+    use chronicles_mind::era::Era;
+    let engine = preview_engine(true);
+    let all = profile::generate(engine.world(), profile::SEED);
+    let look = |p: Profile, what: &str| {
+        let mut sum = 0_u64;
+        for part in [Part::Wear, Part::Waist] {
+            let m = part.geometry(p);
+            assert!(!m.indices.is_empty(), "{what}");
+            assert_eq!(m.xyz.len(), m.normals.len(), "{what}");
+            assert_eq!(m.xyz.len(), m.colors.len(), "{what}");
+            assert!(m.indices.iter().all(|&i| (i as usize) < m.xyz.len()));
+            for (v, c) in m.xyz.iter().zip(&m.colors) {
+                assert!(v.iter().chain(c).all(|x| x.is_finite()), "{what}");
+                assert!(
+                    v[0].abs() < 1.2 && v[2].abs() < 0.6 && (-0.02..2.3).contains(&v[1]),
+                    "{what}: {v:?}"
+                );
+                let code = |x: f32| (x * 2000.) as i64 as u64;
+                for x in [v[0], v[1], v[2], c[0], c[1]] {
+                    sum = sum.wrapping_mul(0x0100_0000_01b3) ^ code(x);
+                }
+            }
+            for x in &m.plain {
+                // What it is woven of.
+                sum = sum.wrapping_mul(0x0100_0000_01b3) ^ u64::from(x[1].to_bits());
+            }
+            if matches!(part, Part::Waist) && skirted(p) {
+                // Whoever swings it knows a place for each point of it.
+                let on = hung(p);
+                assert!(on.len() <= m.xyz.len(), "{what}");
+                assert!(on.iter().flatten().all(|x| (-1e-4..1.0001).contains(x)));
+            }
+        }
+        sum
+    };
+    // Two sexes and three ages at a time, each on a thread of its own.
+    std::thread::scope(|threads| {
+        for who in [0, 1] {
+            for era in [Era::Paleolithic, Era::Classical, Era::Medieval, Era::Modern] {
+                let (look, mut p) = (&look, all[&direct::actor(who)]);
+                threads.spawn(move || {
+                    p.era = era;
+                    p.sliders[profile::HEADWEAR] = 0;
+                    p.sliders[profile::SLEEVES..profile::DRESS_COUNT].fill(50);
+                    let mut seen = std::collections::BTreeMap::new();
+                    for (set, name) in profile::set_names(era, p.broad).into_iter().enumerate() {
+                        p.sliders[profile::OUTFIT] = profile::set_slot(set);
+                        let sum = look(p, name);
+                        if let Some(same) = seen.insert(sum, name) {
+                            panic!("{era:?}: {name} is the same as {same}");
+                        }
+                    }
+                    for set in [0, 3] {
+                        p.sliders[profile::OUTFIT] = profile::set_slot(set);
+                        for field in profile::SLEEVES..profile::DRESS_COUNT {
+                            let names = profile::pieces(field).unwrap_or_default();
+                            let mut seen = std::collections::BTreeSet::new();
+                            for (k, name) in names.iter().enumerate() {
+                                let mut q = p;
+                                q.sliders[field] = profile::slot(k, names.len());
+                                seen.insert(look(q, name));
+                            }
+                            // One of them may be what is worn already.
+                            assert!(seen.len() + 2 > names.len(), "{era:?} {field}: {seen:?}");
+                        }
+                    }
+                });
+            }
+        }
+    });
 }

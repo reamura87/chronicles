@@ -9,6 +9,7 @@ members = [
     "crates/chronicles_sim",
     "crates/chronicles_mind",
     "crates/chronicles_motion",
+    "crates/chronicles_horse",
     "crates/chronicles_voice",
     "crates/chronicles_speech",
     "crates/chronicles_build"
@@ -62,6 +63,10 @@ opt-level = 3
 
 # Speech is nothing but arithmetic, and has to outrun its own playing.
 [profile.dev.package.chronicles_speech]
+opt-level = 3
+
+# Horses are grown and their steps solved while the game goes on.
+[profile.dev.package.chronicles_horse]
 opt-level = 3
 
 # Procedural blueprints and village layout checks run during drafting and ticks.

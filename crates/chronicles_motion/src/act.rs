@@ -17,6 +17,7 @@ use crate::{
     math::{lerp, signed, smooth, swell, unit, wander},
     pose::Digits,
     rig::Skeleton,
+    sword,
 };
 use glam::{Vec2, Vec3};
 use std::f32::consts::PI;
@@ -102,14 +103,75 @@ pub enum Act {
     LimbTree,
     /// Overhead vertical axe cleave splitting a log into planks.
     SplitLog,
+    /// A pick brought down from over the shoulder into a boulder.
+    Mine,
+    /// Down for something that lies on the ground, up with it in the right
+    /// hand to look at it, and away into the bag at the hip.
+    Gather,
     /// Forward-leaning heavy hauling posture while dragging a log.
     DragLog,
+    /// Both hands under something as big as a box: up with it, until it is
+    /// before the belly.
+    Lift,
+    /// A box before the belly, standing or on the way.
+    Carry,
+    /// A sack on the shoulder with one hand up to it, standing or on the way.
+    Shoulder,
+    /// Down with it again, and straight up without it.
+    PutDown,
+    /// One thing after the other taken from a table and looked at.
+    Browse,
     /// The hands that go with words. It ends when the words do.
     Tell,
+    // A sword in the right hand; see `sword`.
+    Guard,
+    Slash,
+    Backslash,
+    Thrust,
+    Parry,
+    Deflect,
+    Rebound,
+    Reel,
+    DrawSword,
+    Sheathe,
 }
 
 impl Act {
-    pub const ALL: [Act; 63] = [
+    /// When the hand of [`Act::Gather`] closes on what it is after, when that
+    /// is in the bag, and when it is all over.
+    pub const GRABS: f32 = 0.60;
+    pub const STOWS: f32 = 1.42;
+    pub const GATHERED: f32 = 1.62;
+
+    /// When both hands of [`Act::Lift`] are under the load, and when it is
+    /// up; when those of [`Act::PutDown`] let go, and when that is over.
+    pub const HOLDS: f32 = 0.80;
+    pub const LIFTED: f32 = 1.75;
+    pub const LEAVES: f32 = 0.85;
+    pub const EMPTY: f32 = 1.55;
+
+    /// Muscle tension leads contact, then releases while the arm recovers.
+    /// These are visual envelopes on the actual tool and blade timelines.
+    pub fn effort(self, age: f32) -> f32 {
+        if !age.is_finite() || age <= 0. {
+            return 0.;
+        }
+        let (hit, end) = match self {
+            Self::ChopTree | Self::LimbTree | Self::SplitLog | Self::Mine => {
+                (Swing::HITS, Swing::READY)
+            }
+            Self::Lift => (Self::HOLDS, Self::LIFTED),
+            Self::PutDown => (Self::LEAVES, Self::EMPTY),
+            Self::Parry | Self::Deflect => (sword::WARDS, 0.58),
+            _ => match sword::times(self) {
+                Some([hit, end]) => (hit, end),
+                None => return 0.,
+            },
+        };
+        swell(age, 0., hit * 0.8, hit, end - hit)
+    }
+
+    pub const ALL: [Act; 80] = [
         Act::Chuckle,
         Act::CoverMouth,
         Act::HoldBelly,
@@ -171,9 +233,78 @@ impl Act {
         Act::ChopTree,
         Act::LimbTree,
         Act::SplitLog,
+        Act::Mine,
+        Act::Gather,
         Act::DragLog,
+        Act::Lift,
+        Act::Carry,
+        Act::Shoulder,
+        Act::PutDown,
+        Act::Browse,
         Act::Tell,
+        Act::Guard,
+        Act::Slash,
+        Act::Backslash,
+        Act::Thrust,
+        Act::Parry,
+        Act::Deflect,
+        Act::Rebound,
+        Act::Reel,
+        Act::DrawSword,
+        Act::Sheathe,
     ];
+
+    /// Whether it goes on while they walk.
+    pub fn afoot(self) -> bool {
+        matches!(self, Act::DragLog | Act::Carry | Act::Shoulder)
+    }
+
+    /// Whether it is done with a sword in the hand. All of that goes on
+    /// while they walk, as well as they can.
+    pub fn fences(self) -> bool {
+        matches!(
+            self,
+            Act::Guard
+                | Act::Slash
+                | Act::Backslash
+                | Act::Thrust
+                | Act::Parry
+                | Act::Deflect
+                | Act::Rebound
+                | Act::Reel
+                | Act::DrawSword
+                | Act::Sheathe
+        )
+    }
+
+    /// Whether somebody can do it with the upper half alone while the legs go
+    /// on: a hand at the chin, arms round oneself, a wiped eye.
+    pub fn strolls(self) -> bool {
+        matches!(
+            self,
+            Act::Chuckle
+                | Act::CoverMouth
+                | Act::WipeTears
+                | Act::RubNeck
+                | Act::Fidget
+                | Act::TuckHair
+                | Act::TwirlHair
+                | Act::ChinUp
+                | Act::FoldArms
+                | Act::HugSelf
+                | Act::WringHands
+                | Act::HandToChest
+                | Act::ClaspHands
+                | Act::HandOnHeart
+                | Act::HandToChin
+                | Act::ScratchHead
+                | Act::Shrug
+                | Act::HangHead
+                | Act::RubEyes
+                | Act::RubArms
+                | Act::Fists
+        )
+    }
 
     /// The laugh that goes with it, if it is one. How quick somebody laughs
     /// is their `own` and always the same; the rest is new every time.
@@ -199,6 +330,51 @@ impl Act {
     /// front of it flinches then.
     pub fn blow(self, seed: u64) -> Option<f32> {
         (self == Act::AlmostSlap).then(|| slap(seed)[1])
+    }
+
+    /// Whether it is a blow that lands at its own moment, whatever they did
+    /// before and however old they are: the chips do not wait.
+    pub fn strikes(self) -> bool {
+        self.fences()
+            || matches!(
+                self,
+                Act::ChopTree | Act::LimbTree | Act::SplitLog | Act::Mine
+            )
+    }
+
+    /// Whether the hands have to be exactly somewhere, on skin or on a tool.
+    /// Nothing else may lead the arms then.
+    pub fn by_hand(self) -> bool {
+        self.fences() || matches!(
+            self,
+            Act::Tend
+                | Act::Pet
+                | Act::ChopTree
+                | Act::LimbTree
+                | Act::SplitLog
+                | Act::Mine
+                | Act::Gather
+                | Act::DragLog
+                | Act::Lift
+                | Act::Carry
+                | Act::Shoulder
+                | Act::PutDown
+                | Act::Browse
+                | Act::TieHair
+                | Act::LetDownHair
+                | Act::TuckHair
+                | Act::TwirlHair
+                | Act::AlmostSlap
+                | Act::HoldWound
+                | Act::CoverMouth
+                | Act::HideFace
+                | Act::HideEyes
+                | Act::WipeTears
+                | Act::CrouchCrying
+                | Act::CrouchShy
+                | Act::HoldCheeks
+                | Act::PeekThroughHands
+        )
     }
 
     /// Whether the mouth is hidden, so that nobody speaks through a hand for
@@ -580,6 +756,242 @@ impl<'a> Side<'a> {
             -0.15,
             0.7,
         )
+    }
+}
+
+/// An axe held somewhere: the grip of the upper hand in the rest space of the
+/// chest, and which way the haft runs up from there to its head.
+#[derive(Clone, Copy, Debug)]
+struct Haft {
+    grip: Vec3,
+    up: Vec3,
+}
+
+/// One blow with an axe in both hands. The blade is up behind the shoulder at
+/// [`Swing::HIGH`], goes in at [`Swing::HITS`], sticks for a moment and is
+/// worked loose again.
+#[derive(Clone, Copy, Debug)]
+struct Swing {
+    ready: Haft,
+    high: Haft,
+    low: Haft,
+    /// Where the hands pass on the way down, out in front.
+    over: Vec3,
+    /// Round to the right as it is raised, and to the left as it lands.
+    twist: [f32; 2],
+    /// Forward at both ends, and down in the knees.
+    bend: [f32; 2],
+    drop: [f32; 2],
+    /// The leg the weight is on: from the right one onto the left.
+    weight: [f32; 2],
+}
+
+impl Swing {
+    const HIGH: f32 = 0.31;
+    /// `timber` lets the chips fly at the same moment.
+    const HITS: f32 = 0.54;
+    const LOOSE: f32 = 0.66;
+    const READY: f32 = 1.02;
+    /// Between the two hands on the haft.
+    const APART: f32 = 0.118;
+
+    fn of(act: Act) -> Self {
+        // The right side is where `x` is negative.
+        let ready = Haft {
+            grip: Vec3::new(-0.13, 1.10, 0.27),
+            up: Vec3::new(-0.22, 0.78, 0.58),
+        };
+        match act {
+            // Down through the neck of a branch, low and short.
+            Act::LimbTree => Self {
+                ready: Haft {
+                    grip: Vec3::new(-0.12, 1.08, 0.28),
+                    up: Vec3::new(-0.18, 0.62, 0.76),
+                },
+                high: Haft {
+                    grip: Vec3::new(-0.21, 1.40, 0.24),
+                    up: Vec3::new(-0.30, 0.92, -0.25),
+                },
+                low: Haft {
+                    grip: Vec3::new(-0.02, 1.04, 0.42),
+                    up: Vec3::new(0.10, -0.02, 0.99),
+                },
+                over: Vec3::new(-0.16, 1.34, 0.44),
+                twist: [-0.20, 0.16],
+                bend: [0.34, 0.56],
+                drop: [0.12, 0.20],
+                weight: [-0.30, 0.34],
+            },
+            // Straight down over the head.
+            Act::SplitLog => Self {
+                ready,
+                high: Haft {
+                    grip: Vec3::new(-0.07, 1.62, 0.20),
+                    up: Vec3::new(-0.06, 0.60, -0.80),
+                },
+                low: Haft {
+                    grip: Vec3::new(-0.02, 1.06, 0.40),
+                    up: Vec3::new(0.02, 0.02, 1.00),
+                },
+                over: Vec3::new(-0.05, 1.56, 0.46),
+                twist: [-0.05, 0.02],
+                bend: [-0.05, 0.48],
+                drop: [0.00, 0.17],
+                weight: [-0.06, 0.06],
+            },
+            // Over the shoulder and down into rock that comes to the knees.
+            Act::Mine => Self {
+                ready,
+                high: Haft {
+                    grip: Vec3::new(-0.10, 1.60, 0.20),
+                    up: Vec3::new(-0.14, 0.78, -0.62),
+                },
+                low: Haft {
+                    grip: Vec3::new(-0.02, 1.03, 0.39),
+                    up: Vec3::new(0.02, -0.16, 0.99),
+                },
+                over: Vec3::new(-0.13, 1.50, 0.46),
+                twist: [-0.20, 0.10],
+                bend: [-0.04, 0.50],
+                drop: [0.01, 0.18],
+                weight: [-0.26, 0.24],
+            },
+            // Aslant into a trunk that stands.
+            _ => Self {
+                ready,
+                high: Haft {
+                    grip: Vec3::new(-0.23, 1.46, 0.17),
+                    up: Vec3::new(-0.52, 0.66, -0.54),
+                },
+                low: Haft {
+                    grip: Vec3::new(-0.065, 1.16, 0.43),
+                    up: Vec3::new(0.03, 0.02, 0.99),
+                },
+                over: Vec3::new(-0.27, 1.36, 0.42),
+                twist: [-0.42, 0.24],
+                bend: [0.02, 0.30],
+                drop: [0.02, 0.09],
+                weight: [-0.46, 0.44],
+            },
+        }
+    }
+
+    /// How far through the blow a part of the body is that goes `early`
+    /// before the hands: 0 raised, 1 in the wood.
+    fn drives(t: f32, early: f32) -> f32 {
+        let x = (t + early - Self::HIGH) / (Self::HITS - Self::HIGH);
+        // Ever quicker until something stops it.
+        let x = x.clamp(0., 1.);
+        x * x * (1.6 - 0.6 * x)
+    }
+
+    fn pose(&self, t: f32, m: &Marks, a: &mut Aim) -> Pace {
+        let drive = Self::drives(t, 0.);
+        let back = crate::math::reach((t - Self::LOOSE) / (Self::READY - Self::LOOSE));
+        // Lifted a little on after the arms have got there: it is heavy.
+        let lifts = smooth(t / Self::HIGH) - 1.;
+        // The haft rings in the hands, and is levered up to come loose.
+        let since = (t - Self::HITS).max(0.);
+        let rings = if since > 0. {
+            (-since * 26.).exp() * (since * 74.).sin()
+        } else {
+            0.
+        };
+        let pries = swell(t, Self::HITS + 0.07, 0.10, Self::LOOSE + 0.02, 0.16);
+
+        // The body leads: hips, then chest, and the arms come last.
+        let part = |early: f32, [high, low]: [f32; 2], rest: f32| {
+            lerp(lerp(high, low, Self::drives(t, early)), rest, back)
+        };
+        // So much of a body neither falls nor is caught at once: the hips sink
+        // from before the blow until a little after it.
+        let sinks = crate::math::reach((t - Self::HIGH + 0.07) / 0.38);
+        let heavy = |[high, low]: [f32; 2], rest: f32| lerp(lerp(high, low, sinks), rest, back);
+        let hips = part(0.075, self.twist, -0.06);
+        let chest = lerp(
+            part(0.040, self.twist, -0.06),
+            heavy(self.twist, -0.06),
+            0.5,
+        );
+        let bend = heavy(self.bend, 0.35 * self.bend[1]) - 0.03 * pries;
+        let drop = heavy(self.drop, 0.4 * self.drop[1]);
+        a.feet = [Vec2::new(-0.19, -0.12), Vec2::new(0.18, 0.15)];
+        a.turns = [-0.30, 0.14];
+        a.shift.y -= drop + 0.002 * rings;
+        a.shift.z += 0.05 * sinks * (1. - back);
+        a.knees = 0.07 + 0.9 * drop;
+        a.weight = heavy(self.weight, 0.);
+        a.pelvis += Vec3::new(0.30 * bend, 0.40 * hips, 0.);
+        a.waist += Vec3::new(0.36 * bend + 0.003 * rings, 0.50 * chest, 0.);
+        a.chest += Vec3::new(0.30 * bend + 0.004 * rings, 0.55 * chest, 0.);
+        // The eyes stay on the place while the shoulders go round.
+        a.head += Vec3::new(0.05 - 0.25 * bend.min(0.3), -0.55 * chest, 0.);
+        a.look = 0.9;
+        let raised = (1. - drive) * (1. - back);
+        a.shrug(0.03 + 0.05 * raised, 0.03 + 0.05 * drive * (1. - back));
+
+        // Hands and haft: over in an arc, and the shorter way back.
+        let (high, low) = (self.high, self.low);
+        let r = 1. - drive;
+        let grip = high.grip * (r * r) + self.over * (2. * r * drive) + low.grip * (drive * drive);
+        let turned = |from: Vec3, to: Vec3, k: f32| {
+            let (from, to) = (from.normalize(), to.normalize());
+            glam::Quat::IDENTITY.slerp(glam::Quat::from_rotation_arc(from, to), k) * from
+        };
+        // The wrists let go of the head of the axe late.
+        let up = turned(high.up, low.up, drive.powf(1.15));
+        let edge = {
+            let (from, to) = (high.up.normalize(), low.up.normalize());
+            from.cross(to).normalize_or(Vec3::X).cross(up)
+        };
+        let pry = Vec3::new(0., 0.030 * pries + 0.006 * rings, -0.015 * pries);
+        let grip = (grip + pry + Vec3::new(0., 0.05, 0.03) * lifts).lerp(self.ready.grip, back);
+        let up = up + Vec3::Y * (0.10 * pries + 0.035 * rings);
+        let up = turned(up, self.ready.up, back);
+        let edge = edge
+            .lerp(Vec3::Z, back)
+            .reject_from(up)
+            .normalize_or(Vec3::Z);
+        // All that is in front of somebody stout moves the whole axe on, but
+        // no further than arms are long.
+        let on = m.ahead(0.08, grip.y).min((0.47 - grip.z).max(0.));
+        let grip = grip + Vec3::Z * on;
+
+        // A fist closes about the haft with it across the palm, a bit aslant.
+        let (sin, cos) = 0.347_f32.sin_cos();
+        for (k, hand) in a.hands.iter_mut().enumerate() {
+            let x = bone::sign(k);
+            let at = grip - up * Self::APART * k as f32;
+            // The upper hand says where the edge looks. The lower one takes
+            // the haft from its own side, as its arm comes to it.
+            let round = if k == 0 {
+                edge
+            } else {
+                let comes = (at - Vec3::new(0.19, 1.36, 0.)).normalize_or_zero();
+                (comes + 0.25 * edge).reject_from(up).normalize_or(edge)
+            };
+            let along = round * cos + up * sin;
+            let thumb = up * cos - round * sin;
+            let palm = if k == 0 {
+                thumb.cross(along)
+            } else {
+                along.cross(thumb)
+            };
+            let elbow = Vec3::new(
+                x * lerp(0.62, 0.80, raised),
+                -0.70,
+                lerp(0.05, 0.20, raised),
+            );
+            *hand =
+                Hold::On(Contact::free(at, along, palm).elbow(elbow.x, elbow.y, elbow.z, 0.7));
+        }
+        a.digits = [Digits::fist(); 2];
+        Pace {
+            head: [0., 0.40],
+            trunk: [0., 0.36],
+            hips: [0., 0.38],
+            hands: [[0., Self::HIGH], [0., Self::HIGH]],
+        }
     }
 }
 
@@ -3302,194 +3714,115 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
             };
             (s, pace)
         }
-        Act::ChopTree => {
-            // Two-handed diagonal woodchopping swing (1.12 s single-swing curve,
-            // smooth C∞ wrap when repeated). Both hands stay aligned along the
-            // same axe haft; torso coils right (+Y twist) and uncoils forward-left.
-            let theta = t * TAU / 1.12;
-            // Raised windup around u=0, brisk cleave drive through u=1 around t≈0.54s.
-            let u = 0.5 - 0.5 * (theta - 0.24 * (2.0 * theta).sin()).cos();
-            over = false;
-            let right = Side { m: lead.m, k: 0, x: bone::sign(0) };
-            let left = Side { m: lead.m, k: 1, x: bone::sign(1) };
-            let twist = lerp(0.24, -0.22, u);
-            let pitch = lerp(-0.04, 0.22, u);
-            let drop = lerp(0.02, 0.10, u);
-            a.feet = [Vec2::new(-0.19, -0.09), Vec2::new(0.19, 0.13)];
-            a.turns = [-0.26, 0.18];
-            a.shift.y -= drop;
-            a.shift.z += 0.03 * pitch.max(0.);
-            a.knees = 0.08 + 0.08 * drop / 0.10;
-            a.pelvis.y += twist * 0.42;
-            a.pelvis.x += 0.06 + 0.09 * pitch;
-            a.waist.y += twist * 0.50;
-            a.waist.x += 0.07 + 0.11 * pitch;
-            a.chest.y += twist * 0.42;
-            a.chest.x += 0.05 + 0.09 * pitch;
-            a.head += Vec3::new(0.07 * pitch, -twist * 0.48, 0.);
-            a.weight = lerp(-0.15, 0.16, u);
-            a.shrug(0.05, 0.07);
-            a.look = 0.88;
-            // Hand axis tilts from raised-ready into crisp forward axe cleave.
-            let along = Vec3::new(0.0, lerp(0.65, 0.05, u), lerp(0.76, 0.99, u)).normalize();
-            let palm_r = Vec3::new(-0.94, 0.05, 0.34).normalize();
-            let palm_l = Vec3::new(-0.90, 0.10, 0.42).normalize();
-            a.hands[0] = Hold::On(
-                right
-                    .air(
-                        lerp(0.28, 0.04, u),
-                        lerp(1.36, 1.08, u),
-                        lerp(0.24, 0.42, u),
-                        along,
-                        palm_r,
-                    )
-                    .elbow(right.x * 0.68, -0.68, 0.24, 0.78),
-            );
-            // Left hand crosses slightly toward right side (-0.08 at windup) to
-            // grip the lower end of the very same hickory haft.
-            a.hands[1] = Hold::On(
-                left
-                    .air(
-                        lerp(-0.08, 0.10, u),
-                        lerp(1.24, 0.98, u),
-                        lerp(0.26, 0.38, u),
-                        along,
-                        palm_l,
-                    )
-                    .elbow(left.x * 0.60, -0.74, 0.22, 0.76),
-            );
-            a.digits[0] = Digits::fist();
-            a.digits[1] = Digits::fist();
-            (
-                0,
-                Pace {
-                    head: [0.05, 0.60],
-                    trunk: [0.05, 0.58],
-                    hips: [0.06, 0.64],
-                    hands: [[0.0, 0.46], [0.0, 0.48]],
+        Act::Gather => {
+            let target = w.lies.unwrap_or(Vec3::new(-0.08, 0.12, 0.50));
+            let [right, left] = [0, 1].map(|k| Side {
+                m: lead.m,
+                k,
+                x: bone::sign(k),
+            });
+            let (s, _) = moment(t, &[0., Act::GRABS - 0.06, 0.74, 1.16]);
+            over = t > Act::GATHERED - 0.12;
+            // Down on bent knees, with a back that does not have to do it all.
+            let low = |a: &mut Aim, deep: f32| {
+                a.shift.y -= 0.47 * deep;
+                a.shift.z += 0.03 * deep;
+                a.pelvis.x += 0.06 + 0.20 * deep;
+                a.waist.x += 0.05 + 0.36 * deep;
+                a.chest.x += 0.05 + 0.27 * deep;
+                a.knees = 0.20 * deep;
+                a.weight = -0.10 * deep;
+                a.feet = [Vec2::new(-0.13, -0.08), Vec2::new(0.13, 0.10)];
+                a.turns = [-0.24, 0.18];
+            };
+            match s {
+                0 | 1 => {
+                    low(a, 1.);
+                    a.head.x += 0.16;
+                    a.look = 0.9;
+                    let from = Vec3::new(right.x * 0.16, 0., 0.08);
+                    let spot = Spot {
+                        bone: OPEN,
+                        at: target,
+                        out: Vec3::new(0., 0.96, -0.28).normalize(),
+                    };
+                    let along = (target - from).with_y(0.).normalize_or(Vec3::Z);
+                    a.hands[0] = Hold::On(Contact::new(spot, along, Touch::Palm).elbow(
+                        right.x * 0.65,
+                        -0.45,
+                        0.08,
+                        0.55,
+                    ));
+                    a.digits[0] = if s == 0 {
+                        Digits::loose()
+                    } else {
+                        Digits::cup()
+                    };
+                    a.hands[1] = Hold::On(left.knees().gap(0.008));
+                    a.digits[1] = Digits::loose();
+                }
+                2 => {
+                    // Turned over once in the light: is it any good?
+                    low(a, 0.12);
+                    a.head += Vec3::new(0.30, -0.10, 0.05);
+                    a.look = 0.;
+                    a.hands[0] = Hold::On(right.air(
+                        0.09,
+                        1.16,
+                        0.27,
+                        Vec3::new(-0.45, 0.25, 0.86).normalize(),
+                        Vec3::new(-0.25, 0.92, -0.30).normalize(),
+                    ));
+                    a.digits[0] = Digits::cup();
+                }
+                _ => {
+                    a.bend(0.03);
+                    a.head += Vec3::new(0.08, 0.10, 0.);
+                    a.look = 0.2;
+                    a.hands[0] = Hold::On(right.hip());
+                    a.digits[0] = Digits::cup();
+                }
+            }
+            let pace = match s {
+                0 => Pace {
+                    head: [0., 0.50],
+                    trunk: [0., 0.60],
+                    hips: [0., 0.62],
+                    hands: [[0.05, 0.50], [0.10, 0.56]],
                 },
-            )
+                1 => Pace::of(0.5).hand(0, 0., 0.12),
+                2 => Pace {
+                    head: [0.04, 0.55],
+                    trunk: [0., 0.62],
+                    hips: [0., 0.62],
+                    hands: [[0.02, 0.46], [0.05, 0.55]],
+                },
+                _ => Pace::of(0.55).hand(0, 0., 0.34),
+            };
+            (s, pace)
         }
-        Act::LimbTree => {
-            // Focused crouched diagonal trimming chop along a fallen trunk (1.04 s).
-            let theta = t * TAU / 1.04;
-            let u = 0.5 - 0.5 * (theta - 0.22 * (2.0 * theta).sin()).cos();
+        Act::Guard | Act::Slash | Act::Backslash | Act::Thrust | Act::Parry | Act::Deflect | Act::Rebound | Act::Reel | Act::DrawSword | Act::Sheathe => {
             over = false;
-            let right = Side { m: lead.m, k: 0, x: bone::sign(0) };
-            let left = Side { m: lead.m, k: 1, x: bone::sign(1) };
-            let twist = lerp(0.18, -0.18, u);
-            a.feet = [Vec2::new(-0.18, -0.06), Vec2::new(0.18, 0.08)];
-            a.turns = [-0.22, 0.22];
-            a.shift.y -= 0.19 + 0.05 * u;
-            a.shift.z += 0.04;
-            a.knees = 0.19 + 0.05 * u;
-            a.pelvis.x += 0.16;
-            a.waist.x += 0.26 + 0.06 * u;
-            a.waist.y += twist * 0.5;
-            a.chest.x += 0.15 + 0.05 * u;
-            a.chest.y += twist * 0.4;
-            a.head += Vec3::new(0.20, -twist * 0.4, 0.0);
-            a.weight = lerp(-0.10, 0.12, u);
-            a.shrug(0.04, 0.06);
-            a.look = 0.90;
-            let along = Vec3::new(0.0, lerp(0.58, 0.08, u), lerp(0.81, 0.99, u)).normalize();
-            let palm = Vec3::new(-0.92, 0.05, 0.36).normalize();
-            a.hands[0] = Hold::On(
-                right
-                    .air(
-                        lerp(0.20, 0.04, u),
-                        lerp(1.20, 0.92, u),
-                        lerp(0.26, 0.42, u),
-                        along,
-                        palm,
-                    )
-                    .elbow(right.x * 0.64, -0.72, 0.22, 0.78),
-            );
-            a.hands[1] = Hold::On(
-                left
-                    .air(
-                        lerp(-0.04, 0.12, u),
-                        lerp(1.08, 0.86, u),
-                        lerp(0.24, 0.36, u),
-                        along,
-                        palm,
-                    )
-                    .elbow(left.x * 0.60, -0.74, 0.22, 0.76),
-            );
-            a.digits[0] = Digits::fist();
-            a.digits[1] = Digits::fist();
-            (
-                0,
-                Pace {
-                    head: [0.05, 0.60],
-                    trunk: [0.05, 0.58],
-                    hips: [0.06, 0.64],
-                    hands: [[0.0, 0.46], [0.0, 0.48]],
-                },
-            )
+            (0, sword::pose(act, t, seed, w.clock, lead.m, a))
         }
-        Act::SplitLog => {
-            // Overhead vertical two-handed log-splitting cleave (1.12 s period).
-            let theta = t * TAU / 1.12;
-            let strike = 0.5 - 0.5 * (theta - 0.24 * (2.0 * theta).sin()).cos();
+        Act::ChopTree | Act::LimbTree | Act::SplitLog | Act::Mine => {
             over = false;
-            let right = Side { m: lead.m, k: 0, x: bone::sign(0) };
-            let left = Side { m: lead.m, k: 1, x: bone::sign(1) };
-            let pitch = lerp(-0.04, 0.28, strike);
-            let drop = lerp(0.01, 0.13, strike);
-            a.feet = [Vec2::new(-0.19, -0.04), Vec2::new(0.19, 0.04)];
-            a.turns = [-0.18, 0.18];
-            a.shift.y -= drop;
-            a.shift.z += 0.035 * pitch.max(0.);
-            a.knees = 0.06 + 0.11 * drop / 0.13;
-            a.pelvis.x += 0.09 * pitch;
-            a.waist.x += 0.18 * pitch + 0.05;
-            a.chest.x += 0.14 * pitch + 0.04;
-            a.head += Vec3::new(0.10 + 0.10 * pitch, 0., 0.);
-            a.shrug(0.04, 0.07);
-            a.look = 0.90;
-            let along = Vec3::new(0.0, lerp(0.78, 0.10, strike), lerp(0.62, 0.99, strike)).normalize();
-            let palm = Vec3::new(-0.94, 0.04, 0.34).normalize();
-            a.hands[0] = Hold::On(
-                right
-                    .air(
-                        0.05,
-                        lerp(1.40, 0.98, strike),
-                        lerp(0.24, 0.38, strike),
-                        along,
-                        palm,
-                    )
-                    .elbow(right.x * 0.56, -0.72, 0.24, 0.78),
-            );
-            a.hands[1] = Hold::On(
-                left
-                    .air(
-                        0.05,
-                        lerp(1.32, 0.92, strike),
-                        lerp(0.22, 0.34, strike),
-                        along,
-                        palm,
-                    )
-                    .elbow(left.x * 0.56, -0.72, 0.24, 0.78),
-            );
-            a.digits[0] = Digits::fist();
-            a.digits[1] = Digits::fist();
-            (
-                0,
-                Pace {
-                    head: [0.05, 0.60],
-                    trunk: [0.05, 0.58],
-                    hips: [0.06, 0.64],
-                    hands: [[0.0, 0.46], [0.0, 0.48]],
-                },
-            )
+            (0, Swing::of(act).pose(t, lead.m, a))
         }
         Act::DragLog => {
             // Steady forward-leaning hauling stance compatible with walking.
             over = false;
             let bob = (t * 2.2).sin() * 0.012;
-            let right = Side { m: lead.m, k: 0, x: bone::sign(0) };
-            let left = Side { m: lead.m, k: 1, x: bone::sign(1) };
+            let right = Side {
+                m: lead.m,
+                k: 0,
+                x: bone::sign(0),
+            };
+            let left = Side {
+                m: lead.m,
+                k: 1,
+                x: bone::sign(1),
+            };
             a.shift.y -= 0.08 + bob.abs() * 0.35;
             a.pelvis.x += 0.12;
             a.waist.x += 0.16 + bob;
@@ -3499,16 +3832,18 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
             a.look = 0.7;
             let along = Vec3::new(0.0, -0.45, 0.89).normalize();
             let palm = Vec3::new(-0.88, -0.15, 0.42).normalize();
-            a.hands[0] = Hold::On(
-                right
-                    .air(0.20, 0.98 + bob, 0.16, along, palm)
-                    .elbow(right.x * 0.58, -0.78, 0.18, 0.75),
-            );
-            a.hands[1] = Hold::On(
-                left
-                    .air(0.20, 0.98 - bob, 0.16, along, palm)
-                    .elbow(left.x * 0.58, -0.78, 0.18, 0.75),
-            );
+            a.hands[0] = Hold::On(right.air(0.20, 0.98 + bob, 0.16, along, palm).elbow(
+                right.x * 0.58,
+                -0.78,
+                0.18,
+                0.75,
+            ));
+            a.hands[1] = Hold::On(left.air(0.20, 0.98 - bob, 0.16, along, palm).elbow(
+                left.x * 0.58,
+                -0.78,
+                0.18,
+                0.75,
+            ));
             a.digits[0] = Digits::fist();
             a.digits[1] = Digits::fist();
             (
@@ -3520,6 +3855,213 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
                     hands: [[0.0, 0.48], [0.0, 0.48]],
                 },
             )
+        }
+        Act::Lift | Act::Carry | Act::PutDown => {
+            let [right, left] = [0, 1].map(|k| Side {
+                m: lead.m,
+                k,
+                x: bone::sign(k),
+            });
+            let (s, _) = match act {
+                Act::Lift => moment(t, &[0., Act::HOLDS]),
+                Act::PutDown => {
+                    let (s, x) = moment(t, &[0., Act::LEAVES]);
+                    ([0, 2][s as usize], x)
+                }
+                _ => (1, t),
+            };
+            over = match act {
+                Act::Lift => t > Act::LIFTED,
+                Act::PutDown => t > Act::EMPTY,
+                _ => false,
+            };
+            match s {
+                0 => {
+                    // The lower it stands, the more the knees do.
+                    let at = w.lies.unwrap_or(Vec3::new(0., 0.14, 0.44));
+                    let deep = ((1.02 - at.y) / 0.86).clamp(0., 1.);
+                    a.shift.y -= 0.46 * deep;
+                    a.shift.z -= 0.05 * deep;
+                    a.pelvis.x += 0.08 + 0.20 * deep;
+                    a.waist.x += 0.06 + 0.30 * deep;
+                    a.chest.x += 0.04 + 0.22 * deep;
+                    a.head.x -= 0.10 * deep;
+                    a.knees = 0.45 * deep;
+                    a.feet = [Vec2::new(-0.15, -0.02), Vec2::new(0.15, 0.03)];
+                    a.turns = [-0.26, 0.26];
+                    a.look = 0.8;
+                    for side in [right, left] {
+                        let spot = Spot {
+                            bone: OPEN,
+                            at: at + side.v(0.225, 0., 0.),
+                            out: side.v(0.90, -0.42, 0.).normalize(),
+                        };
+                        let along = side.v(-0.16, -0.30, 0.94).normalize();
+                        a.hands[side.k] = Hold::On(Contact::new(spot, along, Touch::Palm).elbow(
+                            side.x * 0.62,
+                            -0.60,
+                            -0.10,
+                            0.6,
+                        ));
+                        a.digits[side.k] = Digits::cup();
+                    }
+                    let pace = Pace {
+                        head: [0., 0.55],
+                        trunk: [0., 0.70],
+                        hips: [0., 0.72],
+                        hands: [[0.04, 0.66], [0.08, 0.68]],
+                    };
+                    (0, pace)
+                }
+                1 => {
+                    // The back leans against the weight, and gives a little
+                    // with every breath.
+                    let sway = (w.clock as f32 * 1.7).sin() * 0.006;
+                    a.shift.y -= 0.015;
+                    a.pelvis.x -= 0.02;
+                    a.waist.x -= 0.05 + sway;
+                    a.chest.x -= 0.03;
+                    a.head.x += 0.05;
+                    a.shrug(0.03, 0.02);
+                    a.look = 0.6;
+                    for side in [right, left] {
+                        a.hands[side.k] = Hold::On(
+                            side.air(
+                                0.225,
+                                1.02 + sway,
+                                0.27,
+                                Vec3::new(-0.20, 0.10, 0.97).normalize(),
+                                Vec3::new(-0.86, 0.50, 0.).normalize(),
+                            )
+                            .elbow(side.x * 0.42, -0.90, -0.30, 0.8),
+                        );
+                        a.digits[side.k] = Digits::cup();
+                    }
+                    let pace = Pace {
+                        head: [0.05, 0.75],
+                        trunk: [0., 0.80],
+                        hips: [0., 0.72],
+                        hands: [[0., 0.76], [0., 0.76]],
+                    };
+                    (1, pace)
+                }
+                _ => {
+                    // A straight back again, and a breath.
+                    a.bend(-0.03);
+                    a.look = 0.3;
+                    a.digits = [Digits::loose(); 2];
+                    (2, Pace::of(0.62))
+                }
+            }
+        }
+        Act::Shoulder => {
+            over = false;
+            let right = Side {
+                m: lead.m,
+                k: 0,
+                x: bone::sign(0),
+            };
+            let sway = (w.clock as f32 * 1.6).sin() * 0.005;
+            // The trunk leans away under it and the head makes room.
+            let x = right.x;
+            a.shift.y -= 0.02;
+            a.pelvis.z += 0.03 * x;
+            a.waist.z += (0.06 + sway) * x;
+            a.waist.x += 0.05;
+            a.chest.x += 0.05;
+            a.head.z += 0.10 * x;
+            a.girdle[0][0] += 0.07;
+            a.look = 0.5;
+            a.hands[0] = Hold::On(
+                right
+                    .air(
+                        0.215,
+                        1.55 + lead.up() + sway,
+                        0.13,
+                        Vec3::new(-0.10, 0.80, -0.58).normalize(),
+                        Vec3::new(-0.55, 0.30, -0.78).normalize(),
+                    )
+                    .elbow(right.x * 0.52, -0.62, 0.58, 0.8),
+            );
+            a.digits[0] = Digits::cup();
+            let pace = Pace {
+                head: [0.05, 0.60],
+                trunk: [0., 0.62],
+                hips: [0., 0.64],
+                hands: [[0., 0.62], [0., 0.60]],
+            };
+            (0, pace)
+        }
+        Act::Browse => {
+            over = false;
+            // Reach, take, turn it in the light, lay it back; each time
+            // somewhere else on the table and with a will of its own.
+            let long = 3.4;
+            let n = (t / long).floor();
+            let (s, _) = moment(t - n * long, &[0., 0.75, 1.0, 2.45, 3.0]);
+            let draw = |j: u64| unit(seed, 0xB20 + 8 * n as u64 + j);
+            let k = usize::from(draw(1) < 0.4);
+            let [near, far] = [k, 1 - k].map(|k| Side {
+                m: lead.m,
+                k,
+                x: bone::sign(k),
+            });
+            let table = w.lies.unwrap_or(Vec3::new(0., 0.95, 0.52));
+            let to = |d: f32| {
+                Vec3::new(
+                    near.x * (0.06 + 0.22 * d),
+                    table.y + 0.03,
+                    table.z.clamp(0.42, 0.60),
+                )
+            };
+            a.feet = [Vec2::new(-0.11, -0.02), Vec2::new(0.11, 0.03)];
+            match s {
+                0 | 1 | 3 => {
+                    let at = to(if s == 3 { draw(3) } else { draw(2) });
+                    a.pelvis.x += 0.06;
+                    a.waist.x += 0.14;
+                    a.chest += Vec3::new(0.12, 0.10 * near.x, 0.);
+                    a.head.x += 0.18;
+                    a.look = 0.2;
+                    let spot = Spot {
+                        bone: OPEN,
+                        at,
+                        out: Vec3::new(0., 0.96, -0.28).normalize(),
+                    };
+                    let along = near.v(0.08, 0., 1.).normalize();
+                    a.hands[near.k] = Hold::On(Contact::new(spot, along, Touch::Palm).elbow(
+                        near.x * 0.62,
+                        -0.62,
+                        -0.05,
+                        0.6,
+                    ));
+                    a.digits[near.k] = if s == 0 {
+                        Digits::loose()
+                    } else {
+                        Digits::cup()
+                    };
+                }
+                2 => {
+                    a.head += Vec3::new(0.24, 0.10 * near.x, 0.07 * near.x);
+                    a.look = 0.;
+                    let turn = (t * 2.6).sin() * 0.25;
+                    a.hands[near.k] = Hold::On(near.air(
+                        0.09,
+                        1.20 + 0.5 * lead.up(),
+                        0.27,
+                        Vec3::new(-0.45, 0.30 + turn, 0.84).normalize(),
+                        Vec3::new(-0.25 + turn, 0.92, -0.30).normalize(),
+                    ));
+                    a.digits[near.k] = Digits::cup();
+                }
+                _ => a.head.x += 0.10,
+            }
+            if draw(4) < 0.45 {
+                a.hands[far.k] = Hold::On(far.hip());
+                a.digits[far.k] = Digits::cup();
+            }
+            let pace = Pace::of(0.66).hand(near.k, 0., 0.62);
+            (5 * n as u32 + s, pace)
         }
         Act::Tell => {
             over = false;
@@ -3539,9 +4081,7 @@ pub fn play(act: Act, t: f32, w: &Who, h: &Hands, a: &mut Aim, sh: &mut Shake) -
             } else {
                 *a = cur;
             }
-            let pace = Pace::of(0.55)
-                .hand(k, 0.0, 0.50)
-                .hand(o, 0.05, 0.55);
+            let pace = Pace::of(0.55).hand(k, 0.0, 0.50).hand(o, 0.05, 0.55);
             (0, pace)
         }
     };
@@ -3612,11 +4152,11 @@ fn tell_phrase(
         };
         let late = smooth(x / 0.5);
         a.hang(i, |h| {
-            h.forward = (0.15 + 0.17 * draw(7)) * size + 0.05 * beat + 0.02 * drift(24 + i as u64, 0.43);
+            h.forward =
+                (0.15 + 0.17 * draw(7)) * size + 0.05 * beat + 0.02 * drift(24 + i as u64, 0.43);
             h.out = 0.10 + 0.10 * draw(8) * own + 0.015 * beat + 0.012 * drift(26 + i as u64, 0.35);
             h.inward = inward * own;
-            h.elbow = (1.32 + 0.30 * draw(9)) * size.min(1.02) * own
-                - (0.15 + 0.06 * g) * beat
+            h.elbow = (1.32 + 0.30 * draw(9)) * size.min(1.02) * own - (0.15 + 0.06 * g) * beat
                 + 0.04 * drift(20 + i as u64, 0.55) * late;
             h.roll = roll + 0.08 * drift(28 + i as u64, 0.41);
             h.wrist = [
@@ -3753,6 +4293,8 @@ pub fn embraces(s: &Skeleton, m: &Marks, mut aim: Aim) -> bool {
         shake: Shake::default(),
         swing: 0.,
         stoop: 0.,
+        sway: 1.,
+        ahead: 0.,
         beside: None,
     };
     for _ in 0..3 {

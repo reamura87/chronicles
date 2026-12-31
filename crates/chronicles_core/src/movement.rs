@@ -1,7 +1,9 @@
 //! Fixed-step movement in the same integer plane used by perception.
 
 mod visits;
+mod lanes;
 mod navigation;
+pub use lanes::{Lanes, Tread};
 pub use visits::{NeedSite, NeedVisit, VisitOutcome, VisitPhase, choose_need_site};
 
 use chronicles_ids::CharacterId;
@@ -71,6 +73,9 @@ pub struct SpatialState {
     cursor: usize,
     #[serde(default)]
     visit: Option<NeedVisit>,
+    /// Corners still ahead on a way round something, up to the waypoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    detour: Vec<GroundPoint>,
 }
 
 impl SpatialState {
@@ -121,14 +126,21 @@ impl SpatialState {
         self.visit = None;
         self.route = None;
         self.cursor = 0;
+        self.detour.clear();
     }
 
     fn advance(&mut self,area:Option<&WalkArea>) -> Option<WalkingStep> {
         let target = self.destination()?;
         let from = self.position;
+        if let Some(area) = area {
+            self.look_ahead(area);
+        }
         let to = self.next_position_in(area);
         if from==to {return None;}
         self.position = to;
+        if self.detour.first() == Some(&to) {
+            self.detour.remove(0);
+        }
         if let Some(visit) = self.visit {
             if visit.phase == VisitPhase::Returning && to == visit.origin {
                 self.visit = None;
@@ -170,7 +182,7 @@ pub struct WalkRect {
 }
 
 impl WalkRect {
-    fn contains(self, p: GroundPoint) -> bool {
+    pub fn contains(self, p: GroundPoint) -> bool {
         (self.min.x..=self.max.x).contains(&p.x) && (self.min.z..=self.max.z).contains(&p.z)
     }
 }
@@ -224,6 +236,55 @@ impl WorldState {
         state.stop();
         state.position = to;
         Ok(Some(WalkingStep { from, to, finished: true }))
+    }
+
+    /// Move along a surveyed road. In open country this is a single integer
+    /// interpolation independent of distance. In town each obstacle is checked
+    /// against the swept bounds of this short step (including both corners).
+    pub fn follow_road(
+        &mut self,
+        id: &CharacterId,
+        goal: GroundPoint,
+        pace: u32,
+        area: &WalkArea,
+    ) -> Result<Option<WalkingStep>, WorldError> {
+        self.require_walker(id)?;
+        let state = self
+            .spatial
+            .get_mut(id)
+            .ok_or_else(|| WorldError::CharacterNotPlaced(id.clone()))?;
+        let from = state.position;
+        if pace == 0 || goal == from || !area.bounds.contains(from) {
+            return Ok(None);
+        }
+        let length = (from.distance_squared(goal) - 1).isqrt() + 1;
+        let step = |a: i32, b: i32| {
+            let delta = i128::from(b) - i128::from(a);
+            let amount = (delta.abs() * i128::from(pace).min(length) + length / 2) / length;
+            (i128::from(a) + delta.signum() * amount) as i32
+        };
+        let to = GroundPoint {
+            x: step(from.x, goal.x),
+            z: step(from.z, goal.z),
+        };
+        if !area.bounds.contains(to)
+            || to == from
+            || area.obstacles.iter().any(|o| {
+                o.min.x <= from.x.max(to.x)
+                    && o.max.x >= from.x.min(to.x)
+                    && o.min.z <= from.z.max(to.z)
+                    && o.max.z >= from.z.min(to.z)
+            })
+        {
+            return Ok(None);
+        }
+        state.stop();
+        state.position = to;
+        Ok(Some(WalkingStep {
+            from,
+            to,
+            finished: to == goal,
+        }))
     }
 
     /// Explicit debug transport. Ordinary walking retains the one-step limit.
@@ -298,6 +359,7 @@ impl WorldState {
             route: None,
             cursor: 0,
             visit: None,
+            detour: Vec::new(),
         });
         Ok(true)
     }

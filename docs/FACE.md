@@ -4,13 +4,16 @@ Use **F2** to inspect the selected resident, **Tab** to change residents and **B
 
 ## Character Studio
 
-Select **Face**, **Body**, **Hair** or **Life** with the mouse or **Page Up / Page Down**. [BODY.md](BODY.md#the-studios-life-page) describes the last one. Scroll the wheel over the panel to reveal more controls. Arrow up and down select a row, left and right change it. The active row stays visible when navigating with the keyboard. Drag a slider to set its value. **Home** resets the selected resident. **F5** saves.
+The tabs stand in two rows: **Eyes**, **Brow**, **Nose**, **Mouth**, **Jaw** and **Skin** for the face, and **Hair**, **Colour**, **Body**, **Dress**, **Life** and **Voice** under them. Select one with the mouse or **Page Up / Page Down**. [BODY.md](BODY.md#the-studios-life-page) describes the last one. Scroll the wheel over the panel to reveal more controls. Arrow up and down select a row, left and right change it. The active row stays visible when navigating with the keyboard. Drag a slider to set its value. **Home** resets the selected resident. **Esc** closes the studio and keeps everything that was changed; **Kembalikan** takes back what was changed since it was opened.
+
+The row of faces below holds designs for later. **Simpan** puts the one in view into the place that is lit, or else into the first free one. A click on a face puts it on, and a click on a free place saves there. The same row stands below the character screen (**F4**), which opens with the design that was made last. All of them are in `saves/characters.json`, apart from the worlds.
 
 Over the canvas, scroll to zoom around the pointer. Hold the middle mouse button and drag horizontally or vertically to orbit. A drag that starts on a panel leaves the camera alone. **C** recentres the camera without changing the profile or time of day. Face, Body, Hair and the eye inspection each keep their own zoom until you recenter or exit. At high magnification the field of view narrows so the camera stays outside the model.
 
-The **Face** section has 34 of the studio's 51 controls. Hold **Ctrl** here to hide both panels and inspect the eye area, use **A/D** to orbit and hold **B** to check a closed blink. Release **Ctrl** to return to the previous framing.
+The six pages of the face have 81 controls, each with its number from 0 to 100. 50 is the face somebody was born with. **T** draws the page that is open by chance. Hold **Ctrl** here to hide both panels and inspect the eye area, use **A/D** to orbit and hold **B** to check a closed blink. Release **Ctrl** to return to the previous framing.
 
 - **Eye shape** offers Sharp, Hooded, Lifted, Cat eye, Almond, Doe, Round, Soft oval and Downturned. **Eye opening** sets the gap between the lids. **Lid crease** moves the fold above them.
+- An eye at 50 on every measure is not a lens: its corners lie below the pupil, the upper lid arches high and the lower one hangs shallow. `SINK`, `ARCH` and `FOLD_AT` in `face/rig.rs` hold that shape for all nine styles.
 - **Inner corner** adjusts how far the upper and lower lids meet toward the nose. Use 0 for the shortest corner, 50 for the previous contour or 100 for the longest. This works on all nine shapes and leaves the iris centre and outer corner in place.
 - **Eye depth** recesses both sockets and moves their gaze pivots with them. All nine shapes taper toward the nasal bridge. The pink caruncle is anchored to the medial part of the eye opening. It stays in place during a glance and disappears when the lids close.
 - **Under-eye bags** adjusts both the shallow roll below the lid and the groove beneath it. Zero removes the added contour. The previous profile strength is 50.
@@ -36,9 +39,51 @@ Under-eye bags are 35, 0, 90 and 35 in table order. The four portraits share iri
 
 The body controls include hip width, **Chest build** for the rib cage, **Breast size** for local volume, muscle tone, neck length and width, shoulder width, waist, arm and leg build, stature and skin tone. **Skin type** changes the grain, normal and roughness of the visible skin and face together. Smooth, Soft, Natural, Dry and Rough share the same three runtime atlases. Loading 16-field, 28-field, 40-field, 42-field, 44-field, 45-field or 50-field saves retains the previous haircut and eye style. Newly added controls start at 50.
 
-Run `cargo run --locked -p chronicles_game -- --capture-studio` for a desktop render check. It draws the player overlay in the world, visits all three sections, edits the resident, cycles the four new styles and returns to the world. Screenshots go to `target/studio-preview`. The translucent player overlay shares the original skin's joints and inverse bind poses. The cap supplies the hair outline without a second fine-strand pass.
+Run `cargo run --locked -p chronicles_game -- --capture-studio` for a desktop render check. It draws the player overlay in the world, visits the eyes, the body and the hair, edits the resident, cycles the four new styles and returns to the world. Screenshots go to `target/studio-preview`. The translucent player overlay shares the original skin's joints and inverse bind poses. The cap supplies the hair outline without a second fine-strand pass.
 
 ## Expression generator
+
+### Cinematic dialogue in the ordinary game
+
+Every conversation in the game is shown this way: the camera cuts between the two, the words stand below as subtitles while somebody thinks or speaks, and the panel comes back when it is the player's turn. What the player types is voiced before the answer. Steps such as a flower or a ring have pictures of their own (`talk/look/coverage.rs`, `staged`). The rehearsals below still work as before.
+
+### Cinematic dialogue in the debug village
+
+Run `cargo run -p chronicles_game -- --debug-001 --cinematic-talk --fresh`. Press **Enter** near Selena to open a conversation. The camera keeps one side of the pair as it cuts between speakers. Ordinary one-on-one replies use the existing dialogue system. The input panel returns when the spoken line ends.
+
+During the conversation press **F2** or send **Ada pekerjaan untukku?** to rehearse the job offer. The player voices the question and opens one hand. The resident smiles, taps the player's shoulder twice and points. The listener follows the gesture with their eyes before turning. The cut to the crates follows the spoken word *Petinya*. Without audio the same sequence follows the text. The camera returns to play after the listener nods. **Enter** or **Esc** skips the performance. If uneven ground or a blocked step prevents contact, the speaker keeps their distance. The crates are scenery and the offer does not create a job or move inventory.
+
+In longer unscripted replies the camera can cut to the listener at a phrase break while the resident keeps talking. The player can continue typing as usual. Only the staged job request voices the player's text.
+
+Append `--capture-trailer=tools/trailer/cinematic-work.txt --wide` to record the sequence with FFmpeg. The video and stereo audio are written separately to `target/trailer/wide/cinematic-work.mp4` and `cinematic-work.f32`. The rehearsal uses a separate save directory. Both flags `--debug-001` and `--cinematic-talk` are required.
+
+### A conversation with Selena and Luna
+
+Run `cargo run -p chronicles_game -- --debug-002 --cinematic-talk --fresh` and press **Enter** near the pair. Let them talk, or type to take the floor. Address one by name, for example **Selena, apa kabarmu?** and then **Luna, bagaimana harimu?**. The camera follows the current speaker and holds through pauses. Longer lines can end on both residents so the other person's reaction is visible. The addressee leans in first, while the third person can glance from the speaker to the listener. **Esc** returns to play.
+
+The group uses live dialogue, including offline replies. Arthur voices a typed line before the reply starts. The caption area doubles as an input line during a quick exchange. Pause to bring back the full conversation panel or press **Tab** for interactions.
+
+Each person keeps their place from the start of the three-way conversation and faces between their partners. Gaze and expression follow the exchange independently of the feet. Physical interactions release these positions. The debug log for `chronicles_game::talk::stage` reports each participant's ground position and facing at the start of a line.
+
+The eyes pick up a new speaker before the head follows. A listener can glance at the speaker's lips or check the other listener's reaction. Interruptions blend from the current gaze and expression, and a gesture keeps its original visibility until it finishes. Camera cuts leave these timings alone.
+
+Close-ups use the speaker's eye height and leave room toward the person being addressed. The shared shot fits both faces and accounts for different heights and leans. To compare wide and portrait framing, repeat the automated take without `--wide`.
+
+For an automated take append `--capture-trailer=tools/trailer/cinematic-group.txt --wide`. Arthur greets Selena and then tells Luna **Luna, aku mencintaimu.** The script waits for each answer. The files go to `target/trailer/wide/cinematic-group.mp4` and `cinematic-group.f32`. This mode has its own save directory. Omit `--cinematic-talk` for the usual debug conversation.
+
+### Reading a performance
+
+Run `cargo run -p chronicles_game -- --debug-001 --fresh --capture-trailer=tools/trailer/acting.txt --wide` with FFmpeg available to record the studio rehearsal at 30 fps. The three takes are `acting.mp4`, `acting-player.mp4` and `acting-body.mp4` in `target/trailer/wide`. They use the saved rig controls and preset expressions. To check live speech in the village, start `--debug-002` and use a question, an emphatic reply and a pause. In a conversation with F1 on, `/e worried`, `/e smile` and `/e off` preview and release the other person's expression. Repeating a preview starts its onset again.
+
+For an over-the-shoulder conversation use the same command with `--capture-trailer=tools/trailer/acting-dialogue.txt`. This records `acting-talk.mp4` as the player types a question and the resident responds. It works offline. In the studio, speech follows the text clock when no audio device is available. Try "Mama" to see both lip contacts between open vowels.
+
+The face cage has nine additional local bones. Two pull the inner brows together, two lift the tails independently, two widen the nostrils and two draw the cheek in beside the smile. The chin pad rises with the lower face. These controls leave the contact rings of the lips and the moving edge of each lid alone. They need no change to saved profiles, the skinned body or the studio's expression seeds.
+
+The speaker's letter position drives articulation, word stress and the end of a question or exclamation. Recorded pitch and attacks continue to drive voiced accents. A listener reacts to the visible delivery after a short delay that depends on their own quickness. A reaction changes the pose only. A cut to a companion can redirect the eyes without moving the feet. Close-ups and active dialogue participants update their face with the eyes and jaw on the same frame.
+
+I used selected moments of [the supplied cutscene compilation](https://www.youtube.com/watch?v=QErI_2k8Dv0) as visual references for a change of speaker around 45m39s, a bowed posture around 2h, an alert stance around 3h03m and a lowered chin with steady eye contact around 4h34m. The code interprets visible motion with the project's own controls. No video, game models, animation tracks or audio are included. The [head and eye coordination paper](https://graphics.cs.wisc.edu/Papers/2012/APMG12a/APMG12a.pdf) and [separate nostril control](https://developer.apple.com/documentation/arkit/arfaceanchor/blendshapelocation/nosesneerleft) informed the control design. The timing curves and pose amounts are local artistic choices.
+
+### Trying seeds
 
 The panel on the right of the **Face** section lists the 28 expressions beside their seeds. A seed is a number from 000000 to 999999. It decides the whole of that expression: which two of its kinds it is made of, two habits that go with it, the side it falls to and the rhythm it moves in. The resident wears the chosen expression while you try seeds, just as it would be shown in life. A laugh starts over every few seconds.
 
@@ -164,11 +209,13 @@ The same run writes `lip-slim.png`, `lip-rounded.png`, `lip-heart.png`, `lip-nat
 
 ### Face and motion integration
 
+A resident's face is made anew only when the feeling, its strength or its showing changes (`Part::worn` in `talk/stage.rs`), so that everybody can wear one without costing a mesh every frame. Near by, eyes that nothing holds go from one thing to another about every two seconds.
+
 Keep the signed lip rings, lid indices and 57 × 9 corneal cap layout stable. The medial taper is applied in `Face::deform` before the shared closure arc so that the cornea, eyelids and lash roots agree. `caruncle` modifies the first cap in place after UV projection, without appending vertices. The alpha channel of the eye cap stores normalized distance from the moving lower lid. The meniscus follows that contour even while the iris moves. The film thickens with the rig's pout channel and vanishes at full closure. Keep this channel intact when adding separate tear drops. The three rest poses are smoothed once with the eyelid and inner lip boundaries pinned. Outer lip rings blend into the skin. The face vertex alpha carries inverse lip wetness through the subdivision pass. The shader reads this channel independently of the continuous skin UVs. The facial sliders do not rebind the body.
 
 ## Geometry and motion
 
-Use `cargo run --locked -p chronicles_game -- --profile-portrait` for a CPU-only check. The report shows the number of vertices at rest and median work per update over seven batches. Head and eye measurements cycle through the thirteen blink steps, while the hair measurement builds and binds the moving locks. The report excludes GPU rendering and frame scheduling.
+Use `cargo run --locked -p chronicles_game -- --profile-portrait` for a CPU-only check. The report shows the number of vertices at rest and median work per update over seven batches. Head and eye measurements cycle through the thirteen blink steps, while the hair measurements build and bind the moving locks of a ready cut and of a design. The report excludes GPU rendering and frame scheduling.
 
 The eye surface uses the same subdivided boundary as the head and inserts a cubic midpoint between each pair of samples. The crease, lower lid pad and its shadow are part of the facial skin. Indexed patches share adjacent vertices. The forehead faces used to project the brows are selected once for each of the two topologies.
 
@@ -186,7 +233,47 @@ The two builds use the same 12,234 control points and 12,188 quads. The head and
 
 ## Hair and daylight
 
-The hair style slider selects 17 cuts. Spikes, curtain bob, long straight, side braids, low ponytail, long waves, tousled crop and shoulder braid lie halfway between the nine older ones, which keep their places on the slider, so an edited face keeps its hair. Residents nobody edited draw their cut anew from a list for their build. Length and volume adjust the chosen style within its silhouette. Colour uses the existing profile swatch. Rust generates the locks, flyaways, scalp, surface fibres and normals in `face/hair.rs` and `surface.rs`. The eye material shares these three texture atlases. The face converter does not provide any hair geometry.
+Nobody's hair comes from a list. Every resident has a design of twelve measures drawn from their seed (`born` in `profile/hair.rs`), besides a colour and a tone from ash to copper. The measures are parting, fringe, its sweep, side length, back length, layers, wave, flicked ends, volume, how much the locks bundle, loose hairs and the tie: loose, half up, high, low or twin tails, bun, two braids or one. People of a region lean towards the same choices, and children inherit wave and tone.
+
+On the Hair page of the studio the measures can be set by hand. **R** draws another design by chance and leaves the colour. The 17 older cuts are still there under **Ready cut**. Moving a measure while one is worn makes a design that starts from it (`like`), and picking a cut again replaces the design. Faces edited before there were designs keep their cut.
+
+Sixteen cuts were added in stage 58, from a buzz cut to tight curls. They are designs of the same measures (`profile::like`) with three more: **Shorn sides**, **Curls** and **Combed back** (`profile::trimmed`). An older face keeps its cut, because the new ones lie halfway between the old places on the slider.
+
+## Finer Measures
+
+`profile/sculpt.rs` adds 28 measures: six for the opening of the eyes, seven for the nose, nine for cheeks, jaw and chin, four for the forehead and two for the ears. The named eye shapes are only where the first six start. `Face::sculpt` moves the skin with smooth bells a few millimetres high that end before the lids and the lips, so lids still close and lips still meet.
+
+## Colour Wheel
+
+`profile/nose.rs` adds nineteen more. **Nose shape** gives a face one of eight kinds of nose and leaves all its measures free to change; "As born" keeps what is there. Length, size, bend and the definition of the tip are new, as are the line and reach of the jaw, the height and reach of the mouth and the curve of the brows. On the **Skin** page 50 is what somebody was born with: freckles, moles, flushed cheeks, oily shine, wrinkles and the folds of a smile go both ways from there, and a scar has six places. **Dress** has the garment, one of five dyes and what is worn on the head. A helmet keeps the hair short under it.
+
+The **Colour** page (`studio/wheel.rs`) mixes the colour of skin, hair, eyes, lips and clothes. The angle is the hue, the distance from the middle how strong it is, and the bar beside it how light. What the wheel shows is what `figure::mixed` puts on the character, so the wheel for skin only holds colours skin can have. **Natural** goes back to the inherited colour. The same wheel stands on the screen for a new world, where **Ukir Wajah Rinci** opens the studio and **F2** or **Esc** comes back with what was made.
+
+## Planes, Colour Zones and Beards
+
+`Face::planes` in `face/rig.rs` gives the control mesh bones of its own: brow ridge, cheekbone, the hollow under it, the corner of the jaw, chin and the sides of the nose. They are bolder on men and differ by seed. The CC0 mesh only supplies the topology and the points the rig needs.
+
+`Face::zones` in `face/skin.rs` paints the skin as a portrait painter does: a yellower forehead, blood in cheeks, nose and ears, cooler shade under the cheekbones and jaw, and the roots of a beard.
+
+`profile/beard.rs` has nine beards, from shaven to long. Men are born to one by seed, age and era; the studio's Hair section changes kind and length. `face/beard.rs` grows it as nine shells over the lower face that open with the jaw and stay clear of the lips, and `portrait.rs` cuts the hairs out of them.
+
+`painted` at the end of the face and cloth shaders deepens and cools what is dark and warms what is lit. The world round people is not touched by it.
+
+## The carved face and its skin
+
+`Face::carve` in `face/rig.rs` lies under everything that tells one face from another: the eye set in under its brow, deepest beside the nose, a nose with a back, two walls and a tip, full cheeks, a short chin and, on a man, a square jaw. The proportions were measured on portraits with 64 mm between the eyes: eyes about 11 mm open, a mouth about 48 mm wide, the hairline about 74 mm above the eyes, a woman's chin about 105 mm below them.
+
+`marks` in `portrait.rs` draws what makes one skin unlike the next, from the number in `living.lids.w` alone: blood in cheeks, nose and chin that lies in patches, freckles in two sizes where the sun reaches (fewer on dark skin), one to five moles clear of eyes and mouth, and on a man the stubble he shaved off. Speckles and relief fade out before they are finer than a pixel. `modelled` adds the painted shade round the lids, at both corners of the eye, beside the nose and under its tip. Forehead, nose, cheeks and chin are smoother and very slightly metallic, which reads as oily skin. `lips` draws the red of the mouth: its edge, the dark line where the lips meet and the creases across them.
+
+The text a Crusader Kings 3 ruler designer copies to the clipboard can be read by `profile/dna.rs`. It only turns the numbers of the genes into our own sliders. To photograph such a person, put the text in a file and run with `CHRONICLES_DNA=<file> CHRONICLES_SHOTS=dna` and `--capture-sculpt`.
+
+## Occlusion
+
+`face/depth.rs` measures once for a man and once for a woman how much of the sky each point of the skin sees. Skin and fitted clothes are painted with it when they are made, redder rather than greyer in the hollows. It costs nothing per frame, and it does not follow the pose: an armpit keeps its shade with the arm up.
+
+`--capture-sculpt` photographs the cuts, the measures at both ends and the wheel into `target/sculpt-preview`.
+
+`face/hair/flow.rs` turns a design into locks: up to 61 on each side of the head, 24 on each side of the fringe with a few thin strands among them, and up to 30 strips that carry only a few loose hairs. The loose and the tied way of a design have the same locks, so hair can be let down and tied up in motion. Rust generates the locks, flyaways, scalp, surface fibres and normals in `face/hair.rs` and `surface.rs`. The eye material shares these three texture atlases. The face converter does not provide any hair geometry.
 
 The fragment shader in `portrait.rs` draws what is finer than the triangles:
 
@@ -212,7 +299,7 @@ A lock has 25 rows. Where it lies over the head they are closer together than wh
 
 **Insert** holds sunlight at noon. **[** and **]** step the preview backward or forward by an hour. **End** restores live solar time. A load also clears the override. The on-screen clock marks a held sun. The calendar, simulation ticks, weather, ecology and save files continue to use the actual time. Portrait mode normally uses neutral noon lighting. Outside the studio, the weather can still obscure the sun. Use **F11** to cycle weather previews and **Shift+F11** to restore local weather.
 
-For a visual check, run `cargo run --locked -p chronicles_game -- --capture-hair`. The game opens the studio at noon, tests the crosswind, orbits the camera and exits. The three screenshots go to `target/hair-preview`.
+For a visual check, run `cargo run --locked -p chronicles_game -- --capture-hair`. The game opens the studio at noon, tests the crosswind, orbits the camera and exits. The three screenshots go to `target/hair-preview`. With `--designs` as well it photographs nine designs made by hand and three drawn by chance from the front, the side and behind.
 
 Portraits are lit like a studio: a key light from one side, a weak fill, a rim light and a grey wall behind (`Backdrop` in `viewpoint.rs`). None of it exists outside portrait mode. Where skin is in shade it looks at three places around for light (`scatter` in `portrait.rs`), which softens the shadow of a single tip of hair and leaves a broad one.
 
@@ -246,3 +333,11 @@ cargo test --locked -p chronicles_game figure::
 ```
 
 The offline converter uses Python's standard library. It selects HM08 head quads, removes the socket and throat interiors, registers each morph to the eye line and chin, aligns lid and lip margins, diffuses corrections over neighbouring edges and resamples a meridian of the eye mesh. Head coordinates use hundredths of a millimetre. The companion script `tools/convert_body.py` uses the source joint centres to retarget the arms, aligns the feet to the gait rig and reuses the head indices at the neck. Body coordinates use tenths of a millimetre. The conversion depends on the source vertex numbering. Check the listed blobs before substituting another topology.
+
+## Clothes and headwear in the studio
+
+The **Dress** page sets the ready set, headwear, what is worn over it, the cloak, sleeves, skirt length, pattern, dye, belt and jewellery. Each can be combined with every other. The screen where a world begins offers the set, the headwear, the outer layer and the cloak. See Stage 63 in [MIGRATION_STATUS.md](MIGRATION_STATUS.md).
+
+## Paint and dyed hair
+
+The **Eyes** page has paint for the lids and kohl, **Brow** the shade of the brows, **Hair** streaks and the colour of the ends, and **Skin** six ways to paint a face in five colours of earth, woad and soot. T on the Skin page leaves most faces bare. See Stage 64 in [MIGRATION_STATUS.md](MIGRATION_STATUS.md).

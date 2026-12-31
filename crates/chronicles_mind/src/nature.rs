@@ -726,6 +726,7 @@ impl Society {
                 open: 1.0,
                 day: self.day,
                 by: None,
+                bound: false,
             },
         );
     }

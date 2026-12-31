@@ -4,7 +4,7 @@
 //! per person so a day costs roughly linear time in the population.
 use crate::bond::{Bond, Romance, push};
 use crate::conscience::{Response, Situation, Stage, deliberate};
-use crate::culture::{culture, faith};
+use crate::culture::faith;
 use crate::deed::Deed;
 use crate::family::{attraction, may_court};
 use crate::memory::{Episode, Source};
@@ -14,7 +14,7 @@ use crate::politics::{Faction, OfficeKind, Scheme, SchemeKind};
 use crate::rand::{clamp01, hash_str, index, roll};
 use crate::society::{DayReport, Event, Society, Witnesses, pair_mut};
 use crate::soul::{Disposition, Emotion, Need, Rank, Sex};
-use crate::work::{FOOD_PRICE, Place, job, spend_day};
+use crate::work::{FOOD_PRICE, MarketDay, Place, food_yield, job, spend_at};
 use chronicles_ids::CharacterId;
 
 const SLOTS: u64 = 3;
@@ -24,13 +24,19 @@ const PLOTTING: u8 = 2;
 impl Society {
     /// Advance the community by one day.
     pub fn tick_day(&mut self) -> DayReport {
+        self.tick_market(None)
+    }
+
+    pub fn tick_market(&mut self, mut market: Option<&mut MarketDay>) -> DayReport {
         self.date.next_day();
         self.day += 1;
+        self.forgets();
         let mut report = DayReport {
             day: self.day,
             events: Vec::new(),
         };
         self.daily_needs();
+        self.daily_bondage();
         let health = self.body_marks();
         let ailing: Vec<usize> = (0..self.people.len())
             .filter(|&i| self.people[i].alive() && self.people[i].body.need_of_care() > 0.2)
@@ -49,8 +55,33 @@ impl Society {
         let (raw, out) = self.weathered();
         self.nature_day(&mut report);
         self.body_day(raw, &out, &mut report);
+        if let Some(m) = market.as_ref() {
+            // A cultivated bed already yielded the household's grain or flax.
+            for &i in m.away.iter().chain(&m.field_hands) {
+                if let Some(slots) = worked.get_mut(i) {
+                    *slots = 0;
+                }
+            }
+        }
+        self.economy(&worked, &mut report, market.as_deref_mut());
+        if let Some(m) = market {
+            m.worked = worked;
+            for &(i, portion) in &m.road_meals {
+                if let Some(slot) = m.rations.get_mut(i) {
+                    slot.get_or_insert(portion);
+                }
+            }
+            for (p, portion) in self.people.iter_mut().zip(&m.rations) {
+                if let Some(fed) = portion
+                    && p.alive()
+                    && !p.is_player
+                    && self.player.as_ref() != Some(&p.id)
+                {
+                    p.body.nutrition.ration(*fed, &self.rules.body, self.day);
+                }
+            }
+        }
         self.body_events(&health, &mut report);
-        self.economy(&worked, &mut report);
         self.reflect(&mut report);
         self.echoes();
         // Whoever was told something terrible has been to see by now.
@@ -65,6 +96,8 @@ impl Society {
         self.mortality(&mut report);
         self.intrigue(&mut report);
         crate::favour::lapse(self);
+        self.war_day();
+        self.foreign_day();
         if self.day % 30 == 0 {
             self.govern(&mut report);
         }
@@ -330,7 +363,7 @@ impl Society {
                     options.push((
                         Activity::Family,
                         Place::Home,
-                        0.3 + culture(p.culture).collectivism * 0.2
+                        0.3 + p.customs().collectivism * 0.2
                             + if slot == 2 { 0.3 } else { 0.0 }
                             + jitter(6),
                     ));
@@ -383,7 +416,7 @@ impl Society {
                     options.push((
                         Activity::Beg,
                         Place::Market,
-                        hunger - (1.0 - p.traits.honesty) * 0.1 - culture(p.culture).honor * 0.2
+                        hunger - (1.0 - p.traits.honesty) * 0.1 - p.customs().honor * 0.2
                             + jitter(14),
                     ));
                     let temptation =
@@ -681,7 +714,12 @@ impl Society {
         });
     }
 
-    fn economy(&mut self, worked: &[u8], report: &mut DayReport) {
+    fn economy(
+        &mut self,
+        worked: &[u8],
+        report: &mut DayReport,
+        mut market: Option<&mut MarketDay>,
+    ) {
         let tax = self.realm.laws.tax;
         let mut taxes = 0i64;
         for (i, p) in self.people.iter().enumerate() {
@@ -695,7 +733,7 @@ impl Society {
             if work.is_some_and(|j| j.trade == crate::work::Trade::Food) {
                 // Producers feed their own first; a share goes to the lord as tribute.
                 // Drought, flood and storm take their share of the yield first.
-                let yield_days = wage as f32 * 1.6 * effort * self.nature.harvest();
+                let yield_days = food_yield(wage, effort, self.nature.harvest());
                 let levy = yield_days * tax;
                 house.food += yield_days - levy;
                 taxes += (levy * FOOD_PRICE as f32 * 0.5).round() as i64;
@@ -719,9 +757,13 @@ impl Society {
         self.realm.treasury += taxes;
         let mut members: Vec<Vec<usize>> = vec![Vec::new(); self.households.len()];
         for (i, p) in self.people.iter().enumerate() {
-            if p.alive() && !p.is_player {
+            if p.alive() && !p.is_player && !market.as_ref().is_some_and(|m| m.away.contains(&i)) {
                 members[p.household as usize].push(i);
             }
+        }
+        if let Some(m) = market.as_deref_mut() {
+            m.rations.clear();
+            m.rations.resize(self.people.len(), None);
         }
         let relief = self.realm.laws.relief;
         let ruler = self.realm.holder(OfficeKind::Ruler).cloned();
@@ -734,21 +776,35 @@ impl Society {
             let thrift = p.values.security * 0.6 + p.traits.conscientiousness * 0.4;
             let f = faith(p.faith);
             let rite = f.rite_every > 0 && self.day % f.rite_every as i64 == 0;
-            let spent = spend_day(
+            let local = market
+                .as_deref_mut()
+                .map(|m| match m.residents.get(&(h as u32)) {
+                    Some(&town) => &mut m.towns[town],
+                    None => m,
+                });
+            let price = local.as_ref().map_or(FOOD_PRICE, |m| m.price.max(1));
+            let spent = spend_at(
                 &mut self.households[h],
                 list.len(),
                 thrift,
                 p.values.pleasure,
                 f.tenets.charity * p.piety,
                 rite,
+                local,
             );
             if spent.shortfall > 0.0 {
                 // Relief from the treasury, if the law provides it.
-                let need = (spent.shortfall * list.len() as f32 * FOOD_PRICE as f32).ceil() as i64;
+                let need = (spent.shortfall * list.len() as f32 * price as f32).ceil() as i64;
                 let grant = ((self.realm.treasury as f32 * relief * 0.1) as i64).min(need);
                 if grant > 0 {
                     self.realm.treasury -= grant;
-                    self.households[h].food += grant as f32 / FOOD_PRICE as f32;
+                    if market.is_some() {
+                        // Treasury money can pay a neighbouring market. It
+                        // cannot create grain when the local store is empty.
+                        self.households[h].wallet += grant;
+                    } else {
+                        self.households[h].food += grant as f32 / FOOD_PRICE as f32;
+                    }
                     if let Some(r) = &ruler {
                         let r = r.clone();
                         let who = self.people[head].id.clone();
@@ -757,7 +813,11 @@ impl Society {
                             Deed::Charity,
                             Some(&who),
                             Witnesses::Nobody,
-                            "relief grain",
+                            if market.is_some() {
+                                "food allowance"
+                            } else {
+                                "relief grain"
+                            },
                         );
                     }
                 } else {
@@ -766,6 +826,9 @@ impl Society {
             }
             for &m in list {
                 let fed = 1.0 - spent.shortfall;
+                if let Some(market) = market.as_deref_mut() {
+                    market.rations[m] = Some(fed);
+                }
                 let hunger = self.people[m].needs.get(Need::Hunger);
                 self.people[m]
                     .needs
@@ -1248,7 +1311,7 @@ impl Society {
                     continue;
                 }
                 // Families have their say where custom gives them one.
-                let c = culture(p.culture);
+                let c = p.customs();
                 let approval = p
                     .parents
                     .iter()
@@ -1267,9 +1330,10 @@ impl Society {
                     )
                 });
                 let family = if n == 0 { 0.5 } else { sum / n as f32 };
-                let same_sex = p.sex == q.sex;
-                let custom_ok =
-                    !same_sex || self.era >= crate::era::Era::Modern && c.conservatism < 0.6;
+                let custom_ok = p.sex != q.sex
+                    || rules.same_sex_couples
+                        && self.era >= crate::era::Era::Modern
+                        && c.conservatism < 0.6;
                 if custom_ok
                     && family * c.arranged_marriage + (1.0 - c.arranged_marriage) * 0.6 > 0.25
                 {
@@ -1282,7 +1346,7 @@ impl Society {
             if self.people[a].spouse.is_some() || self.people[b].spouse.is_some() {
                 continue;
             }
-            let c = culture(self.people[a].culture);
+            let c = self.people[a].customs();
             let (stay, moving) = match c.residence {
                 crate::culture::Residence::WifesKin if self.people[b].sex == Sex::Female => (b, a),
                 crate::culture::Residence::HusbandsKin if self.people[b].sex == Sex::Male => (b, a),
@@ -1343,7 +1407,7 @@ impl Society {
             }
         }
         for (mother, father) in births {
-            let c = culture(self.people[mother].culture);
+            let c = self.people[mother].customs();
             let house = match c.inheritance {
                 crate::culture::Inheritance::MothersLine => self.people[mother].house,
                 _ => self.people[father].house,
@@ -1354,9 +1418,15 @@ impl Society {
                 Sex::Male
             };
             let household = self.people[mother].household;
-            let faith_key = self.people[mother].faith;
+            // A child of somebody without a people grows up with the other one's.
+            let raised = if self.people[mother].rootless {
+                father
+            } else {
+                mother
+            };
+            let faith_key = self.people[raised].faith;
             let year = self.date.year;
-            let culture_key = self.people[mother].culture;
+            let culture_key = self.people[raised].culture;
             let child = self.spawn(
                 culture_key,
                 house,

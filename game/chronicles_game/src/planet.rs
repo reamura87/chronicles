@@ -1,9 +1,30 @@
 //! Global coordinates are signed decimetres. Render vertices stay within a
 //! few kilometres of the origin. No planet-sized arrays or f32 longitudes.
 use super::*;
-use chronicles_core::harvest::NodeId;
-use terrain::{HALF, land, WATER, smooth};
+use chronicles_core::harvest::{NodeId, Source};
+use terrain::{HALF, WATER, land, smooth};
 
+pub(crate) mod atlas;
+pub(crate) mod continents;
+mod legacy;
+thread_local! {
+    static BASELINE:std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+// Earlier worlds keyed cave openings and harvested trees to this relief.
+// Keep their lookup separate from the new volcanic drainage cache.
+pub(crate) fn baseline<T>(lookup:impl FnOnce()->T)->T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {BASELINE.set(self.0);}
+    }
+    let _guard=Restore(BASELINE.replace(true));
+    lookup()
+}
+pub(crate) fn original() -> bool {BASELINE.get()}
+pub(crate) mod plates;
+pub(crate) fn validating_old_sites() -> bool {
+    legacy::active()
+}
 pub const WIDTH: i32 = 40_075_264;
 pub fn rebase(
     mut c: ResMut<direct::Control>,
@@ -16,6 +37,11 @@ pub fn rebase(
         .spatial_state(&direct::actor(player.index))
     {
         c.origin = origin(s.position());
+        if let Some(v) = c.cave
+            && !v.fits(s.position())
+        {
+            c.cave = None;
+        }
         let time = c.water.epoch();
         c.window.update(s.position(), time);
         c.refresh_trees(s.position());
@@ -42,7 +68,22 @@ pub fn origin(p: GroundPoint) -> IVec2 {
     )
 }
 pub fn latitude(z: i32) -> f32 {
-    (-90. * z as f64 / (POLE as f64 / 10.)).clamp(-90., 90.) as f32
+    latitude_in(land(), z)
+}
+/// Where a world begins is its own: the way from there to either pole is as
+/// long, and only the degrees along it differ.
+pub fn latitude_in(region: terrain::Region, z: i32) -> f32 {
+    let home = realm::read(region.0).map_or(0., |r| f64::from(r.belt.sky().0));
+    let t = f64::from(z) / (f64::from(POLE) / 10.);
+    let far = if t < 0. { 90. - home } else { 90. + home };
+    (home - far * t).clamp(-90., 90.) as f32
+}
+/// Where a degree of latitude lies, in metres: the other way round.
+pub(crate) fn parallel_of(region: terrain::Region, lat: f32) -> i32 {
+    let home = realm::read(region.0).map_or(0., |r| f64::from(r.belt.sky().0));
+    let off = f64::from(lat) - home;
+    let far = if off > 0. { 90. - home } else { 90. + home };
+    (-off / far * (f64::from(POLE) / 10.)) as i32
 }
 pub fn longitude(x: i32) -> f64 {
     wrap(x) as f64 * 360. / WIDTH as f64
@@ -74,7 +115,8 @@ pub fn field(x: i32, z: i32, cycles: i32, key: u64) -> f32 {
         smooth((v - v.floor()) as f32),
     );
     let row = |j| {
-        land().hash(i.rem_euclid(cycles), j, key)
+        land()
+            .hash(i.rem_euclid(cycles), j, key)
             .lerp(land().hash((i + 1).rem_euclid(cycles), j, key), a)
     };
     row(j).lerp(row(j + 1), b)
@@ -82,10 +124,13 @@ pub fn field(x: i32, z: i32, cycles: i32, key: u64) -> f32 {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Site {
+    pub summit: highlands::massif::Surface,
     pub bed: f32,
     pub water: f32,
     pub climate: biome::Climate,
     pub ocean: bool,
+    // Wet soil changes recruitment, not the entire climatic belt.
+    region: biome::Zone,
 }
 impl Site {
     pub fn seasonal(self, x: i32, z: i32, ocean: climate::Ocean) -> biome::Climate {
@@ -99,18 +144,76 @@ impl Site {
         c.temp += ocean.season * lat.signum() * (lat.abs() * 0.14).min(11.) - 2. * anomaly;
         c
     }
+    /// Permanent snow on a gentle slope, before temporary weather cover.
+    /// Cold, arid heights retain less snow than moist accumulation zones.
+    pub fn snow(self) -> f32 {
+        if realm::read(land().0).is_none() && self.bed < highlands::FOOT {
+            return 0.;
+        }
+        let supply = smooth((self.climate.moisture-0.06)/0.34);
+        (1. - smooth((self.climate.temp + self.summit.snow_bias + 3.) / 7.)) * (0.42+0.58*supply)
+    }
+    /// Low plants share this exclusion in the grass and shrub meshes.
+    pub(crate) fn exposed_soil(self) -> bool {
+        self.water <= 0. && self.summit.ice <= 0.1 && self.summit.basalt <= 0.75
+            && self.summit.trail<0.15 && self.summit.ash<0.48 && self.summit.lava<0.1 && self.snow() <= 0.5
+    }
+    pub fn snow_at(self, up:f32) -> f32 {
+        self.snow()*smooth((up-0.57)/0.29)*(1.-0.54*self.summit.trail)
+    }
+    pub fn cover(self, base:Vec3, up:f32) -> Vec3 {
+        let snow=self.snow_at(up);
+        let s=self.summit;
+        let ash=Vec3::new(0.146,0.124,0.115);
+        let bed=base.lerp(ash,s.basalt*0.83).lerp(Vec3::new(0.47,0.32,0.186),s.trail);
+        let ice=Vec3::new(0.32,0.68,0.81).lerp(Vec3::new(0.063,0.32,0.47),s.melt)
+            .lerp(Vec3::new(0.018,0.093,0.18),s.fracture);
+        let moraine=smooth((s.basin-s.ice)/0.45);
+        bed.lerp(Vec3::new(0.115,0.126,0.132),moraine).lerp(landscape::SNOW,snow).lerp(ice,smooth(s.ice/0.85))
+            .lerp(Vec3::new(0.248,0.227,0.214),s.ash)
+            .lerp(Vec3::new(0.049,0.041,0.036),s.lava)
+    }
     pub fn surface(self) -> f32 {
         self.bed + self.water
     }
     pub fn zone(self) -> biome::Zone {
-        if self.climate.temp < -10. {
-            biome::Zone::Polar
-        } else if self.bed > 3100. {
-            biome::Zone::Alpine
-        } else {
-            self.climate.zone()
+        self.region
+    }
+}
+
+impl continents::Province {
+    pub(crate) fn climate(self) -> biome::Climate {
+        let height = self.bed.max(0.);
+        let temp = self.temp - 0.0058 * height;
+        // Cold heights below a warm sky are mountains, not a piece of the pole.
+        let alp = self.mass != Self::NOWHERE && temp < 0. && self.temp > 5.;
+        biome::Climate {
+            temp,
+            moisture: self.rain,
+            elevation: if height > 3100. || alp {
+                17.
+            } else {
+                (height / 190.).min(15.9)
+            },
         }
     }
+}
+
+pub(crate) fn ocean_preview() -> GroundPoint {
+    let g = continents::current(land());
+    for d in [1200, 2400, 5000, 16000, 50000, 120000] {
+        for k in 0..16 {
+            let (s, c) = (k as f32 * std::f32::consts::TAU / 16.).sin_cos();
+            let (x, z) = ((c * d as f32) as i32, (s * d as f32) as i32);
+            if g.sample(x, z).bed < -20. {
+                return GroundPoint {
+                    x: x * 10,
+                    z: z * 10,
+                };
+            }
+        }
+    }
+    GroundPoint { x: 12_000, z: 0 }
 }
 
 pub fn expedition() -> GroundPoint {
@@ -133,55 +236,82 @@ pub fn expedition() -> GroundPoint {
 }
 
 pub fn site(x: i32, z: i32) -> Site {
-    let x = wrap(x);
-    let radius = x.abs().max(z.abs());
-    let lat = latitude(z);
-    let n = |cycles, key| field(x, z, cycles, key);
-    let continents =
-        0.58 * n(8, 9000) + 0.26 * n(19, 9001) + 0.11 * n(63, 9002) + 0.05 * n(230, 9003);
-    let coast = continents - 0.52 + 0.014 * (n(1700, 9004) - 0.5);
-    let relief = (1. - (2. * n(120, 9005) - 1.).abs()).powi(4);
-    let foothills = smooth(coast / 0.06);
-    let ridges = relief * smooth((n(31, 9008) - 0.38) * 3.);
-    let rise = coast * 4300. + foothills * (3700. * ridges + 220. * n(2400, 9009));
-    let detail = (n(28100, 9010) - 0.5) * 78.
-        + (n(226000, 9011) - 0.5) * 8.
-        + (n(2500000, 9012) - 0.5) * 0.74;
-    let mut bed = WATER + rise + detail * (0.21 + 0.79 * foothills);
-    // The historical watershed remains an island, grading into open ocean.
-    let collar = smooth((radius as f32 - 128.) / 210.);
-    let shelf = smooth((radius as f32 - 2400.) / 18000.);
-    if radius < 20400 {
-        let near = if radius < 338 {
-            terrain::base(x.clamp(-HALF, HALF), z.clamp(-HALF, HALF))
-        } else {
-            0.
-        };
-        let island = near.lerp(-12. + detail * 0.12, collar);
-        bed = island.lerp(bed, shelf);
+    let mut s=ungraded(x,z);
+    if s.summit.lift>0. {
+        let g=IVec2::new(wrap(x),z);
+        if let Some(peak)=highlands::massif::Summit::at(g) {
+            highlands::trail::grade(g,&mut s,peak);
+        }
     }
-    let ocean = bed < WATER;
-    let temp = 29. - 0.0061 * bed.max(0.) - lat.abs().powf(1.23) * 0.25 + 6. * (n(38, 9013) - 0.5);
-    let moisture = (0.37 + 0.48 * (n(46, 9014) - 0.5) + 0.32 * climate::convergence(lat, 0.)
-        - 0.32 * climate::horse(lat)
-        + 0.18 * (1. - foothills)
-        + 0.13 * (n(412, 9015) - 0.5))
-        .clamp(0., 1.);
-    let climate = biome::Climate {
-        temp,
-        moisture,
-        elevation: (bed.max(0.) / 220.).min(15.9),
-    };
+    s
+}
+pub(crate) fn ungraded(x:i32,z:i32)->Site {
+    if legacy::active() {
+        return legacy::site(x, z);
+    }
+    let x = wrap(x);
+    let globe = continents::current(land());
+    let province = globe.sample(x, z);
+    let mut climate = province.climate();
+    let mut bed = ground(x, z, province);
+    let g=IVec2::new(x,z);
+    let summit = if !original() && bed > 24. && g.abs().max_element()>512 {
+        highlands::massif::Summit::at(g).map_or_else(Default::default, |v|{
+            let mut surface=v.sample(g,bed,climate);
+            highlands::range::join(v,g,bed,&mut surface);
+            surface
+        })
+    } else {default()};
+    if summit.lift>0. {
+        bed+=summit.lift;
+        climate.temp-=0.0058*summit.lift;
+        climate.elevation=if bed>3100. || climate.temp<0. {17.} else {(bed/190.).min(15.9)};
+    }
     Site {
+        summit,
         bed,
         water: (WATER - bed).max(0.),
+        ocean: bed < WATER,
         climate,
-        ocean,
+        region: climate.zone(),
     }
 }
 
-// Anchors are keyed by global metre coordinates. Their small render-space
-// coordinates never serve as identity or random seeds.
+// Immutable geology. Surface water, erosion and construction are added later.
+fn ground(x: i32, z: i32, p: continents::Province) -> f32 {
+    let (dx, dz) = ((x.abs() - HALF).max(0), (z.abs() - HALF).max(0));
+    if dx == 0 && dz == 0 {
+        return terrain::base(x, z);
+    }
+    let relief = 0.19 + 0.81 * smooth(p.bed.abs() / 110.);
+    let fine = (field(x, z, 212423, 9011) - 0.5) * 8. + (field(x, z, 2178871, 9012) - 0.5) * 0.68;
+    // Smaller spurs sit on the same relief at every mesh level. Fade
+    // them out across the continental shelf to preserve the shore.
+    let crags = smooth((p.bed - 36.) / 210.);
+    let spurs = if crags > 0. {
+        let ridge = 1. - (field(x, z, 66107, 9114) * 2. - 1.).abs();
+        55. * (ridge * ridge - 0.40) + 23. * (field(x, z, 174981, 9115) - 0.5)
+    } else {
+        0.
+    };
+    // Break up the straight intersections of the interpolated climate grid
+    // with sea level. Use the periodic planet field, even at the date line.
+    let coast = if p.bed.abs() < 12. {
+        let cove = field(x, z, 674113, 9116) - 0.5;
+        let shelf = field(x, z, 151349, 9117) - 0.5;
+        (0.39 * cove + 1.48 * shelf) * smooth(1. - p.bed.abs() / 12.)
+    } else {
+        0.
+    };
+    let bed = WATER + p.bed + fine * relief + crags * spurs + coast;
+    if dx.max(dz) >= 108 {
+        return bed;
+    }
+    let d = (dx as f32).hypot(dz as f32);
+    let lip = terrain::base(x.clamp(-HALF, HALF), z.clamp(-HALF, HALF));
+    let t = smooth(d / (65. + 42. * field(x, z, 350700, 9078)));
+    lip + (bed - lip) * t
+}
 fn anchors(corner: IVec2) -> Vec<terrain::Prop> {
     let mut out = vec![];
     if (-HALF..HALF).contains(&wrap(corner.x)) && (-HALF..HALF).contains(&corner.y) {
@@ -224,11 +354,74 @@ fn anchors(corner: IVec2) -> Vec<terrain::Prop> {
     out
 }
 
+/// Boulders of the open country, one place in four metres at most. Everything
+/// of stone that lies there is one of these, and can be taken.
+fn rock_anchors(corner: IVec2) -> Vec<terrain::Prop> {
+    let mut out = vec![];
+    if (-HALF..HALF).contains(&wrap(corner.x)) && (-HALF..HALF).contains(&corner.y) {
+        return out;
+    }
+    let mut trees = None;
+    for i in 0..4 {
+        for j in 0..4 {
+            let x = wrap(corner.x + i * 4);
+            let z = corner.y + j * 4;
+            let roll = land().hash(x, z, 9080);
+            if roll > 0.24 || (z + 2).abs() >= POLE / 10 {
+                continue;
+            }
+            let p = site(x + 2, z + 2);
+            // Few in the meadows, more where little grows, most on the heights.
+            let density = if p.bed > highlands::FOOT {
+                0.24
+            } else if p.zone().bare() {
+                0.13
+            } else {
+                0.055
+            };
+            if p.ocean || p.bed < WATER + 0.3 || roll > density {
+                continue;
+            }
+            let prop = terrain::Prop {
+                x: x * 10 + 8 + (land().hash(x, z, 9081) * 25.) as i32,
+                z: z * 10 + 8 + (land().hash(x, z, 9082) * 25.) as i32,
+                rock: true,
+                size: 0.62 + 0.72 * land().hash(x, z, 9083),
+                tint: land().hash(x, z, 9084),
+            };
+            let at = prop.id().position();
+            let trees = trees.get_or_insert_with(|| anchors(corner));
+            if trees
+                .iter()
+                .all(|t| t.id().position().distance_squared(at) > 14 * 14)
+            {
+                out.push(prop);
+            }
+        }
+    }
+    out
+}
+
+/// A boulder by its name, wherever it lies.
+pub fn boulder(id: NodeId) -> Option<terrain::Prop> {
+    let (i, j) = (id.x.div_euclid(160), id.z.div_euclid(160));
+    let near = land().props(i, j).into_iter();
+    near.chain(rock_anchors(IVec2::new(i, j) * 16))
+        .find(|p| p.id() == id)
+}
+
+pub(crate) fn saved_tree(id: NodeId) -> bool {
+    natural(id) || baseline(||natural(id)) || legacy::tree(id)
+}
+
 pub fn natural(id: NodeId) -> bool {
     if id.x.unsigned_abs() >= EAST as u32 || id.z.unsigned_abs() >= POLE as u32 {
         return false;
     }
     let corner = IVec2::new(id.x.div_euclid(160), id.z.div_euclid(160)) * 16;
+    if id.source == Source::Boulder {
+        return rock_anchors(corner).iter().any(|rock| rock.id() == id);
+    }
     anchors(corner).iter().any(|tree| tree.id() == id) || ecology::wild::possible(corner, id)
 }
 
@@ -236,17 +429,44 @@ pub fn trees(corner: IVec2) -> Vec<terrain::Prop> {
     let mut trees = anchors(corner);
     trees.retain(|t| {
         let s = hydro::world::Epoch::default().at(t.x.div_euclid(10), t.z.div_euclid(10));
-        !s.channel && !s.site.ocean
+        !s.channel && !s.site.ocean && !country::cleared(t.id())
     });
     trees
 }
 
 impl direct::Control {
+    /// The boulders that lie in the open country at a square of 16 metres.
+    pub fn rocks(&self, corner: IVec2) -> Vec<terrain::Prop> {
+        let mut rocks = rock_anchors(corner);
+        let cave = if rocks.is_empty() { None } else { cave::at(corner) };
+        rocks.retain(|r| {
+            let s = self.surface(IVec2::new(r.x.div_euclid(10), r.z.div_euclid(10)));
+            let top = s.site.summit;
+            !s.site.ocean
+                && !s.channel
+                && top.ice <= 0.1
+                && top.lava <= 0.1
+                && top.trail <= 0.1
+                && !cave.is_some_and(|v| v.mouth_clear(r.id().position()))
+                && !country::cleared(r.id())
+        });
+        rocks
+    }
+
     // Resident interaction uses a bounded catalogue. Depletion is global.
     pub fn refresh_trees(&mut self, p: GroundPoint) {
         let key = (p.x.abs().max(p.z.abs()) > terrain::LIMIT && !self.rushing())
             .then(|| IVec2::new(p.x.div_euclid(160), p.z.div_euclid(160)));
-        let age = self.water.epoch().growth;
+        let epoch = self.water.epoch();
+        // During an eruption retire burnt trunks from the collision and
+        // harvesting catalogue on the same clock as the passing lava.
+        let age = if let Some(k) = key
+            && let Some(v) = highlands::massif::Summit::at(k * 16)
+            && highlands::activity::Event::at(v,epoch.tick).is_some_and(|e|e.age<=1.51)
+        {
+            // Keep this key disjoint from normal growth period numbers.
+            epoch.tick | (1 << 63)
+        } else { epoch.growth };
         if self.nearby == key && self.nearby_age == age {
             return;
         }
@@ -261,6 +481,16 @@ impl direct::Control {
                     let corner = (tile + IVec2::new(i, j)) * 16;
                     let trees = self.woodland(corner, true);
                     self.sites.extend(trees.into_iter().map(|t| t.id()));
+                    self.sites.extend(self.rocks(corner).into_iter().map(|r| r.id()));
+                    for tree in self.water.ecology.colonists(corner) {
+                        let id = tree.id();
+                        let g = IVec2::new(id.x.div_euclid(10),id.z.div_euclid(10));
+                        if self.surface(g).site.summit.growth()<0.4 {
+                            self.sites.remove(&id);
+                        } else if !self.water.ecology.sprouted(id) {
+                            self.sites.insert(id);
+                        }
+                    }
                 }
             }
         }

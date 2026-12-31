@@ -38,7 +38,7 @@ const FIGURE: usize = bone::COUNT;
 
 /// A joint of the skin, by its number in [`chronicles_motion::bone`].
 #[derive(Component)]
-pub(crate) struct Joint(pub(super) usize);
+pub(crate) struct Joint(pub(crate) usize);
 
 pub(super) fn bind(
     commands: &mut Commands,
@@ -70,7 +70,7 @@ pub(super) fn attach(mesh: &mut Mesh, blend: Vec<Blend>) {
 }
 
 /// The skin of the trunk between two heights, for what is worn there.
-pub(super) fn trunk(p: Profile, high: std::ops::Range<f32>) -> Vec<(Vec3, Blend)> {
+pub(crate) fn trunk(p: Profile, high: std::ops::Range<f32>) -> Vec<(Vec3, Blend)> {
     let own = carriers().skip(carriers().len() - POINTS.len());
     POINTS
         .iter()
@@ -145,7 +145,12 @@ fn proportions(mut v: Vec3, arm: f32, p: Profile) -> Vec3 {
     v.x += side * (x - axis + 0.040 * ramp((h - 1.1) / 0.28)) * size;
     v.z += (z + 0.014) * size;
     let front = trunk * ramp((z - 0.018) / 0.061);
-    let pec = bell((x - 0.078) / 0.069) * bell((h - 1.261) / 0.073);
+    // Muscle on a man's chest is wide and high, and never two round mounds.
+    let pec = if p.broad {
+        0.8 * bell((x - 0.070) / 0.092) * bell((h - 1.293) / 0.070)
+    } else {
+        bell((x - 0.078) / 0.069) * bell((h - 1.261) / 0.073)
+    };
     // Chest build follows the ribs around the torso. The independent bust
     // control falls off before the shoulders, sleeves, sternum and waist.
     let build = p.value(profile::CHEST);
@@ -155,10 +160,17 @@ fn proportions(mut v: Vec3, arm: f32, p: Profile) -> Vec3 {
     let volume = p.value(profile::BREAST);
     if volume != 0. && (1.06..1.47).contains(&h) && front > 0. {
         let taper = ramp((h - 1.06) / 0.095) * ramp((1.47 - h) / 0.088);
-        let local = volume * front * taper * bell((x - 0.077) / 0.072) * bell((h - 1.249) / 0.079);
-        v.z += local * if p.broad { 0.026 } else { 0.040 };
-        v.x += side * local * 0.009 * ramp(x / 0.096);
-        v.y -= local * 0.006;
+        if p.broad {
+            // The same setting makes a man's chest deeper as a whole.
+            let local = volume * front * taper * bell((x - 0.060) / 0.100);
+            v.z += local * bell((h - 1.285) / 0.085) * 0.010;
+        } else {
+            let local =
+                volume * front * taper * bell((x - 0.077) / 0.072) * bell((h - 1.249) / 0.079);
+            v.z += local * 0.040;
+            v.x += side * local * 0.009 * ramp(x / 0.096);
+            v.y -= local * 0.006;
+        }
     }
     v.z += trunk * muscle * (0.009 * upper * z.signum() * ramp(z.abs() / 0.074));
     v
@@ -169,6 +181,26 @@ fn proportions(mut v: Vec3, arm: f32, p: Profile) -> Vec3 {
 pub(super) fn joint(mut v: Vec3, arm: f32, p: Profile) -> Vec3 {
     v.x += v.x.signum() * broader(v, p);
     proportions(v, arm, p.lived(profile::PLAIN))
+}
+
+/// The soft, straight body of a child, `t` from 0 to 1 how much of one it
+/// still is: no waist and no chest, a round belly in front, and limbs that
+/// are as thick at knee, ankle and wrist as they are between.
+fn childs(mut v: Vec3, arm: f32, t: f32) -> Vec3 {
+    let (h, trunk) = (v.y, 1. - arm);
+    let side = v.x.signum();
+    let front = trunk * ramp((v.z - 0.008) / 0.060);
+    v.z += t * front * (0.024 * bell((h - 1.060) / 0.100) - 0.010 * bell((h - 1.290) / 0.070));
+    v.x *= 1. + 0.050 * t * trunk * bell((h - 1.085) / 0.090);
+    // Small of the back and seat are flatter.
+    let back = trunk * ramp((-v.z - 0.030) / 0.060);
+    v.z += t * back * 0.012 * bell((h - 0.920) / 0.085);
+    let leg = trunk * ramp((0.80 - h) / 0.06);
+    let round = 0.10 * bell((h - 0.470) / 0.075) + 0.16 * bell((h - 0.165) / 0.080)
+        - 0.05 * bell((h - 0.332) / 0.070);
+    v.x += (v.x - side * 0.092) * leg * round * t;
+    v.z += v.z * leg * round * t;
+    v
 }
 
 /// Each resident's own shoulder contour.
@@ -194,11 +226,32 @@ pub(super) fn rest(row: &[i16; 7], p: Profile, study: bool) -> (Vec3, f32) {
     let calf = variation(p, 39) * 0.072 * bell((h - 0.322) / 0.11);
     v.x += v.x.signum() * shoulder + (v.x - v.x.signum() * 0.092) * calf;
     v.z *= 1. + calf;
+    // From the neck the shoulders slope, held up by the muscle beside it, and
+    // a woman's hips are the widest part of her.
+    let slope = (1. - 0.6 * arm) * ramp((h - 1.352) / 0.05);
+    if !p.broad {
+        v.y += slope * (0.005 * bell((x - 0.082) / 0.036) - 0.004 * ramp((x - 0.12) / 0.05));
+        v.x *= 1. + 0.045 * (1. - arm) * bell((h - 0.90) / 0.11);
+    }
     v.y -= 0.014 * ramp((h - 1.434) / 0.072);
     let trunk = (1. - arm) * ramp((h - 0.79) / 0.16) * ramp((1.46 - h) / 0.12);
-    v.z -= trunk * (0.026 * bell((h - 1.112) / 0.19) + 0.010);
+    // A man's waist goes in less: his belly and ribs stand nearly as far out as
+    // his chest, or cloth over it falls as from a bust.
+    let hollow = if p.broad { 0.011 } else { 0.026 };
+    if p.broad {
+        // The calf of a man who walks, not of one who is stuffed.
+        v.x -= (v.x - v.x.signum() * 0.092) * 0.11 * (1. - arm) * bell((h - 0.33) / 0.12);
+    }
+    v.z -= trunk * (hollow * bell((h - 1.112) / 0.19) + 0.010);
     let front = ramp((v.z - 0.012) / 0.061) * (1. - arm);
     let chest = front * bell((h - 1.271) / 0.062);
+    if p.broad {
+        // The chest is a broad plate, fullest under the collar bones, and
+        // flat from one side to the other.
+        v.z += front
+            * (0.009 * bell((h - 1.327) / 0.042) * ramp((0.165 - x) / 0.05)
+                - 0.005 * bell((h - 1.232) / 0.036) * bell((x - 0.078) / 0.050));
+    }
     // Narrow the lower rib cage and keep a gradual waist to hip curve.
     v.x *= 1. - trunk * bell((h - 1.087) / 0.088) * if p.broad { 0.010 } else { 0.084 };
     if !p.broad && study {
@@ -221,6 +274,9 @@ pub(super) fn rest(row: &[i16; 7], p: Profile, study: bool) -> (Vec3, f32) {
             };
     }
     v = proportions(v, arm, p);
+    if p.young() {
+        v = childs(v, arm, p.childhood());
+    }
     (build(p).figure(v, arm), arm)
 }
 
@@ -366,12 +422,13 @@ fn muscles(v: Vec3, n: Vec3, bare: f32, p: Profile) -> f32 {
         + 0.0030 * side * bare * ramp((n.z + 0.7) / 0.5);
     if p.broad {
         // The chest ends in a fold below and at the breast bone.
-        let fold = 1.206 + 4.2 * (x - 0.056).powi(2);
-        let chest = ramp((h - fold) / 0.030) * ramp((1.350 - h) / 0.07) * ramp((0.140 - x) / 0.03);
+        // Its lower edge runs nearly level out to the arm.
+        let fold = 1.214 + 1.5 * (x - 0.040).powi(2);
+        let chest = ramp((h - fold) / 0.052) * ramp((1.362 - h) / 0.05) * ramp((0.140 - x) / 0.03);
         let under =
             bell((h - fold + 0.010) / 0.012) * ramp((x - 0.008) / 0.02) * ramp((0.128 - x) / 0.03);
         let bone = bell(x / 0.013) * bell((h - 1.285) / 0.055);
-        out += front * (0.0060 * chest - 0.0040 * under - 0.0036 * bone);
+        out += front * (0.0046 * chest - 0.0022 * under - 0.0030 * bone);
     }
     // Beside the spine two cords, and the wide muscle that makes the back a V.
     let cords = bell((x - 0.032) / 0.020) * bell((h - 1.07) / 0.09);

@@ -1,7 +1,7 @@
 //! A whole person: identity, inner life, family ties, livelihood and memory.
 use crate::bond::{Bond, Kin};
 use crate::conscience::Grievance;
-use crate::culture::{CultureKey, FaithKey, culture, faith};
+use crate::culture::{Culture, CultureKey, FaithKey, NO_PEOPLE, culture, faith};
 use crate::lang::{Bi, Lang};
 use crate::memory::Memory;
 use crate::personality::Psyche;
@@ -163,17 +163,33 @@ pub struct Person {
     pub dispositions: Vec<Disposition>,
     #[serde(default)]
     pub is_player: bool,
+    /// Of no people: nobody taught them any customs. `culture` then only says
+    /// among whom they are.
+    #[serde(default)]
+    pub rootless: bool,
     /// Facets, coping, attachment, beliefs about fate, dreads and life story.
     #[serde(default)]
     pub psyche: Psyche,
     /// Weight, strength, wounds and illness.
     #[serde(default)]
     pub body: crate::body::Body,
+    /// Held against their will, and since when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bondage: Option<crate::childhood::Bondage>,
 }
 
 impl Person {
     pub fn alive(&self) -> bool {
         self.death.is_none()
+    }
+
+    /// The customs they were raised in, if any.
+    pub fn customs(&self) -> &'static Culture {
+        if self.rootless {
+            &NO_PEOPLE
+        } else {
+            culture(self.culture)
+        }
     }
 
     pub fn age(&self, today: GameDate) -> u32 {
@@ -201,7 +217,7 @@ impl Person {
     }
 
     pub fn refresh_dispositions(&mut self) {
-        let c = culture(self.culture);
+        let c = self.customs();
         let f = faith(self.faith);
         self.dispositions = dispositions(
             &self.traits,

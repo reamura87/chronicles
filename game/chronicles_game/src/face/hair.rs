@@ -2,6 +2,9 @@
 //! follows the skull. Each outer lock is a curved, indexed strip whose
 //! cross sections can be skinned to a short guide at runtime.
 use super::*;
+use flow::{Design, Path};
+#[path = "hair/flow.rs"]
+mod flow;
 
 pub(in super::super) const STEPS: usize = 25;
 
@@ -60,6 +63,8 @@ impl Strip {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Way {
     Loose,
+    /// The upper half in a small tail on top, and the rest loose.
+    Half,
     /// In one tail, high at the back.
     Tail,
     /// In a tail on either side.
@@ -73,7 +78,10 @@ pub(in super::super) enum Way {
 impl Way {
     /// How a cut is meant to be worn.
     pub fn of(p: Profile) -> Self {
-        Self::cut(p.style as usize)
+        match p.style {
+            _ if p.designed() => Design::new(p).way(),
+            style => Self::cut(style as usize),
+        }
     }
 
     fn cut(style: usize) -> Self {
@@ -92,6 +100,13 @@ impl Way {
     pub fn other(p: Profile) -> Option<Self> {
         let coil = (p.seed >> 23) & 7;
         match p.style {
+            _ if p.designed() => match Self::of(p) {
+                Self::Braid => None,
+                Self::Loose if Design::new(p).cropped() => None,
+                Self::Loose if coil < 2 => Some(Self::Coil),
+                Self::Loose => Some(Self::Tail),
+                _ => Some(Self::Loose),
+            },
             0 | 7 | 9 | 12 | 15 | 16 => None,
             3 | 11 if coil < 3 => Some(Self::Coil),
             6 | 14 if coil < 2 => Some(Self::Coil),
@@ -127,47 +142,112 @@ const WAVES: usize = 14;
 const TOUSLED: usize = 15;
 const BRAID: usize = 16;
 
+/// How strongly hair is parted that is cut in none of the ways above.
+const OWN: usize = profile::OWN as usize;
+
 struct Comb {
+    /// Hair that is not cut in one of the ways above.
+    design: Option<Design>,
     part: f32,
     style: usize,
     way: Way,
     /// How much of what holds it together is there, 0 to 1.
     held: f32,
     forehead: f32,
+    /// How far the hairline lies back, as an angle, and how wide it is there.
+    receded: f32,
+    broad: f32,
     seed: u64,
     color: Vec3,
+    /// Hair cut down to the skin, which shows through it.
+    stubble: Vec3,
+    /// Locks of another colour, and what the ends are like: -1 to 1.
+    streaks: f32,
+    ends: f32,
     volume: f32,
     length: f32,
 }
 
 impl Comb {
     fn new(p: Profile, c: &Palette, way: Way, held: f32) -> Self {
-        let style = p.style as usize;
+        let design = p.designed().then(|| Design::new(p));
+        // All that is made of measures is drawn in one way.
+        let style = if p.designed() { OWN } else { p.style as usize };
         Self {
+            design,
             style,
             way,
             held,
             seed: p.seed,
-            part: [
-                0.32, -0.16, 0.31, -0.35, 0.21, -0.27, 0.06, 0.46, 0.0, 0.0, 0.05, 0.44, 0.10,
-                0.16, -0.20, -0.1, 0.30,
-            ][style],
+            part: design.map_or_else(
+                || {
+                    [
+                        0.32, -0.16, 0.31, -0.35, 0.21, -0.27, 0.06, 0.46, 0.0, 0.0, 0.05, 0.44,
+                        0.10, 0.16, -0.20, -0.1, 0.30,
+                    ][style]
+                },
+                |d| 0.55 * d.part,
+            ),
+            streaks: p.value(profile::STREAKS),
+            ends: p.value(profile::ENDS),
             volume: p.value(profile::VOLUME),
             length: p.value(profile::LENGTH),
             forehead: p.value(4) * 6.,
+            receded: 0.13 * p.value(profile::HAIRLINE),
+            broad: 0.055 * p.value(profile::FOREHEAD_WIDTH).max(0.),
             color: c.hair * 0.83 + tone(0x100904),
+            stubble: {
+                // Half seen through short hair, as the eye mixes them.
+                let hair = c.hair * 0.83 + tone(0x100904);
+                let mixed = hair.powf(0.5).lerp(c.skin.powf(0.5), 0.20);
+                mixed * mixed
+            },
         }
+    }
+
+    /// The colour of a lock `t` of the way down, `own` from 0 to 1 its own.
+    fn dyed(&self, own: f32, t: f32) -> Vec3 {
+        let turned = |color: Vec3, much: f32| {
+            if much > 0. {
+                // Bleached hair turns golden before it turns pale.
+                let light = color * 1.25 + tone(0xa88a66) * 0.50;
+                color.lerp(light.min(tone(0xe2cda4)).max(color), 0.85 * much)
+            } else {
+                color * (1. + 0.80 * much)
+            }
+        };
+        let mut color = self.color;
+        if self.streaks != 0. && own < 0.16 + 0.26 * self.streaks.abs() {
+            color = turned(color, self.streaks * (0.55 + 0.45 * ramp(t * 4.)));
+        }
+        if self.ends != 0. {
+            // Not all begin at the same height.
+            color = turned(color, self.ends * ramp((t - 0.26 - 0.24 * own) / 0.55));
+        }
+        color
     }
 
     /// Whether it is worn as it was cut to be.
     fn own(&self) -> bool {
-        self.way == Way::cut(self.style)
+        self.way == self.usual()
+    }
+
+    fn usual(&self) -> Way {
+        self.design.map_or(Way::cut(self.style), |d| d.way())
+    }
+
+    /// Whether a tail sits low in the neck.
+    fn low(&self) -> bool {
+        self.style == LOW || self.design.is_some_and(|d| d.tie == 3)
     }
 
     /// Whether the front falls open from the parting to both sides of the
     /// face, with no fringe over the forehead.
     fn open(&self) -> bool {
-        matches!(self.style, 3 | 6 | 10 | BRAIDS | LOW | WAVES | BRAID)
+        self.design.map_or(
+            matches!(self.style, 3 | 6 | 10 | BRAIDS | LOW | WAVES | BRAID),
+            |d| d.open(),
+        )
     }
 
     /// Whether it is short and stands up from the head.
@@ -183,11 +263,18 @@ impl Comb {
         matches!(self.style, 6 | WAVES)
     }
 
+    /// How much a tail waves, 1 for as much as the wavy cuts.
+    fn wave(&self) -> f32 {
+        self.design
+            .map_or(f32::from(u8::from(self.wavy())), |d| 1.2 * d.wave)
+    }
+
     /// The side a single plait hangs on, or both.
     fn plaits(&self) -> &'static [f32] {
-        match (self.way, self.style) {
-            (Way::Braid, BRAID) if self.noise(5) < 0.5 => &[-1.],
-            (Way::Braid, BRAID) => &[1.],
+        let one = self.style == BRAID || self.design.is_some_and(|d| d.tie == 7);
+        match (self.way, one) {
+            (Way::Braid, true) if self.noise(5) < 0.5 => &[-1.],
+            (Way::Braid, true) => &[1.],
             (Way::Braid, _) => &[-1., 1.],
             _ => &[],
         }
@@ -196,6 +283,9 @@ impl Comb {
     /// How far the side hair hangs below the eyes, in mm. What was `cut` to
     /// be left out of a tail is short whether the rest is tied or not.
     fn reach(&self, cut: bool) -> f32 {
+        if let Some(d) = self.design {
+            return d.back;
+        }
         let hangs = match self.style {
             4 | 5 | LOW if !cut && !self.own() => 323.,
             8 if !cut && !self.own() => 243.,
@@ -212,7 +302,8 @@ impl Comb {
         match self.way {
             Way::Twin => [side * 2.01, 1.45],
             Way::Braid => [side * 2.02, 2.28],
-            _ if self.style == LOW => [side * PI, 1.88],
+            Way::Half => [side * PI, 0.74],
+            _ if self.low() => [side * PI, 1.88],
             _ => [side * PI, 1.02],
         }
     }
@@ -220,7 +311,14 @@ impl Comb {
     /// Where a tail is tied, and the way it leaves the head.
     fn knot(&self, side: f32) -> (Vec3, Vec3) {
         let [a, bend] = self.seat(side);
-        (self.dome(a, bend, 12.), Vec3::new(a.sin(), 0., a.cos()))
+        let out = Vec3::new(a.sin(), 0., a.cos());
+        let out = if self.way == Way::Half {
+            // On top it stands off the head.
+            (out * bend.sin() + Vec3::Y * bend.cos()).normalize()
+        } else {
+            out
+        };
+        (self.dome(a, bend, 12.), out)
     }
 
     /// The middle of a plait on one side, `t` of the way from where it begins
@@ -275,10 +373,15 @@ impl Comb {
         let lift = lift + self.volume * 6.5 * (0.48 + 0.52 * ramp(bend));
         let (sn, cs) = a.sin_cos();
         let (r, h) = bend.sin_cos();
-        let sweep = self.part * 56. * h.max(0.).powi(4);
+        let sweep = if self.design.is_some() {
+            // The locks themselves grow along the parting there.
+            0.
+        } else {
+            self.part * 56. * h.max(0.).powi(4)
+        };
         let z = if cs > 0. { 111. + self.forehead } else { 112. };
         Vec3::new(
-            sweep + (85. + lift) * r * sn,
+            sweep + (85. + lift) * r * sn * (1. + self.broad * cs.max(0.)),
             22. + (114. + lift) * h,
             -5. + (z + lift) * r * cs,
         )
@@ -288,15 +391,18 @@ impl Comb {
         // The hairline stops above the brows and curves behind the ears.
         // Keep the back short here. Independent locks form the silhouette.
         // Where hair is combed up into something the cap is what is seen.
-        let up = self.way != Way::Loose || self.stands();
+        let short = self.design.is_some_and(|d| d.cropped());
+        let up = !matches!(self.way, Way::Loose | Way::Half) || self.stands();
         let shade = self.color
             * if self.stands() {
                 0.72
             } else if up {
                 0.54 + 0.30 * self.held
+            } else if self.design.is_some() {
+                0.84
             } else if self.open() {
-                // It is seen along the parting.
-                0.74
+                // It is seen along the parting and over the forehead.
+                0.92
             } else {
                 0.60
             };
@@ -306,26 +412,33 @@ impl Comb {
             // It comes to a point where the hair is parted, all the more
             // where nothing falls over the forehead.
             let point = if self.open() {
-                0.29 * ramp(1. - (a - self.part).abs() / 0.80)
+                0.08 * ramp(1. - (a - self.part).abs() / 0.80)
             } else if self.stands() {
                 0.10 * ramp(1. - a.abs() / 0.9)
             } else {
                 0.17 * gauss((a - self.part) / 0.20, 0.)
             };
             // The nape stays free of what is tied.
-            let nape = if up { 0.62 } else { 0.74 };
+            let nape = if short {
+                0.42
+            } else if up {
+                0.62
+            } else {
+                0.74
+            };
             // Short hair leaves the ears bare, with a little before them.
-            let burns = if self.stands() {
+            let burns = if self.stands() || short {
                 0.30 * gauss((a.abs() - 1.30) / 0.15, 0.)
             } else {
                 0.
             };
-            let edge = 1.21 - point
+            // A high forehead has its hairline further back.
+            let edge = 1.24 - point - self.receded * ramp((1.35 - a.abs()) / 0.8)
                 + burns
                 + 0.49 * length
                 + nape * ramp((a.abs() - 1.15) / 1.05)
-                + 0.038 * (a * 7.).sin()
-                + 0.024 * (a * 17.).cos();
+                + 0.018 * (a * 7.).sin()
+                + 0.008 * (a * 17.).cos();
             let bend = 0.0001 + t * edge;
             let phase = a + 0.025 * (4. * a + t * 3.).sin() * t;
             let mut p = self.dome(
@@ -336,7 +449,20 @@ impl Comb {
             // Tuck the last few rows into the forehead instead of cutting a
             // straight, floating edge across the part.
             let hairline = ramp((t - 0.78) / 0.22) * ramp((1.37 - a.abs()) / 0.70);
-            p.z -= hairline * (11.5 + 5.6 * self.volume + 1.25 * (61. * a).cos());
+            p.z -= hairline * (11.5 + 5.6 * self.volume + 0.35 * (61. * a).cos());
+            if let Some(d) = self.design
+                && d.shorn > 0.
+            {
+                // Shorn, it lies close, and the skin shows through it.
+                let below = ramp((bend - d.line(a) + 0.04) / 0.13);
+                let own = shade * (0.86 + 0.14 * (29. * a).cos());
+                p = p.lerp(
+                    self.dome(phase, bend, 1.9 - 6. * ramp((t - 0.85) / 0.15)),
+                    below,
+                );
+                p.z -= hairline * 4. * below;
+                return (p, own.lerp(self.stubble, below), u, t);
+            }
             // Between the strands of a fringe it is seen from close by, and has
             // their colour there.
             let front = ramp((t - 0.45) / 0.30) * ramp((1.37 - a.abs()) / 0.70);
@@ -360,17 +486,19 @@ impl Comb {
                 (p, self.color * (0.8 + 0.17 * (TAU * u * 12.).sin()), u, v)
             });
         }
-        if matches!(self.way, Way::Tail | Way::Twin) && self.held > 0. {
+        if matches!(self.way, Way::Tail | Way::Twin | Way::Half) && self.held > 0. {
             for side in [-1., 1.] {
-                if self.way == Way::Tail && side < 0. {
+                if self.way != Way::Twin && side < 0. {
                     continue;
                 }
                 let (root, forward) = self.knot(side);
-                let right = forward.cross(Vec3::Y);
+                let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+                let over = right.cross(forward);
                 grid(m, 36, 10, 0., |u, v| {
-                    let direction = right * (TAU * u).sin() + Vec3::Y * (TAU * u).cos();
-                    let radius = 20. + self.volume * 2.3 + 2. * (PI * v).sin();
-                    let p = root + forward * (v * 17. - 3.) + direction * radius;
+                    let direction = right * (TAU * u).sin() + over * (TAU * u).cos();
+                    let size = if self.way == Way::Half { 0.62 } else { 1. };
+                    let radius = (20. + self.volume * 2.3 + 2. * (PI * v).sin()) * size;
+                    let p = root + forward * ((v * 17. - 3.) * size) + direction * radius;
                     let tint = tone(0x572332).lerp(
                         tone(0xc18b50),
                         if !(0.14..0.86).contains(&v) { 0.82 } else { 0. },
@@ -388,6 +516,8 @@ const TUFT: usize = 10;
 /// The alpha that tells the shader of hair that lies close, with no gaps in
 /// it. A band round it has none.
 const COMBED: f32 = 2.;
+/// The alpha of a strip with a few loose hairs on it.
+const STRAY: f32 = 1.25;
 
 fn grid(
     m: &mut Paint,
@@ -425,7 +555,7 @@ fn grid(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Lock {
     start: f32,
     end: f32,
@@ -437,6 +567,10 @@ struct Lock {
     fringe: bool,
     /// How far a lock of a tuft is turned about its length: the sides of it.
     roll: f32,
+    /// A few single hairs beside each other, with nothing between them.
+    stray: bool,
+    /// Its own way over the head, if it is not one of a cut.
+    path: Option<Path>,
 }
 
 impl Lock {
@@ -463,12 +597,18 @@ impl Lock {
         let dips = 0.75 * ramp((1.95 - bend) / 0.6) + 0.10;
         let arc = k * bend + (PI * k).sin() * (dips - 0.26 * dips * (self.end.abs() - 1.));
         let n = Vec3::new(angle.sin() * arc.sin(), arc.cos(), angle.cos() * arc.sin());
-        let root = comb.dome(angle, arc, blend(self.lift, 12., pull) * ramp(k * 3.));
+        let (root, n) = if self.path.is_some() {
+            self.combed(comb, [a, bend], k)
+        } else {
+            let lift = blend(self.lift, 12., pull) * ramp(k * 3.);
+            (comb.dome(angle, arc, lift), n)
+        };
         let d = ((t - 0.4) / 0.6).max(0.);
         let phase = self.phase + 0.7 * d;
         let radius = (7. + 22. * (PI * d).sin() + 11. * d)
             * (0.68 + 0.32 * (self.phase * 3.).cos())
-            * (1. + comb.volume * 0.23);
+            * (1. + comb.volume * 0.23)
+            * if comb.way == Way::Half { 0.62 } else { 1. };
         let twist = Vec3::new(phase.sin(), 0., phase.cos());
         if plaited {
             // Inside the plait, and out again under its ribbon.
@@ -486,7 +626,9 @@ impl Lock {
             return (p, n.lerp(twist, ramp(d * 6.)).normalize_or_zero());
         }
         // What is tied is as long as it was when it hung.
-        let length = if comb.own() {
+        let length = if comb.way == Way::Half {
+            0.72 * comb.reach(false) + 40.
+        } else if comb.own() && comb.design.is_none() {
             (if twin { 270. } else { 351. }) * (1. + comb.length * 0.29)
         } else {
             comb.reach(false) + 28.
@@ -506,9 +648,9 @@ impl Lock {
             },
         );
         // Waves stay waves.
-        let delta = if comb.wavy() {
+        let delta = if comb.wave() > 0. {
             let s = length * d * 0.031 + 0.5 * self.phase.sin();
-            delta + Vec3::new(s.sin(), 0., 0.6 * s.cos()) * 13. * ramp(d * 2.)
+            delta + Vec3::new(s.sin(), 0., 0.6 * s.cos()) * 13. * comb.wave() * ramp(d * 2.)
         } else {
             delta
         };
@@ -532,6 +674,15 @@ impl Lock {
     fn shares(self, comb: &Comb) -> [f32; 2] {
         if comb.stands() {
             return [0.25, 0.25];
+        }
+        if let Some(path) = self.path {
+            let over = if comb.usual().tied() && self.gathers(comb.usual()) {
+                0.4
+            } else {
+                path.over / path.long()
+            };
+            // A good half of the rows for what hangs, if anything does.
+            return [over, over.max((1.5_f32 * over).min(0.44))];
         }
         let (arc, hang) = self.crown();
         // What is cut to be tied hangs lower when it is let down, and goes
@@ -569,9 +720,29 @@ impl Lock {
         (at(t), normal)
     }
 
+    /// Whether a lock of a design goes with the others when they are tied
+    /// in this `way`.
+    fn gathers(self, way: Way) -> bool {
+        match way {
+            Way::Loose => false,
+            Way::Half => self.path.is_some_and(|path| path.high) && !self.stray,
+            _ => !self.fringe,
+        }
+    }
+
     fn point(self, comb: &Comb, t: f32) -> (Vec3, Vec3) {
         if comb.stands() {
             return self.standing(comb, t);
+        }
+        if let (Some(path), Some(own)) = (&self.path, &comb.design) {
+            return if !self.gathers(comb.way) {
+                self.flows(path, comb, own, t)
+            } else if comb.way == Way::Coil {
+                // Combed back, and in under the coil.
+                self.combed(comb, [self.end.signum() * PI, 1.33], ramp(t * 1.1))
+            } else {
+                self.tied(comb, t)
+            };
         }
         // Of a cut that is meant to be tied the front stays short and out of
         // it. Of long hair all goes in but the fringe.
@@ -611,7 +782,7 @@ impl Lock {
         // An open front keeps to its side of the parting as far as the
         // hairline and leaves the forehead from there on.
         let flow = if open {
-            ramp((bend - 0.70) / 0.88)
+            ramp((bend - 0.88) / 0.78)
         } else {
             flow
         };
@@ -686,7 +857,7 @@ impl Lock {
     fn segments(&self, fine: bool) -> usize {
         if fine {
             1
-        } else if self.width < 7. || self.roll != 0. {
+        } else if self.path.is_some() || self.width < 7. || self.roll != 0. {
             2
         } else {
             4
@@ -697,11 +868,18 @@ impl Lock {
         let random = |k| comb.noise(id * 37 + k);
         let nx = self.segments(fine);
         let start = m.xyz.len();
+        let own = random(5);
         // Combed hair is of one colour; only tufts are told apart by theirs.
         let shade = if comb.stands() {
             0.93 + 0.10 * random(1)
         } else {
             0.955 + 0.08 * random(1)
+        } * self.path.map_or(1., |path| path.shade);
+        // What lies under other locks gets less light.
+        let shade = if self.path.is_some() && !fine {
+            shade * (0.80 + 0.22 * ramp((self.lift - 5.) / 7.))
+        } else {
+            shade
         };
         // Stay within one of four strand masks. A single fine hair uses
         // only the uninterrupted centre of a tile.
@@ -709,6 +887,10 @@ impl Lock {
         // by itself.
         let strands = if fine {
             0.
+        } else if self.stray {
+            STRAY
+        } else if self.path.is_some() {
+            (self.width / 9.).clamp(0.12, 1.)
         } else {
             (self.width / 16.).clamp(0.12, 1.)
         };
@@ -751,11 +933,27 @@ impl Lock {
             let width = if comb.stands() {
                 // Broad where it grows.
                 self.width * (0.62 + 0.38 * ramp(t * 5.)) * (1. - 0.97 * t.powf(1.25))
+            } else if let Some(path) = &self.path {
+                // They lie over one another where they grow, and run out
+                // into points.
+                let ends = 1. - ramp((t - 0.52) / 0.52).powf(1.6);
+                let root = if path.among && !self.gathers(comb.way) {
+                    0.05 + 0.95 * ramp(t * 3.4)
+                } else if self.gathers(comb.way) {
+                    0.30 + 0.70 * ramp(t * 5.)
+                } else {
+                    0.94 + 0.06 * ramp(t * 4.5)
+                };
+                let broad = if self.gathers(comb.way) { 1.3 } else { 1. };
+                self.width * broad * root * (0.20 + 0.80 * ends)
             } else {
                 width
             };
             (point, side * c + normal * s, normal * c - side * s, width)
         });
+        // What is a strand and what is not stays the same however it is worn.
+        let edge = self.path.is_some_and(|path| path.hairline);
+        let combed = edge && !self.gathers(comb.way);
         grid(m, nx, steps, strands, |u, t| {
             let j = (t * steps as f32).round() as usize;
             let (t, (point, across, outer, width)) = (places[j], rows[j]);
@@ -763,8 +961,10 @@ impl Lock {
             let ridge = if fine {
                 0.
             } else {
-                width * 0.13 * (1. - s * s)
+                width * if self.path.is_some() { 0.34 } else { 0.18 } * (1. - s * s)
             };
+            // Flat where the skin cuts it off.
+            let ridge = if combed { ridge * ramp(t * 5.) } else { ridge };
             let tip = ramp((t - 0.71) / 0.29);
             let stray = if fine {
                 (PI * t).sin() * 0.7 + (t * 7. + self.phase).sin() * 0.4 * t
@@ -778,12 +978,19 @@ impl Lock {
             // as dark as the roots of long hair.
             let root = if comb.stands() { 0.86 } else { 0.74 };
             let depth = (root + (1.02 - root) * ramp(t * 3.6)) * (1. + 0.12 * tip);
-            let pigment = comb.color * shade * depth * (1. - 0.08 * s * s);
+            let pigment = comb.dyed(own, t) * shade * depth * (1. - 0.08 * s * s);
             (
                 p,
                 pigment,
                 u0 + u * u_width,
-                if fine { t * 0.65 } else { t },
+                if fine {
+                    t * 0.65
+                } else if edge {
+                    // The strands begin where they come out of the skin.
+                    ((t - 0.030) / 0.970).max(0.)
+                } else {
+                    t
+                },
             )
         });
         // Locks that lie beside each other shine as one: each takes the light
@@ -795,6 +1002,12 @@ impl Lock {
         } else {
             0.66
         };
+        // A round lock turns so far at its edges that only its back tells
+        // which way it faces.
+        let backs: [f32; STEPS + 1] = std::array::from_fn(|j| {
+            let back = start + j.min(steps) * (nx + 1) + nx / 2;
+            Vec3::from(m.normals[back]).dot(rows[j].2).signum()
+        });
         for (k, n) in m.normals[start..].iter_mut().enumerate() {
             let (j, i) = (k / (nx + 1), k % (nx + 1));
             let (_, across, outer, _) = rows[j];
@@ -804,7 +1017,7 @@ impl Lock {
             let mid = Vec3::new(0., rows[j].0.y.min(24.), -5.);
             let round = (rows[j].0 - mid).normalize_or(outer);
             let even = outer.lerp(round, 0.6) + across * (0.16 * s);
-            let to = own.lerp(even * own.dot(outer).signum(), calm);
+            let to = own.lerp(even * backs[j], calm);
             *n = to.normalize_or(own).to_array();
         }
         let free = if comb.stands() {
@@ -814,8 +1027,9 @@ impl Lock {
         } else {
             match comb.way {
                 Way::Tail | Way::Twin | Way::Braid => 0.60,
+                Way::Coil if self.stray => 0.5,
                 Way::Coil => 0.,
-                Way::Loose => 0.68,
+                Way::Half | Way::Loose => 0.68,
             }
         };
         m.guides.push(Strip {
@@ -865,7 +1079,10 @@ pub(in super::super) fn groom(m: &mut Paint, p: Profile, c: &Palette, way: Way) 
     let open = comb.open();
     // Plan the strip widths before tessellating. Hair sliders rebuild
     // this buffer while dragging, so avoid growing its five arrays in steps.
-    let mut plan = Vec::with_capacity(304);
+    let mut plan = match comb.design {
+        Some(own) => own.plan(&comb),
+        None => Vec::with_capacity(304),
+    };
     let dress = |plan: &mut Vec<(Lock, bool)>, lock: Lock| {
         plan.push((lock, false));
         let key = plan.len() as u64 * 313;
@@ -966,6 +1183,7 @@ pub(in super::super) fn groom(m: &mut Paint, p: Profile, c: &Palette, way: Way) 
                     phase: TAU * r(6),
                     fringe: false,
                     roll: side * if up { 0.42 } else { 0.18 },
+                    ..default()
                 };
                 if part {
                     plan.push((lock, false));
@@ -976,7 +1194,11 @@ pub(in super::super) fn groom(m: &mut Paint, p: Profile, c: &Palette, way: Way) 
         }
     }
     let mut group = |lock: Lock| dress(&mut plan, lock);
-    let sides: &[f32] = if comb.stands() { &[] } else { &[-1., 1.] };
+    let sides: &[f32] = if comb.stands() || comb.design.is_some() {
+        &[]
+    } else {
+        &[-1., 1.]
+    };
     for &side in sides {
         for i in 0..24 {
             let k = 10000 + (side > 0.) as u64 * 800 + i * 13;
@@ -1023,6 +1245,7 @@ pub(in super::super) fn groom(m: &mut Paint, p: Profile, c: &Palette, way: Way) 
                 phase: TAU * r(8),
                 fringe: false,
                 roll: 0.,
+                ..default()
             });
         }
         let border = comb.part * 0.98;
@@ -1080,6 +1303,7 @@ pub(in super::super) fn groom(m: &mut Paint, p: Profile, c: &Palette, way: Way) 
                     phase: TAU * r(7),
                     fringe: true,
                     roll: 0.,
+                    ..default()
                 });
                 continue;
             }
@@ -1093,6 +1317,7 @@ pub(in super::super) fn groom(m: &mut Paint, p: Profile, c: &Palette, way: Way) 
                 phase: TAU * r(7),
                 fringe: true,
                 roll: 0.,
+                ..default()
             });
         }
         // Bridge the part into the sides with shallow overlapping arcs.
@@ -1115,6 +1340,7 @@ pub(in super::super) fn groom(m: &mut Paint, p: Profile, c: &Palette, way: Way) 
                 phase: TAU * r(4),
                 fringe: true,
                 roll: 0.,
+                ..default()
             });
         }
         // Broken fringe and two fine tendrils at the temple. These start
@@ -1146,6 +1372,7 @@ pub(in super::super) fn groom(m: &mut Paint, p: Profile, c: &Palette, way: Way) 
                 phase: TAU * r(6),
                 fringe: true,
                 roll: 0.,
+                ..default()
             });
         }
     }
@@ -1229,7 +1456,7 @@ impl Comb {
                     m.normals.push(n.to_array());
                     m.across.push(flat.extend(1.).to_array());
                     m.colors
-                        .push((self.color * shade * 1.04).extend(COMBED).to_array());
+                        .push((self.dyed(0.5, t) * shade * 1.04).extend(COMBED).to_array());
                     // A quarter of a tile: strands as thick as elsewhere.
                     m.uv.push(Surface::Hair.uv(0.02 + 0.06 * (s + u * 0.98), t));
                     if j < ROWS && i < ROUND {

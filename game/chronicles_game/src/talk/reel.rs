@@ -97,7 +97,7 @@ fn play(
     let r = &mut *reel;
     r.frame += 1;
     let me = player.index;
-    // Luma for love, Sena for the knife.
+    // Luna for love, Selena for the knife.
     let other = |s: &Scene| match s {
         Scene::Close(_) if !std::env::args().any(|a| a == "--sena") => (me + 2) % 3,
         Scene::Close(_) => (me + 1) % 3,

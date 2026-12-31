@@ -4,7 +4,8 @@ use super::*;
 use terrain::{land, smooth};
 mod particles;
 mod front;
-pub use front::{Front, Pattern, vortex};
+pub use front::{Front, Pattern, pressure, vortex};
+pub(crate) use front::pressure_by;
 
 pub struct Atmosphere;
 impl Plugin for Atmosphere {
@@ -59,6 +60,7 @@ impl Kind {
 #[derive(Resource, Default)]
 pub struct Weather {
     latitude:Option<f32>,
+    barrier: highlands::wind::Barrier,
     pub storm: Vec4,
     pattern: Pattern,
     forced: bool,
@@ -72,17 +74,61 @@ pub struct Weather {
     pub flash: f32,
     pub thunder: f32,
     storm_age: f32,
+    rain_age: f32,
+    pub(super) layers: Vec4,
+    pub(super) drift: Vec2,
     serial: i32,
     /// Keeps the sky clear during initial morning launch until this tick (0 = off).
     clear_grace_until: u64,
+    /// What the sky is about to become, and for how long it has been so.
+    coming: (Kind, f32),
 }
+
+/// Seconds a change has to hold before the sky follows it.
+const HOLDS: f32 = 45.;
+
 impl Weather {
+    /// The sky does not turn at every step one takes, nor back and forth.
+    fn settles(&mut self, kind: Kind, dt: f32) -> Kind {
+        if kind == self.kind {
+            self.coming = (kind, 0.);
+            return kind;
+        }
+        if self.coming.0 != kind {
+            self.coming = (kind, 0.);
+        }
+        self.coming.1 += dt;
+        if self.coming.1 < HOLDS { self.kind } else { kind }
+    }
+
+    pub fn wind_scale(&self) -> f32 { self.barrier.gust() }
+
+    // The reflection pass uses the same quantised gust as the main view.
+    pub fn foliage_gust(&self) -> f32 {
+        ((self.wind_scale() - 1.) * 32.).round() / 32.
+    }
+
+    pub fn air(&self,p:Vec2,t:f32)->Vec2 {
+        self.latitude.map_or_else(|| breeze::velocity(p,t), |lat|{
+            breeze::advect(p,t,climate::circulation(lat)*self.wind_scale())
+        })
+    }
+
     pub(super) fn start_clear(&mut self, until_tick: u64) {
         self.kind = Kind::Clear;
+        self.rain_age = 0.;
+        self.layers = Vec4::ZERO;
         self.levels = Vec4::ZERO;
         self.wet = 0.;
         self.cover = 0.;
         self.clear_grace_until = until_tick;
+    }
+    pub(super) fn preview_snow(&mut self) {
+        self.preview = Some(Kind::Snow);
+        self.clear_grace_until = 0;
+    }
+    pub(super) fn preview_storm(&mut self) {
+        self.preview = Some(if std::env::args().any(|a|a=="--rain-004") {Kind::Rain} else {Kind::Storm});
     }
     pub fn surface_conditions(&self)->Vec4 {
         (Vec4::new(self.wet,self.cover,self.cloud(),self.latitude.unwrap_or(100.))*64.).round()/64.
@@ -94,6 +140,9 @@ impl Weather {
             if self.preview.is_some() { " *" } else { "" },
             self.pattern.name(), if self.forced { " !" } else { "" }
         )
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
     pub fn cloud(&self) -> f32 {
         self.levels.x
@@ -123,23 +172,43 @@ impl Weather {
             }
         };
     }
+    fn deposition(&self) -> f32 {
+        self.snow() * 0.35
+    }
     fn advance(&mut self, kind: Kind, dt: f32, light: f32, instant: bool) {
         if self.kind != kind {
             self.storm_age = 0.;
             self.kind = kind;
         }
         self.time = (self.time + dt) % 4096.;
+        // Asked for, it is there in a moment. By itself it takes its time.
+        let pace = if self.preview.is_some() || self.forced { 1. } else { 0.1 };
         let blend = if instant {
             1.
         } else {
-            1. - (-dt * if self.preview.is_some() { 3.2 } else { 1.1 }).exp()
+            1. - (-dt * if pace == 1. { 3.2 } else { 0.06 }).exp()
         };
-        self.levels = self.levels.lerp(kind.levels(), blend);
-        let drying = (0.036 + 0.082 * light) * self.focus.map_or(1.,biome::wind_gain);
+        // Build the rain deck before starting local particles and wetness.
+        // This does not move the simulation's fixed-tick watershed clock.
+        let mut target = kind.levels();
+        if target.y > 0. {
+            if instant { self.rain_age = 4.; }
+            self.rain_age = (self.rain_age + dt * pace).min(4.);
+            target.y *= smooth((self.rain_age - 1.9) / 1.6);
+        } else {
+            self.rain_age = 0.;
+        }
+        self.levels = self.levels.lerp(target, blend);
+        let water = matches!(kind, Kind::Rain | Kind::Storm);
+        self.layers.z = self.layers.z.lerp(u8::from(water) as f32, blend);
+        self.layers.w = self.layers.w.lerp(u8::from(kind == Kind::Storm) as f32, blend);
+        let gain = if self.latitude.is_some() {self.wind_scale()}
+            else {self.focus.map_or(1.,biome::wind_gain)};
+        let drying = (0.036 + 0.082 * light) * gain;
         self.wet =
             (self.wet + dt * (self.rain() * 0.78 - drying * (1. - self.rain()))).clamp(0., 1.);
         self.cover = (self.cover
-            + dt * (self.snow() * 0.35
+            + dt * (self.deposition()
                 - (1. - self.snow()) * (0.055 + 0.17 * light + 0.52 * self.rain())))
         .clamp(0., 1.);
         self.flash = 0.;
@@ -153,11 +222,13 @@ impl Weather {
             };
             let age = self.storm_age - start;
             if age >= 0. {
-                // One soft pulse per strike, followed by a delayed roll.
-                self.flash = smooth(age / 0.065) * (-age * 6.).exp() * 1.37;
+                // One soft pulse per strike, followed by a delayed roll. There
+                // is none before the clouds are.
+                let deck = smooth(self.layers.w * 2.5 - 0.5);
+                self.flash = deck * smooth(age / 0.065) * (-age * 6.).exp() * 1.37;
                 let echo = (age - 0.51).max(0.);
-                self.thunder =
-                    smooth(echo * 14.) * (-echo * 1.48).exp() * (0.84 + 0.16 * (echo * 13.).cos());
+                self.thunder = deck
+                    * smooth(echo * 14.) * (-echo * 1.48).exp() * (0.84 + 0.16 * (echo * 13.).cos());
                 if age > 3. {
                     self.serial = self.serial.wrapping_add(1);
                     self.storm_age = 0.;
@@ -178,15 +249,20 @@ pub(crate) fn forecast(
     front: f32,
 ) -> Kind {
     use biome::Zone::*;
+    // Retain the former alpine forecast while validating harvest nodes
+    // and cave sites against the drainage of an earlier world.
+    let old_alpine = zone == Alpine && (planet::original() || planet::validating_old_sites());
     let moisture = match zone {
         Badlands | Desert => 0.045,
         Rainforest | Wetland => climate.moisture.max(0.84),
         Tropical => climate.moisture.max(0.60),
-        Polar | Tundra | Alpine => climate.moisture.max(0.46),
+        Polar | Tundra => climate.moisture.max(0.46),
+        Alpine if old_alpine => climate.moisture.max(0.46),
         Savanna => climate.moisture.min(0.42),
         _ => climate.moisture,
     };
-    let cold = matches!(zone, Polar | Tundra | Alpine)
+    let cold = matches!(zone, Polar | Tundra)
+        || old_alpine || (zone == Alpine && climate.temp <= 1.)
         || (zone == Taiga && climate.temp < 4. + 3. * (1. - day.light))
         || (climate.temp + day.light * 5. < 2.
             && !matches!(zone, Tropical | Rainforest | Desert | Badlands));
@@ -199,7 +275,11 @@ pub(crate) fn forecast(
         } else {
             Kind::Rain
         }
-    } else if day.hour < 8.5 && moisture > 0.45 && front < wet + 0.21 && climate.elevation < 10. {
+    } else if (4.5..8.).contains(&day.hour)
+        && moisture > 0.45
+        && front < wet + 0.07
+        && climate.elevation < 10.
+    {
         Kind::Fog
     } else if front < wet + 0.13 + 0.18 * moisture {
         Kind::Cloud
@@ -211,7 +291,7 @@ pub(crate) fn forecast(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update(
     mut w: ResMut<Weather>,
-    control: Res<direct::Control>,
+    mut control: ResMut<direct::Control>,
     session: Res<SimulationSession>,
     clock: Res<daylight::Day>,
     view: Res<viewpoint::View>,
@@ -233,6 +313,12 @@ pub(super) fn update(
         w.preview = None;
         w.clear_grace_until = 0;
     }
+    // The water counts from when the world began, and the day does not.
+    let day = u64::from(DAY);
+    let lag = (session.0.tick() % day + day - control.water.clock % day) % day;
+    if control.water.lag != lag {
+        control.water.lag = lag;
+    }
     let front=Front::new(&control.water);
     let local=planet::home(g.x,g.y);
     w.latitude=(!local).then(||planet::latitude(g.y));
@@ -240,7 +326,8 @@ pub(super) fn update(
     w.pattern=front.pattern;
     w.forced=control.water.mode!=Pattern::Auto;
     let kind=w.preview.unwrap_or_else(|| {
-        if control.water.mode == Pattern::Auto && session.0.tick() < w.clear_grace_until {
+        if control.water.mode == Pattern::Auto && session.0.tick() < w.clear_grace_until
+            && (local || control.surface(g).site.summit.powder <= 0.) {
             return Kind::Clear;
         }
         if local {
@@ -248,8 +335,8 @@ pub(super) fn update(
             return front.kind(p,climate,control.zone().unwrap_or_else(||climate.zone()));
         }
         let s=planet::site(g.x,g.y);
-        let mode=if control.water.desert && control.water.mode==Pattern::Auto {Pattern::Drought}else{control.water.mode};
-        hydro::world::sky(g.x,g.y,s,front.tick,mode)
+        let mode=control.water.remote_pattern();
+        hydro::world::sky(g.x,g.y,s,front.tick,mode,*clock)
     });
     let reset =
         w.focus.is_none_or(|q| q.distance_squared(p) > 24. * 24.) || keys.just_pressed(KeyCode::F9);
@@ -265,16 +352,41 @@ pub(super) fn update(
     } else {
         time.delta_secs()
     };
-    w.advance(kind, dt, clock.light, reset || (changed && dt == 0.));
+    let instant = reset || (changed && dt == 0.);
+    let asked = w.preview.is_some() || w.forced;
+    let kind = if instant || asked { kind } else { w.settles(kind, dt) };
+    let barrier = if local { highlands::wind::Barrier::default() } else { highlands::wind::Barrier::at(g) };
+    w.barrier = barrier;
+    let climate = if local {front.ocean.local(p,biome::climate(p.x,p.y))}
+        else {barrier.air(planet::site(g.x,g.y).seasonal(g.x,g.y,front.ocean))};
+    let zone = control.zone().unwrap_or_else(||climate.zone());
+    let moisture = match zone {
+        biome::Zone::Desert | biome::Zone::Badlands => 0.09,
+        biome::Zone::Rainforest | biome::Zone::Wetland => climate.moisture.max(0.84),
+        _ => climate.moisture.clamp(0.,1.),
+    };
+    let convection = smooth((climate.temp + 6.*clock.light - 5.) / 22.) * moisture.sqrt();
+    let k = if instant {1.} else {1.-(-dt*0.4).exp()};
+    w.layers.x = w.layers.x.lerp(moisture,k);
+    w.layers.y = w.layers.y.lerp(convection,k);
+    let wind=w.latitude.map_or_else(||climate::wind_at(p),climate::circulation);
+    let speed = 2.1 + 2.7*w.layers.w;
+    w.drift += wind * dt * speed * barrier.gust();
+    w.advance(kind, dt, clock.light, instant);
+    if dt > 0. && w.snow() > 0. && control.cave.is_none() && control.tracks.steps[0] != Vec4::ZERO {
+        control.tracks.bury(dt * w.deposition());
+    }
 }
 
 fn surfaces(w: Res<Weather>, mut materials: ResMut<Assets<breeze::Foliage>>) {
     // Quantize slowly changing surface properties to limit bind group churn.
     let levels=w.surface_conditions();
-    if materials.iter().any(|(_, m)| m.extension.weather != levels || m.extension.storm!=w.storm) {
+    let foehn = w.foliage_gust();
+    if materials.iter().any(|(_, m)| m.extension.weather != levels || m.extension.storm!=w.storm || m.extension.foehn!=foehn) {
         for (_, m) in materials.iter_mut() {
             m.extension.weather = levels;
             m.extension.storm=w.storm;
+            m.extension.foehn=foehn;
         }
     }
 }
@@ -302,6 +414,8 @@ mod tests {
         assert_eq!(region(Desert, 32., 0.21), Kind::Clear);
         assert_eq!(region(Rainforest, 30., 0.12), Kind::Storm);
         assert_eq!(region(Temperate, 15., 0.21), Kind::Rain);
+        assert_eq!(region(Alpine, 5., 0.21), Kind::Rain);
+        assert_eq!(region(Alpine, -3., 0.21), Kind::Snow);
     }
     #[test]
     fn preview_cycles_and_resets_without_mutating_the_forecast() {
@@ -322,6 +436,72 @@ mod tests {
         w.next(false);
         w.next(true);
         assert_eq!(w.preview, None);
+    }
+    #[test]
+    fn rain_deck_precedes_drops_and_freezes_on_pause() {
+        for kind in [Kind::Rain, Kind::Storm] {
+            let mut w=Weather { preview: Some(kind), ..default() };
+            w.advance(kind,1.2,1.,false);
+            assert!(w.cloud()>0.5 && w.layers.z>0.7);
+            assert_eq!(w.rain(),0.);
+            w.advance(kind,0.,1.,false);
+            assert_eq!(w.rain_age,1.2);
+            w.advance(kind,2.5,1.,false);
+            assert!(w.rain()>0.5);
+        }
+    }
+    #[test]
+    fn the_sky_changes_slowly_and_seldom() {
+        // Now this, now that: it stays as it is.
+        let mut w = Weather::default();
+        for k in 0..600 {
+            let kind = if k % 2 == 0 { Kind::Fog } else { Kind::Clear };
+            assert_eq!(w.settles(kind, 1.), Kind::Clear);
+        }
+        // A change that holds is followed, and creeps in.
+        let mut then = 0;
+        while w.settles(Kind::Fog, 1.) == Kind::Clear {
+            then += 1;
+        }
+        assert!((40..60).contains(&then), "{then}");
+        w.advance(Kind::Fog, 1., 1., false);
+        assert!(w.mist() < 0.1);
+        for _ in 0..60 {
+            w.advance(Kind::Fog, 1., 1., false);
+        }
+        assert!(w.mist() > 0.9);
+    }
+    #[test]
+    fn a_day_has_few_kinds_of_weather_and_no_fog_after_the_morning() {
+        for seed in [3256427154205002185, 3256512559615013838, 77, 4217] {
+            terrain::elsewhere(Some(seed));
+            let day = u64::from(DAY);
+            let mut water = hydro::Water::default();
+            water.lag = day * 11 / 24;
+            let mut was = [None; 2];
+            let mut turns = [0; 2];
+            let days = 10;
+            for tick in (0..day * days).step_by(60) {
+                water.clock = tick;
+                let f = Front::new(&water);
+                let c = biome::climate(0., 0.);
+                let (x, z) = (terrain::HALF + 40, 0);
+                let s = planet::site(x, z);
+                let now = [
+                    f.kind(Vec2::ZERO, c, c.zone()),
+                    hydro::world::sky(x, z, s, tick, Pattern::Auto, water.day()),
+                ];
+                let hour = water.day().hour;
+                for k in 0..2 {
+                    assert!(now[k] != Kind::Fog || (4.5..8.).contains(&hour), "{hour}");
+                    turns[k] += i32::from(was[k].is_some_and(|w| w != now[k]));
+                    was[k] = Some(now[k]);
+                }
+            }
+            println!("seed {seed}: {turns:?} changes in {days} hours");
+            assert!(turns.iter().all(|t| *t <= 6 * days as i32), "{turns:?}");
+        }
+        terrain::elsewhere(None);
     }
     #[test]
     fn drying_pause_and_thunder_delay() {

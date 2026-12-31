@@ -1,5 +1,10 @@
 //! A second, translucent pass for only the hidden fragments of the player.
+//!
+//! Only from high above, where a roof hides them. Behind the player it made a
+//! blue ghost of them at every bush, and showed through whoever stood before
+//! them.
 use super::*;
+use settings::PlayerCamera;
 use bevy::render::mesh::skinning::SkinnedMesh;
 use bevy::{
     pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
@@ -84,7 +89,7 @@ fn sync(
     mut commands: Commands,
     player: Res<market::Player>,
     views: Res<viewpoint::View>,
-    together: Option<Res<talk::Together>>,
+    (together, control): (Option<Res<talk::Together>>, Option<Res<direct::Control>>),
     roots: Query<&ResidentVisual, With<figure::Pose>>,
     parts: Query<(
         Entity,
@@ -94,6 +99,7 @@ fn sync(
         Option<&SkinnedMesh>,
     )>,
     copies: Query<(Entity, &CopyOf)>,
+    camera: Query<&Projection, With<PlayerCamera>>,
     mut mats: ResMut<Assets<Ghost>>,
     mut cache: Local<Option<Handle<Ghost>>>,
 ) {
@@ -108,8 +114,15 @@ fn sync(
     {
         m.base.base_color.set_alpha(least);
     }
-    let visible =
-        |parent: &ChildOf| !views.portrait() && roots.get(parent.parent()).is_ok_and(|r| r.0 == id);
+    // Whoever rides is where the horse or the carriage is.
+    let rides = control.is_some_and(|c| c.rides.is_some());
+    let close = matches!(camera.single(), Ok(Projection::Perspective(_)));
+    let visible = |parent: &ChildOf| {
+        !rides
+            && !close
+            && !views.portrait()
+            && roots.get(parent.parent()).is_ok_and(|r| r.0 == id)
+    };
     // Only the skin, hair cap and outer garment contribute to the outline.
     // Avoid drawing the eyes, mouth and thousands of fine hair triangles twice.
     let mut seen = Vec::with_capacity(4);
@@ -185,4 +198,15 @@ fn player_overlay_shares_the_rig_and_disappears_in_studio() {
             }
         }
     }
+
+    // From behind the player nobody is seen through anything.
+    let world = app.world_mut();
+    let mut cameras = world.query_filtered::<Entity, With<PlayerCamera>>();
+    let eye = cameras.iter(world).next();
+    let eye = eye.unwrap_or_else(|| world.spawn(PlayerCamera).id());
+    let near = Projection::Perspective(PerspectiveProjection::default());
+    world.entity_mut(eye).insert(near);
+    crate::tests::keys(&mut app, &[], 16);
+    let world = app.world_mut();
+    assert_eq!(world.query::<&CopyOf>().iter(world).count(), 0);
 }

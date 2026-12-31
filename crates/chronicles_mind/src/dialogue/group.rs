@@ -290,15 +290,15 @@ pub fn detect_departure(
             "ada janji",
             "ingat urusan",
             "harus pergi",
-            "bukankah",
-            "bukannya",
             "had errands",
             "have business",
             "something to do",
-            "supposed to",
-            "don't you have",
             "need to go",
         ],
+    );
+    let reminder_opener = has_any(
+        &lower,
+        &["bukankah", "bukannya", "supposed to", "don't you have"],
     );
     let errand_word = has_any(
         &lower,
@@ -306,7 +306,8 @@ pub fn detect_departure(
             "urusan", "perlu", "kerjaan", "janji", "errand", "business", "duty", "busy",
         ],
     );
-    if explicit_errand && (directed_alone || errand_word) {
+    let _ = directed_alone;
+    if explicit_errand || (reminder_opener && errand_word) {
         return Some(DepartureReason::RemindedOfErrand);
     }
     let ask_leave = has_any(
@@ -727,6 +728,13 @@ mod tests {
         );
         let (_, fb) = departure_fallback("Aru", DepartureReason::RemindedOfErrand, Lang::Id);
         assert!(fb.contains("mengingatkan"));
+
+        let rhetorical = "Bukankah ini indah?";
+        let ra = read(rhetorical);
+        assert_eq!(
+            detect_departure(rhetorical, &ra, true, Stance::Polite, false),
+            None
+        );
     }
 
     #[test]

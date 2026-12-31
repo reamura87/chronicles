@@ -2,59 +2,44 @@
 //! Clicks, wheel input and rendering all use logical window coordinates.
 use super::*;
 
-pub(super) const SECTIONS: [(&str, &[usize]); 5] = [
+/// The pages of the face come first and again after the voice, so that every
+/// page keeps its number. [`ORDER`] is how their tabs stand.
+pub(super) const SECTIONS: [(&str, &[usize]); 12] = [
     (
-        "Face",
+        "Eyes",
         &[
             profile::EYE_SHAPE,
-            profile::IRIS,
-            profile::IRIS_SIZE,
-            13,
-            profile::EYE_DEPTH,
-            profile::INNER_CORNER,
-            profile::FOLD,
-            profile::UNDER_EYE,
-            profile::LASHES,
-            profile::LASH_LENGTH,
-            profile::BROW,
-            profile::BROW_WEIGHT,
-            profile::BROW_HEIGHT,
-            12,
             10,
+            13,
+            profile::EYE_WIDTH,
+            profile::EYE_TILT,
+            profile::LID_PEAK,
+            profile::LID_CURVE,
+            profile::LID_HOOD,
+            profile::LOWER_LID,
+            profile::INNER_CORNER,
             2,
             3,
-            profile::BRIDGE,
-            0,
-            1,
-            profile::PHILTRUM,
-            profile::LIP_SHAPE,
-            profile::UPPER_LIP,
-            profile::LOWER_LIP,
-            profile::MOUTH_WIDTH,
-            profile::CUPID_BOW,
-            profile::LIP_VOLUME,
-            profile::LIP_COLOUR,
-            profile::GLOSS,
-            14,
-            15,
-            4,
-            5,
-            11,
+            profile::EYE_DEPTH,
+            profile::FOLD,
+            profile::UNDER_EYE,
+            profile::IRIS,
+            profile::IRIS_SIZE,
+            profile::LASHES,
+            profile::LASH_LENGTH,
+            profile::LID_PAINT,
         ],
     ),
     (
         "Body",
         &[
             moves::FIELD,
-            profile::OUTFIT,
             profile::MUSCLE,
             9,
             profile::HIPS,
             profile::CHEST,
             profile::BREAST,
             profile::NECK,
-            profile::TEXTURE,
-            8,
             profile::SHOULDERS,
             profile::WAIST,
             profile::LEGS,
@@ -62,19 +47,163 @@ pub(super) const SECTIONS: [(&str, &[usize]); 5] = [
             profile::NECK_WIDTH,
         ],
     ),
-    ("Hair", &[6, 7, profile::LENGTH, profile::VOLUME]),
+    (
+        "Hair",
+        &[
+            profile::MADE,
+            6,
+            7,
+            profile::TONE,
+            profile::STREAKS,
+            profile::ENDS,
+            profile::PARTING,
+            profile::FRINGE,
+            profile::SWEEP,
+            profile::SIDES,
+            profile::BACK,
+            profile::LAYERS,
+            profile::WAVE,
+            profile::FLICK,
+            profile::STAND,
+            profile::VOLUME,
+            profile::CLUMP,
+            profile::LOOSE,
+            profile::TIE,
+            profile::SHORN,
+            profile::CURL,
+            profile::SLICK,
+            profile::LENGTH,
+            profile::BEARD,
+            profile::BEARD_LENGTH,
+        ],
+    ),
     ("Life", &life::FIELDS),
     // Drawn and read in `sound`.
     ("Voice", &[]),
+    (
+        "Nose",
+        &[
+            profile::NOSE_SHAPE,
+            profile::TIP_TILT,
+            profile::NOSE_HUMP,
+            0,
+            1,
+            profile::NOSE_LENGTH,
+            profile::NOSE_SIZE,
+            profile::BRIDGE,
+            profile::NOSE_ROOT,
+            profile::TIP_WIDTH,
+            profile::TIP_REACH,
+            profile::TIP_LINE,
+            profile::NOSTRIL_WIDTH,
+            profile::NOSTRIL_HEIGHT,
+            profile::NOSE_BEND,
+        ],
+    ),
+    (
+        "Mouth",
+        &[
+            profile::LIP_SHAPE,
+            profile::UPPER_LIP,
+            profile::LOWER_LIP,
+            profile::MOUTH_WIDTH,
+            profile::MOUTH_HEIGHT,
+            profile::MOUTH_REACH,
+            profile::CUPID_BOW,
+            profile::PHILTRUM,
+            profile::LIP_VOLUME,
+            profile::LIP_COLOUR,
+            profile::GLOSS,
+            14,
+            15,
+        ],
+    ),
+    (
+        "Jaw",
+        &[
+            profile::CHEEK_HEIGHT,
+            profile::CHEEK_WIDTH,
+            profile::CHEEK_FULL,
+            11,
+            profile::JAW_HEIGHT,
+            profile::JAW_CORNER,
+            profile::JAW_LINE,
+            profile::JAW_REACH,
+            profile::CHIN_WIDTH,
+            profile::CHIN_LENGTH,
+            profile::CHIN_REACH,
+            profile::CHIN_CLEFT,
+        ],
+    ),
+    (
+        "Brow",
+        &[
+            4,
+            profile::HAIRLINE,
+            profile::FOREHEAD_WIDTH,
+            profile::BROW_RIDGE,
+            profile::TEMPLES,
+            profile::BROW,
+            profile::BROW_WEIGHT,
+            profile::BROW_HEIGHT,
+            profile::BROW_CURVE,
+            profile::BROW_SHADE,
+            12,
+            5,
+            profile::EAR_SIZE,
+            profile::EAR_TURN,
+        ],
+    ),
+    // Drawn and read in `wheel`.
+    ("Colour", &[]),
+    (
+        "Skin",
+        &[
+            8,
+            profile::TEXTURE,
+            profile::FRECKLES,
+            profile::MOLES,
+            profile::FLUSH,
+            profile::SHINE,
+            profile::WRINKLES,
+            profile::SMILE_FOLD,
+            profile::SCAR,
+            profile::PAINT,
+            profile::PAINT_DYE,
+        ],
+    ),
+    (
+        "Dress",
+        &[
+            profile::OUTFIT,
+            profile::HEADWEAR,
+            profile::OVER,
+            profile::CLOAK,
+            profile::SLEEVES,
+            profile::SKIRT,
+            profile::PATTERN,
+            profile::DYE_LOT,
+            profile::BELT,
+            profile::JEWEL,
+        ],
+    ),
 ];
-const FIELDS: [&str; COUNT] = [
+pub(super) const DRESS: usize = 11;
+/// Two rows of tabs: the face above, and all the rest under it.
+pub(super) const ORDER: [usize; SECTIONS.len()] =
+    [0, 8, 5, 6, 7, 10, 2, wheel::PAGE, 1, DRESS, 3, 4];
+/// Whether a page shapes the face.
+pub(super) fn facial(section: usize) -> bool {
+    matches!(section, 0 | 5..=8 | 10)
+}
+const FIELDS: [&str; profile::DYES] = [
     "Nose height",
     "Nose depth",
     "Eye height",
     "Eye spacing",
     "Forehead",
     "Head length",
-    "Style",
+    "Ready cut",
     "Colour",
     "Skin tone",
     "Stature",
@@ -120,6 +249,87 @@ const FIELDS: [&str; COUNT] = [
     "Cupid's bow",
     "Lip colour",
     "Outfit",
+    "Hair",
+    "Parting",
+    "Fringe",
+    "Fringe sweep",
+    "Side length",
+    "Back length",
+    "Layers",
+    "Waves",
+    "Ends in / out",
+    "Standing up",
+    "Lock width",
+    "Loose hairs",
+    "Tied",
+    "Ash / copper",
+    "Eye width",
+    "Outer corner",
+    "Upper lid peak",
+    "Upper lid hood",
+    "Lid arch",
+    "Lower lid",
+    "Tip tilt",
+    "Tip width",
+    "Tip length",
+    "Nostril width",
+    "Nostril height",
+    "Nose hump",
+    "Nose root",
+    "Cheekbone height",
+    "Cheekbone width",
+    "Cheek fullness",
+    "Jaw corner height",
+    "Jaw corner width",
+    "Chin width",
+    "Chin length",
+    "Chin forward",
+    "Chin cleft",
+    "Hairline height",
+    "Forehead width",
+    "Brow bone",
+    "Temples",
+    "Ear size",
+    "Ears out",
+    "Shorn sides",
+    "Curls",
+    "Combed back",
+];
+
+/// Of those that came after the beards.
+const FINER: [&str; COUNT - profile::BEARD_COUNT] = [
+    "Nose shape",
+    "Nose length",
+    "Nose bend",
+    "Nose size",
+    "Tip definition",
+    "Jaw forward",
+    "Jaw line",
+    "Mouth forward",
+    "Mouth height",
+    "Brow curve",
+    "Smile folds",
+    "Freckles",
+    "Moles",
+    "Flushed cheeks",
+    "Oily shine",
+    "Wrinkles",
+    "Scar",
+    "Cloth dye",
+    "On the head",
+    "Sleeves",
+    "Skirt length",
+    "Worn over it",
+    "Pattern",
+    "Belt",
+    "Jewellery",
+    "Long cloak",
+    "Brow shade",
+    "Streaks",
+    "Hair ends",
+    "Eye paint",
+    "Face paint",
+    "Paint colour",
 ];
 
 pub(super) const ORIGIN: Vec2 = Vec2::new(16., 32.);
@@ -128,8 +338,14 @@ pub(super) const WIDTH: f32 = 268.;
 pub(super) const STEP: f32 = 47.;
 const MAX: usize = 10;
 const W: f32 = 320.;
-pub(super) const TOP: f32 = 126.;
-const TAB: f32 = 56.;
+pub(super) const TOP: f32 = 162.;
+const TAB: f32 = 47.;
+const TABS: usize = ORDER.len() / 2;
+/// Where a page has its tab.
+fn tab_at(section: usize) -> Vec2 {
+    let i = ORDER.iter().position(|&s| s == section).unwrap_or(0);
+    Vec2::new(X + (i % TABS) as f32 * TAB, 72. + (i / TABS) as f32 * 37.)
+}
 pub(super) const FOOT: f32 = 132.;
 
 pub(super) struct Layout {
@@ -146,11 +362,10 @@ impl Layout {
         pt.min_element() >= 0. && pt.x < W && pt.y < TOP + FOOT + self.rows as f32 * STEP
     }
     pub fn tab(&self, pt: Vec2) -> Option<usize> {
-        let all = X..X + SECTIONS.len() as f32 * TAB;
-        if !(72. ..108.).contains(&pt.y) || !all.contains(&pt.x) {
-            return None;
-        }
-        Some(((pt.x - X) / TAB) as usize)
+        (0..SECTIONS.len()).find(|&i| {
+            let at = pt - tab_at(i);
+            (0. ..TAB).contains(&at.x) && (0. ..36.).contains(&at.y)
+        })
     }
     pub fn hit(&self, pt: Vec2) -> Option<usize> {
         if !(X - 5. ..X + WIDTH + 5.).contains(&pt.x) || pt.y < TOP {
@@ -222,7 +437,8 @@ pub fn spawn(mut commands: Commands) {
         ));
     };
     for i in 0..SECTIONS.len() {
-        block(Tab(i), X + i as f32 * TAB, 72., TAB - 4., 33., LINE);
+        let at = tab_at(i);
+        block(Tab(i), at.x, at.y, TAB - 4., 33., LINE);
     }
     for i in 0..MAX {
         let y = TOP + i as f32 * STEP + 27.;
@@ -273,13 +489,14 @@ pub fn spawn(mut commands: Commands) {
     };
     text(Title, X, 14., 287., 52., 15., LIGHT, "");
     for (i, (label, _)) in SECTIONS.iter().enumerate() {
+        let at = tab_at(i);
         text(
             TabName(i),
-            X + i as f32 * TAB + 5.,
-            80.,
-            TAB - 6.,
+            at.x + 2.,
+            at.y + 8.,
+            TAB - 4.,
             20.,
-            14.,
+            12.,
             LIGHT,
             label,
         );
@@ -298,7 +515,7 @@ pub fn spawn(mut commands: Commands) {
         90.,
         12.,
         MUTED,
-        "Wheel Zoom   MMB Orbit   C Recenter\nTab NPC  H Body  A/D Orbit  Ctrl Eyes\nE Face   B Blink   V Hair   W Wind\nG Walk   U Anatomy 18+   Ins Noon\nHome Reset    F5 Save    F2 Exit",
+        "Wheel Zoom   MMB Orbit   C Recenter\nTab NPC  H Body  A/D Orbit  Ctrl Eyes\nE Face   B Blink   V Hair   W Wind\nG Walk   U Anatomy 18+   Ins Noon\nHome Reset    F5 Save    Esc Done",
     );
 }
 
@@ -345,6 +562,8 @@ pub fn draw(
     let foot = TOP
         + if editor.section == sound::PAGE {
             sound::Layout::new(window).height()
+        } else if editor.section == wheel::PAGE {
+            wheel::HEIGHT
         } else {
             rows as f32 * STEP
         };
@@ -382,8 +601,10 @@ pub fn draw(
                     .cue()
                     .map_or_else(|| "Neutral".to_string(), |c| format!("{c:?}"));
                 text.as_mut().unwrap().0 = format!(
-                    "CHARACTER STUDIO\n{}  /  {}",
-                    roster::name(selection.0), cue
+                    "CHARACTER STUDIO\n{}  /  {}  /  {}",
+                    roster::name(selection.0),
+                    if p.broad { "Man" } else { "Woman" },
+                    cue
                 );
             }
             Tab(i) => bg.unwrap().0 = if i == editor.section { GOLD } else { LINE },
@@ -391,12 +612,18 @@ pub fn draw(
             Line => node.top = Val::Px(foot),
             Hint => {
                 node.top = Val::Px(foot + 9.);
-                let detail = if rows < fields.len() {
+                let detail = if editor.hair_panel() {
+                    "R Random"
+                } else if facial(editor.section) {
+                    "T Random"
+                } else if rows < fields.len() {
                     "Scroll"
                 } else {
                     "Edit"
                 };
-                text.as_mut().unwrap().0 = if fields.is_empty() {
+                text.as_mut().unwrap().0 = if editor.section == wheel::PAGE {
+                    "Drag on the wheel      PgUp/Dn Tabs".to_owned()
+                } else if fields.is_empty() {
                     "Enter Speak   R Random    PgUp/Dn Tabs".to_owned()
                 } else {
                     format!(
@@ -477,6 +704,10 @@ pub fn draw(
                         let name = match field {
                             moves::FIELD => moves::NAME,
                             COUNT.. => life::NAMES[field - COUNT],
+                            profile::BREAST if p.broad => "Chest depth",
+                            profile::BEARD => "Beard",
+                            profile::BEARD_LENGTH => "Beard length",
+                            profile::BEARD_COUNT.. => FINER[field - profile::BEARD_COUNT],
                             _ => FIELDS[field],
                         };
                         text.unwrap().0 = name.to_owned();
@@ -484,12 +715,45 @@ pub fn draw(
                     }
                     Value(_) => {
                         let value = match field {
+                            profile::MADE => {
+                                profile::MAKES[usize::from(p.style != profile::OWN)].to_owned()
+                            }
+                            6 if p.style == profile::OWN => "None".to_owned(),
                             6 => profile::CUTS[p.style as usize].to_owned(),
+                            profile::TIE => {
+                                profile::TIES[profile::choice(v, profile::TIES.len())].to_owned()
+                            }
                             profile::TEXTURE => profile::SKINS[p.skin_type()].to_owned(),
                             profile::EYE_SHAPE => profile::EYES[p.eye_shape()].to_owned(),
                             profile::LIP_SHAPE => profile::LIP_SHAPES[p.lip_shape()].to_owned(),
                             profile::LIP_COLOUR if v == 50 => "Natural 50".to_owned(),
                             profile::BROW => profile::BROWS[p.brow_shape()].to_owned(),
+                            profile::BEARD => profile::BEARDS
+                                [profile::choice(v, profile::BEARDS.len())]
+                            .to_owned(),
+                            profile::NOSE_SHAPE => {
+                                profile::NOSES[profile::choice(v, profile::NOSES.len())].to_owned()
+                            }
+                            profile::SCAR => {
+                                profile::SCARS[profile::choice(v, profile::SCARS.len())].to_owned()
+                            }
+                            profile::DYE_LOT => profile::DYE_LOTS
+                                [profile::choice(v, profile::DYE_LOTS.len())]
+                            .to_owned(),
+                            profile::HEADWEAR => profile::HATS
+                                [profile::choice(v, profile::HATS.len())]
+                            .1
+                            .to_owned(),
+                            profile::LID_PAINT | profile::PAINT | profile::PAINT_DYE => {
+                                let all = profile::paints(field).unwrap_or(&["-"]);
+                                all[profile::choice(v, all.len().max(2)).min(all.len() - 1)]
+                                    .to_owned()
+                            }
+                            profile::SLEEVES..profile::DRESS_COUNT => {
+                                let all = profile::pieces(field).unwrap_or(&["-"]);
+                                all[profile::choice(v, all.len().max(2)).min(all.len() - 1)]
+                                    .to_owned()
+                            }
                             profile::IRIS => {
                                 let name = profile::IRIS_PALETTE[p.iris_tint()].0;
                                 if profile::choice(v, profile::IRIS_STOPS) == profile::INHERITED {
@@ -498,9 +762,7 @@ pub fn draw(
                                     name.to_owned()
                                 }
                             }
-                            profile::OUTFIT => {
-                                profile::OUTFITS[usize::from(p.broad)][p.outfit()].to_owned()
-                            }
+                            profile::OUTFIT => p.set_name().to_owned(),
                             moves::FIELD => moves::label(v).to_owned(),
                             COUNT.. => life::label(field, v),
                             _ => v.to_string(),
