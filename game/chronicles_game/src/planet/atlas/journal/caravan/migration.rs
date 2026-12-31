@@ -16,6 +16,9 @@ pub(crate) struct Migration {
     groups: Vec<Group>,
     /// A gate-to-yard walk in the receiving town, independent of trader maps.
     streets: BTreeMap<CharacterId, Log>,
+    /// Those the player took over on the way. They go where the player
+    /// goes, and still live here when their family has settled elsewhere.
+    stayed: BTreeSet<CharacterId>,
     pub(crate) refresh: bool,
 }
 
@@ -58,8 +61,16 @@ impl Migration {
     pub(super) fn en_route(&self, house: u32) -> bool {
         self.groups.iter().any(|g| g.house == house)
     }
+    /// Whether this member of the household is under way with the others.
+    pub(super) fn leaving(&self, house: u32, who: &CharacterId) -> bool {
+        self.en_route(house) && !self.stayed.contains(who)
+    }
     pub(crate) fn settled(&self, house: u32) -> bool {
         self.towns.contains_key(&house)
+    }
+    /// Whether this member of the household lives in the other town.
+    pub(crate) fn moved(&self, house: u32, who: &CharacterId) -> bool {
+        self.settled(house) && !self.stayed.contains(who)
     }
 
     pub(super) fn valid(&self, f: &Folk, r: &Roster, sim: &SimulationEngine) -> bool {
@@ -77,7 +88,8 @@ impl Migration {
                         && l.valid(id, &planet::bounds(), sim.tick())
                 })
             })
-        }) && self.shortage.keys().all(house)
+        }) && self.stayed.iter().all(|who| f.society.get(who).is_some())
+            && self.shortage.keys().all(house)
             && self.towns.iter().all(|(h, at)| {
                 house(h) && market(at) && sim.world().village(&village_id(*at)).is_ok()
             })
@@ -265,6 +277,10 @@ pub(super) fn daily(
             for (id, _) in &group.walkers {
                 f.provisions.remove(id);
             }
+            for (i, _) in &active {
+                let who = f.mind(*i).clone();
+                f.migration.stayed.remove(&who);
+            }
             f.migration.groups.push(group);
             f.migration.shortage.remove(&h);
         }
@@ -324,6 +340,26 @@ fn settle(sim: &mut SimulationEngine, r: &Roster, g: &Group, commerce: &Commerce
     true
 }
 
+/// Whoever the player has become walks by the player's will alone. The rest
+/// of the family goes on without them.
+fn release(r: &Roster, f: &mut Folk, player: usize) {
+    if !f.migration.walking() {
+        return;
+    }
+    let Some(e) = r.entries.get(player) else {
+        return;
+    };
+    if !f.migration.walking_id(&e.id) {
+        return;
+    }
+    for g in &mut f.migration.groups {
+        g.walkers.retain(|(id, _)| *id != e.id);
+    }
+    f.migration.groups.retain(|g| !g.walkers.is_empty());
+    let who = f.mind(player).clone();
+    f.migration.stayed.insert(who);
+}
+
 pub(super) fn advance(
     sim: &mut SimulationEngine,
     r: &Roster,
@@ -335,6 +371,7 @@ pub(super) fn advance(
     if !f.migration.streets.is_empty() {
         routines(sim, r, f, player, open);
     }
+    release(r, f, player);
     if !open || !f.migration.walking() {
         return;
     }
@@ -350,11 +387,10 @@ pub(super) fn advance(
             let Some(i) = r.entries.iter().position(|e| e.id == *id) else {
                 return false;
             };
-            if i == player
-                || sim
-                    .world()
-                    .spatial_state(id)
-                    .is_none_or(|s| Some(s.position()) != log.current().map(Journey::position))
+            if sim
+                .world()
+                .spatial_state(id)
+                .is_none_or(|s| Some(s.position()) != log.current().map(Journey::position))
             {
                 return false;
             }
@@ -579,6 +615,97 @@ mod tests {
     use crate::realm;
     use chronicles_mind::{culture::CultureKey, era::Era};
     use chronicles_sim::caravan::commerce::Activity;
+
+    /// A family of two, residents 1 and 2, on the road to another town.
+    fn departed() -> (Roster, SimulationEngine, direct::Control, Folk, u32) {
+        let seed = realm::begin(1068, Some(Standing::City), Some(realm::Belt::Temperate));
+        terrain::elsewhere(Some(seed));
+        let (r, mut sim, c, _, mut f) =
+            roster::build_procedural_world_with_options(roster::WorldOptions {
+                seed,
+                era: Era::Medieval,
+                culture: Some(CultureKey::FirePeak),
+                resident_count: 4,
+                city: true,
+                player_name: None,
+                player_male: None,
+            });
+        f.society.player = Some(f.mind(0).clone());
+        let h = f.society.households.len() as u32;
+        let mut home = f.society.households[0].clone();
+        home.id = h;
+        f.society.households.push(home);
+        register(&mut f.commerce, seed, HOME);
+        let country = country::now().unwrap();
+        let mut group = None;
+        for road in &country.trade_roads {
+            let paths: Option<Vec<_>> = [1, 2]
+                .iter()
+                .map(|&i| {
+                    let at = sim.world().spatial_state(&r.entries[i].id)?.position();
+                    join(at, &c.area, road).filter(|p| valid_track(seed, p))
+                })
+                .collect();
+            let Some(paths) = paths else { continue };
+            register(&mut f.commerce, seed, road.market);
+            let mut walkers = Vec::new();
+            for (i, path) in [1, 2].into_iter().zip(paths) {
+                let mut log = Log::default();
+                assert!(log.depart(&mut sim, &r.entries[i].id, path, &planet::bounds()));
+                walkers.push((r.entries[i].id.clone(), log));
+            }
+            group = Some(Group { house: h, market: road.market, walkers });
+            break;
+        }
+        for i in [1, 2] {
+            let k = f.society.idx(f.mind(i)).unwrap();
+            f.society.people[k].household = h;
+        }
+        f.migration.groups.push(group.expect("a road out of town"));
+        (r, sim, c, f, h)
+    }
+
+    #[test]
+    fn a_family_goes_on_when_the_player_becomes_one_of_them() {
+        let (mut r, mut sim, c, mut f, h) = departed();
+        sim.advance();
+        advance(&mut sim, &r, &mut f, &c, 0, true);
+        assert_eq!(f.migration.groups[0].walkers.len(), 2);
+        // The player takes over the first of them, on the way.
+        f.society.player = Some(f.mind(1).clone());
+        sim.advance();
+        advance(&mut sim, &r, &mut f, &c, 1, true);
+        assert!(!f.travelling(&r.entries[1].id), "the player walks freely");
+        assert!(f.travelling(&r.entries[2].id), "the other one goes on");
+        assert!(f.migration.valid(&f, &r, &sim));
+        for _ in 0..sim.ticks_per_day() * 3 {
+            sim.advance();
+            advance(&mut sim, &r, &mut f, &c, 1, true);
+            sim.drain_events();
+            if f.migration.refresh {
+                break;
+            }
+        }
+        assert!(f.migration.settled(h), "the journey ends in the other town");
+        let home = r.entries[1].home;
+        refresh(&mut r, &mut f, &c, &sim);
+        assert!(f.resettled(2));
+        // Whoever was left behind keeps their home and their days in it,
+        // also once the player has become somebody else.
+        assert!(!f.resettled(1));
+        assert_eq!(r.entries[1].home, home);
+        let copy: Folk = serde_json::from_str(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert!(copy.migration.valid(&copy, &r, &sim) && !copy.resettled(1));
+    }
+
+    #[test]
+    fn nobody_is_left_to_travel_when_the_player_was_alone() {
+        let (r, mut sim, c, mut f, h) = departed();
+        f.migration.groups[0].walkers.pop();
+        advance(&mut sim, &r, &mut f, &c, 1, false);
+        assert!(!f.migration.walking() && !f.migration.settled(h));
+        assert!(f.migration.valid(&f, &r, &sim));
+    }
 
     #[test]
     fn crisis_moves_a_household_once_after_everyone_reaches_the_gate() {

@@ -48,7 +48,7 @@ fn main() {
         started.elapsed().as_secs_f32()
     );
     conv.commit(&mut s, first, spoken.ok());
-    let mut client = Client::new(voice.endpoint.clone(), voice.settings.clone());
+    let client = Client::new(voice.endpoint.clone(), voice.settings.clone());
     client.warm_up();
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()

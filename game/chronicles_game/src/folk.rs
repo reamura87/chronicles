@@ -751,7 +751,7 @@ impl Folk {
     pub(crate) fn resettled(&self, i: usize) -> bool {
         !self.migration.towns.is_empty()
             && self.minds.get(i).and_then(|id| self.society.get(id))
-                .is_some_and(|p| self.migration.settled(p.household))
+                .is_some_and(|p| self.migration.moved(p.household, &p.id))
     }
 
     pub fn travelling(&self, id: &CharacterId) -> bool {
@@ -2003,9 +2003,9 @@ mod tests {
         }
         folk.dress(&roster, &edits);
         let base = folk.warmth.clothes.clone();
-        for i in 0..2 {
+        for (i, entry) in roster.entries.iter().enumerate().take(2) {
             cold::dress(i, &cast, &mut edits);
-            let id = &roster.entries[i].id;
+            let id = &entry.id;
             let mut expected = cast.profiles[id].sliders;
             expected[profile::CLOAK] = profile::slot(3, profile::CLOAKS.len());
             assert_eq!(edits.0[id], expected);

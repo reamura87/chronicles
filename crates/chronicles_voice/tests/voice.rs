@@ -410,3 +410,50 @@ fn without_a_server_the_mind_still_replies() {
     assert!(!out.voiced);
     assert!(!out.reply.is_empty());
 }
+
+#[test]
+fn a_dossier_is_read_ahead_with_or_without_the_next_moment() {
+    let reply = json!({"choices": [{"message": {"content": "{}"}}]});
+    let (base, log) = serve(vec![
+        route("POST", "/v1/chat/completions", 200, reply.clone()),
+        route("POST", "/v1/chat/completions", 200, reply),
+    ]);
+    let client = Client::new(
+        Endpoint {
+            base,
+            api: Api::OpenAi,
+            model: DEFAULT_MODEL.into(),
+        },
+        Settings::default(),
+    );
+    client.prime("Rules", "Who they are");
+    client.prime_ahead("Rules", "Who they are", "It is evening.");
+    let log = log.lock().unwrap();
+    let moments: Vec<_> = log
+        .iter()
+        .map(|(_, _, b)| b["messages"][1]["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(moments.len(), 2);
+    assert!(moments[0].starts_with("...") && moments[1] == "It is evening.");
+}
+
+#[test]
+fn a_shared_client_can_be_warmed_up_and_learns_what_the_server_takes() {
+    let reply = json!({"choices": [{"message": {"content": "{}"}}]});
+    let (base, _) = serve(vec![
+        route("GET", "/props", 200, json!({"default_generation_settings": {}})),
+        route("POST", "/v1/chat/completions", 200, reply),
+    ]);
+    let client = Client::new(
+        Endpoint {
+            base,
+            api: Api::OpenAi,
+            model: DEFAULT_MODEL.into(),
+        },
+        Settings::default(),
+    );
+    let asks_by_grammar = |c: &Client| c.request("", "", "").1.get("grammar").is_some();
+    assert!(!asks_by_grammar(&client));
+    client.warm_up();
+    assert!(asks_by_grammar(&client));
+}

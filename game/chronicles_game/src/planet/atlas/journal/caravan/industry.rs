@@ -158,7 +158,7 @@ pub(crate) fn daily(f: &mut Folk, sim: &mut SimulationEngine, c: &direct::Contro
     // work at the old market or draw from a second pantry on the road.
     if f.migration.walking() {
         for (k, p) in f.society.people.iter().enumerate() {
-            if p.alive() && f.migration.en_route(p.household) {
+            if p.alive() && f.migration.leaving(p.household, &p.id) {
                 market.away.push(k);
                 market.road_meals.push((k, 0.));
             }
@@ -169,7 +169,7 @@ pub(crate) fn daily(f: &mut Folk, sim: &mut SimulationEngine, c: &direct::Contro
             let Some(k) = f.society.idx(f.mind(i)) else {
                 continue;
             };
-            if f.migration.en_route(f.society.people[k].household) {
+            if f.migration.leaving(f.society.people[k].household, f.mind(i)) {
                 continue;
             }
             if f.travelling(&entry.id) || f.society.player.as_ref() == Some(f.mind(i)) {

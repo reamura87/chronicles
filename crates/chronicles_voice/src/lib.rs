@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -1129,8 +1129,9 @@ pub struct Client {
     no_think: bool,
     /// How an OpenAI-compatible server is asked for JSON: 0 by schema, 1 any object, 2 not at all.
     format: u8,
-    /// The server is llama.cpp's own, which takes a [`grammar`].
-    strict: bool,
+    /// The server is llama.cpp's own, which takes a [`grammar`]. Learned
+    /// while warming up, which only needs a shared client.
+    strict: AtomicBool,
 }
 
 impl Client {
@@ -1141,7 +1142,7 @@ impl Client {
             settings,
             no_think: false,
             format: 0,
-            strict: false,
+            strict: AtomicBool::new(false),
         }
     }
 
@@ -1150,14 +1151,15 @@ impl Client {
     }
 
     /// Load the model before the first line, so the player waits less.
-    pub fn warm_up(&mut self) {
+    pub fn warm_up(&self) {
         if self.endpoint.api == Api::OpenAi {
             // Nobody but llama-server tells its properties there.
             let probe = agent(Duration::from_secs(3));
             let answer = get(&probe, &format!("{}/props", self.endpoint.base));
-            self.strict = answer.is_ok_and(|(status, body)| {
+            let strict = answer.is_ok_and(|(status, body)| {
                 status == 200 && body.contains("default_generation_settings")
             });
+            self.strict.store(strict, Ordering::Relaxed);
         }
         match self.endpoint.api {
             Api::Ollama => {
@@ -1223,7 +1225,7 @@ impl Client {
                     "max_tokens": s.max_tokens,
                 });
                 match self.format {
-                    0 if self.strict => {
+                    0 if self.strict.load(Ordering::Relaxed) => {
                         body["grammar"] = json!(grammar());
                         body["chat_template_kwargs"] = json!({"enable_thinking": false});
                     }
@@ -1245,8 +1247,13 @@ impl Client {
     /// Read the instructions and a person's dossier into the server's prompt
     /// cache, so the first line of a conversation with them only has the
     /// moment left to read.
-    /// `ahead` is what the next moment is known to begin with, if anything.
-    pub fn prime(&self, system: &str, dossier: &str, ahead: &str) {
+    pub fn prime(&self, system: &str, dossier: &str) {
+        self.prime_ahead(system, dossier, "");
+    }
+
+    /// Like [`Client::prime`], and with it what the next moment is known to
+    /// begin with, if anything.
+    pub fn prime_ahead(&self, system: &str, dossier: &str, ahead: &str) {
         let (url, mut body) = self.request(system, dossier, "...");
         if !ahead.is_empty() {
             body["messages"][1]["content"] = json!(ahead);
@@ -1340,8 +1347,8 @@ impl Client {
                 Api::Ollama if !self.no_think && message.to_lowercase().contains("think") => {
                     self.no_think = true;
                 }
-                Api::OpenAi if self.strict && (400..500).contains(&status) => {
-                    self.strict = false;
+                Api::OpenAi if self.strict.load(Ordering::Relaxed) && (400..500).contains(&status) => {
+                    self.strict.store(false, Ordering::Relaxed);
                 }
                 Api::OpenAi if (400..500).contains(&status) && status != 404 && self.format < 2 => {
                     self.format += 1;
@@ -1634,7 +1641,7 @@ impl Voice {
                             dossier,
                             ahead,
                         } => {
-                            client.prime(&system, &dossier, &ahead);
+                            client.prime_ahead(&system, &dossier, &ahead);
                             continue;
                         }
                         Work::Options(job) => {

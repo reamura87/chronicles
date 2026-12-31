@@ -2042,9 +2042,7 @@ fn everything_that_can_be_worn_is_whole() {
                 threads.spawn(move || {
                     p.era = era;
                     p.sliders[profile::HEADWEAR] = 0;
-                    for at in profile::SLEEVES..profile::DRESS_COUNT {
-                        p.sliders[at] = 50;
-                    }
+                    p.sliders[profile::SLEEVES..profile::DRESS_COUNT].fill(50);
                     let mut seen = std::collections::BTreeMap::new();
                     for (set, name) in profile::set_names(era, p.broad).into_iter().enumerate() {
                         p.sliders[profile::OUTFIT] = profile::set_slot(set);

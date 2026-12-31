@@ -959,7 +959,7 @@ impl Swing {
 
         // A fist closes about the haft with it across the palm, a bit aslant.
         let (sin, cos) = 0.347_f32.sin_cos();
-        for k in 0..2 {
+        for (k, hand) in a.hands.iter_mut().enumerate() {
             let x = bone::sign(k);
             let at = grip - up * Self::APART * k as f32;
             // The upper hand says where the edge looks. The lower one takes
@@ -982,7 +982,7 @@ impl Swing {
                 -0.70,
                 lerp(0.05, 0.20, raised),
             );
-            a.hands[k] =
+            *hand =
                 Hold::On(Contact::free(at, along, palm).elbow(elbow.x, elbow.y, elbow.z, 0.7));
         }
         a.digits = [Digits::fist(); 2];

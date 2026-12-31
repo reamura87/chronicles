@@ -484,9 +484,9 @@ mod tests {
     #[test]
     fn catalog_has_unit_vectors_and_orion_belt_alignment() {
         let cat = catalog();
-        for i in 0..64 {
-            assert!((cat.pos_mag[i].xyz().length() - 1.0).abs() < 1e-4);
-            assert!(cat.pos_mag[i].w > 0.0);
+        for star in cat.pos_mag.iter().take(64) {
+            assert!((star.xyz().length() - 1.0).abs() < 1e-4);
+            assert!(star.w > 0.0);
         }
         // Mintaka (3), Alnilam (4), Alnitak (5) align within ~8° (real J2000 bend ~7.6°).
         let a = cat.pos_mag[3].xyz();
