@@ -804,7 +804,8 @@ fn main() {
                 planet::atlas::journal::observe,
                 planet::atlas::journal::show,
             ).chain().after(planet::rebase).after(save::handle),
-            landscape::woods::show,
+            // The old previews have no land around them, and so no woods.
+            landscape::woods::show.run_if(resource_exists::<landscape::Chunks>),
         ))
         .add_plugins(overlay::Overlay)
         .run();
@@ -1438,6 +1439,15 @@ mod tests {
             .init_resource::<PreviewVision>()
             .init_resource::<TickAccumulator>()
             .add_plugins(PreviewControls);
+        use bevy::ecs::schedule::ScheduleLabel;
+        // Who lives here and the seed of the land are kept per thread in tests.
+        // On a thread of the pool lies what another test left there.
+        for label in [First.intern(), PreStartup.intern(), Startup.intern(), PostStartup.intern(),
+            PreUpdate.intern(), Update.intern(), PostUpdate.intern(), Last.intern()] {
+            app.edit_schedule(label, |s| {
+                s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
+            });
+        }
         app.world_mut().spawn((Text::default(), SimulationHud));
         app.world_mut().spawn((Camera3d::default(),RenderLayers::default()));
         app

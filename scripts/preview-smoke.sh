@@ -111,6 +111,20 @@ expect_gone() {
   cat "preview-evidence/$1.txt"
   return 1
 }
+# Walk with key $2 in short steps until the panel shows $3. Held down, one
+# would be past it before the picture of it had been read.
+walk_until() {
+  for attempt in $(seq 1 40); do
+    read_hud "$1"
+    if grep -Eiq "$3" "preview-evidence/$1.txt"; then return; fi
+    xdotool keydown "$2"
+    sleep 1
+    xdotool keyup "$2"
+    sleep 2
+  done
+  cat "preview-evidence/$1.txt"
+  return 1
+}
 # Without a mode the game makes up a new world. These steps know the classic
 # village and its residents, and its view from above.
 village() {
@@ -265,14 +279,8 @@ wait_landscape foliage
 xdotool keyup t
 sleep 1
 # Round the tree, which stands in the way.
-xdotool keydown a
-expect_hud around 'X +[^0-9]{0,2}1[4-9][0-9]'
-xdotool keyup a
-sleep 1
-xdotool keydown s
-expect_hud quarry 'Break rock'
-xdotool keyup s
-sleep 1
+walk_until around a 'X +[^0-9]{0,2}1[4-9][0-9]'
+walk_until quarry s 'Break rock'
 xdotool keydown e
 expect_hud stone 'Rock broken'
 xdotool keyup e
