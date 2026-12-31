@@ -113,7 +113,7 @@ fn limit_sources(work: &mut Activity, c: &direct::Control) {
     work.limit(Stone, stone);
 }
 
-pub(crate) fn daily(f: &mut Folk, sim: &SimulationEngine, c: &direct::Control) {
+pub(crate) fn daily(f: &mut Folk, sim: &mut SimulationEngine, c: &direct::Control) {
     let seed = roster::world_seed();
     if !roster::is_procedural()
         || !crate::realm::folded(seed)
@@ -133,14 +133,52 @@ pub(crate) fn daily(f: &mut Folk, sim: &SimulationEngine, c: &direct::Control) {
         price: home.price(Food, today) as i64,
         ..Default::default()
     };
+    let mut towns = Vec::new();
+    for (&house, &at) in &f.migration.towns {
+        let Some(d) = f.commerce.depot(at) else {
+            continue;
+        };
+        let index = towns
+            .iter()
+            .position(|&(city, _, _)| city == at)
+            .unwrap_or_else(|| {
+                let work = Activity::default();
+                let location = zone(seed, at);
+                market.towns.push(MarketDay {
+                    meals: d.meals(),
+                    price: d.price(Food, today) as i64,
+                    ..Default::default()
+                });
+                towns.push((at, location, work));
+                towns.len() - 1
+            });
+        market.residents.insert(house, index);
+    }
+    // Family members without a rendered actor travel too. They cannot
+    // work at the old market or draw from a second pantry on the road.
+    if f.migration.walking() {
+        for (k, p) in f.society.people.iter().enumerate() {
+            if p.alive() && f.migration.en_route(p.household) {
+                market.away.push(k);
+                market.road_meals.push((k, 0.));
+            }
+        }
+    }
     roster::with_active(|r| {
         for (i, entry) in r.entries.iter().enumerate().take(f.minds_slice().len()) {
             let Some(k) = f.society.idx(f.mind(i)) else {
                 continue;
             };
+            if f.migration.en_route(f.society.people[k].household) {
+                continue;
+            }
             if f.travelling(&entry.id) || f.society.player.as_ref() == Some(f.mind(i)) {
                 market.away.push(k);
-            } else if f.society.people[k].job.as_deref() == Some("farmer")
+                if f.provisions.contains_key(&entry.id) {
+                    market.road_meals.push((k, 0.));
+                }
+            } else if !f.resettled(i)
+                && f.society.people[k].job.as_deref() == Some("farmer")
                 && sim.world().farm.beds().iter().any(|b| b.owner == entry.id)
             {
                 market.field_hands.push(k);
@@ -148,6 +186,7 @@ pub(crate) fn daily(f: &mut Folk, sim: &SimulationEngine, c: &direct::Control) {
         }
     });
     f.society.tick_market(Some(&mut market));
+    roster::with_active(|r| provisions::rations(f, sim, r, &market.rations));
     let land = c.water.ecology.zone(None, 0., 0.);
     let mut work = Activity::default();
     work.use_goods(Wood, market.repairs);
@@ -157,13 +196,24 @@ pub(crate) fn daily(f: &mut Folk, sim: &SimulationEngine, c: &direct::Control) {
             && p.alive()
             && let Some(key) = p.job.as_deref()
         {
-            shift(&mut work, land, key, u32::from(slots));
+            if let Some(&k) = market.residents.get(&p.household) {
+                let (_, zone, activity) = &mut towns[k];
+                shift(activity, *zone, key, u32::from(slots));
+            } else {
+                shift(&mut work, land, key, u32::from(slots));
+            }
         }
+    }
+    for ((at, _, mut work), m) in towns.into_iter().zip(market.towns) {
+        work.use_goods(Wood, m.repairs);
+        work.use_goods(Stone, m.repairs);
+        f.commerce.newcomers(today, at, m.meals, work);
     }
     limit_sources(&mut work, c);
     let era = f.society.era;
     f.commerce
         .close_day(today, work, market.meals, |d| district(seed, era, d));
+    roster::with_active(|r| migration::daily(f, sim, r, c, &market.rations));
 }
 
 #[cfg(test)]
@@ -220,14 +270,14 @@ mod tests {
         for _ in 0..sim.ticks_per_day() {
             sim.advance();
         }
-        daily(&mut f, &sim, &c);
+        daily(&mut f, &mut sim, &c);
         let mut copy = f.clone();
         copy.commerce = serde_json::from_str(&serde_json::to_string(&f.commerce).unwrap()).unwrap();
         for _ in 0..sim.ticks_per_day() {
             sim.advance();
         }
-        daily(&mut f, &sim, &c);
-        daily(&mut copy, &sim, &c);
+        daily(&mut f, &mut sim, &c);
+        daily(&mut copy, &mut sim, &c);
         for at in [market, HOME] {
             let before = f.commerce.depot(at).unwrap();
             let restored = copy.commerce.depot(at).unwrap();

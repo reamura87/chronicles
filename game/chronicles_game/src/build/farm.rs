@@ -134,7 +134,7 @@ impl Farm {
     }
 }
 
-/// `K` takes out the hoe and goes through the seeds; `E` works the bed.
+/// `Shift+K` takes out the hoe and goes through the seeds; `E` works the bed.
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub(super) fn input(
     time: Res<Time>,
@@ -167,7 +167,7 @@ pub(super) fn input(
         }
         return;
     }
-    if keys.just_pressed(KeyCode::KeyK) {
+    if keys.just_pressed(KeyCode::KeyK) && keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
         farm.hoe = match farm.hoe {
             None => Some(Crop::ALL[0]),
             Some(c) => Crop::ALL.get(c as usize + 1).copied(),
@@ -295,7 +295,7 @@ fn step(
         let i = hand.who;
         let Some(entry) = roster.entries.get(i) else { continue; };
         let id = &entry.id;
-        let own = i != me && identity::alive(engine, id);
+        let own = i != me && !folk.resettled(i) && identity::alive(engine, id);
         let state = engine.world().spatial_state(id);
         let there = state.map(|s| (s.position(), s.destination().is_none()));
         let (Some((at, still)), true) = (there, own && day) else {
@@ -703,7 +703,7 @@ pub(super) fn spawn(mut commands: Commands) {
                     },
                     Tone::Cap,
                 ))
-                .with_child((Text::new("K"), TextFont { font_size: 15., ..default() }, Ink::Main));
+                .with_child((Text::new("Shift K"), TextFont { font_size: 15., ..default() }, Ink::Main));
             for crop in Crop::ALL {
                 let tile = Node {
                     padding: UiRect::all(Val::Px(4.)),

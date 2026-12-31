@@ -73,6 +73,9 @@ pub struct SpatialState {
     cursor: usize,
     #[serde(default)]
     visit: Option<NeedVisit>,
+    /// Corners still ahead on a way round something, up to the waypoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    detour: Vec<GroundPoint>,
 }
 
 impl SpatialState {
@@ -123,14 +126,21 @@ impl SpatialState {
         self.visit = None;
         self.route = None;
         self.cursor = 0;
+        self.detour.clear();
     }
 
     fn advance(&mut self,area:Option<&WalkArea>) -> Option<WalkingStep> {
         let target = self.destination()?;
         let from = self.position;
+        if let Some(area) = area {
+            self.look_ahead(area);
+        }
         let to = self.next_position_in(area);
         if from==to {return None;}
         self.position = to;
+        if self.detour.first() == Some(&to) {
+            self.detour.remove(0);
+        }
         if let Some(visit) = self.visit {
             if visit.phase == VisitPhase::Returning && to == visit.origin {
                 self.visit = None;
@@ -349,6 +359,7 @@ impl WorldState {
             route: None,
             cursor: 0,
             visit: None,
+            detour: Vec::new(),
         });
         Ok(true)
     }

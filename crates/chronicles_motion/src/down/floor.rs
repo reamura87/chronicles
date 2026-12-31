@@ -178,7 +178,7 @@ fn turned(long: Vec3, front: Vec3) -> Quat {
 fn part_at(s: &Skeleton, y: f32) -> usize {
     [CHEST, RIBS, LOIN]
         .into_iter()
-        .find(|b| y >= s.rest[*b].y)
+        .find(|b| y >= s.bind[*b].y)
         .unwrap_or(PELVIS)
 }
 
@@ -242,7 +242,7 @@ impl Body<'_> {
             let b = part_at(self.s, y);
             let [front, back, wide] = self.m.slice(y);
             let down = trunk[b].turn.inverse() * Vec3::NEG_Y;
-            let mid = trunk[b].place(self.s.rest[b], Vec3::new(0., y, 0.5 * (front + back)));
+            let mid = trunk[b].place(self.s.bind[b], Vec3::new(0., y, 0.5 * (front + back)));
             let far = |x: f32| x.abs().powf(square);
             mid.y - (far(wide * down.x) + far(0.5 * (front - back) * down.z)).powf(1. / square)
         };
@@ -261,7 +261,7 @@ impl Body<'_> {
         let head = self.trunk(a).1[HEAD];
         let down = head.turn.inverse() * Vec3::NEG_Y;
         let mid = Vec3::new(0., self.m.brow.at.y - 0.030, 0.004);
-        head.place(self.s.rest[HEAD], mid).y - (Vec3::new(0.088, 0.120, 0.108) * down).length()
+        head.place(self.s.bind[HEAD], mid).y - (Vec3::new(0.088, 0.120, 0.108) * down).length()
     }
 
     /// Puts the hips on the floor.
@@ -452,7 +452,7 @@ impl Body<'_> {
             Hold::On(mut c) if c.spot.bone == OPEN => {
                 c.spot = Spot {
                     bone: CHEST,
-                    at: self.s.rest[CHEST] + back * (c.spot.at - chest.at),
+                    at: self.s.bind[CHEST] + back * (c.spot.at - chest.at) / chest.scale,
                     out: back * c.spot.out,
                 };
                 c.along = back * c.along;

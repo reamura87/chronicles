@@ -771,7 +771,7 @@ fn hands(w: &With, me: &Me, seen: &Seen, fit: &Fit, a: &mut Aim, step: u32) {
             a.digits[k] = Digits::give();
         } else {
             // Round a waist the fingers follow it.
-            let round = contact.spot.at.y < who.skeleton.rest[CHEST].y - 0.05;
+            let round = contact.spot.at.y < who.skeleton.bind[CHEST].y - 0.05;
             a.hands[k] = Hold::On(contact);
             let holds = if round { -0.15 } else { 0.4 } + 0.12 * caress;
             a.digits[k] = Digits::cup().lerp(&Digits::flat(), holds);

@@ -13,6 +13,7 @@ use crate::figure::body;
 use chronicles_core::ResourceAction;
 use chronicles_mind::childhood::{Freed, Stage as Years, Way};
 use chronicles_motion::bone;
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use skin::{Ink, Sign};
 use std::collections::BTreeMap;
 
@@ -570,6 +571,9 @@ pub(crate) struct Sling {
     of: (CharacterId, u32),
 }
 
+/// One that is being made, and whom it is of.
+type Made = ((CharacterId, u32), Task<figure::Infant>);
+
 /// The infants, on the backs of those who look after them.
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub(super) fn carries(
@@ -580,8 +584,8 @@ pub(super) fn carries(
     roots: Query<(&figure::Pose, &ResidentVisual)>,
     joints: Query<(Entity, &ChildOf, &body::Joint)>,
     slings: Query<(Entity, &ChildOf, &Sling)>,
-    mut art: (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
-    mut look: Local<f32>,
+    mut art: (ResMut<Assets<Mesh>>, ResMut<Assets<crate::portrait::Portrait>>),
+    (mut look, mut making): (Local<f32>, Local<BTreeMap<usize, Made>>),
     time: Res<Time>,
 ) {
     let Some(folk) = folk.filter(|_| roster.is_some_and(|r| r.procedural)) else {
@@ -591,7 +595,7 @@ pub(super) fn carries(
     if *look > 0. {
         return;
     }
-    *look = 1.;
+    *look = if making.is_empty() { 1. } else { 0.1 };
     let here = folk.minds_slice();
     let mut wanted: BTreeMap<usize, (CharacterId, u32)> = BTreeMap::new();
     for (i, mind) in here.iter().enumerate() {
@@ -606,6 +610,7 @@ pub(super) fn carries(
             commands.entity(e).despawn();
         }
     }
+    making.retain(|i, made| wanted.get(i) == Some(&made.0));
     for (i, of) in wanted {
         let id = direct::actor(i);
         let Some(profile) = cast.profiles.get(&id) else { continue };
@@ -614,125 +619,29 @@ pub(super) fn carries(
                 && roots.get(parent.parent()).is_ok_and(|r| r.1.0 == id && !r.0.buried())
         });
         let Some((chest, ..)) = chest else { continue };
+        // It takes a while to make one, and that is done beside the game.
+        let (parent, years) = (*profile, of.1.min(3) as u8);
         let seed = chronicles_mind::rand::hash_str(&of.0.0);
-        commands.entity(chest).insert(Visibility::Inherited).with_child((
-            Sling { who: i, of: of.clone() },
-            Mesh3d(art.0.add(bundle(*profile, of.1, seed))),
-            MeshMaterial3d(art.1.add(StandardMaterial {
-                perceptual_roughness: 0.95,
-                reflectance: 0.15,
-                ..default()
-            })),
+        let make = move || figure::Infant::new(parent, years, seed);
+        let infant = match AsyncComputeTaskPool::try_get().filter(|_| !cfg!(test)) {
+            Some(pool) => {
+                let (_, task) = making
+                    .entry(i)
+                    .or_insert_with(|| (of.clone(), pool.spawn(async move { make() })));
+                let Some(infant) = block_on(poll_once(task)) else { continue };
+                making.remove(&i);
+                infant
+            }
+            None => make(),
+        };
+        commands.entity(chest).insert(Visibility::Inherited);
+        let mut sling = commands.spawn((
+            Sling { who: i, of },
+            ChildOf(chest),
             Transform::default(),
+            Visibility::Inherited,
         ));
-    }
-}
-
-/// The cloth round the shoulder, a child asleep in it, and its head.
-fn bundle(p: profile::Profile, years: u32, seed: u64) -> Mesh {
-    // How far the back of the trunk is, between hip and shoulder blade.
-    let trunk = body::trunk(p, 1.02..1.32);
-    let back = trunk.iter().map(|v| v.0.z).fold(0_f32, f32::min);
-    let front = trunk.iter().map(|v| v.0.z).fold(0_f32, f32::max);
-    let wide = trunk.iter().map(|v| v.0.x.abs()).fold(0_f32, f32::max);
-    // Against the figure that carries it, which is drawn by its own scale.
-    let grown = [0.78, 1., 1.16, 1.28][years.min(3) as usize] / p.scale();
-    let draw = |k: u64| (seed.rotate_left(13 * k as u32) % 1000) as f32 / 1000.;
-    let cloth = [
-        Vec3::new(0.20, 0.10, 0.045),
-        Vec3::new(0.055, 0.095, 0.13),
-        Vec3::new(0.24, 0.155, 0.06),
-        Vec3::new(0.17, 0.045, 0.030),
-    ][(seed % 4) as usize];
-    let skin = figure::colour(p, profile::Dye::Skin);
-    let hair = figure::roots(p);
-    let mut m = Shape::default();
-    let mid = Vec3::new(0., 1.14, back - 0.058 * grown);
-    // Folds run round the bundle and hang a little to the bottom.
-    m.round(mid, Vec3::new(0.108, 0.145, 0.076) * grown, |d| {
-        let fold = 0.030 * (d.y * 11. + 4. * d.x + 6. * draw(1)).sin();
-        (1. + fold + 0.12 * (-d.y).max(0.), cloth * (0.90 + 7. * fold))
-    });
-    // The feet hang out below, either side.
-    for side in [-1., 1.] {
-        let foot = mid + Vec3::new(side * 0.085, -0.135, 0.030) * grown;
-        m.round(foot, Vec3::new(0.030, 0.052, 0.032) * grown, |_| (1., cloth * 0.55));
-    }
-    // Asleep, with the cheek against the back.
-    let head = mid + Vec3::new(0.012, 0.178, 0.010) * grown;
-    m.round(head, Vec3::new(0.066, 0.070, 0.062) * grown, |d| (1. + 0.05 * (-d.y).max(0.) * d.x, skin));
-    let nose = head + Vec3::new(0.066, -0.010, -0.004) * grown;
-    m.round(nose, Vec3::splat(0.0085) * grown, |_| (1., skin * 0.95));
-    m.round(head + Vec3::new(-0.007, 0.008, 0.) * grown, Vec3::new(0.069, 0.071, 0.066) * grown, |d| {
-        // A cap that leaves the face open.
-        let open = d.x > 0.35 && d.y < 0.72 || d.y < -0.62;
-        (if open { 0.80 } else { 1. + 0.02 * (d.x * 21.).sin() }, if years < 2 { cloth * 1.7 } else { hair })
-    });
-    // One band over the left shoulder and round the right side.
-    let around = |a: f32| {
-        let (s, c) = a.sin_cos();
-        let deep = if c > 0. { front + 0.016 } else { -back + 0.020 };
-        Vec3::new(s * (wide + 0.012), 1.17 + 0.15 * -s, c * deep)
-    };
-    m.band(around, 0.050, cloth * 0.85);
-    m.mesh()
-}
-
-#[derive(Default)]
-struct Shape {
-    at: Vec<[f32; 3]>,
-    colour: Vec<[f32; 4]>,
-    index: Vec<u32>,
-}
-
-impl Shape {
-    fn grid(&mut self, wide: usize, high: usize, at: impl Fn(f32, f32) -> (Vec3, Vec3)) {
-        let first = self.at.len() as u32;
-        for j in 0..=high {
-            for i in 0..=wide {
-                let (p, c) = at(i as f32 / wide as f32, j as f32 / high as f32);
-                self.at.push(p.into());
-                self.colour.push([c.x, c.y, c.z, 1.]);
-            }
-        }
-        let row = wide as u32 + 1;
-        for j in 0..high as u32 {
-            for i in 0..wide as u32 {
-                let a = first + j * row + i;
-                self.index.extend([a, a + 1, a + row + 1, a, a + row + 1, a + row]);
-            }
-        }
-    }
-
-    /// Something round; `f` gives how far out it is in a direction, and its
-    /// colour.
-    fn round(&mut self, mid: Vec3, size: Vec3, f: impl Fn(Vec3) -> (f32, Vec3)) {
-        self.grid(20, 12, |u, v| {
-            let (a, h) = (u * std::f32::consts::TAU, (v - 0.5) * std::f32::consts::PI);
-            let d = Vec3::new(a.sin() * h.cos(), h.sin(), a.cos() * h.cos());
-            let (out, colour) = f(d);
-            (mid + d * size * out, colour)
-        });
-    }
-
-    fn band(&mut self, around: impl Fn(f32) -> Vec3, high: f32, colour: Vec3) {
-        self.grid(40, 2, |u, v| {
-            let at = around(u * std::f32::consts::TAU);
-            let bulge = at.with_y(0.).normalize_or_zero() * 0.006 * (1. - (2. * v - 1.).powi(2));
-            (at + bulge + Vec3::Y * (v - 0.5) * high, colour)
-        });
-    }
-
-    fn mesh(self) -> Mesh {
-        let mut mesh = Mesh::new(
-            bevy::render::mesh::PrimitiveTopology::TriangleList,
-            bevy::render::render_asset::RenderAssetUsages::RENDER_WORLD,
-        );
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.at);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colour);
-        mesh.insert_indices(bevy::render::mesh::Indices::U32(self.index));
-        mesh.compute_smooth_normals();
-        mesh
+        infant.lay(&mut sling, &cast, &mut art.0, &mut art.1);
     }
 }
 
@@ -849,14 +758,23 @@ mod tests {
 
     #[test]
     fn a_child_in_a_sling_is_whole_and_behind_the_back() {
-        for p in profile::generate(preview_engine(true).world(), profile::SEED).into_values() {
-            for years in 0..4 {
-                let m = bundle(p, years, 5 + u64::from(years));
-                let at = m.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
-                assert!(at.iter().flatten().all(|v| v.is_finite()));
-                let deep = at.iter().map(|p| p[2]).fold(0., f32::min);
-                assert!((-0.55..-0.15).contains(&deep), "{deep}");
+        let all = profile::generate(preview_engine(true).world(), profile::SEED);
+        for (years, p) in all.into_values().take(4).enumerate() {
+            let infant = figure::Infant::new(p, years as u8, 5 + years as u64);
+            let mut deep = 0_f32;
+            for (m, at) in infant.meshes() {
+                let xyz = m.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+                assert!(!xyz.is_empty() && xyz.iter().flatten().all(|v| v.is_finite()));
+                // It is put there as it is, and not moved by joints.
+                assert!(m.attribute(Mesh::ATTRIBUTE_JOINT_INDEX).is_none());
+                for v in xyz {
+                    let v = at.transform_point((*v).into());
+                    deep = deep.min(v.z);
+                    // Clear of the ground and below the crown of who carries it.
+                    assert!((0.55..1.72).contains(&v.y), "{years}: {v}");
+                }
             }
+            assert!((-0.62..-0.18).contains(&deep), "{deep}");
         }
     }
 

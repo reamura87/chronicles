@@ -187,7 +187,7 @@ pub(super) fn tick_lives(
     }
     let tick = engine.tick();
     // Whoever is on an errand in town goes their own way.
-    let idle = |i: usize| folk.free(i) && folk.works(i) == folk::Works::No;
+    let idle = |i: usize| !folk.resettled(i) && folk.free(i) && folk.works(i) == folk::Works::No;
     // Stagger updates: at most ~1/16 of NPCs re-plan on any tick to avoid frame spikes.
     let any_due = (0..roster.entries.len()).any(|i| {
         i != player && (tick + i as u64) % 16 == 0 && idle(i)

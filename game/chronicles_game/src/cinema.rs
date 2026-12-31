@@ -325,7 +325,9 @@ fn hands(
         || creation.is_some_and(|cr| cr.open)
         || inventory.is_some_and(|inv| inv.busy());
     let was = std::mem::replace(&mut c.busy, busy);
-    if keys.just_pressed(KeyCode::KeyK) && !busy {
+    // With Shift it is the hoe that is meant.
+    let hoe = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    if keys.just_pressed(KeyCode::KeyK) && !busy && !hoe {
         c.on = !c.on;
     }
     if let Ok(mut window) = windows.single_mut() {

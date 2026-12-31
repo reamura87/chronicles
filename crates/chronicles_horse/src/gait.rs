@@ -219,6 +219,11 @@ impl Horse {
         }
     }
 
+    /// Whether it was put down anywhere yet.
+    pub fn stands(&self) -> bool {
+        self.started
+    }
+
     /// 0 walk, 1 trot, 2 canter, 3 gallop.
     pub fn gait(&self) -> f32 {
         self.gait

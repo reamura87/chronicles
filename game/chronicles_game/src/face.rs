@@ -179,7 +179,25 @@ pub(super) fn shape(m:&mut Paint,p:Profile) {
     for v in &mut m.xyz {
         v[1]=if attached {raised(v[1],p)} else {height(v[1],p)};
     }
+    let t=p.childs_face();
+    if t<=0. {return;}
+    for (v,n) in m.xyz.iter_mut().zip(&mut m.normals) {
+        let at=Vec3::from(*v);
+        if at.y<1.40 {continue;}
+        let to=child::shape(at,t);
+        // The skin turns with it. What it does to a small triangle there it
+        // does to the normal as well.
+        const E:f32=0.002;
+        let normal=Vec3::from(*n);
+        let a=normal.any_orthonormal_vector();
+        let b=normal.cross(a);
+        let along=|w:Vec3|child::shape(at+w*E,t)-to;
+        if let Some(turned)=along(a).cross(along(b)).try_normalize() {*n=turned.to_array();}
+        *v=to.to_array();
+    }
 }
+#[path="face/child.rs"]
+mod child;
 fn crown(y:f32,p:Profile)->f32 {(y-1.505)*p.value(5)*0.075*ramp((y-1.48)/0.025)}
 /// How high the sliders put what sits on the head.
 pub(super) fn raised(y:f32,p:Profile)->f32 {y+p.neck()+crown(y,p)}

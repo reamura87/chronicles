@@ -276,6 +276,9 @@ pub struct Body {
     pub vigour: f32,
     pub wounds: Vec<Wound>,
     pub illness: Option<Illness>,
+    /// Accumulated missing daily portions. Malnutrition can coexist with infection.
+    #[serde(default)]
+    pub nutrition: Nutrition,
     /// Transient irritation from breathing ash. It cannot start an epidemic.
     pub ash: f32,
     /// Environmental cooling is independent of contagious illnesses.
@@ -286,6 +289,50 @@ pub struct Body {
     pub mended: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Nutrition {
+    pub missed: f32,
+    pub illness: f32,
+    pub onset: i64,
+    /// Food found between daily household settlements.
+    extra: f32,
+}
+
+impl Nutrition {
+    pub fn valid(self) -> bool {
+        self.missed.is_finite()
+            && self.missed >= 0.
+            && (0.0..=1.0).contains(&self.illness)
+            && (0.0..=1.0).contains(&self.extra)
+    }
+
+    pub fn supplement(&mut self, portion: f32) {
+        self.extra = clamp01(self.extra + portion);
+    }
+
+    /// Use the existing pantry horizon, wasting and recovery rules.
+    /// A meal arrests the decline before the body has fully recovered.
+    pub fn ration(&mut self, portion: f32, rules: &BodyRules, day: i64) {
+        let before = self.illness;
+        let fed = clamp01(portion + std::mem::take(&mut self.extra));
+        if fed >= 1. {
+            self.missed = (self.missed - 1.).max(0.);
+            self.illness = (self.illness - rules.recover).max(0.);
+        } else {
+            let missing = 1. - fed;
+            self.missed += missing;
+            let exposed = (self.missed - crate::work::STORE_DAYS as f32).clamp(0., missing);
+            self.illness = clamp01(self.illness + rules.starve * exposed);
+        }
+        if self.illness == 0. {
+            self.onset = 0;
+        } else if before == 0. {
+            self.onset = day;
+        }
+    }
+}
+
 impl Default for Body {
     fn default() -> Self {
         Self {
@@ -294,6 +341,7 @@ impl Default for Body {
             vigour: 1.0,
             wounds: Vec::new(),
             illness: None,
+            nutrition: Nutrition::default(),
             ash: 0.0,
             cold: Cold::default(),
             shock: 0.0,
@@ -341,6 +389,10 @@ impl Body {
 
     /// How ill they are, `[0, 1]`.
     pub fn ill(&self) -> f32 {
+        self.infection().max(self.nutrition.illness)
+    }
+
+    fn infection(&self) -> f32 {
         self.illness.as_ref().map_or(0.0, |i| i.level)
     }
 
@@ -392,7 +444,7 @@ impl Body {
         if self.illness.as_ref().is_some_and(|i| i.peak >= peak) {
             return false;
         }
-        let level = self.ill().max(0.12);
+        let level = self.infection().max(0.12);
         self.illness = Some(Illness {
             kind,
             level,
@@ -530,8 +582,8 @@ impl Society {
         Condition {
             pain,
             site: b.worst().filter(|w| w.pain() > 0.04).map(|w| w.site),
-            cough: clamp01(1.5 * cough * ill).max(b.ash),
-            fever: clamp01(1.2 * fever * ill),
+            cough: clamp01(1.5 * cough * b.infection()).max(b.ash),
+            fever: clamp01(1.2 * fever * b.infection()),
             pale: clamp01(0.75 * pain + 0.65 * ill + 0.6 * weak + 0.35 * b.shock),
             worn: clamp01(0.95 * ill + 0.55 * pain + 0.7 * weak + 0.4 * b.shock),
             weak: weak.max(b.ash),
@@ -668,6 +720,7 @@ impl Society {
                 p.body.mended = Some(day);
             }
             p.body.vigour = 1.0;
+            p.body.nutrition = Nutrition::default();
             p.body.shock = 0.0;
             p.body.ash = 0.0;
         }
@@ -941,7 +994,12 @@ impl Society {
                 }
             }
             if !played && vigour < rules.deadly && draw(8) < rules.dies * (1.0 - 0.5 * care) {
-                dead.push((p.id.clone(), p.body.worst().and_then(|w| w.by.clone())));
+                let by = if p.body.nutrition.illness > p.body.wound_load() {
+                    None
+                } else {
+                    p.body.worst().and_then(|w| w.by.clone())
+                };
+                dead.push((p.id.clone(), by));
             }
         }
         for (who, by) in dead {
@@ -1001,7 +1059,7 @@ impl Society {
             if !p.alive() {
                 continue;
             }
-            let now = p.body.illness.is_some();
+            let now = p.body.illness.is_some() || p.body.nutrition.illness > 0.;
             if now != *ill {
                 report.events.push(Event::Sickness {
                     who: p.id.clone(),
@@ -1018,7 +1076,12 @@ impl Society {
     pub(crate) fn body_marks(&self) -> Vec<(bool, bool)> {
         self.people
             .iter()
-            .map(|p| (p.body.illness.is_some(), p.body.faint(&self.rules.body)))
+            .map(|p| {
+                (
+                    p.body.illness.is_some() || p.body.nutrition.illness > 0.,
+                    p.body.faint(&self.rules.body),
+                )
+            })
             .collect()
     }
 }
@@ -1086,6 +1149,15 @@ pub fn complaint(society: &Society, p: &Person, lang: Lang, turn: usize) -> Opti
         let (en, id) = list[turn % list.len()];
         lang.pick(en, id).replace("{when}", &since(from))
     };
+    if b.nutrition.illness > b.infection() {
+        return Some(
+            lang.pick(
+                "We've gone hungry for days. I hardly have the strength to stand.",
+                "Kami sudah berhari-hari kekurangan makan. Berdiri saja rasanya berat.",
+            )
+            .to_owned(),
+        );
+    }
     if let Some(x) = b.illness.as_ref().filter(|x| x.level > 0.1) {
         let list: &[(&str, &str)] = match (x.kind, x.turned) {
             (Ailment::Cold, true) => &[
@@ -1249,6 +1321,9 @@ pub fn describe(society: &Society, p: &Person) -> Option<String> {
     if let Some(build) = build {
         parts.push(format!("they are {build}"));
     }
+    if b.nutrition.illness > 0. {
+        parts.push("they are ill from prolonged hunger".to_owned());
+    }
     if b.weight < b.build - 0.25 {
         parts.push("they have lost much weight lately".to_owned());
     }
@@ -1289,4 +1364,113 @@ pub fn describe(society: &Society, p: &Person) -> Option<String> {
             .push("still shaken by what was done to them: jumpy, and tears come easily".to_owned());
     }
     (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+#[cfg(test)]
+mod nutrition_tests {
+    use super::*;
+    use crate::{culture::CultureKey, era::Era, work::STORE_DAYS};
+
+    #[test]
+    fn prolonged_shortage_weakens_then_kills_without_spreading_an_infection() {
+        let mut s = Society::generate(4, Era::Medieval, CultureKey::NorthernMist, 8, Lang::Id);
+        let k = s
+            .people
+            .iter()
+            .position(|p| p.alive() && !p.is_player)
+            .unwrap();
+        let id = s.people[k].id.clone();
+        s.people[k].body = Body::default();
+        s.rules.body.chill = 0.;
+        s.rules.body.about = 0.;
+        s.rules.body.house = 0.;
+        s.rules.body.dies = 1.;
+        let mut collapsed = false;
+        for d in 1..=s.rules.nature.famine_days {
+            s.day += 1;
+            let p = &mut s.people[k];
+            p.needs.set(Need::Hunger, 0.);
+            p.body.nutrition.ration(0., &s.rules.body, s.day);
+            if d <= STORE_DAYS {
+                assert_eq!(p.body.ill(), 0.);
+            } else {
+                assert!(p.body.ill() > 0.);
+            }
+            assert_eq!(s.condition(&id).cough, 0.);
+            s.body_day(0., &[], &mut DayReport::default());
+            collapsed |= s.people[k].body.faint(&s.rules.body);
+            if !s.people[k].alive() {
+                break;
+            }
+        }
+        assert!(collapsed && !s.people[k].alive());
+    }
+
+    #[test]
+    fn a_market_day_charges_the_right_pantry_and_counts_food_on_the_road_once() {
+        use crate::work::MarketDay;
+        let mut s = Society::generate(4, Era::Medieval, CultureKey::NorthernMist, 8, Lang::Id);
+        let k = s
+            .people
+            .iter()
+            .position(|p| p.alive() && !p.is_player)
+            .unwrap();
+        let h = s.people[k].household;
+        for p in &mut s.people {
+            p.job = None;
+        }
+        let mut market = MarketDay {
+            price: 1,
+            meals: 100.,
+            residents: [(h, 0)].into(),
+            towns: vec![MarketDay {
+                price: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        s.households[h as usize].food = 0.;
+        s.households[h as usize].wallet = 100;
+        s.people[k].body.nutrition.missed = STORE_DAYS as f32;
+        s.tick_market(Some(&mut market));
+        assert_eq!(market.rations[k], Some(0.));
+        assert!(s.people[k].body.nutrition.illness > 0.);
+        market.away.push(k);
+        market.road_meals.push((k, 0.));
+        s.people[k].body.nutrition.supplement(1.);
+        s.tick_market(Some(&mut market));
+        assert_eq!(s.people[k].body.nutrition.illness, 0.);
+        assert_eq!(market.worked[k], 0);
+        s.tick_market(Some(&mut market));
+        assert!(s.people[k].body.nutrition.illness > 0.);
+        market.away.clear();
+        market.road_meals.clear();
+        market.towns[0].meals = 100.;
+        s.tick_market(Some(&mut market));
+        assert_eq!(market.rations[k], Some(1.));
+        assert!(market.towns[0].meals < 100.);
+        assert_eq!(s.people[k].body.nutrition.illness, 0.);
+    }
+
+    #[test]
+    fn a_supplement_counts_once_and_recovery_takes_time() {
+        let r = BodyRules::default();
+        let mut n = Nutrition::default();
+        for _ in 0..STORE_DAYS {
+            n.ration(0., &r, 1);
+        }
+        n.supplement(0.5);
+        n.ration(0.5, &r, 1);
+        assert_eq!(n.illness, 0.);
+        for _ in 0..STORE_DAYS {
+            n.ration(0., &r, 1);
+        }
+        let peak = n.illness;
+        n.ration(1., &r, 1);
+        assert!(n.illness > 0. && n.illness < peak);
+        for _ in 0..(STORE_DAYS * 2) {
+            n.ration(1., &r, 1);
+        }
+        assert_eq!(n, Nutrition::default());
+    }
 }

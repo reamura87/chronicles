@@ -69,6 +69,16 @@ pub fn head(age: f32) -> f32 {
     along(&LARGE, age)
 }
 
+/// How long the legs are against the rest of the body, next to a grown up's.
+/// They grow for longer than the trunk does, and last of all.
+pub fn legs(age: f32) -> f32 {
+    const LONG: [f32; 19] = [
+        0.72, 0.77, 0.81, 0.84, 0.865, 0.885, 0.90, 0.915, 0.93, 0.942, 0.955, 0.967, 0.978, 0.987,
+        0.993, 0.997, 1.0, 1.0, 1.0,
+    ];
+    along(&LONG, age)
+}
+
 /// How somebody goes through a day of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Way {

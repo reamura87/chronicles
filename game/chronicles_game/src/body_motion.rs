@@ -64,7 +64,11 @@ pub(super) struct Body {
 
 impl Body {
     pub fn new(p: Profile, skin: &Paint, root: Vec3) -> Self {
-        let (skeleton, marks) = fitted(p, skin);
+        Self::with(p, fitted(p, skin), root)
+    }
+
+    /// The same with the joints and touching places measured before.
+    pub fn with(p: Profile, (skeleton, marks): (Skeleton, Marks), root: Vec3) -> Self {
         let place = Place {
             root,
             facing: 0.,
@@ -284,7 +288,7 @@ impl Body {
     }
 
     fn brow(&self) -> Vec3 {
-        self.person.body.skeleton.rest[bone::HEAD] + Vec3::new(0., 0.06, 0.02)
+        self.person.body.skeleton.bind[bone::HEAD] + Vec3::new(0., 0.06, 0.02)
     }
 
     /// Where joint `b` is in the world.
@@ -363,7 +367,7 @@ impl Place {
 }
 
 /// The joints of this resident, moved with the skin by the same sliders.
-fn skeleton(p: Profile) -> Skeleton {
+pub(super) fn skeleton(p: Profile) -> Skeleton {
     let build = body::build(p);
     Skeleton::new(p.broad, |v, arm| {
         let mut v = body::joint(v, f32::from(u8::from(arm)), p);
@@ -372,6 +376,7 @@ fn skeleton(p: Profile) -> Skeleton {
     })
     .lived(build.fat - build.thin, build.old, build.limbs())
     .headed(p.head())
+    .legged(p.legs())
 }
 
 /// The joints of somebody and where hands can lie on them. This takes long.
@@ -540,19 +545,25 @@ pub(in super::super) fn drape(
     player: Option<Res<market::Player>>,
     roots: Query<(&Pose, &ResidentVisual)>,
     mut skirts: Query<(Entity, &ChildOf, &Mesh3d, &mut Wool)>,
+    mut turns: Local<Vec<(f32, Entity)>>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let (motor, portrait) = (motor.as_deref(), view.portrait());
     let own = player.map(|p| direct::actor(p.index));
-    let mut turns: Vec<(f32, Entity)> = Vec::new();
+    turns.clear();
     for (e, parent, _, mut wool) in &mut skirts {
         let Ok((pose, resident)) = roots.get(parent.parent()) else {
             continue;
         };
+        if pose.outside || pose.lod >= 3 {
+            wool.waits = 0.;
+            wool.turn = false;
+            continue;
+        }
         wool.waits += pose.body.passed;
         // Whoever is looked at moves with every picture.
         wool.turn = portrait
-            || pose.direction.awake
+            || pose.featured
             || wool.shown.is_empty()
             || own.as_ref() == Some(&resident.0);
         let rests = if pose.lod >= 1 || pose.small() {
@@ -579,10 +590,13 @@ pub(in super::super) fn drape(
         let b = &pose.body;
         // Further off a short one hangs as it was sewn. Legs would walk out
         // through a long gown that does, and one who crouches out of any.
-        let far = pose.lod >= 1 && !portrait && !pose.direction.awake;
+        if pose.outside || pose.lod >= 3 { return; }
+        let far = pose.lod >= 1 && !portrait && !pose.featured;
         if far && (pose.lod >= 2 || !(wool.long() || low(b))) {
             if !wool.laid {
-                wool.net.lay();
+                let s = &b.person.body.skeleton;
+                let belt = wool.net.at_rest()[0].y;
+                wool.net.lay(s.level(belt) - belt);
                 wool.laid = true;
                 wool.stale = true;
                 wool.waits = 0.;
@@ -617,7 +631,7 @@ pub(in super::super) fn drape(
                 ground: &ground,
             },
         );
-        let near = if portrait || pose.direction.awake {
+        let near = if portrait || pose.featured {
             0.0003_f32
         } else if far {
             0.006

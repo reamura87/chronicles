@@ -60,7 +60,8 @@ const FIRE_STEP: f32 = 0.25;
 
 /// `--debug-006`: a town that is under siege.
 pub(crate) fn wanted() -> bool {
-    !cfg!(test) && std::env::args().skip(1).any(|a| a == "--debug-006")
+    static SIEGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SIEGE.get_or_init(|| !cfg!(test) && std::env::args().skip(1).any(|a| a == "--debug-006"))
 }
 
 /// Somebody was hit.
@@ -88,6 +89,9 @@ pub(crate) struct Fright {
 /// A house that was hit, or that burns.
 struct Broken {
     ruin: Ruin,
+    // Both the light and the sound need this sum. Only damage, ignition
+    // and fire simulation can change the contribution of a building part.
+    glow: std::sync::OnceLock<Option<(Vec3, f32)>>,
     /// Where its own zero is in the world.
     zero: Vec3,
     seed: u64,
@@ -112,6 +116,7 @@ impl Broken {
     fn new(ruin: Ruin, zero: Vec3, seed: u64) -> Self {
         Self {
             ruin,
+            glow: default(),
             zero,
             seed,
             shards: None,
@@ -127,6 +132,15 @@ impl Broken {
             drawn: 0.,
             still: 0.,
         }
+    }
+
+    fn glow(&self) -> Option<(Vec3,f32)> {
+        *self.glow.get_or_init(||self.ruin.glow())
+    }
+
+    fn heat(&mut self, at: Vec3, radius:f32, amount:f32) {
+        self.glow.take();
+        self.ruin.light(at,radius,amount);
     }
 
     /// How long it may go on being drawn as it is, though it is not so any
@@ -591,7 +605,7 @@ fn lay_fires(
         prepare(war, village, control, *id, true);
         if let Some(b) = war.broken.get_mut(id) {
             let mid = Vec3::new(3., b.ruin.top() * 0.5, 3.);
-            b.ruin.light(mid, 5., 3.);
+            b.heat(mid, 5., 3.);
         }
     }
     commands.queue(|world: &mut World| {
@@ -641,6 +655,7 @@ fn inundate(war: &mut War, village: &mut Village, control: &direct::Control) {
             )
         });
         let before = b.falls.len();
+        b.glow.take();
         b.ruin.lava(seconds, heat, &mut b.falls);
         village.area_dirty |= !record.scorched() || b.falls.len() != before;
         record.remember_fire(&b.ruin);
@@ -829,9 +844,9 @@ pub(super) fn command(
         war.aimed = Some(at);
     }
     // The house it is meant for is taken apart while the stone still flies.
-    let aimed: Vec<Vec3> = war.engines.iter().filter_map(|e| Some(e.aim?.0)).collect();
     let lens = ears(&camera, &control).at;
-    for at in aimed {
+    for k in 0..war.engines.len() {
+        let Some((at, _)) = war.engines[k].aim else { continue; };
         if let Some(id) = house_at(&village, at) {
             prepare(&mut war, &village, &control, id, lens.distance(at) < 45.);
         }
@@ -1100,6 +1115,7 @@ pub(super) fn fly(
         });
         if let Some(id) = id {
             let b = war.broken.get_mut(&id).expect("prepared");
+            b.glow.take();
             let blow = b.ruin.strike(p - b.zero, speed, engine::STONE);
             info!(
                 "war: house {} hit at {:.1}, {} parts come down",
@@ -1649,6 +1665,7 @@ pub(super) fn burn(
             if !b.ruin.burning() {
                 continue;
             }
+            b.glow.take();
             let falls = b.ruin.burn(step, wind, wet);
             if let Some(record) = village
                 .ledger
@@ -1670,7 +1687,7 @@ pub(super) fn burn(
                 });
             }
             b.falls.extend(falls);
-            if let Some((at, much)) = b.ruin.glow() {
+            if let Some((at, much)) = b.glow() {
                 if active < FIRES {
                     glows[active] = (id, at + b.zero, much);
                     active += 1;
@@ -1710,10 +1727,10 @@ pub(super) fn burn(
                     let b = war.broken.get_mut(&other).expect("prepared");
                     if lit {
                         let roof = Vec3::new(lands.x, b.zero.y + b.ruin.top() + 0.5, lands.z);
-                        b.ruin.light(roof - b.zero, 1.6, 1.5);
+                        b.heat(roof - b.zero, 1.6, 1.5);
                     } else {
                         let heat = 0.045 * (much / 10.).min(1.6) * step * (1. - 0.8 * wet);
-                        b.ruin.light(at - b.zero, 9., heat);
+                        b.heat(at - b.zero, 9., heat);
                     }
                 }
             }
@@ -1722,7 +1739,7 @@ pub(super) fn burn(
     let mut loud = 0_f32;
     let mut lit = [(f32::INFINITY, BuildingId(0)); LIGHTS];
     for (&id, b) in &war.broken {
-        if let Some((at, much)) = b.ruin.glow() {
+        if let Some((at, much)) = b.glow() {
             let far = (at + b.zero).distance(lens.at);
             loud += (much / 9.).min(1.) / (1. + (far / 11.).powi(2));
             if far < lit[LIGHTS - 1].0 {
@@ -1737,7 +1754,7 @@ pub(super) fn burn(
         return;
     };
     for (&id, b) in &mut war.broken {
-        let glow = b.ruin.glow();
+        let glow = b.glow();
         let Some((at, much)) = glow else {
             for e in [b.fume.take(), b.light.take()].into_iter().flatten() {
                 commands.entity(e).despawn();
@@ -2160,9 +2177,13 @@ mod tests {
         let mut b = Broken::new(Ruin::new(&bp), Vec3::ZERO, 3);
         // What was only hit is shown at once.
         assert_eq!(b.waits(true), 0.);
-        b.ruin
-            .light(b.ruin.parts[b.ruin.parts.len() / 2].heart, 30., 40.);
+        assert_eq!(b.glow(), None);
+        b.heat(b.ruin.parts[b.ruin.parts.len() / 2].heart, 30., 40.);
+        assert!(b.glow().is_some());
+        assert_eq!(b.glow(), b.ruin.glow());
+        b.glow.take();
         b.ruin.burn(FIRE_STEP, Vec3::X, 0.);
+        assert_eq!(b.glow(), b.ruin.glow());
         assert!(b.ruin.burning());
         b.shown = Some(0);
         b.falls.clear();

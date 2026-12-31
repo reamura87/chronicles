@@ -1,11 +1,13 @@
 //! Trade routes are planned in geographical coordinates, once at departure.
 //! The simulation owns every step and the log, including when far off camera.
 pub(crate) mod industry;
+pub(crate) mod migration;
+pub(crate) mod provisions;
 use super::*;
 use crate::{country, folk::Folk, life, ride, roster::Roster};
 use chronicles_core::{WalkArea, harvest::stall::Ware};
-use chronicles_mind::{lang::Lang, rand::hash_str};
-use chronicles_sim::caravan::commerce::{Commerce, Depot, HOME};
+use chronicles_mind::lang::Lang;
+use chronicles_sim::caravan::commerce::{Commerce, Depot, HOME, Prospect};
 use chronicles_sim::{
     SimulationEngine,
     caravan::{Log, Passage, Progress},
@@ -74,6 +76,12 @@ pub(crate) fn validate(
         {
             return Err("Invalid caravan itinerary");
         }
+    }
+    if !folk.migration.valid(folk, roster, sim) {
+        return Err("Invalid household migration");
+    }
+    if !provisions::valid(folk, roster, sim) {
+        return Err("Invalid food search");
     }
     if !folk.commerce.valid(&folk.caravans, sim, |p| {
         planet::bounds().bounds.contains(p)
@@ -218,31 +226,82 @@ pub(crate) fn join(start: GroundPoint, area: &WalkArea, p: &Passage) -> Option<P
     })
 }
 
-fn expedition(
-    seed: u64,
+#[derive(Clone, Debug)]
+pub(crate) struct Circuits {
+    home: GroundPoint,
+    breadth: usize,
+    options: Vec<(GroundPoint, Option<Prospect>)>,
+}
+
+// Appraise by the distance between markets before requesting a route. Only
+// the best candidate and any fallbacks for closed roads need pathfinding.
+fn plan(
+    sim: &SimulationEngine,
+    f: &mut Folk,
     resident: &roster::ResidentEntry,
     profile: trade::Profile,
-    trips: u64,
     start: GroundPoint,
     area: &WalkArea,
-    home: &country::Country,
+    seed: u64,
 ) -> Option<Passage> {
-    let mut options = trade::circuits(seed, resident);
-    let n = options.len().min(profile.breadth());
-    if n == 0 {
-        return None;
+    let home = country::now()?;
+    let commerce = &mut f.commerce;
+    // Appraise the same market list until a promotion or a move changes
+    // the trader's range. A day without a viable sale needs no allocation.
+    if f.circuits
+        .get(&resident.id)
+        .is_none_or(|c| c.home != resident.home || c.breadth != profile.breadth())
+    {
+        register(commerce, seed, HOME);
+        let local = home.trade_roads.iter().map(|p| p.market);
+        let distant = trade::circuits(seed, resident)
+            .into_iter()
+            .filter(|at| !nearby(*at))
+            .take(profile.breadth())
+            .map(|[x, z]| GroundPoint {
+                x: x * 10,
+                z: z * 10,
+            });
+        let mut options = Vec::with_capacity(home.trade_roads.len() + profile.breadth());
+        for at in local.chain(distant) {
+            register(commerce, seed, at);
+            options.push((at, None));
+        }
+        f.circuits.insert(
+            resident.id.clone(),
+            Circuits {
+                home: resident.home,
+                breadth: profile.breadth(),
+                options,
+            },
+        );
     }
-    options[..n].rotate_left((trips as usize / 2) % n);
-    // Keep trying the other compass bearings if the preferred route crosses
-    // water. A failed search is cached just like a road.
-    for at in options {
-        if let Some(route) = home.market_road(at, || distant_road(seed, home, at))
-            && let Some(path) = join(start, area, &route)
-        {
-            return Some(path);
+    let candidates = &mut f.circuits.get_mut(&resident.id)?.options;
+    for (at, score) in candidates.iter_mut() {
+        *score = commerce.prospect(sim, *at, start.distance_squared(*at).isqrt() as u64);
+    }
+    loop {
+        let (k, _) = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(k, (_, score))| Some((k, (*score)?)))
+            .reduce(|a, b| if b.1.beats(a.1) { b } else { a })?;
+        candidates[k].1 = None;
+        let market = candidates[k].0;
+        let at = metres(market).to_array();
+        let path = if nearby(at) {
+            home.trade_roads
+                .iter()
+                .find(|p| p.market == market)
+                .and_then(|p| join(start, area, p))
+        } else {
+            home.market_road(at, || distant_road(seed, &home, at))
+                .and_then(|p| join(start, area, &p))
+        };
+        if path.is_some() {
+            return path;
         }
     }
-    None
 }
 
 fn distant_road(seed: u64, home: &country::Country, at: Point) -> Option<Passage> {
@@ -277,44 +336,6 @@ fn distant_road(seed: u64, home: &country::Country, at: Point) -> Option<Passage
     Some(Passage { market, road: path })
 }
 
-fn plan(
-    roster: &Roster,
-    i: usize,
-    profile: trade::Profile,
-    trips: u64,
-    start: GroundPoint,
-    area: &WalkArea,
-) -> Option<Passage> {
-    let resident = &roster.entries[i];
-    let home = country::now()?;
-    let routes = &home.trade_roads;
-    // Give the town a short exchange first. On the next outing the same
-    // trader can try a distant market, returning to local trade if cut off.
-    if (routes.is_empty() || trips % 2 == 1)
-        && let Some(long) = expedition(
-            roster.world_seed,
-            resident,
-            profile,
-            trips,
-            start,
-            area,
-            &home,
-        )
-    {
-        return Some(long);
-    }
-    if routes.is_empty() {
-        return None;
-    }
-    let pick = (hash_str(&resident.id.0).wrapping_add(trips / 2) % routes.len() as u64) as usize;
-    routes
-        .iter()
-        .cycle()
-        .skip(pick)
-        .take(routes.len())
-        .find_map(|p| join(start, area, p))
-}
-
 pub(crate) fn advance(
     sim: &mut SimulationEngine,
     r: &Roster,
@@ -341,6 +362,10 @@ pub(crate) fn advance(
         return;
     };
     let bounds = planet::bounds();
+    migration::advance(sim, r, f, c, player, open);
+    if !f.provisions.is_empty() {
+        provisions::advance(sim, r, f, c, player, open);
+    }
     let mut abroad = f
         .caravans
         .values()
@@ -352,7 +377,10 @@ pub(crate) fn advance(
             continue;
         }
         let id = &e.id;
-        let active = f.travelling(id);
+        if f.provisions.contains_key(id) || f.migration.walking_id(id) || f.resettled(i) {
+            continue;
+        }
+        let active = f.caravans.get(id).is_some_and(|l| l.current().is_some());
         if !active {
             // The existing clock spreads departures across the hour. No
             // generation, path search or career query on ordinary ticks.
@@ -379,13 +407,9 @@ pub(crate) fn advance(
             let Some(state) = sim.world().spatial_state(id) else {
                 continue;
             };
-            let trips = f.caravans.get(id).map_or(0, Log::trips);
-            if let Some(path) = plan(r, i, profile, trips, state.position(), &c.area) {
-                let market = path.market;
+            if let Some(path) = plan(sim, f, e, profile, state.position(), &c.area, r.world_seed) {
                 let log = f.caravans.entry(id.clone()).or_default();
                 if log.depart(sim, id, path, &bounds) {
-                    register(&mut f.commerce, r.world_seed, HOME);
-                    register(&mut f.commerce, r.world_seed, market);
                     f.commerce.load(sim, id, log);
                     abroad += 1;
                 }
@@ -468,7 +492,13 @@ mod tests {
         let mut moved = false;
         let mut chores = crate::build::chores::Chores::default();
         for _ in 0..sim.ticks_per_day() / 2 {
-            assert!(f.caravans.values().filter(|l| l.current().is_some()).count() <= ABROAD);
+            assert!(
+                f.caravans
+                    .values()
+                    .filter(|l| l.current().is_some())
+                    .count()
+                    <= ABROAD
+            );
             assert!(crate::needs::advance(&mut sim, Some(&c.area)));
             f.tick_with_village(&mut sim, &c, 0, Some(&village));
             advance(&mut sim, &r, &mut f, &c, 0);
@@ -529,21 +559,21 @@ mod tests {
                         .any(|r| r.market == p.market && r.road.last() == Some(&j.position()))
                 );
                 validate(&f, &r, &sim).unwrap();
-                // The next expedition links to a named city on the same continent.
-                let second = plan(
-                    &r,
-                    2,
-                    trade::Profile::of(&r.entries[2], &f, 2),
-                    log.trips(),
-                    p.road[0],
-                    &c.area,
-                )
-                .unwrap();
+                // A named intercity road is still available for appraisal, but
+                // the merchant no longer has to alternate between destinations.
+                let second = trade::circuits(seed, &r.entries[2])
+                    .into_iter()
+                    .filter(|at| !nearby(*at))
+                    .find_map(|at| {
+                        distant_road(seed, &home, at)
+                            .and_then(|road| join(p.road[0], &c.area, &road))
+                    })
+                    .unwrap();
                 assert!(valid_track(seed, &second));
                 let k = trade::cities(seed)
                     .iter()
                     .position(|city| city.at == metres(second.market))
-                    .expect("a named intercity destination");
+                    .unwrap();
                 assert_eq!(country::gate(k).as_ref(), second.road.last());
                 assert_eq!(log.visited(), std::slice::from_ref(p));
                 return;

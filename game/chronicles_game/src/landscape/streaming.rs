@@ -216,8 +216,17 @@ impl Tile {
     }
 }
 
+/// Separate layers at long range. At normal range, only defer replacements
+/// where an existing tile can cover the wait without leaving a hole.
+pub(super) enum Layout<'a> {
+    Split(&'a std::collections::BTreeSet<Key>),
+    Whole(&'a BTreeMap<Key, bool>),
+}
+
 #[derive(Default)]
 pub(super) struct Workers {
+    split: bool,
+    wanted: std::collections::HashSet<Key>,
     inputs: Option<Arc<(direct::Control, gathering::Sites)>>,
     jobs: BTreeMap<Key, Task<Tile>>,
     staged: BTreeMap<Key, Tile>,
@@ -237,31 +246,35 @@ impl Workers {
         hidden: &gathering::Sites,
         requests: &mut Vec<(Key, bool)>,
         center: Key,
-        stale: &std::collections::BTreeSet<Key>,
-    ) -> Vec<(Key, Tile)> {
+        layout: Layout<'_>,
+    ) -> Vec<(Key, bool, Tile)> {
         let pool = AsyncComputeTaskPool::get();
         let mut ready = Vec::new();
-        let mut urgent = Vec::new();
+        let split = matches!(layout, Layout::Split(_));
+        if split != self.split {
+            self.cancel_invisible();
+            self.split = split;
+        }
         // Bound uploads separately from generation. A single close patch can
         // exceed the whole budget: always let the first ready one through.
         const BUDGET: usize = 3 * 1024 * 1024;
         let mut bytes = 0;
-        let mut wanted = std::collections::HashSet::with_capacity(requests.len());
-        for &(key, near) in requests.iter() {
-            // What is only to be redrawn in a lighter way can wait for a worker.
-            let close = (key.0 - center.0).abs().max((key.1 - center.1).abs()) <= 2;
-            if !near
-                || close
-                    && !stale.contains(&key)
-                    && !self.jobs.contains_key(&key)
-                    && !self.staged.contains_key(&key)
-            {
-                urgent.push((key, near));
-                continue;
+        self.wanted.clear();
+        requests.retain(|&(key, near)| {
+            let immediate = match layout {
+                Layout::Whole(resident) => !resident.contains_key(&key),
+                Layout::Split(stale) => {
+                    let close = (key.0 - center.0).abs().max((key.1 - center.1).abs()) <= 2;
+                    !near || close && !stale.contains(&key)
+                        && !self.jobs.contains_key(&key) && !self.staged.contains_key(&key)
+                }
+            };
+            if immediate {
+                return true;
             }
-            wanted.insert(key);
+            self.wanted.insert(key);
             if ready.len() >= 4 || bytes >= BUDGET {
-                continue;
+                return false;
             }
             if let Some(task) = self.jobs.get_mut(&key) {
                 if let Some(tile) = block_on(poll_once(task)) {
@@ -273,11 +286,11 @@ impl Workers {
                     .inputs
                     .get_or_insert_with(|| Arc::new((snapshot(c), hidden.clone())))
                     .clone();
-                let detail = Detail::needed(key, center);
+                let detail = if split {Detail::needed(key, center)} else {Detail::Full};
                 self.jobs.insert(
                     key,
                     pool.spawn(
-                        async move { generate(&data.0, &data.1, key, true, true, true, detail) },
+                        async move { generate(&data.0, &data.1, key, near, split, split, detail) },
                     ),
                 );
             }
@@ -285,16 +298,16 @@ impl Workers {
                 let cost = tile.bytes();
                 if ready.is_empty() || bytes + cost <= BUDGET {
                     bytes += cost;
-                    ready.push((key, self.staged.remove(&key).unwrap()));
+                    ready.push((key, near, self.staged.remove(&key).unwrap()));
                 } else {
                     // Preserve distance priority rather than starving large tiles.
                     bytes = BUDGET;
                 }
             }
-        }
-        self.jobs.retain(|key, _| wanted.contains(key));
-        self.staged.retain(|key, _| wanted.contains(key));
-        *requests = urgent;
+            false
+        });
+        self.jobs.retain(|key, _| self.wanted.contains(key));
+        self.staged.retain(|key, _| self.wanted.contains(key));
         ready
     }
 }
@@ -349,6 +362,44 @@ fn prefetch_retains_identical_visible_meshes() {
             }
         }
     }
+}
+
+#[test]
+fn crossing_defers_only_replacements_and_cancels_them_on_return() {
+    AsyncComputeTaskPool::get_or_init(default);
+    let c = direct::Control::default();
+    let mut workers = Workers::default();
+    let near = (2, 0);
+    let far = (-3, 0);
+    let new = (4, 0);
+    let resident = BTreeMap::from([(near,false), (far,true)]);
+    let mut requests = vec![(near,true),(far,false),(new,false)];
+    let run = |workers:&mut Workers, req:&mut Vec<_>|
+        workers.queue(&c,&c.removed,req,(0,0),Layout::Whole(&resident));
+    assert!(run(&mut workers,&mut requests).is_empty());
+    assert_eq!(requests,[(new,false)]);
+    assert_eq!(workers.jobs.len(),2);
+    // Turning back invalidates both in-flight replacements.
+    assert!(run(&mut workers,&mut requests).is_empty());
+    assert!(workers.jobs.is_empty() && workers.staged.is_empty());
+    let mut requested=vec![(near,true),(far,false)];
+    for _ in 0..4000 {
+        let mut queue=requested.clone();
+        let done=run(&mut workers,&mut queue);
+        assert!(queue.is_empty());
+        for (key, detail, tile) in done {
+            assert!(requested.contains(&(key,detail)));
+            requested.retain(|(k,_)| *k!=key);
+            assert!(tile.crown.is_none() && tile.plants.is_none());
+            let expected=generate(&c,&c.removed,key,detail,false,false,Detail::Full);
+            assert_eq!(tile.ground.count_vertices(),expected.ground.count_vertices());
+            assert_eq!(tile.ground.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().get_bytes(),
+                expected.ground.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().get_bytes());
+        }
+        if requested.is_empty() { return; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("tile replacements did not settle");
 }
 
 #[test]

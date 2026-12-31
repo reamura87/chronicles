@@ -86,6 +86,22 @@ impl Depot {
 }
 
 impl Commerce {
+    /// Settle the named households at this market once. Their neighbours'
+    /// cached work and consumption are then applied by close_day.
+    pub fn newcomers(&mut self, today: u64, at: GroundPoint, meals: f64, work: Activity) {
+        if let Some(depot) = self
+            .depots
+            .iter_mut()
+            .find(|d| d.at == at && d.at != HOME && d.day < today)
+            && meals.is_finite()
+            && meals >= 0.
+        {
+            depot.stock[Food as usize] = meals as u32;
+            depot.partial_meal = meals.fract();
+            depot.close(depot.day, work);
+        }
+    }
+
     pub fn close_day(
         &mut self,
         today: u64,

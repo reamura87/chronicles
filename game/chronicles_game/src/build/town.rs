@@ -24,10 +24,10 @@ const AGES: [Era; 3] = [Era::Paleolithic, Era::Classical, Era::Medieval];
 
 /// `--debug-005`: a town of any age, in a new world every time.
 pub(crate) fn wanted() -> bool {
-    !cfg!(test)
-        && std::env::args()
-            .skip(1)
-            .any(|a| a == "--debug-005" || a == "--debug-006" || a == "--debug-007" || a == "--debug-008")
+    static TOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TOWN.get_or_init(|| !cfg!(test) && std::env::args().skip(1).any(|a|
+        matches!(a.as_str(), "--debug-005" | "--debug-006" | "--debug-007" | "--debug-008")
+    ))
 }
 
 /// Where people walk in the town and on the roads out of it. They are drawn

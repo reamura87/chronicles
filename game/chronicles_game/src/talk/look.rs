@@ -3068,8 +3068,14 @@ fn show(
                     (None, Some(i), _) if folk.as_deref().is_some_and(|f| f.on_road(i)) => {
                         roster::with_active(|r| {
                             let name = &r.entries[i].name;
-                            if text.0.strip_prefix("Karavan · ") != Some(name.as_str()) {
-                                text.0 = format!("Karavan · {name}");
+                            let prefix = if folk.as_deref().is_some_and(|f| f.migration.walking_id(&r.entries[i].id)) {
+                                "Pindah kota · "
+                            } else {
+                                folk.as_deref().and_then(|f| f.provisions.get(&r.entries[i].id))
+                                    .map_or("Karavan · ", |search| search.label())
+                            };
+                            if text.0.strip_prefix(prefix) != Some(name.as_str()) {
+                                text.0 = format!("{prefix}{name}");
                             }
                         });
                         continue;

@@ -51,6 +51,14 @@ impl Journey {
     pub fn previous(&self) -> GroundPoint {
         self.from
     }
+    /// A family waiting at a junction must not replay its last stride.
+    pub fn previous_at(&self, tick: u64) -> GroundPoint {
+        if self.last_tick == tick {
+            self.from
+        } else {
+            self.here
+        }
+    }
     pub fn target(&self) -> GroundPoint {
         self.passage.road[self.next]
     }
@@ -153,6 +161,22 @@ impl Log {
             last_tick: sim.tick(),
         });
         true
+    }
+
+    /// A walker collecting food can head home immediately after a visit.
+    /// Only the movement which actually reached the gate can start the return.
+    pub fn errand_step(
+        &mut self,
+        sim: &mut SimulationEngine,
+        actor: &CharacterId,
+        pace: u32,
+        area: &WalkArea,
+    ) -> Progress {
+        let step = self.advance(sim, actor, pace, area);
+        if step == Progress::Market {
+            self.depart_after = sim.tick();
+        }
+        step
     }
 
     /// Trading at either end lasts until the next day. The caller supplies
@@ -431,6 +455,94 @@ mod tests {
         assert!(shops.route(&id).is_none());
         assert_eq!(sim.world().wares(&id, Pick), 0);
         assert!(sim.world().harvest_valid());
+    }
+
+    #[test]
+    fn a_walker_must_arrive_and_afford_the_last_meal() {
+        use chronicles_core::BiologicalNeedKind::Food;
+        use commerce::{Activity, Commerce, Depot, HOME};
+        let (mut sim, id, mut log, area) = caravan();
+        let at = p(10, 10);
+        let mut shops = Commerce::default();
+        shops.register(Depot::new(at, 0, &[], &[]));
+        shops.register(Depot::new(HOME, 0, &[], &[]));
+        let mut used = Activity::default();
+        used.use_goods(chronicles_core::harvest::stall::Ware::Food, 9);
+        shops.close_day(1, Activity::default(), 0., |_| used);
+        sim.execute(SimulationCommand::SetBiologicalNeedLevel {
+            character: id.clone(),
+            kind: Food,
+            level: 0,
+        })
+        .unwrap();
+        let mut wallet = 20;
+        assert!(!shops.eat_at_gate(&mut sim, &id, &log, &mut wallet));
+        for goal in [Progress::Moved, Progress::Market] {
+            sim.advance();
+            assert_eq!(log.errand_step(&mut sim, &id, 10, &area), goal);
+        }
+        assert!(!shops.eat_at_gate(&mut sim, &id, &log, &mut 0));
+        assert_eq!(shops.depot(at).unwrap().meals(), 1.);
+        let price = shops
+            .depot(at)
+            .unwrap()
+            .price(chronicles_core::harvest::stall::Ware::Food, 1);
+        assert!(shops.eat_at_gate(&mut sim, &id, &log, &mut wallet));
+        assert_eq!(wallet, 20 - price as i64);
+        assert_eq!(shops.depot(at).unwrap().meals(), 0.);
+        assert_eq!(sim.world().biological_needs(&id).unwrap().food, 100);
+        assert!(!shops.eat_at_gate(&mut sim, &id, &log, &mut wallet));
+        sim.advance();
+        assert_eq!(log.errand_step(&mut sim, &id, 10, &area), Progress::Moved);
+    }
+
+    #[test]
+    fn freight_compares_round_trips_and_loads_only_requested_surplus() {
+        use chronicles_core::harvest::stall::Ware::*;
+        use commerce::{Activity, Commerce, Depot, HOME};
+        let (mut sim, id, log, _) = caravan();
+        let near = p(0, 5);
+        let far = p(10, 10);
+        let mut shops = Commerce::default();
+        shops.register(Depot::new(HOME, 0, &[Food, Wood, Pick], &[Stone]));
+        shops.register(Depot::new(near, 0, &[], &[Wood]));
+        shops.register(Depot::new(far, 0, &[Stone], &[Wood, Pick, Food]));
+        let short = shops.prospect(&sim, near, 10).unwrap();
+        let long = shops.prospect(&sim, far, 15).unwrap();
+        assert!(long.beats(short));
+        assert!(short.beats(shops.prospect(&sim, far, 10000).unwrap()));
+        shops.load(&mut sim, &id, &log);
+        for w in [Food, Wood, Pick] {
+            assert!(sim.world().wares(&id, w) > 0);
+            assert!(!shops.depot(HOME).unwrap().scarce(w));
+        }
+        for w in [Axe, Sword, Stone, Clay, Fibre] {
+            assert_eq!(sim.world().wares(&id, w), 0);
+        }
+        let mut eat = Activity::default();
+        eat.use_goods(Food, 10);
+        shops.close_day(1, Activity::default(), 0., |_| eat);
+        assert!(shops.depot(HOME).unwrap().scarce(Food));
+        // A food exporter offering relief now beats even a nearby tool sale.
+        let source = p(50, 50);
+        shops.register(Depot::new(source, 0, &[Food], &[]));
+        assert!(shops.prospect(&sim, source, 10000).unwrap().beats(short));
+    }
+
+    #[test]
+    fn a_shipment_offsets_expected_demand_but_does_not_change_actual_stock() {
+        use chronicles_core::harvest::stall::Ware::*;
+        use commerce::{Commerce, Depot, HOME};
+        let (mut sim, id, log, _) = caravan();
+        let there = p(10, 10);
+        let mut shops = Commerce::default();
+        shops.register(Depot::new(HOME, 0, &[Pick, Pick], &[]));
+        shops.register(Depot::new(there, 0, &[], &[Pick]));
+        assert!(shops.prospect(&sim, there, 1).is_some());
+        shops.load(&mut sim, &id, &log);
+        assert!(shops.depot(there).unwrap().scarce(Pick));
+        assert!(!shops.depot(HOME).unwrap().scarce(Pick));
+        assert!(shops.prospect(&sim, there, 1).is_none());
     }
 
     #[test]

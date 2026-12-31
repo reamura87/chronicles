@@ -17,8 +17,17 @@ struct Run {
     repeat: bool,
 }
 
+#[derive(Resource)]
+struct Course {
+    straight: bool,
+    shoulder_only: bool,
+}
+
 pub fn install(app: &mut App) {
-    app.init_resource::<Run>()
+    app.insert_resource(Course {
+        straight: std::env::args().any(|a| a == "--long-walk"),
+        shoulder_only: std::env::args().any(|a| a == "--shoulder-only"),
+    }).init_resource::<Run>()
         .add_systems(PreUpdate, drive.after(bevy::input::InputSystem))
         .add_systems(Last, measure);
     let mut args = std::env::args();
@@ -89,8 +98,9 @@ fn leave_out(
     }
 }
 
-fn drive(run: Res<Run>, mut keys: ResMut<ButtonInput<KeyCode>>) {
-    let phase = run.start.map_or(0., |start| start.elapsed().as_secs_f32());
+fn drive(run: Res<Run>, route: Res<Course>, mut keys: ResMut<ButtonInput<KeyCode>>) {
+    // Walk continuously through new terrain instead of circling the spawn.
+    let phase = if route.straight { 0. } else {run.start.map_or(0., |start| start.elapsed().as_secs_f32())};
     let course = [KeyCode::KeyD, KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS];
     for (i, key) in course.into_iter().enumerate() {
         if run.start.is_some() && (phase / 1.5) as usize % 4 == i {
@@ -99,13 +109,15 @@ fn drive(run: Res<Run>, mut keys: ResMut<ButtonInput<KeyCode>>) {
             keys.release(key);
         }
     }
-    if run.shoulder || std::env::args().any(|a| a == "--shoulder-only") {
+    if run.shoulder || route.shoulder_only {
         keys.press(KeyCode::KeyT);
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Bevy timing, view and diagnostics resources
 fn measure(
     mut run: ResMut<Run>,
+    route: Res<Course>,
     rig: Res<CameraRig>,
     chunks: Res<landscape::Chunks>,
     windows: Query<&Window>,
@@ -116,7 +128,7 @@ fn measure(
     let now = Instant::now();
     let pos = rig.target.xz();
     if run.start.is_none() {
-        if run.warmup == 0 && std::env::args().any(|a| a == "--shoulder-only") {
+        if run.warmup == 0 && route.shoulder_only {
             run.shoulder = true;
         }
         run.warmup += 1;
@@ -138,7 +150,8 @@ fn measure(
     let step = pos.distance(run.position);
     run.distance += step;
     run.position = pos;
-    if now.duration_since(run.start.unwrap()).as_secs_f64() < 12. {
+    let duration = if route.straight { 60. } else { 12. };
+    if now.duration_since(run.start.unwrap()).as_secs_f64() < duration {
         return;
     }
     let seconds = run.samples.iter().sum::<f64>();

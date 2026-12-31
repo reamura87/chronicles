@@ -990,7 +990,9 @@ fn beasts(
         // Whoever rides it is where it is, and the camera comes after them. If
         // it waited for the camera, neither would ever leave the spot once the
         // world is moved under them or a world is loaded far from home.
-        if !used && far > 260. || b.owed < every || dt <= 0. && b.horse.going() > 0. {
+        // One that was never put down yet still is at the middle of the scene.
+        let waits = !used && far > 260. || b.owed < every || dt <= 0. && b.horse.going() > 0.;
+        if waits && b.horse.stands() {
             b.owed = b.owed.min(0.1);
             continue;
         }

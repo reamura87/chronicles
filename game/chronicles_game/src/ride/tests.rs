@@ -153,3 +153,15 @@ fn all_systems_can_run_beside_each_other() {
     // Bevy only finds out here whether one of them asks for a thing twice.
     app.update();
 }
+
+#[test]
+fn a_horse_found_while_the_world_stands_still_is_on_the_ground_and_in_its_place() {
+    let (mut s, control) = field();
+    let land = Land::around(&control, DVec2::ZERO, 30.);
+    beasts(&mut s, &land, (None, Vec3::new(20., 5., 20.), None), 0., None);
+    for b in &s.beasts {
+        let (at, p) = (b.place().translation, scene(&control, b.mover.at));
+        assert!(at.xz().distance(p) < 1e-3, "{at} instead of {p}");
+        assert!((at.y - control.ground_y(p.x, p.y)).abs() < 1e-3, "{at}");
+    }
+}

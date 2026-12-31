@@ -528,9 +528,9 @@ impl Marks {
         }
         for b in [PELVIS, LOIN, RIBS, CHEST] {
             let j = &joints[b];
-            let q = s.rest[b] + j.turn.inverse() * (p - j.at);
-            let top = if b == CHEST { 1.44 } else { s.rest[b + 1].y };
-            let low = if b == PELVIS { LOW } else { s.rest[b].y };
+            let q = s.bind[b] + j.turn.inverse() * (p - j.at) / j.scale;
+            let top = if b == CHEST { 1.44 } else { s.bind[b + 1].y };
+            let low = if b == PELVIS { LOW } else { s.bind[b].y };
             // How far past the ends of this piece of trunk it is.
             let past = (q.y - top).max(low - q.y).max(0.);
             let [front, back, side] = self.slice(q.y.clamp(low, top));
@@ -596,7 +596,7 @@ impl Spot {
     pub fn now(&self, s: &Skeleton, j: &Joints) -> (Vec3, Vec3) {
         let b = &j.all[self.bone];
         (
-            b.place(s.rest[self.bone], self.at),
+            b.place(s.bind[self.bone], self.at),
             (b.turn * self.out).normalize(),
         )
     }

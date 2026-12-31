@@ -511,6 +511,11 @@ impl Face {
         self.build_skin::<false>(m, c, 0., Some(study));
     }
 
+    /// All of the skin of somebody who sleeps.
+    pub(in super::super) fn asleep(&self, m: &mut Paint, c: &Palette) {
+        self.build_skin::<false>(m, c, 1., Some(false));
+    }
+
     /// The neck, as wide as it is. A patch of the head takes the same shape
     /// there as the whole figure did.
     fn thicken(&self, cage: &mut [Sample]) {

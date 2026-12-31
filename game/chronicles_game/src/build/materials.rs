@@ -123,6 +123,27 @@ fn crowded(control: &direct::Control, at: GroundPoint) -> bool {
         .any(|n| n.position().distance_squared(at) <= i128::from(CLEAR).pow(2))
 }
 
+/// Look only within the existing gathering radius. Other walkers may
+/// already be heading for the same fruit or have just picked it.
+pub(crate) fn fruit_near(
+    c: &direct::Control,
+    sim: &SimulationEngine,
+    at: GroundPoint,
+    claimed: impl Fn(Patch) -> bool,
+) -> Option<Patch> {
+    let (x, z) = (at.x.div_euclid(10 * GRID), at.z.div_euclid(10 * GRID));
+    (-ROUND..=ROUND)
+        .flat_map(|i| (-ROUND..=ROUND).map(move |j| (x + i, z + j)))
+        .filter_map(|(i, j)| patch(c, i, j))
+        .filter(|p| p.kind == Loose::Fruit && !claimed(*p) && !sim.world().harvest.is_picked(*p, sim.tick()))
+        .min_by_key(|p| p.position().distance_squared(at))
+}
+
+pub(crate) fn ripe(c: &direct::Control, p: Patch) -> bool {
+    p.kind == Loose::Fruit && c.area.bounds.contains(p.position())
+        && patch(c, p.x.div_euclid(10 * GRID), p.z.div_euclid(10 * GRID)) == Some(p)
+}
+
 /// Where the nearest thing of a kind lies, for the films.
 pub(crate) fn loose_near(c: &direct::Control, at: GroundPoint, kind: Loose) -> Option<GroundPoint> {
     let (x, z) = (at.x.div_euclid(10 * GRID), at.z.div_euclid(10 * GRID));
@@ -341,23 +362,26 @@ pub(super) fn lay(
 }
 
 /// Eat what hangs there, if they are hungry at all.
-fn eat(engine: &mut SimulationEngine, id: &CharacterId, patch: Patch) -> &'static str {
+pub(crate) fn eat_fruit(
+    engine: &mut SimulationEngine,
+    id: &CharacterId,
+    patch: Patch,
+) -> Result<(), &'static str> {
     use chronicles_core::BiologicalNeedKind::Food;
     let Ok(level) = engine.world().biological_needs(id).map(|n| n.level(Food)) else {
-        return "Belum bisa makan.";
+        return Err("Belum bisa makan.");
     };
     if level >= 100 {
-        return "Masih kenyang.";
+        return Err("Masih kenyang.");
     }
-    if engine.pick(id, patch, REST).is_none() {
-        return "Belum bisa makan.";
+    if patch.kind != Loose::Fruit || engine.pick(id, patch, REST).is_none() {
+        return Err("Belum bisa makan.");
     }
-    let _ = engine.execute(SimulationCommand::SetBiologicalNeedLevel {
+    engine.execute(SimulationCommand::SetBiologicalNeedLevel {
         character: id.clone(),
         kind: Food,
         level: level.saturating_add(BITE).min(100),
-    });
-    "Memakan buah liar."
+    }).map_err(|_| "Belum bisa makan.")
 }
 
 /// How far a point is from a plot, in decimetres.
@@ -556,7 +580,10 @@ pub(super) fn work(
                 t.pried();
             }
             player.feedback = if patch.kind == Loose::Fruit {
-                eat(&mut session.0, &id, patch).into()
+                match eat_fruit(&mut session.0, &id, patch) {
+                    Ok(()) => "Memakan buah liar.",
+                    Err(reason) => reason,
+                }.into()
             } else if let Some(gain) = session.0.pick(&id, patch, REST) {
                 format!("+{}", words(gain))
             } else {

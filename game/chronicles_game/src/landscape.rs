@@ -1091,19 +1091,22 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
     let mut completed=Vec::new();
     if settings.is_some() {
         missing.sort_unstable_by_key(|&((i,j),_)| (!visible(i,j),(i-x).pow(2)+(j-z).pow(2)));
-        if perspective && detail_radius>6 && bevy::tasks::AsyncComputeTaskPool::try_get().is_some() {
-            completed=chunks.workers.queue(&control,&hidden,&mut missing,(x,z),&stale);
+        if bevy::tasks::AsyncComputeTaskPool::try_get().is_some() {
+            let map=&mut *chunks;
+            let layout=if split {streaming::Layout::Split(&stale)}
+                else {streaming::Layout::Whole(&map.detail)};
+            completed=map.workers.queue(&control,&hidden,&mut missing,(x,z),layout);
         } else {
             chunks.workers=default();
         }
         let swapping=missing.iter().any(|(k,_)|chunks.detail.contains_key(k));
         missing.truncate(if swapping {4} else {8});
     }
-    let changed=!missing.is_empty();
-    if changed || !completed.is_empty() {chunks.revision=chunks.revision.wrapping_add(1);}
+    let changed=!missing.is_empty() || !completed.is_empty();
+    if changed {chunks.revision=chunks.revision.wrapping_add(1);}
     let built=parallel(&missing,|&(key,near)|streaming::generate(&control,&hidden,key,near,false,split,streaming::Detail::Full));
     let immediate=missing.into_iter().zip(built).map(|((key,near),tile)|(key,near,tile,false));
-    let background=completed.into_iter().map(|(key,tile)|(key,true,tile,true));
+    let background=completed.into_iter().map(|(key,near,tile)|(key,near,tile,split));
     for ((i,j),near,tile,prepared) in immediate.chain(background) {
         if let Some(old)=chunks.live.remove(&(i,j)) {
             commands.entity(old).despawn();

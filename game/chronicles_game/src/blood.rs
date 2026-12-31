@@ -863,7 +863,7 @@ fn show(
     let mut worn = b.stains(|k| wounds[k].2, seed);
     if b.flecks != [0.; 2] {
         // On the breast, and on the arm that held the knife.
-        let rest = &pose.body.person.body.skeleton.rest;
+        let rest = &pose.body.person.body.skeleton.bind;
         let arm = rest[bone::of(0, bone::FOREARM)].lerp(rest[bone::of(0, bone::HAND)], 0.5);
         let front = pose.wound(chronicles_motion::ail::Place::Belly).2 + Vec3::Y * 0.10;
         let step = |v: f32| (v * 32.).round() / 32.;

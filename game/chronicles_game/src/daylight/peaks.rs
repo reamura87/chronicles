@@ -89,11 +89,27 @@ pub(super) fn sync(
         }
         return;
     }
-    let ready = cache
+    let mut next = cache
         .next
         .take()
-        .filter(|n| (n.0, n.1) == (stamp, aerial))
-        .and_then(|mut n| block_on(poll_once(&mut n.2)));
+        .filter(|n| (n.0, n.1) == (stamp, aerial));
+    let ready = next
+        .as_mut()
+        .and_then(|n| block_on(poll_once(&mut n.2)));
+    // The ones that stand there are good enough until the new ones are done.
+    let stands = !aerial
+        && cache.mesh.is_some()
+        && cache.stamp.is_some_and(|s| (s.0, s.1, s.3) == (stamp.0, stamp.1, stamp.3));
+    if ready.is_none()
+        && stands
+        && let Some(pool) = AsyncComputeTaskPool::try_get()
+    {
+        cache.next = next.or_else(|| {
+            let c = landscape::snapshot(&c);
+            Some((stamp, aerial, pool.spawn(async move { build(&c, center, aerial) })))
+        });
+        return;
+    }
     let mesh = ready.unwrap_or_else(|| build(&c, center, aerial));
     cache.stamp = Some(stamp);
     if let Some(id) = cache.mesh.take() {

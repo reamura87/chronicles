@@ -282,13 +282,41 @@ impl Profile {
     pub fn scale(self) -> f32 {
         if self.young() {
             // Boys and girls are of a height for most of the way.
-            return (1.+self.value(9)*0.07)*chronicles_mind::childhood::stature(f32::from(self.years));
+            // A larger head on the same neck would make them taller.
+            let tall=1.74/(1.562+(0.178+0.013*self.childs_face())*self.head());
+            return tall*(1.+self.value(9)*0.07)*chronicles_mind::childhood::stature(f32::from(self.years));
         }
         (if self.broad {1.03} else {0.975}) + self.value(9)*0.115
     }
 
     /// Not grown up yet.
     pub fn young(self)->bool {u32::from(self.years)<chronicles_mind::childhood::GROWN}
+
+    /// How much of a child there still is, 1 up to four and 0 at eighteen.
+    pub fn childhood(self)->f32 {
+        if self.young() {(18.-f32::from(self.years).max(4.))/14.} else {0.}
+    }
+
+    /// The same of the face alone, which stays a child's for longer: jaw and
+    /// nose begin to grow when the legs have nearly done so.
+    pub fn childs_face(self)->f32 {self.childhood().powf(0.55)}
+
+    /// How long the legs are against those of a grown up.
+    pub fn legs(self)->f32 {
+        if self.young() {chronicles_mind::childhood::legs(f32::from(self.years))} else {1.}
+    }
+
+    /// How high what lies at `y` on a grown body is on this one, down from
+    /// the shoulders. See `Skeleton::legged`.
+    pub fn level(self,y:f32)->f32 {
+        use chronicles_motion::rig::ANKLE;
+        const HIP:f32=0.910;
+        const NECK:f32=1.438;
+        let legs=self.legs();
+        if y<HIP {return ANKLE+(y-ANKLE)*legs;}
+        let hip=ANKLE+(HIP-ANKLE)*legs;
+        NECK-(NECK-y)*(NECK-hip)/(NECK-HIP)
+    }
 
     /// How large the head is against the body.
     pub fn head(self)->f32 {
@@ -301,8 +329,7 @@ impl Profile {
     pub fn childlike(mut self)->Self {
         if !self.young() {return self;}
         let girl=!self.broad;
-        // How much of a child there still is, 1 up to four and 0 at eighteen.
-        let t=((18.-f32::from(self.years))/14.).clamp(0.,1.);
+        let (t,face)=(self.childhood(),self.childs_face());
         let s=&mut self.sliders;
         let mut to=|at:usize,v:f32,by:f32|s[at]=(f32::from(s[at])+(v-f32::from(s[at]))*by).round().clamp(0.,100.) as u8;
         for (at,v) in [(SHOULDERS,0.),(MUSCLE,0.),(CHEST,8.),(BREAST,0.),(ARMS,6.),(LEGS,14.),(HIPS,22.),(WAIST,52.),(NECK_WIDTH,8.)] {
@@ -312,7 +339,7 @@ impl Profile {
         }
         for (at,v) in [(10,92.),(13,78.),(IRIS_SIZE,84.),(11,24.),(CHEEK_FULL,92.),(CHEEK_HEIGHT,38.),(JAW_HEIGHT,28.),(JAW_CORNER,14.),(JAW_LINE,10.),
             (CHIN_WIDTH,34.),(CHIN_LENGTH,14.),(CHIN_REACH,34.),(CHIN_CLEFT,0.),(BROW_RIDGE,0.),(BROW_WEIGHT,18.),(BRIDGE,30.),(NOSE_LENGTH,14.),(NOSE_SIZE,18.),
-            (NOSE_HUMP,16.),(TIP_TILT,74.),(4,72.),(UNDER_EYE,30.),(FLUSH,72.),(MOUTH_WIDTH,34.),(WRINKLES,0.),(SMILE_FOLD,10.)] {to(at,v,0.25+0.6*t);}
+            (NOSE_HUMP,16.),(TIP_TILT,74.),(4,72.),(UNDER_EYE,30.),(FLUSH,72.),(MOUTH_WIDTH,34.),(WRINKLES,0.),(SMILE_FOLD,0.),(EYE_DEPTH,8.),(BROW_HEIGHT,74.),(BROW_CURVE,66.),(FOLD,40.)] {to(at,v,(0.15+0.8*face).min(1.));}
         // Neither paint nor jewels, nor anything of war or of rank.
         for at in [LIP_COLOUR,GLOSS,JEWEL,OVER,CLOAK,SLEEVES,SKIRT,OUTFIT,HEADWEAR,BELT] {s[at]=50;}
         (s[BEARD],s[SCAR],s[TEXTURE])=(0,0,20);
@@ -325,6 +352,19 @@ impl Profile {
         s_hair(&mut self.sliders,long,girl,self.seed);
         self.style=style(&self.sliders);
         self
+    }
+}
+
+impl Profile {
+    /// The small child of somebody like this, who has something of them.
+    pub fn infant(self,years:u8,seed:u64)->Self {
+        let mut p=Self {seed,years,weight:0,broad:seed%2==0,..self}.childlike();
+        // There is not much of it yet, and it is soft.
+        let s=&mut p.sliders;
+        (s[BACK],s[SIDES],s[FRINGE])=(3+7*years,6+6*years,20+8*years);
+        (s[VOLUME],s[TIE])=(6+10*years,slot(0,TIES.len()));
+        p.style=style(&p.sliders);
+        p
     }
 }
 

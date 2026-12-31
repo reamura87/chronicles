@@ -55,7 +55,6 @@ impl Society {
         let (raw, out) = self.weathered();
         self.nature_day(&mut report);
         self.body_day(raw, &out, &mut report);
-        self.body_events(&health, &mut report);
         if let Some(m) = market.as_ref() {
             // A cultivated bed already yielded the household's grain or flax.
             for &i in m.away.iter().chain(&m.field_hands) {
@@ -67,7 +66,22 @@ impl Society {
         self.economy(&worked, &mut report, market.as_deref_mut());
         if let Some(m) = market {
             m.worked = worked;
+            for &(i, portion) in &m.road_meals {
+                if let Some(slot) = m.rations.get_mut(i) {
+                    slot.get_or_insert(portion);
+                }
+            }
+            for (p, portion) in self.people.iter_mut().zip(&m.rations) {
+                if let Some(fed) = portion
+                    && p.alive()
+                    && !p.is_player
+                    && self.player.as_ref() != Some(&p.id)
+                {
+                    p.body.nutrition.ration(*fed, &self.rules.body, self.day);
+                }
+            }
         }
+        self.body_events(&health, &mut report);
         self.reflect(&mut report);
         self.echoes();
         // Whoever was told something terrible has been to see by now.
@@ -700,7 +714,12 @@ impl Society {
         });
     }
 
-    fn economy(&mut self, worked: &[u8], report: &mut DayReport, mut market: Option<&mut MarketDay>) {
+    fn economy(
+        &mut self,
+        worked: &[u8],
+        report: &mut DayReport,
+        mut market: Option<&mut MarketDay>,
+    ) {
         let tax = self.realm.laws.tax;
         let mut taxes = 0i64;
         for (i, p) in self.people.iter().enumerate() {
@@ -742,6 +761,10 @@ impl Society {
                 members[p.household as usize].push(i);
             }
         }
+        if let Some(m) = market.as_deref_mut() {
+            m.rations.clear();
+            m.rations.resize(self.people.len(), None);
+        }
         let relief = self.realm.laws.relief;
         let ruler = self.realm.holder(OfficeKind::Ruler).cloned();
         for (h, list) in members.iter().enumerate() {
@@ -753,6 +776,13 @@ impl Society {
             let thrift = p.values.security * 0.6 + p.traits.conscientiousness * 0.4;
             let f = faith(p.faith);
             let rite = f.rite_every > 0 && self.day % f.rite_every as i64 == 0;
+            let local = market
+                .as_deref_mut()
+                .map(|m| match m.residents.get(&(h as u32)) {
+                    Some(&town) => &mut m.towns[town],
+                    None => m,
+                });
+            let price = local.as_ref().map_or(FOOD_PRICE, |m| m.price.max(1));
             let spent = spend_at(
                 &mut self.households[h],
                 list.len(),
@@ -760,15 +790,21 @@ impl Society {
                 p.values.pleasure,
                 f.tenets.charity * p.piety,
                 rite,
-                market.as_deref_mut(),
+                local,
             );
             if spent.shortfall > 0.0 {
                 // Relief from the treasury, if the law provides it.
-                let need = (spent.shortfall * list.len() as f32 * FOOD_PRICE as f32).ceil() as i64;
+                let need = (spent.shortfall * list.len() as f32 * price as f32).ceil() as i64;
                 let grant = ((self.realm.treasury as f32 * relief * 0.1) as i64).min(need);
                 if grant > 0 {
                     self.realm.treasury -= grant;
-                    self.households[h].food += grant as f32 / FOOD_PRICE as f32;
+                    if market.is_some() {
+                        // Treasury money can pay a neighbouring market. It
+                        // cannot create grain when the local store is empty.
+                        self.households[h].wallet += grant;
+                    } else {
+                        self.households[h].food += grant as f32 / FOOD_PRICE as f32;
+                    }
                     if let Some(r) = &ruler {
                         let r = r.clone();
                         let who = self.people[head].id.clone();
@@ -777,7 +813,11 @@ impl Society {
                             Deed::Charity,
                             Some(&who),
                             Witnesses::Nobody,
-                            "relief grain",
+                            if market.is_some() {
+                                "food allowance"
+                            } else {
+                                "relief grain"
+                            },
                         );
                     }
                 } else {
@@ -786,6 +826,9 @@ impl Society {
             }
             for &m in list {
                 let fed = 1.0 - spent.shortfall;
+                if let Some(market) = market.as_deref_mut() {
+                    market.rations[m] = Some(fed);
+                }
                 let hunger = self.people[m].needs.get(Need::Hunger);
                 self.people[m]
                     .needs
@@ -1376,7 +1419,11 @@ impl Society {
             };
             let household = self.people[mother].household;
             // A child of somebody without a people grows up with the other one's.
-            let raised = if self.people[mother].rootless { father } else { mother };
+            let raised = if self.people[mother].rootless {
+                father
+            } else {
+                mother
+            };
             let faith_key = self.people[raised].faith;
             let year = self.date.year;
             let culture_key = self.people[raised].culture;

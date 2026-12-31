@@ -135,6 +135,14 @@ pub(super) struct Folk {
     pub caravans: std::collections::BTreeMap<CharacterId, chronicles_sim::caravan::Log>,
     #[serde(default, skip_serializing_if = "chronicles_sim::caravan::commerce::Commerce::is_empty")]
     pub commerce: chronicles_sim::caravan::commerce::Commerce,
+    /// Geography is stable, market prices are not. Rebuild after loading.
+    #[serde(skip)]
+    pub(crate) circuits: BTreeMap<CharacterId, planet::atlas::journal::caravan::Circuits>,
+    /// Unmet household meals, including any walk already under way.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provisions: BTreeMap<CharacterId, planet::atlas::journal::caravan::provisions::Search>,
+    #[serde(default)]
+    pub migration: planet::atlas::journal::caravan::migration::Migration,
 }
 
 /// Whether somebody is on an errand, and has something in their hands.
@@ -180,6 +188,9 @@ impl Folk {
             raised: false,
             caravans: default(),
             commerce: default(),
+            circuits: default(),
+            provisions: default(),
+            migration: default(),
         }
     }
 
@@ -329,6 +340,9 @@ impl Folk {
             raised: false,
             caravans: default(),
             commerce: default(),
+            circuits: default(),
+            provisions: default(),
+            migration: default(),
         }
     }
 
@@ -364,7 +378,7 @@ impl Folk {
             || self.minds.iter().any(|id| {
                 self.society
                     .get(id)
-                    .is_none_or(|p| !p.body.cold.valid() || !(0.0..=1.0).contains(&p.body.ash))
+                    .is_none_or(|p| !p.body.nutrition.valid() || !p.body.cold.valid() || !(0.0..=1.0).contains(&p.body.ash))
             })
         {
             return Err("Invalid village");
@@ -569,7 +583,7 @@ impl Folk {
         let count = self.minds.len();
         for i in 0..count {
             self.mirror(engine, i);
-            if self.on_road(i) {
+            if self.on_road(i) || (i != player && self.resettled(i)) {
                 continue;
             }
             self.steer(engine, control, i, player, danger, shelters);
@@ -633,6 +647,10 @@ impl Folk {
             let at = has.entry(key).or_insert((HealthConditionKind::Injury, 1));
             at.1 = at.1.max(severity(w.depth * w.open));
         }
+        // A nutritional episode changes once a day. Reuse the world's
+        // existing key throughout the intervening movement ticks.
+        let nutrition = p.body.nutrition;
+        let mut hunger = (nutrition.illness > 0.).then(|| severity(nutrition.illness));
         if let Some(x) = &p.body.illness {
             let key = HealthConditionId(format!("illness-{}", x.day));
             has.insert(key, (HealthConditionKind::Illness, severity(x.level)));
@@ -640,24 +658,35 @@ impl Folk {
         if let Ok(known) = engine.world().health_conditions(&id) {
             for (key, c) in known {
                 let ours = key.0.starts_with("wound-") || key.0.starts_with("illness-");
-                let (character, condition_id) = (id.clone(), key.clone());
-                match has.remove(key) {
-                    Some((_, severity)) if c.is_active() && severity != c.severity => {
+                if !c.is_active() { continue; }
+                let level = if hunger.is_some()
+                    && key.0.strip_prefix("illness-hunger-").and_then(|s| s.parse().ok()) == Some(nutrition.onset)
+                {
+                    hunger.take()
+                } else {
+                    has.remove(key).map(|(_, level)| level)
+                };
+                match level {
+                    Some(severity) if severity != c.severity => {
                         orders.push(SimulationCommand::UpdateHealthConditionSeverity {
-                            character,
-                            condition_id,
+                            character: id.clone(),
+                            condition_id: key.clone(),
                             severity,
                         });
                     }
-                    None if ours && c.is_active() => {
+                    None if ours => {
                         orders.push(SimulationCommand::ResolveHealthCondition {
-                            character,
-                            condition_id,
+                            character: id.clone(),
+                            condition_id: key.clone(),
                         });
                     }
                     _ => {}
                 }
             }
+        }
+        if let Some(level) = hunger {
+            let key = HealthConditionId(format!("illness-hunger-{}", nutrition.onset));
+            has.insert(key, (HealthConditionKind::Illness, level));
         }
         orders.extend(has.into_iter().map(|(key, (kind, severity))| {
             SimulationCommand::AddHealthCondition {
@@ -693,7 +722,7 @@ impl Folk {
     }
 
     /// Steps of the world a tick that a resident goes.
-    fn pace(&self, index: usize) -> u32 {
+    pub(crate) fn pace(&self, index: usize) -> u32 {
         let body = self.condition(index);
         let (haste, brisk) = match self.errands[index] {
             Errand::Seek { haste, brisk, .. } => (haste, brisk),
@@ -719,14 +748,24 @@ impl Folk {
         }
     }
 
+    pub(crate) fn resettled(&self, i: usize) -> bool {
+        !self.migration.towns.is_empty()
+            && self.minds.get(i).and_then(|id| self.society.get(id))
+                .is_some_and(|p| self.migration.settled(p.household))
+    }
+
     pub fn travelling(&self, id: &CharacterId) -> bool {
-        self.caravans
-            .get(id)
-            .is_some_and(|log| log.current().is_some())
+        self.journey(id).is_some()
+    }
+
+    pub(crate) fn journey(&self, id: &CharacterId) -> Option<&chronicles_sim::caravan::Journey> {
+        self.caravans.get(id).and_then(|log| log.current())
+            .or_else(|| self.provisions.get(id)?.journey())
+            .or_else(|| self.migration.journey(id))
     }
 
     pub(crate) fn on_road(&self, i: usize) -> bool {
-        !self.caravans.is_empty()
+        (!self.caravans.is_empty() || !self.provisions.is_empty() || self.migration.walking())
             && roster::with_active(|r| r.entries.get(i).is_some_and(|e| self.travelling(&e.id)))
     }
 
@@ -741,7 +780,9 @@ impl Folk {
             shut: self.shut,
             dark: self.dark,
             along: self.company(),
-            pace: (0..self.minds.len()).map(|i| self.pace(i)).collect(),
+            local_pace: (0..self.minds.len())
+                .map(|i| (!self.resettled(i)).then(|| self.pace(i)))
+                .collect(),
         }
     }
 
@@ -1164,7 +1205,11 @@ impl Folk {
         self.society
             .get(&self.minds[index])
             .map_or_else(String::new, |p| {
-                format!("  |  {}", p.doing.name().get(Lang::En))
+                if p.body.nutrition.illness > 0. {
+                    format!("  |  {} · Malnutrisi {:.0}%", p.doing.name().get(Lang::En), 100. * p.body.nutrition.illness)
+                } else {
+                    format!("  |  {}", p.doing.name().get(Lang::En))
+                }
             })
     }
 
@@ -2096,6 +2141,32 @@ mod tests {
         assert!(!c.wind.lava);
         assert_eq!(folk.condition(2).cough, 0.);
         terrain::elsewhere(None);
+    }
+
+    #[test]
+    fn malnutrition_survives_saving_and_resolves_independently_of_infection() {
+        use chronicles_mind::{body::Ailment, work::STORE_DAYS};
+        let (mut engine, _, mut folk) = village();
+        let (id, mind) = (direct::actor(1), folk.mind(1).clone());
+        let rules = folk.society.rules.body.clone();
+        let body = &mut folk.society.get_mut(&mind).unwrap().body;
+        for day in 0..=STORE_DAYS {
+            body.nutrition.ration(0., &rules, i64::from(day));
+        }
+        assert!(folk.society.sicken(&mind, Ailment::Cold, 0.4));
+        folk.mirror(&mut engine, 1);
+        let mut folk: Folk = serde_json::from_str(&serde_json::to_string(&folk).unwrap()).unwrap();
+        let active = |sim: &SimulationEngine| sim.world().health_conditions(&id).unwrap()
+            .values().filter(|c| c.is_active()).count();
+        folk.mirror(&mut engine, 1);
+        assert_eq!(active(&engine), 2);
+        let body = &mut folk.society.get_mut(&mind).unwrap().body;
+        body.nutrition.ration(1., &rules, i64::from(STORE_DAYS) + 1);
+        assert_eq!(body.nutrition.illness, 0.);
+        folk.mirror(&mut engine, 1);
+        assert_eq!(active(&engine), 1);
+        let known = engine.world().health_conditions(&id).unwrap();
+        assert!(known.iter().any(|(key, c)| key.0.starts_with("illness-hunger-") && !c.is_active()));
     }
 
     #[test]

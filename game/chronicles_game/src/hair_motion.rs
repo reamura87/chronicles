@@ -34,7 +34,7 @@ impl Limb {
     /// The neck, the shoulders, the chest and the back of a body at rest,
     /// each with the joints its two ends go with.
     fn of(skeleton: &Skeleton, marks: &Marks) -> [(Self, [usize; 2]); LIMBS] {
-        let rest = &skeleton.rest;
+        let rest = &skeleton.bind;
         let girth = if skeleton.broad { 1.12 } else { 1. };
         let base = rest[bone::NECK];
         let limb = |from: Vec3, to: Vec3, radius: f32, bones| (Self { from, to, radius }, bones);
@@ -688,6 +688,7 @@ pub(in super::super) fn simulate(
     // All of somebody's hair is copied to the graphics card when it moves,
     // more than a megabyte. In a crowd they take turns: who waited longest.
     let mut turns = [(0_f32, None); HEADS];
+    let own = direct::actor(player.index);
     for (e, parent, _, visible, _, mut hair) in &mut pieces {
         hair.turn = false;
         // Nobody holds a turn whose hair does not move, or has it anyway.
@@ -695,7 +696,7 @@ pub(in super::super) fn simulate(
             *visible != Visibility::Hidden
                 && *shown != Visibility::Hidden
                 && pose.lod == 0
-                && !pose.direction.awake
+                && !pose.outside && !pose.featured
         });
         if !moves {
             continue;
@@ -716,7 +717,7 @@ pub(in super::super) fn simulate(
             let Ok((root, pose, shown, resident)) = roots.get(parent.parent()) else {
                 return;
             };
-            if *visible == Visibility::Hidden || *shown == Visibility::Hidden {
+            if *visible == Visibility::Hidden || *shown == Visibility::Hidden || pose.outside {
                 hair.head = None;
                 hair.pending = 0.;
                 return;
@@ -726,7 +727,7 @@ pub(in super::super) fn simulate(
             if paused && !editor.open && !awake {
                 return;
             }
-            if pose.lod >= 1 && !portrait && !awake {
+            if pose.lod >= 1 && !pose.featured {
                 return;
             }
             // Limit vertex uploads in the world while retaining the same
@@ -736,10 +737,10 @@ pub(in super::super) fn simulate(
             } else {
                 time.delta_secs()
             };
-            let close = portrait || awake;
+            let close = portrait || pose.featured;
             let period = if close {
                 0.
-            } else if resident.0 == direct::actor(player.index) {
+            } else if resident.0 == own {
                 1. / 30.
             } else if pose.small() {
                 1. / 10.

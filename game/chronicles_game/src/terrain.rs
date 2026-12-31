@@ -12,10 +12,12 @@ pub fn solo() -> bool {
     *SOLO.get_or_init(|| !cfg!(test) && std::env::args().any(|a| a == "--debug-004"))
 }
 pub fn is_debug_002()->bool {
-    !cfg!(test) && std::env::args().skip(1).any(|arg| arg=="--debug-002")
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !cfg!(test) && std::env::args().skip(1).any(|arg| arg=="--debug-002"))
 }
 pub fn is_debug_003()->bool {
-    !cfg!(test) && std::env::args().skip(1).any(|arg| arg=="--debug-003")
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !cfg!(test) && std::env::args().skip(1).any(|arg| arg=="--debug-003"))
 }
 /// `--world`: the ordinary game, also where a film or a measurement would
 /// otherwise take the fixed valley of `--debug-001`.
@@ -26,7 +28,8 @@ pub fn ordinary()->bool {
 pub fn is_debug_001()->bool {
     if solo() || ordinary() || crate::build::town::wanted() {return false;}
     if cfg!(test) {return true;}
-    std::env::args().skip(1).any(|arg| {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::args().skip(1).any(|arg| {
         matches!(arg.as_str(),
             "--debug-001"|"--debug-002"|"--debug-003"|"--patrol"|"--market-preview"|"--harvest-preview"|
             "--water-preview"|"--desert"|"--river-preview"|"--ocean-preview"|
@@ -34,7 +37,7 @@ pub fn is_debug_001()->bool {
             "--expression-preview"|"--build-preview")
             || arg.starts_with("--capture")
             || (arg.starts_with("--profile") && arg!="--profile-crowd")
-    })
+    }))
 }
 
 pub fn random_seed()->u64 {

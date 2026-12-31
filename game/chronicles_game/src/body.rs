@@ -183,6 +183,26 @@ pub(super) fn joint(mut v: Vec3, arm: f32, p: Profile) -> Vec3 {
     proportions(v, arm, p.lived(profile::PLAIN))
 }
 
+/// The soft, straight body of a child, `t` from 0 to 1 how much of one it
+/// still is: no waist and no chest, a round belly in front, and limbs that
+/// are as thick at knee, ankle and wrist as they are between.
+fn childs(mut v: Vec3, arm: f32, t: f32) -> Vec3 {
+    let (h, trunk) = (v.y, 1. - arm);
+    let side = v.x.signum();
+    let front = trunk * ramp((v.z - 0.008) / 0.060);
+    v.z += t * front * (0.024 * bell((h - 1.060) / 0.100) - 0.010 * bell((h - 1.290) / 0.070));
+    v.x *= 1. + 0.050 * t * trunk * bell((h - 1.085) / 0.090);
+    // Small of the back and seat are flatter.
+    let back = trunk * ramp((-v.z - 0.030) / 0.060);
+    v.z += t * back * 0.012 * bell((h - 0.920) / 0.085);
+    let leg = trunk * ramp((0.80 - h) / 0.06);
+    let round = 0.10 * bell((h - 0.470) / 0.075) + 0.16 * bell((h - 0.165) / 0.080)
+        - 0.05 * bell((h - 0.332) / 0.070);
+    v.x += (v.x - side * 0.092) * leg * round * t;
+    v.z += v.z * leg * round * t;
+    v
+}
+
 /// Each resident's own shoulder contour.
 fn broader(v: Vec3, p: Profile) -> f32 {
     variation(p, 11) * 0.008 * bell((v.y - 1.353) / 0.119) * ramp((v.x.abs() - 0.05) / 0.105)
@@ -254,6 +274,9 @@ pub(super) fn rest(row: &[i16; 7], p: Profile, study: bool) -> (Vec3, f32) {
             };
     }
     v = proportions(v, arm, p);
+    if p.young() {
+        v = childs(v, arm, p.childhood());
+    }
     (build(p).figure(v, arm), arm)
 }
 

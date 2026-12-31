@@ -768,7 +768,14 @@ fn panel(
             roster::len(),
             roster::world_seed(),
             inspected.role.label_id(),
-            life::activity_label_id(engine, &inspected, selected),
+            if folk.is_some_and(|f|f.migration.walking_id(&inspected.id)) {
+                "Pindah kota bersama keluarga"
+            } else if folk.is_some_and(|f|f.resettled(selected)) {
+                "Menetap di permukiman baru"
+            } else {
+                folk.and_then(|f| f.provisions.get(&inspected.id))
+                    .map_or_else(|| life::activity_label_id(engine, &inspected, selected), |s| s.activity())
+            },
         )
     } else {
         String::new()

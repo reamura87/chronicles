@@ -66,6 +66,11 @@ pub struct Skeleton {
     pub broad: bool,
     /// Where each joint is at rest, in model space.
     pub rest: [Vec3; COUNT],
+    /// Where the same joints are in the skin and in what is worn, which are
+    /// made for a grown body, and how much each bone stretches what lies on
+    /// it. For grown people that is where they are, and nothing.
+    pub bind: [Vec3; COUNT],
+    pub grow: [Vec3; COUNT],
     pub arm: [Arm; 2],
     pub palm: [Palm; 2],
     /// Thigh and shin.
@@ -218,6 +223,8 @@ impl Skeleton {
         Self {
             broad,
             rest,
+            bind: rest,
+            grow: [Vec3::ONE; COUNT],
             arm: [r, l],
             palm: [rp, lp],
             leg: [0.910 - 0.480, 0.480 - ANKLE],
@@ -236,6 +243,70 @@ impl Skeleton {
     pub fn headed(mut self, head: f32) -> Self {
         self.head = head;
         self
+    }
+
+    /// The same body on legs of another length, `legs` against those of a
+    /// grown up. The trunk makes up for it, so that the neck stays where it
+    /// is: small children are mostly trunk, and grow into their legs.
+    pub fn legged(mut self, legs: f32) -> Self {
+        let (hip, neck) = (self.bind[bone::PELVIS].y, self.bind[bone::NECK].y);
+        let low = |y: f32| ANKLE + (y - ANKLE) * legs;
+        let trunk = (neck - low(hip)) / (neck - hip);
+        let high = |y: f32| neck - (neck - y) * trunk;
+        for b in bone::PELVIS..=bone::CHEST {
+            self.rest[b].y = high(self.bind[b].y);
+            self.grow[b].y = trunk;
+        }
+        for side in 0..2 {
+            let of = |k| bone::of(side, k);
+            let collar = of(bone::CLAVICLE);
+            self.rest[collar].y = high(self.bind[collar].y);
+            self.grow[collar].y = trunk;
+            // Arms are as long as they were and come down with the shoulder.
+            let sinks = self.rest[collar].y - self.bind[collar].y;
+            for k in [
+                bone::DELTOID,
+                bone::ARM,
+                bone::ARM_LOW,
+                bone::ELBOW,
+                bone::FOREARM,
+                bone::FOREARM_LOW,
+                bone::HAND,
+            ] {
+                self.rest[of(k)].y = self.bind[of(k)].y + sinks;
+            }
+            for d in 0..5 {
+                for k in 0..3 {
+                    let b = bone::finger(side, d, k);
+                    self.rest[b].y = self.bind[b].y + sinks;
+                }
+                self.palm[side].tips[d].y += sinks;
+            }
+            for k in [
+                bone::HIP,
+                bone::THIGH,
+                bone::THIGH_LOW,
+                bone::KNEE,
+                bone::SHIN,
+            ] {
+                self.rest[of(k)].y = low(self.bind[of(k)].y);
+                self.grow[of(k)].y = legs;
+            }
+        }
+        self.leg = self.leg.map(|l| l * legs);
+        self
+    }
+
+    /// How high something of the trunk or the legs is that lies at `y` on a
+    /// grown body.
+    pub fn level(&self, y: f32) -> f32 {
+        let hip = self.bind[bone::PELVIS].y;
+        if y > hip {
+            let neck = self.bind[bone::NECK].y;
+            neck - (neck - y).max(0.) * self.grow[bone::PELVIS].y + (y - neck).max(0.)
+        } else {
+            ANKLE + (y - ANKLE) * self.grow[bone::of(0, bone::THIGH)].y
+        }
     }
 
     /// The same bones in a body that has grown fat, thin or old.
@@ -257,6 +328,36 @@ impl Skeleton {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_stands_on_shorter_legs_and_nothing_comes_apart() {
+        use crate::pose::Pose;
+        let s = Skeleton::plain(true).legged(0.86).headed(1.4);
+        let j = Pose::rest(&s).joints(&s);
+        for b in 0..COUNT {
+            // Joints are where they are said to be, with the skin on them.
+            let off = j.all[b].at - s.rest[b];
+            // A knee never is quite straight, which is two millimetres.
+            assert!(off.length() < 0.0025, "{b} {off}");
+            assert!(j.carry(&s, b, s.bind[b]).distance(s.rest[b]) < 0.0025);
+        }
+        // Where two bones share the skin they agree about it.
+        for (a, b) in [
+            (bone::PELVIS, bone::LOIN),
+            (bone::LOIN, bone::RIBS),
+            (bone::RIBS, bone::CHEST),
+            (bone::CHEST, bone::NECK),
+            (bone::of(0, bone::THIGH), bone::of(0, bone::SHIN)),
+            (bone::of(1, bone::SHIN), bone::of(1, bone::FOOT)),
+        ] {
+            let p = s.bind[b];
+            assert!(j.carry(&s, a, p).distance(j.carry(&s, b, p)) < 1e-4, "{a} {b}");
+        }
+        assert!((s.level(0.48) - s.at(0, bone::KNEE).y).abs() < 1e-4);
+        assert!((s.level(1.12) - s.rest[bone::RIBS].y).abs() < 1e-4);
+        // Hips are where the legs reach.
+        assert!((s.leg[0] + s.leg[1] + ANKLE - s.rest[bone::PELVIS].y).abs() < 1e-4);
+    }
 
     #[test]
     fn both_sides_mirror_and_hinges_close_the_hand() {

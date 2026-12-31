@@ -1420,6 +1420,9 @@ impl Fall {
             Outfit::Robe(_) => hem,
             _ => robe::length(p).unwrap_or(hem),
         };
+        // To the same place on a child's legs, which are shorter.
+        let belt = tie(p) + 0.034;
+        let hem = belt - (p.level(belt) - p.level(hem));
         Self { hem, flare, kind }
     }
 

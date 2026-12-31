@@ -24,7 +24,7 @@ use chronicles_core::harvest::load::Load;
 use chronicles_mind::culture::{CULTURES, CultureKey};
 use chronicles_mind::era::Era;
 use draft::{Handle as Knob, Tool};
-pub(super) use materials::{Yard, loose_near};
+pub(super) use materials::{Yard, loose_near, fruit_near, eat_fruit, ripe};
 pub(super) use stand::GhostVisual;
 use stand::{GhostJob, VisualSlot};
 use std::collections::BTreeMap;

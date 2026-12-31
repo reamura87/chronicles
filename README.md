@@ -7,7 +7,9 @@ A life simulation in a world made entirely by code. Every world grows from a see
 
 The aim is a copy of the real world: people who decide for themselves, on a planet that follows the laws of nature, where things can happen that nobody wrote. Most of that is still ahead. The [vision and roadmap](docs/VISION.md) says what exists, what is missing and where you can help.
 
-Built in Rust with [Bevy](https://bevyengine.org) 0.16. Version 0.01, in active development.
+Built in Rust with [Bevy](https://bevyengine.org) 0.16. Version 0.05, in active development.
+
+**New in 0.05:** children who grow up, fields to farm, war between towns, trading caravans, famine and migration, horses and carriages, armour and loot, a larger character studio, and fewer stutters in busy towns. The [migration status](docs/MIGRATION_STATUS.md) lists every stage.
 
 ### Debug 004 · Malam pertama
 
@@ -41,7 +43,7 @@ Wood positions that older builds never recorded cannot be recovered.
 
 [![Scenes from the game: the village, a conversation, the character studio, the weather, other lands, a river and a house being built](https://github.com/reamura87/chronicles/releases/download/v0.01/preview.webp)](https://github.com/reamura87/chronicles/releases/download/v0.01/preview.mp4)
 
-**[Watch the preview with sound](https://github.com/reamura87/chronicles/releases/download/v0.01/preview.mp4)** (48 seconds, 1080p, recorded in the game)
+**[Watch the preview with sound](https://github.com/reamura87/chronicles/releases/download/v0.01/preview.mp4)** (48 seconds, 1080p, recorded in version 0.01)
 
 > **For adults (21+).** The game can show violence and blood. The game's text is mostly Indonesian.
 
@@ -49,7 +51,7 @@ Wood positions that older builds never recorded cannot be recovered.
 
 - **Seeded worlds.** A planet the size of the Earth with 16 kinds of land, from polar to rainforest, with rivers, oceans, seasons, storms and floods. Each new world has its own residents, era and culture.
 - **Residents with minds.** Temperament, needs, memories, bonds, conscience, family, work and politics. They sleep, work, meet each other, fall in love, fall ill and grow old.
-- **Conversation in your own words.** Type anything. The simulation decides what a resident thinks of it. A language model on your own computer can put the answer into words, but the game also works without one.
+- **Conversation in your own words.** Type anything, or pick one of three suggested lines with `1` to `3`. The simulation decides what a resident thinks of it. A language model on your own computer can put the answer into words, but the game also works without one.
 - **Voices and faces.** Each resident has a voice, and expressions drawn from their own seed. Lips follow the words.
 - **Bodies.** They breathe, walk on uneven ground, gesture, embrace, weep, age and get hurt.
 - **Building.** Draw a house room by room on the spot where it is to stand, stake it out, bring the wood, stone, clay and fibre it takes, and walk in when it is done.
@@ -59,13 +61,18 @@ Wood positions that older builds never recorded cannot be recovered.
 - **Maps for sale.** Talk to a nearby resident and choose **Lihat tawaran peta** or **See map offer**. Once the seller has described the map, choose the buy button with the price or cancel. You can also type “Beli peta” or “Buy map” and then “Setuju beli peta” or “Confirm map purchase”. Local sheets cost the price of a meal. A sheet with intercity routes costs a scribe's daily wage. Click the travel map past the regional view to inspect each purchased route. The surrounding terrain stays hidden until you explore.
 - **Merchant caravans.** In a generated world, look along the roads outside the gates during daylight. From the Bronze Age onward a travelling trader leads two horses and a covered cart. Press **Enter** by the trader marked **Karavan** to talk. A merchant can sell a road once they reach the destination. You can meet them there, on the way home or on a later trip. The map keeps the bends and detours of the trip they sold you.
 - **Trade on the road.** Press **Enter** beside a caravan, choose **Berdagang** or type “Trade”. The panel shows the route, both purses, quantities, and unit prices in coins. The last column shows the destination price and flags low or exhausted reserves (**langka**, **habis**). Click a row to buy one, or switch to **Jual barang** to sell one. You can also type “Beli kayu” or “Sell wood” while viewing the corresponding offer. The destination receives only the remaining load. Its merchants may send different wares on the return journey.
-- **Local supplies.** Household purchases and stall restocks draw on the same town store as outgoing caravans. Work shifts, harvests, repairs and available materials affect supplies. If a route closes, demand can exhaust imports and raise prices. Opening the road allows deliveries to resume. The town receives stock when the carrier reaches its gate.
+- **Local supplies.** Household purchases and stall restocks draw on the same town store as outgoing caravans. Work shifts, harvests, repairs and available materials affect supplies. If a route closes, demand can exhaust imports and raise prices. Opening the road allows deliveries to resume. The town receives stock when the carrier reaches its gate. Caravans compare expected profit and distance for both legs. They keep local reserves and prioritise food deliveries to empty markets.
+- **Food shortages.** When a household runs short, hungry adults can walk to a neighbouring market. They pay the going price on arrival. If no affordable road is available, they can look for wild fruit. The inspection panel shows what they are looking for.
+- **Famine and migration.** Prolonged hunger can make NPCs ill and eventually kill them. Regular meals allow gradual recovery. After eight straight days of short rations in a town with scarce food, an NPC household can travel together to a better supplied neighbour. They settle only once everyone reaches the gate. From then on their work and purchases affect the new market.
+- **Children.** Babies sleep in a sling on a parent's back, children look and move like children, and teenagers grow into adults. They run about, ask questions and learn from their parents. Play as a child, and what happens to you shapes who you become. Nobody under eighteen takes part in romance, and no weapon can be drawn on them.
+- **Farming.** Take the hoe (`Shift+K`) and choose grain, cabbage, flax or beans. Till, sow, water, weed and harvest with `E`. Growth depends on water, weeds and weather, and residents keep fields of their own.
 - **Families, nobles and a guard.** Residents know their grandparents, parents and children, whom they learned their work from and what happened to them: ask, or press **F6** in a conversation. Nobles expect the right words and a bow (**F4**), and lose patience. Soldiers patrol the gates; join them, keep watch for pay, and hold the gate when another town comes.
 - **Work and a market.** Ask a resident for work: carry loads, gather, forge, or hunt the bandits outside with a mandate from the town. Spend the wage at a market with traders and shoppers. At night the stalls are covered and everybody goes home.
 - **Sword fights.** Bandits were somebody once: each has a family, a lost trade and a reason. They ask for money first. Pay (`1`), threaten (`2`), fight (`3`) or ask how it came to this (`4`). In a fight the left button cuts, the right button thrusts, and holding `F` wards off; a ward raised in time throws the other blade back. A sword of your own hangs at your hip: buy one at the market or make one (`3`), and draw it or put it away with `1`.
 - **Armour and loot.** Take what a fallen bandit wore and carried (`E` beside them): mail, a breastplate, a helmet, a sword. Every piece has its own protection against edge and point, weight and wear, and once you put it on (`U`) you look as they did.
 - **Crime and its price.** Bandits roam the country without any errand. You can strike down anybody, but what is seen is not forgotten: the watch comes, and you pay, talk your way out, go to the cell or fight. Prices rise, people flee you, and your name in the town falls.
 - **War between towns.** Towns like or hate each other. When it comes to war the ruler names the cause on the square, soldiers call up the citizens one by one, you among them, and after a short speech everybody follows the banner to the enemy's fort: the open field, the ram at the gate, and the capture of their leader. Win, and you get your share and the spoils. Lose, and you run or sit in their cage.
+- **Wounds and healing.** Dress a wound with a bandage, pay the healer of the town, or sleep it off. Hunger, cold and illness weaken people, too.
 - **Character studio.** Shape eyes, nose, cheeks, jaw and forehead with numbered sliders, mix colours on a wheel, choose among 33 cuts or design one, grow one of nine beards, and change body, age and voice. Expressions and voices can be generated from a seed.
 - **Animals, trees and stone.** Pet the animals, gather wood and stone, make tools and trade at the market.
 
@@ -99,6 +106,8 @@ Everything is in this one world: the town of your age with its people, work and 
 | `--climate tropical` | Where it lies: `cold`, `mild`, `mediterranean`, `dry` or `tropical` |
 | `--residents 24` | Number of residents, 4 to 24 (default 16) |
 | `--skip-creation` | Goes straight into the world |
+| `--profile-gameplay` | Measures frame times during a walk in `--world`, `--debug-004` or a town scenario. Add `--shoulder-only` for one camera and `--passes` for a separate graphics breakdown. Autosave is disabled during measurement. |
+| `--long-walk` | With `--profile-gameplay`, hold one direction for 60 seconds per view. Obstacles still block movement. Check `distance_m` to confirm how much terrain was actually crossed. |
 | `--debug-001` | The small test village with Arthur, Selena and Luna |
 | `--debug-005 --era purba\|klasik\|pertengahan` | Looks at one town after the other, and saves nothing by itself. `;` goes on to the next age, `'` to another world. `--seed N` brings one back |
 | `--debug-006 --era klasik\|pertengahan` | The same town under siege. `,` shoots the trebuchet at the house in view, Shift+`,` throws a burning stone, Ctrl+`,` turns the bombardment on and off |
@@ -115,6 +124,8 @@ cargo run -p chronicles_game -- --seed 42 --era medieval --skip-creation
 ```
 
 Worlds are saved in `saves/` with **F5**, with the town, what you built and the trees you felled.
+
+See [gameplay frame times](docs/PERFORMANCE.md) for measured siege and walking results and the commands to reproduce them.
 
 **The build ends with `LNK1120` and names that contain `.llvm.`?** The code is fine; the cache of an earlier build is damaged. Delete the cache and build again. That takes some minutes once:
 
@@ -171,6 +182,7 @@ The game starts the language model with the world, starts it again if it fails, 
 | **Tab**, then **P** and **Enter** | Choose another resident and play as them |
 | **Space**, **1 2 4** | Pause, and speed of time |
 | **K**, **Esc** | Film camera on or off, free the mouse |
+| **Shift+K** | Take the hoe and choose what to sow, **E** works the bed, **Delete** gives it up |
 | **N**, **- =** | Mute, volume |
 | **F1** | Settings |
 | **F2** | Character studio |

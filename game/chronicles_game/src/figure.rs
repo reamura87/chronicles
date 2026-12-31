@@ -263,6 +263,9 @@ mod stride;
 use stride::Stride;
 #[path="growth.rs"]
 mod growth;
+#[path="infant.rs"]
+mod infant;
+pub(crate) use infant::Infant;
 pub(super) use growth::grow;
 use growth::Piece;
 #[path="tears.rs"]
@@ -337,6 +340,8 @@ impl Part {
     fn affected(self,old:Profile,new:Profile)->bool {
         if old.seed!=new.seed || old.broad!=new.broad || old.cloth!=new.cloth || old.era!=new.era || old.noble!=new.noble || old.arms!=new.arms
             || old.sliders[profile::OUTFIT]!=new.sliders[profile::OUTFIT] {return true;}
+        // Children grow into another shape altogether.
+        if old.years!=new.years && (old.young() || new.young()) {return true;}
         // The cut of them, and what lies under it.
         if matches!(self,Self::Wear|Self::Waist|Self::Face) && (profile::SLEEVES..profile::DRESS_COUNT).any(|i|old.sliders[i]!=new.sliders[i]) {return true;}
         let changed=|i:usize|old.sliders[i]!=new.sliders[i];
@@ -455,26 +460,28 @@ pub(super) fn blink(roots:Query<(&Pose,&ResidentVisual)>,view:Res<viewpoint::Vie
     let (from,mut shaped,mut next_turn)=(*turn,0,None);
     for (k,(parent,part,mesh,lids,mut built)) in pieces.iter_mut().enumerate() {
         let Ok((pose,resident))=roots.get(parent.parent()) else {continue};
-        if pose.lod>=1 && !view.portrait() && !pose.direction.awake {continue;}
+        if pose.outside || (pose.lod>=1 && !pose.featured) {continue;}
         if view.portrait() && resident.0!=direct::actor(selection.0) {
             if let Some(mut lids)=lids {lids.0=pose.idle.closed;}
             continue;
         }
         // A studio preview opening must not force the jaw apart on M/B/P.
-        let mut next=Built::sample(*part,pose.face,pose.idle.closed,view.portrait() || pose.direction.awake);
+        let mut next=Built::sample(*part,pose.face,pose.idle.closed,pose.featured);
         let speaking=pose.direction.voiced || pose.direction.articulating;
         if !speaking && matches!(part,Part::Face|Part::Mouth) {
             next.face.open=next.face.open.max(pose.profile.sliders[15] as f32*0.01);
         }
         if matches!(part,Part::Mouth) {
-            next.tongue=pose.direction.tongue.sampled(next.face.open,view.portrait() || pose.direction.awake);
+            next.tongue=pose.direction.tongue.sampled(next.face.open,pose.featured);
         }
         if let Some(mut lids)=lids {lids.0=next.closed;}
         if *built==next {continue;}
         // All of the skin is copied to the card for one blink, some five
         // megabytes: not for eyes that are a pixel high.
-        if pose.small() && !speaking && !view.portrait() && !pose.direction.awake {continue;}
-        if matches!(part,Part::Face) && !view.portrait() && !speaking && !pose.direction.awake {
+        if pose.small() && !pose.featured {continue;}
+        // Nor for a face that is turned away. It catches up as it comes round.
+        if pose.away && !view.portrait() {continue;}
+        if matches!(part,Part::Face) && !pose.featured {
             if k<from || shaped>=2 {
                 if k>=from {next_turn.get_or_insert(k);}
                 continue;
@@ -624,12 +631,27 @@ pub struct Pose {
     lod_dt: f32,
     /// Metres that one pixel of the picture covers where they stand.
     grain: f32,
+    /// Detailed expression sampling is for close shots. A distant soldier
+    /// can still have an active gesture without uploading a new face.
+    featured: bool,
+    outside: bool,
+    /// Only the back of the head is seen.
+    away: bool,
 }
 
 impl Pose {
     /// Whether they are drawn so small that nobody sees them blink: the gap
     /// between the lids is about a centimetre.
     fn small(&self)->bool {self.grain>0.0065}
+}
+
+/// Whether a head there that is turned so shows this lens no part of its face.
+fn turned_away(at:Vec3,turn:Quat,(eye,lens,_):(&Transform,&Projection,&Camera))->bool {
+    let to=match lens {
+        Projection::Orthographic(_)=>-*eye.forward(),
+        _=>(eye.translation-at).normalize_or_zero(),
+    };
+    (turn*Vec3::Z).dot(to)< -0.35
 }
 
 /// Metres to a pixel at `at`, for somebody seen through this lens.
@@ -892,9 +914,49 @@ pub struct Cast {
     has_folk: bool,
     /// The turn of [`gear::Store`] they were last dressed for.
     gear: u32,
+    /// Whoever comes while the game goes on is made on other threads, and
+    /// seen when they are done.
+    coming: std::collections::BTreeMap<CharacterId,(Profile,bevy::tasks::Task<Drawn>)>,
+}
+
+/// All that is drawn of somebody, ready to be put into the world.
+struct Drawn {
+    fit:(chronicles_motion::rig::Skeleton,chronicles_motion::marks::Marks),
+    pieces:Vec<(Piece,Mesh)>,
+}
+
+impl Drawn {
+    fn new(p:Profile)->Self {
+        let mut skin=Part::Face.geometry_mode(p,false);
+        let fit=body_motion::fitted(p,&skin);
+        let mut worn=Some(clothe(&mut skin,p));
+        let mut skin=Some(skin);
+        let pieces=PARTS.into_iter().map(|part| {
+            let mut made=Piece::new(part,p,match part {
+                Part::Face=>skin.take(),
+                Part::Wear=>worn.take(),
+                _=>None,
+            }.unwrap_or_else(||part.geometry(p)));
+            let mesh=made.mesh();
+            (made,mesh)
+        }).collect();
+        Self {fit,pieces}
+    }
 }
 
 impl Cast {
+    /// Whoever is new, if they are done. They are begun when first asked for.
+    fn arrives(&mut self,id:&CharacterId,p:Profile,pool:&bevy::tasks::AsyncComputeTaskPool)->Option<Drawn> {
+        use bevy::tasks::{block_on,poll_once};
+        if let Some((from,mut task))=self.coming.remove(id).filter(|c|c.0==p) {
+            if let Some(made)=block_on(poll_once(&mut task)) {return Some(made);}
+            self.coming.insert(id.clone(),(from,task));
+        } else {
+            self.coming.insert(id.clone(),(p,pool.spawn(async move {Drawn::new(p)})));
+        }
+        None
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.roster_key = None;
         self.has_folk = false;
@@ -917,7 +979,12 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
     let roster_key=Some((roster::world_seed(),world.characters.len(),active_era));
     let has_folk=folk.is_some();
     let gear=folk.as_ref().map_or(0,|f|f.gear.turn);
-    if cast.cached.as_ref()==Some(&world.parentage) && cast.edits==*edits && cast.study==selected && cast.roster_key==roster_key && cast.has_folk==has_folk && cast.gear==gear { return; }
+    if cast.cached.as_ref()==Some(&world.parentage) && cast.edits==*edits && cast.study==selected && cast.roster_key==roster_key && cast.has_folk==has_folk && cast.gear==gear
+        && !cast.coming.values().any(|c|c.1.is_finished()) { return; }
+    // A whole town is made at once, behind the curtain.
+    let strangers=(0..roster::len()).filter(|&i|!roots.iter().any(|r|r.1.0==roster::id(i))).count();
+    let pool=bevy::tasks::AsyncComputeTaskPool::try_get().filter(|_|!cfg!(test) && cast.cached.is_some() && strangers<=6);
+    cast.coming.retain(|id,_|world.characters.contains_key(id));
     cast.study=selected;
     cast.edits=(*edits).clone();
     cast.roster_key=roster_key;
@@ -1002,13 +1069,21 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
         }
         let pos=world.spatial_state(&id).expect("preview resident").position();
         let previous=Vec3::new(scene_units(pos.x),0.,scene_units(pos.z));
+        let mut drawn=None;
+        if let Some(pool)=pool.filter(|_|reuse.is_none() && !study) {
+            drawn=cast.arrives(&id,p,pool);
+            if drawn.is_none() {continue;}
+        }
         let root=if let Some((entity,_))=reuse {entity} else {
-            let body=Body::new(p,skin.insert(Part::Face.geometry_mode(p,study)),previous);
+            let body=match drawn.as_ref() {
+                Some(d)=>Body::with(p,d.fit.clone(),previous),
+                None=>Body::new(p,skin.insert(Part::Face.geometry_mode(p,study)),previous),
+            };
             commands.spawn((ResidentVisual(id),vapour::Exhale::default(),Visibility::default(),
                 Transform::from_translation(previous).with_scale(Vec3::splat(p.scale())),
                 Pose {study,idle:Idle::default(),facing:0.,landing:None,direction:Direction::default(),face:face::Expression::default(),
                     smile_velocity:0.,eye_velocity:Vec2::ZERO,toward:default(),shown:None,previous,trail:chronicles_motion::gait::Trail::new(previous),swivel:default(),bound:None,aside:Vec3::ZERO,pace:Vec3::ZERO,slip:Vec3::ZERO,stride:Stride::default(),body,dress:hair_motion::Dress::default(),
-                    tears:tears::Tears::new(p.seed),sight:default(),profile:p,lod:0,lod_dt:0.,grain:0.,frost_air:0.,})).id()
+                    tears:tears::Tears::new(p.seed),sight:default(),profile:p,lod:0,lod_dt:0.,grain:0.,away:false,featured:false,outside:false,frost_air:0.,})).id()
         };
         // The clothes are cut to all of the skin before any of it is hidden.
         let mut worn=None;
@@ -1039,12 +1114,15 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
                 Some((piece,mesh.0.id()))
             }else{None};
             if existing.is_none() && matches!(part,Part::Face) {rig=Some(body::bind(&mut commands,root,&mut binds));}
-            let mut made=Piece::new(part,p,match part {
-                Part::Face=>skin.take().unwrap_or_else(||part.geometry_mode(p,study)),
-                Part::Wear=>worn.take().unwrap_or_else(||part.geometry(p)),
-                _=>part.geometry(p),
-            });
-            let mesh=made.mesh();
+            let (made,mesh)=if let Some(d)=drawn.as_mut() {d.pieces.remove(0)} else {
+                let mut made=Piece::new(part,p,match part {
+                    Part::Face=>skin.take().unwrap_or_else(||part.geometry_mode(p,study)),
+                    Part::Wear=>worn.take().unwrap_or_else(||part.geometry(p)),
+                    _=>part.geometry(p),
+                });
+                let mesh=made.mesh();
+                (made,mesh)
+            };
             let mut entity=if let Some((piece,handle))=existing {
                 meshes.insert(handle,mesh);
                 commands.entity(piece)
@@ -1069,15 +1147,43 @@ pub(super) fn populate(mut commands:Commands, session:Res<SimulationSession>, mu
     }
 }
 
+#[derive(Default)]
+pub(super) struct CrowdFrame {
+    tick: u32,
+    actors: Vec<Option<Entity>>,
+    at: Vec<Option<Vec3>>,
+    lies: Vec<Option<[Vec3;2]>>,
+}
+
+// Conservative sphere around a standing or fallen body. Keep the skeleton
+// and its shadow moving when the expensive surface motion is off screen.
+fn outside_view(at:Vec3,radius:f32,eye:&Transform,lens:&Projection)->bool {
+    let local = eye.rotation.inverse() * (at-eye.translation);
+    match lens {
+        Projection::Perspective(p) => {
+            let y = (0.5*p.fov).tan();
+            let x = y*p.aspect_ratio;
+            let beyond = |d:f32, slope:f32| d.abs() + local.z*slope > radius*(1.+slope*slope).sqrt();
+            local.z>radius || beyond(local.x,x) || beyond(local.y,y)
+        }
+        Projection::Orthographic(o) => {
+            let p = local.truncate();
+            p.cmplt(o.area.min-Vec2::splat(radius)).any() || p.cmpgt(o.area.max+Vec2::splat(radius)).any()
+        }
+        _=>false,
+    }
+}
+
 #[allow(clippy::too_many_arguments,clippy::type_complexity)] // Bevy system parameters
 pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Editor>,view:Res<viewpoint::View>,time: Res<Time>,session:Res<SimulationSession>,
     real:Option<Res<Time<Real>>>,player:Option<Res<market::Player>>,selection:Res<ResidentSelection>,
     (speed, settings, talk, cinema, folk): (Option<Res<SimulationSpeed>>, Option<Res<settings::Settings>>, Option<Res<talk::Talk>>, Option<Res<cinema::Cinema>>, Option<Res<folk::Folk>>),
     camera: Query<(&Transform, &Projection, &Camera), water_view::mirror::MainCamera>,
-    mut frame: Local<u32>,
+    mut frame: Local<CrowdFrame>,
     mut hairdos:ResMut<Hairdos>,mut together:ResMut<talk::Together>,
     mut roots:Query<(Entity,&mut Transform,&mut Pose,&ResidentVisual),(Without<Part>,Without<Camera3d>)>,
     mut pieces:Query<(&ChildOf,&Part,&mut Transform,&mut Visibility),(Without<Pose>,Without<Camera3d>)>) {
+    let CrowdFrame {tick:frame, actors:crowd, at, lies} = &mut *frame;
     *frame = frame.wrapping_add(1);
     let cam_cull = camera
         .single()
@@ -1096,10 +1202,15 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
     // The player may be on another floor than whoever is in the same house.
     let own=|mine:bool,x:f32,z:f32| if mine {motor.as_ref().map(|c|c.own_ground(x,z))} else {height(x,z)};
     let count=roster::len();
-    let mut crowd=vec![None;count];
+    crowd.clear();
+    crowd.resize(count,None);
+    at.clear();
+    at.resize(count,None);
+    lies.clear();
+    lies.resize(count,None);
     let known=|id:&CharacterId| roster::index_of(id);
     let open=|p:Vec3| talk::footing(motor.as_deref(),p);
-    let mut others=stride::Crowd {at:vec![None;count],lies:vec![None;count],open:&open};
+    let mut others=stride::Crowd {at:std::mem::take(at),lies:std::mem::take(lies),open:&open};
     let mut focus_pos=Vec3::ZERO;
     for (_,t,pose,resident) in &roots {
         if me.as_ref()==Some(&resident.0) {focus_pos=t.translation;}
@@ -1124,12 +1235,20 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         // A film may look at somebody the player is nowhere near.
         let dist=filmed.map_or(dist,|eye|dist.min(t.translation.distance(eye)));
         pose.grain=camera.single().map_or(0.,|c|grain(t.translation+Vec3::Y*1.5,c));
+        pose.away=camera.single().is_ok_and(|c|turned_away(t.translation+Vec3::Y*1.5,
+            Quat::from_rotation_y(pose.body.place().facing)*pose.body.person.body.joints.all[chronicles_motion::bone::HEAD].turn,c));
         let thrown=who.and_then(|i|together.thrown_state(i));
         let in_talk=talking_partner.is_some_and(|partner|
             me.as_ref()==Some(&resident.0) || who==Some(partner) || pose.direction.awake
                 || who.is_some_and(|i|together.busy(i)));
         let mount=motor.as_ref().and_then(|c|c.rides).filter(|_|me.as_ref()==Some(&resident.0));
-        let important=editor.open || view.portrait() || pose.direction.awake || thrown.is_some()
+        let performance = editor.open || view.portrait() || in_talk || filmed.is_some();
+        let [feet,head] = pose.length();
+        let span = head.distance(feet);
+        pose.outside = !performance && span>0. && camera.single().is_ok_and(|(eye,lens,_)|
+            outside_view(head.midpoint(feet),span,eye,lens));
+        pose.featured = performance || (pose.direction.awake && !pose.small() && !pose.outside);
+        let important=editor.open || view.portrait() || (pose.featured && pose.direction.awake) || thrown.is_some()
             || who.is_some_and(|i|together.busy(i))
             || me.as_ref()==Some(&resident.0) || who==Some(selection.0);
         pose.lod=if talking_partner.is_some() && !editor.open {
@@ -1394,6 +1513,8 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         eased.gaze=aim_eyes(pose.face.gaze,&mut pose.eye_velocity,aim,wall);
         pose.face=eased;
     }
+    *at = others.at;
+    *lies = others.lies;
     for (parent,part,mut t,mut visibility) in &mut pieces {
         if let Ok((_,_,pose,_))=roots.get(parent.parent()) {
             let hide_lod=pose.lod>=3 || (pose.lod>=2 && matches!(part,Part::Eyes|Part::Locks));
@@ -1430,13 +1551,13 @@ pub(super) fn joints(
     let glides=[26.,18.].map(|k|1.-(-k*time.delta_secs()).exp());
     for (parent,joint,mut t) in &mut joints {
         if let Ok(pose)=roots.get(parent.parent()) {
-            let to=pose.body.joint(joint.0);
             let by=match pose.lod {
                 0=>1.,
                 1=>glides[0],
                 2=>glides[1],
                 _=>continue,
             };
+            let to=pose.body.joint(joint.0);
             let to=if by<1. && t.translation.distance_squared(to.translation)<0.09 {
                 Transform {translation:t.translation.lerp(to.translation,by),rotation:t.rotation.slerp(to.rotation,by),scale:to.scale}
             } else {to};
@@ -1448,6 +1569,25 @@ pub(super) fn joints(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offscreen_detail_keeps_bodies_touching_the_frame() {
+        let eye = Transform::from_xyz(3., 2., 1.);
+        let lens = Projection::Perspective(PerspectiveProjection {
+            fov: std::f32::consts::FRAC_PI_2, aspect_ratio: 2., ..default()
+        });
+        let outside = |x, y, z| outside_view(eye.translation+Vec3::new(x,y,z), 1., &eye, &lens);
+        assert!(!outside(21., 10., -10.));
+        assert!(!outside(0., 0., 0.));
+        assert!(outside(24., 0., -10.));
+        assert!(outside(0., 12., -10.));
+        assert!(outside(0., 0., 2.));
+        let mut ortho = OrthographicProjection::default_3d();
+        ortho.area = Rect::new(-4., -2., 4., 2.);
+        let lens = Projection::Orthographic(ortho);
+        assert!(!outside_view(eye.translation+Vec3::X*5., 1., &eye, &lens));
+        assert!(outside_view(eye.translation+Vec3::Y*4., 1., &eye, &lens));
+    }
+
     #[test]
     fn faces_and_clothes_have_finite_geometry_and_grounded_feet() {
         for p in profile::generate(preview_engine(true).world(),profile::SEED).into_values() {
@@ -1483,6 +1623,15 @@ mod tests {
         assert_eq!(closure(0.25),0.);
         assert_eq!(Idle::sample(0.1,0).closed,12);
         assert_eq!(Idle::sample(0.1,127).closed,0);
+    }
+
+    #[test]
+    fn a_face_is_away_only_when_none_of_it_can_be_seen() {
+        let (eye,camera)=(Transform::from_xyz(0.,1.7,4.),Camera::default());
+        let lens=Projection::Perspective(default());
+        let seen=|turn:f32|!turned_away(Vec3::Y*1.5,Quat::from_rotation_y(turn.to_radians()),(&eye,&lens,&camera));
+        assert!([0.,60.,-90.,100.,-105.].into_iter().all(seen));
+        assert!(![120.,-135.,180.].into_iter().any(seen));
     }
 
     #[test]

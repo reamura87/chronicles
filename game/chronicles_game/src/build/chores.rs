@@ -706,7 +706,7 @@ impl Chores {
             // A job picked on the previous frame may still be waiting for
             // its first step when the merchant sets out. Release it before
             // it can reserve the merchant for a shift back in town.
-            if lost || folk.travelling(id) {
+            if lost || folk.travelling(id) || folk.resettled(i) {
                 self.jobs[i] = None;
                 folk.works[i] = folk::Works::No;
                 continue;

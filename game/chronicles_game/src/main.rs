@@ -1078,7 +1078,7 @@ fn advance_simulation(
     mut motor: Option<ResMut<direct::Control>>,
     mut folk: Option<ResMut<folk::Folk>>,
     village: Option<Res<build::Village>>,
-    roster: Option<Res<roster::Roster>>,
+    mut roster: Option<ResMut<roster::Roster>>,
     edits: Option<Res<studio::Edits>>,
     mut player: ResMut<market::Player>,
     mut vision: ResMut<PreviewVision>,
@@ -1134,8 +1134,11 @@ fn advance_simulation(
             }
             if let (Some(f), Some(c)) = (folk.as_deref_mut(), motor.as_deref()) {
                 f.tick_with_village(&mut session.0, c, player.index, village.as_deref());
-                if let Some(r) = roster.as_deref() {
+                if let Some(r) = roster.as_mut() {
                     planet::atlas::journal::caravan::advance(&mut session.0, r, f, c, player.index);
+                    if f.migration.refresh {
+                        planet::atlas::journal::caravan::migration::refresh(r,f,c,&session.0);
+                    }
                     life::tick_lives(&mut session.0, r, f, c, village.as_deref(), player.index);
                 }
             }
@@ -1171,10 +1174,10 @@ fn render_residents(
         };
         let from = state.position();
         if let Some(c) = motor.as_deref()
-            && let Some(j) = folk.as_ref().and_then(|f| f.caravans.get(&resident.0)).and_then(|l| l.current())
+            && let Some(j) = folk.as_ref().and_then(|f| f.journey(&resident.0).or_else(||f.migration.street(&resident.0)))
             && j.position() == from
         {
-            let at = c.local(j.previous()).lerp(c.local(from), fraction);
+            let at = c.local(j.previous_at(session.0.tick())).lerp(c.local(from), fraction);
             transform.translation.x = at.x;
             transform.translation.z = at.y;
             continue;

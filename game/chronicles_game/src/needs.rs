@@ -22,7 +22,7 @@ const MARKET_COST: NeedPolicy = NeedPolicy {
     walking_extra: NeedCost { food: 0, water: 1, sleep: 0 },
 };
 
-const fn threshold(kind: BiologicalNeedKind) -> u8 {
+pub(super) const fn threshold(kind: BiologicalNeedKind) -> u8 {
     match kind {
         Food => 40,
         Water => 25,
@@ -197,13 +197,15 @@ pub struct Kept {
     /// them back to where they were.
     pub dark: bool,
     /// How fast each of them walks; [`PACE`] for whom it does not say.
-    pub pace: Vec<u32>,
+    /// A resident with no local pace uses the receiving town's facilities.
+    pub local_pace: Vec<Option<u32>>,
 }
 
 pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool, kept: &Kept) {
     let market = super::market::enabled(engine);
     for index in 0..roster::len() {
         if manual && index == player { continue; }
+        let Some(pace) = kept.local_pace.get(index).copied().unwrap_or(Some(PACE)) else { continue };
         let resident = roster::entry(index);
         let character = resident.id;
         let world = engine.world();
@@ -259,7 +261,7 @@ pub fn plan(engine: &mut SimulationEngine, player: usize, manual: bool, kept: &K
                 engine.execute(SimulationCommand::SeekNeeds {
                     character,
                     known_sites: vec![goal],
-                    units_per_tick: kept.pace.get(index).copied().unwrap_or(PACE),
+                    units_per_tick: pace,
                 }).expect("valid preview sites and resident");
             }
             Some(ProvisionPlan::Visit(_)) | None => {}

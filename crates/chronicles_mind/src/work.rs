@@ -452,6 +452,9 @@ pub struct Spending {
     pub shortfall: f32,
 }
 
+/// A household sells stores beyond this many person-days per member.
+pub const STORE_DAYS: u32 = 8;
+
 /// A town's food counter for one settlement day. Work slots reuse the
 /// schedule's existing buffer and are indexed like Society::people.
 #[derive(Default)]
@@ -460,6 +463,13 @@ pub struct MarketDay {
     pub price: i64,
     pub repairs: u32,
     pub worked: Vec<u8>,
+    /// Share actually eaten by each person at home. Travellers have no ration here.
+    pub rations: Vec<Option<f32>>,
+    /// Households that have moved share a single counter at each destination.
+    pub residents: std::collections::BTreeMap<u32, usize>,
+    pub towns: Vec<MarketDay>,
+    /// Actual intake of people away from any household kitchen.
+    pub road_meals: Vec<(usize, f32)>,
     pub away: Vec<usize>,
     pub field_hands: Vec<usize>,
 }
@@ -507,7 +517,7 @@ pub(crate) fn spend_at(
         out.food_bought = buy;
     }
     // Producers sell what they cannot store.
-    let surplus = house.food - eaters * 8.0;
+    let surplus = house.food - eaters * STORE_DAYS as f32;
     if surplus > 0.0 {
         house.food -= surplus;
         if let Some(m) = market.as_deref_mut() {

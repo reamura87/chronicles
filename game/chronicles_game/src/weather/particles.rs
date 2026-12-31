@@ -29,6 +29,7 @@ pub(super) fn setup(mut commands: Commands, mut materials: ResMut<Assets<Standar
 struct Brush {
     positions: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
+    indices: Vec<u32>,
 }
 impl Brush {
     fn vertex(&mut self, p: Vec3, color: Vec4) {
@@ -37,34 +38,24 @@ impl Brush {
     }
     fn streak(&mut self, a: Vec3, b: Vec3, width: Vec3, tint: Vec4, tail: f32) {
         let dim = tint.with_w(tint.w * tail);
-        for (p, c) in [
-            (a - width, tint),
-            (a + width, tint),
-            (b + width, dim),
-            (b + width, dim),
-            (b - width, dim),
-            (a - width, tint),
-        ] {
-            self.vertex(p, c);
-        }
+        let i = self.positions.len() as u32;
+        self.vertex(a - width, tint);
+        self.vertex(a + width, tint);
+        self.vertex(b + width, dim);
+        self.vertex(b - width, dim);
+        self.indices.extend_from_slice(&[i,i+1,i+2,i+2,i+3,i]);
     }
     fn flake(&mut self, p: Vec3, right: Vec3, up: Vec3, tint: Vec4) {
         let rim = tint.with_w(0.);
         let d = (right + up) * std::f32::consts::FRAC_1_SQRT_2;
         let e = (up - right) * std::f32::consts::FRAC_1_SQRT_2;
-        for (a, b) in [
-            (right, d),
-            (d, up),
-            (up, e),
-            (e, -right),
-            (-right, -d),
-            (-d, -up),
-            (-up, -e),
-            (-e, right),
-        ] {
-            self.vertex(p, tint);
-            self.vertex(p + a, rim);
-            self.vertex(p + b, rim);
+        let center = self.positions.len() as u32;
+        self.vertex(p,tint);
+        for (k, arm) in [right,d,up,e,-right,-d,-up,-e].into_iter().enumerate() {
+            self.vertex(p+arm,rim);
+            let a = center+1+k as u32;
+            let b = if k==7 {center+1} else {a+1};
+            self.indices.extend_from_slice(&[center,a,b]);
         }
     }
     fn mesh(self) -> Mesh {
@@ -77,6 +68,25 @@ impl Brush {
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 1., 0.]; count])
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+            .with_inserted_indices(bevy::render::mesh::Indices::U32(self.indices))
+    }
+}
+
+#[test]
+fn rain_and_snow_share_vertices_without_changing_triangles() {
+    let mut m = Brush::default();
+    m.streak(Vec3::ZERO,Vec3::Y,Vec3::X,Vec4::ONE,0.);
+    m.flake(Vec3::ZERO,Vec3::X,Vec3::Y,Vec4::ONE);
+    assert_eq!(m.positions.len(), 4+9);
+    assert_eq!(m.positions.len(),m.colors.len());
+    assert_eq!(&m.indices[..6], &[0,1,2,2,3,0]);
+    assert_eq!(m.indices.len(),6+8*3);
+    assert_eq!(&m.indices[27..], &[4,12,5]);
+    for tri in m.indices[6..].chunks_exact(3) {
+        let point = |i:u32| Vec3::from_array(m.positions[i as usize]);
+        assert_eq!(tri[0],4);
+        assert!(point(tri[1]).cross(point(tri[2])).z>0.);
+        assert_eq!(m.colors[tri[1] as usize][3],0.);
     }
 }
 
@@ -110,9 +120,11 @@ impl Field<'_> {
         let air = self.weather.air(self.center, t)+vortex(self.weather.storm,self.center)*0.13;
         let wind = air * (0.55 + self.weather.rain() * 0.97);
         let brightness = 0.50 + 0.5 * self.day;
+        let region = land();
+        let forward = self.eye.forward();
         for j in origin.y - radius..=origin.y + radius {
             for i in origin.x - radius..=origin.x + radius {
-                let rand = |key| land().hash(i, j, key);
+                let rand = |key| region.hash(i, j, key);
                 let fade = smooth((amount - rand(6051)) * 6.);
                 if fade == 0. {
                     continue;
@@ -137,7 +149,7 @@ impl Field<'_> {
                 // Whatever is off to the side is so at any height, and need
                 // not ask for the ground, which is most of the work.
                 let flat = (q - self.eye.translation.xz()).extend(0.).xzy();
-                let ahead = self.eye.forward().dot(flat) + self.eye.forward().y.abs() * 30.;
+                let ahead = forward.dot(flat) + forward.y.abs() * 30.;
                 let widest = if self.portrait_lens {
                     ahead * 0.81
                 } else {
@@ -149,7 +161,7 @@ impl Field<'_> {
                 let floor = self.control.floor(q.x,q.y,true);
                 let p = Vec3::new(q.x, floor + h, q.y);
                 let delta = p - self.eye.translation;
-                let depth = self.eye.forward().dot(delta);
+                let depth = forward.dot(delta);
                 if depth < 0.3 {
                     continue;
                 }

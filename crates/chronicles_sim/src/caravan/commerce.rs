@@ -36,7 +36,9 @@ const fn basket() -> Counts {
 }
 const LOT: Counts = basket();
 
+mod freight;
 mod industry;
+pub use freight::Prospect;
 pub use industry::Activity;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -258,36 +260,10 @@ impl Commerce {
             return;
         }
         let Some(&gate) = gate else { return };
-        let today = day(sim);
         let (Some(origin), Some(destination)) = (self.depot(from), self.depot(to)) else {
             return;
         };
-        // Prefer lots in local surplus with a shortage at the next stop.
-        let score = |t: &[(Ware, u32); 3]| {
-            t.iter()
-                .map(|&(w, n)| {
-                    let i = w as usize;
-                    let available = origin.available(w, today).saturating_sub(received[i]);
-                    let wanted =
-                        destination.need[i].saturating_sub(destination.available(w, today));
-                    let surplus = available.saturating_sub(origin.need[i]);
-                    let units = available.min(n);
-                    let margin = destination
-                        .price(w, today)
-                        .saturating_sub(origin.price(w, today));
-                    (
-                        u64::from(units > 0 && destination.available(w, today) == 0),
-                        u64::from(units) * margin,
-                        u64::from(wanted.min(units)),
-                        u64::from(surplus.min(units)),
-                        u64::from(units),
-                    )
-                })
-                .fold((0, 0, 0, 0, 0), |a, b| {
-                    (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4)
-                })
-        };
-        let table = TABLES.iter().max_by_key(|t| score(t)).unwrap();
+        let manifest = self.manifest(sim, origin, destination, received);
         let mut cargo = Cargo {
             from,
             to,
@@ -296,9 +272,9 @@ impl Commerce {
             loaded: [0; Ware::ALL.len()],
         };
         let depot = self.depots.iter_mut().find(|d| d.at == from).unwrap();
-        for &(ware, n) in table {
+        for ware in Ware::ALL {
             let stock = &mut depot.stock[ware as usize];
-            let quantity = n.min(stock.saturating_sub(received[ware as usize]));
+            let quantity = manifest.load[ware as usize];
             if quantity > 0
                 && order(
                     sim,
@@ -377,6 +353,50 @@ impl Commerce {
         if progress == Progress::Market {
             self.load_from(sim, id, log, received);
         }
+    }
+
+    /// A traveller pays from the household purse, not the merchant's
+    /// ledger. Recheck both stock and price after the walk.
+    pub fn eat_at_gate(
+        &mut self,
+        sim: &mut SimulationEngine,
+        id: &CharacterId,
+        log: &Log,
+        wallet: &mut i64,
+    ) -> bool {
+        let Some(j) = log.current() else { return false };
+        if sim.is_paused()
+            || log.owner.as_ref() != Some(id)
+            || !j.returning()
+            || j.passage().road.last() != Some(&j.position())
+            || sim
+                .world()
+                .spatial_state(id)
+                .is_none_or(|s| s.position() != j.position())
+            || !sim.world().character_life(id).is_ok_and(|l| l.is_alive())
+            || !sim.world().biological_needs(id).is_ok_and(|n| n.food < 100)
+        {
+            return false;
+        }
+        let Some(d) = self.depots.iter_mut().find(|d| d.at == j.passage().market) else {
+            return false;
+        };
+        let price = d.price(Ware::Food, day(sim)) as i64;
+        if *wallet < price
+            || d.stock[Ware::Food as usize] == 0
+            || sim
+                .execute(SimulationCommand::SetBiologicalNeedLevel {
+                    character: id.clone(),
+                    kind: chronicles_core::BiologicalNeedKind::Food,
+                    level: 100,
+                })
+                .is_err()
+        {
+            return false;
+        }
+        *wallet -= price;
+        d.stock[Ware::Food as usize] -= 1;
+        true
     }
 
     pub fn quote(

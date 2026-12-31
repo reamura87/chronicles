@@ -152,13 +152,12 @@ impl Skirt {
     }
 
     fn body(&self, s: &Skeleton, j: &Joints) -> Body {
-        let bones: [(Vec3, Quat); bone::CORE + 2] = std::array::from_fn(|b| {
+        let bones: [(Vec3, Quat, Vec3); bone::CORE + 2] = std::array::from_fn(|b| {
             let b = match b {
                 bone::CORE.. => bone::of(b - bone::CORE, bone::HIP),
                 _ => b,
             };
-            let (t, r, _) = j.skin(s, b);
-            (t, r)
+            j.skin(s, b)
         });
         let find = |b: u16| match usize::from(b) {
             b if b < bone::CORE => bones[b],
@@ -200,8 +199,8 @@ impl Skirt {
                 (0..4)
                     .filter(|&k| b.shares[k] > 0.)
                     .map(|k| {
-                        let (t, r) = find(b.bones[k]);
-                        (t + r * self.rest[i]) * b.shares[k]
+                        let (t, r, grow) = find(b.bones[k]);
+                        (t + r * (grow * self.rest[i])) * b.shares[k]
                     })
                     .sum()
             }),
@@ -410,7 +409,7 @@ impl Skirt {
     ) {
         let (hips, tilt) = body.hips;
         let level = tilt.inverse();
-        let rest = s.rest[PELVIS];
+        let rest = s.bind[PELVIS];
         let presses = body.hands.map(|h| Press::new(h, &body.limbs));
         // A leg that stands has the cloth all round it.
         let upright = body.limbs.map(|(a, b, ..)| {
@@ -511,9 +510,12 @@ impl Skirt {
     }
 
     /// Puts it back the way it was sewn, for somebody too far off to watch it.
-    /// It settles by itself when it is moved again.
-    pub fn lay(&mut self) {
-        self.at.copy_from_slice(&self.rest);
+    /// It settles by itself when it is moved again. `up` is how much higher
+    /// their belt is than where it was sewn on.
+    pub fn lay(&mut self, up: f32) {
+        for (at, rest) in self.at.iter_mut().zip(&self.rest) {
+            *at = *rest + Vec3::Y * up;
+        }
         self.speed.fill(Vec3::ZERO);
         self.root = None;
         // Legs it does not know about must not push it.

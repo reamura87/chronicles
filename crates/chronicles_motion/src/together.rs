@@ -374,7 +374,7 @@ impl<'a> Seen<'a> {
 fn part_at(s: &Skeleton, y: f32) -> usize {
     [CHEST, RIBS, LOIN]
         .into_iter()
-        .find(|b| y >= s.rest[*b].y)
+        .find(|b| y >= s.bind[*b].y)
         .unwrap_or(PELVIS)
 }
 
@@ -422,7 +422,7 @@ impl<'a> Shape<'a> {
     }
 
     fn out(&self, bone: usize, p: Vec3) -> Vec3 {
-        let p = self.trunk[bone].place(self.who.skeleton.rest[bone], p);
+        let p = self.trunk[bone].place(self.who.skeleton.bind[bone], p);
         self.at + self.turn * (p * self.who.scale)
     }
 
@@ -665,7 +665,7 @@ impl Plan {
             bent_over(&mut aim, bend, 1.);
             let head = &actor::stands(&a.skeleton, &aim, 0.9)[HEAD];
             [
-                head.place(a.skeleton.rest[HEAD], a.marks.brow.at),
+                head.place(a.skeleton.bind[HEAD], a.marks.brow.at),
                 head.turn * a.marks.brow.out,
             ]
         };
