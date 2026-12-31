@@ -21,11 +21,24 @@ use super::*;
 
 mod paint;
 
-static AGE: AtomicU8 = AtomicU8::new(0);
+#[cfg(not(test))]
+fn kept<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    static AGE: AtomicU8 = AtomicU8::new(0);
+    f(&AGE)
+}
+
+/// Every test has an age of its own.
+#[cfg(test)]
+fn kept<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    thread_local! {
+        static AGE: AtomicU8 = const { AtomicU8::new(0) };
+    }
+    AGE.with(f)
+}
 
 /// The age the interface is dressed for.
 pub fn age() -> Age {
-    Age::ALL[usize::from(AGE.load(Ordering::Relaxed)) % Age::ALL.len()]
+    Age::ALL[usize::from(kept(|a| a.load(Ordering::Relaxed))) % Age::ALL.len()]
 }
 
 /// What a node is for.
@@ -353,7 +366,7 @@ fn choose(creation: Option<Res<creation::Creation>>) {
         _ if terrain::solo() => Age::Stone,
         _ => roster::era().age(),
     };
-    AGE.store(age as u8, Ordering::Relaxed);
+    kept(|a| a.store(age as u8, Ordering::Relaxed));
 }
 
 /// Takes what the painter has finished.
@@ -739,6 +752,7 @@ mod tests {
                 settings::SettingsPlugin,
                 creation::CreationPlugin,
             ));
+        crate::tests::alone(&mut app);
         for _ in 0..3 {
             app.update();
         }
@@ -792,6 +806,7 @@ mod tests {
             .init_resource::<Time>()
             .init_resource::<creation::Creation>()
             .add_plugins(SkinPlugin);
+        crate::tests::alone(&mut app);
         let button = app.world_mut().spawn((Node::default(), Tone::Button)).id();
         let text = app.world_mut().spawn((Text::new("a"), Ink::Main)).id();
         let axe = Shows {

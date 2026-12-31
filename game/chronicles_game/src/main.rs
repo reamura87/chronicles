@@ -1428,6 +1428,19 @@ mod tests {
         assert_eq!(needs::activity(engine.world().spatial_state(&aru).unwrap()), "Seeking food");
     }
 
+    /// Runs this game on the thread of its own test. Who lives here, the seed
+    /// of the land and the age are kept per thread in tests, and on a thread
+    /// of the pool lies what another test left there.
+    pub(crate) fn alone(app: &mut App) {
+        use bevy::ecs::schedule::ScheduleLabel;
+        for label in [First.intern(), PreStartup.intern(), Startup.intern(), PostStartup.intern(),
+            PreUpdate.intern(), Update.intern(), PostUpdate.intern(), Last.intern()] {
+            app.edit_schedule(label, |s| {
+                s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
+            });
+        }
+    }
+
     fn controls() -> App {
         let mut app = App::new();
         app.insert_resource(SimulationSession(preview_engine(false)))
@@ -1439,15 +1452,7 @@ mod tests {
             .init_resource::<PreviewVision>()
             .init_resource::<TickAccumulator>()
             .add_plugins(PreviewControls);
-        use bevy::ecs::schedule::ScheduleLabel;
-        // Who lives here and the seed of the land are kept per thread in tests.
-        // On a thread of the pool lies what another test left there.
-        for label in [First.intern(), PreStartup.intern(), Startup.intern(), PostStartup.intern(),
-            PreUpdate.intern(), Update.intern(), PostUpdate.intern(), Last.intern()] {
-            app.edit_schedule(label, |s| {
-                s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
-            });
-        }
+        alone(&mut app);
         app.world_mut().spawn((Text::default(), SimulationHud));
         app.world_mut().spawn((Camera3d::default(),RenderLayers::default()));
         app
