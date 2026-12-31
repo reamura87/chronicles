@@ -1012,7 +1012,10 @@ fn hair_light(n:vec3<f32>,v:vec3<f32>,t:vec3<f32>,position:vec4<f32>,albedo:vec3
     let own=clamp(1.+(0.7+0.9*pale)*shade,0.25,2.);
     let narrow=mix(34.,52.,pale);
     var sum=vec3<f32>(0.);
-    for (var i=0u; i<lights.n_directional_lights; i++) {
+    // Read once, before the loop: Mesa's software renderer (26.2) reads from
+    // address zero here when all pixels it draws at a time are discarded.
+    let count=lights.n_directional_lights;
+    for (var i=0u; i<count; i++) {
         let l=lights.directional_lights[i].direction_to_light;
         let c=lights.directional_lights[i].color.rgb*view.exposure;
         let h=normalize(l+v);
