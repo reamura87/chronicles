@@ -29,6 +29,7 @@ pub mod foreign;
 pub mod hire;
 pub mod lang;
 mod life;
+pub use life::VillageDay;
 pub mod lore;
 pub mod memory;
 pub mod mend;

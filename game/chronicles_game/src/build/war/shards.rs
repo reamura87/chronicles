@@ -47,6 +47,14 @@ pub struct Soup {
 }
 
 impl Soup {
+    fn map_bays(&mut self, ruin: &Ruin, reverse: bool) {
+        if let Some(f) = &ruin.frontage {
+            for c in &mut self.v {
+                c.p = f.map_position(c.p, reverse);
+            }
+        }
+    }
+
     pub fn of(mesh: &Mesh) -> Self {
         let get = |a| mesh.attribute(a);
         let (
@@ -100,11 +108,15 @@ impl Soup {
     /// Put another one into it, somewhere else.
     pub fn add(&mut self, o: &Soup, at: &Transform) {
         let first = self.v.len() as u32;
-        self.v.extend(o.v.iter().map(|c| Corner {
-            p: at.transform_point(c.p),
-            n: at.rotation * c.n,
-            ..*c
-        }));
+        if *at == Transform::IDENTITY {
+            self.v.extend_from_slice(&o.v);
+        } else {
+            self.v.extend(o.v.iter().map(|c| Corner {
+                p: at.transform_point(c.p),
+                n: at.rotation * c.n,
+                ..*c
+            }));
+        }
         self.idx.extend(o.idx.iter().map(|i| i + first));
     }
 
@@ -139,11 +151,18 @@ impl Soup {
         if self.idx.is_empty() {
             return Kit::new(1., false, false).mesh();
         }
-        let of = |f: fn(&Corner) -> [f32; 3]| self.v.iter().map(f).collect::<Vec<_>>();
-        let (pos, nor) = (of(|c| c.p.into()), of(|c| c.n.into()));
-        let uv: Vec<[f32; 2]> = self.v.iter().map(|c| c.uv.into()).collect();
-        let skin: Vec<[f32; 2]> = self.v.iter().map(|c| c.skin.into()).collect();
-        let col: Vec<[f32; 4]> = self.v.iter().map(|c| c.col.into()).collect();
+        // Each corner of a scorched house used to be read in five passes.
+        let n = self.v.len();
+        let [mut pos, mut nor] = [(); 2].map(|_| Vec::with_capacity(n));
+        let [mut uv, mut skin] = [(); 2].map(|_| Vec::with_capacity(n));
+        let mut col = Vec::with_capacity(n);
+        for c in &self.v {
+            pos.push(c.p.to_array());
+            nor.push(c.n.to_array());
+            uv.push(c.uv.to_array());
+            skin.push(c.skin.to_array());
+            col.push(c.col.to_array());
+        }
         Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::RENDER_WORLD,
@@ -386,6 +405,9 @@ pub fn split(bp: &Blueprint, land: &Land, ruin: &Ruin, fine: bool) -> Vec<Shard>
     let made = mesh::raise(bp, land, 1., false, fine);
     let mut all = Soup::of(&made.shell);
     all.add(&Soup::of(&made.roof), &Transform::IDENTITY);
+    // Cut and scorch beside the logical wall blocks. Place each fragment
+    // back on the frontage before measuring its physical bounds.
+    all.map_bays(ruin, true);
     let mut solids = Vec::new();
     if ruin.stuff != Stuff::Hide {
         let (skin, tint) = inside(ruin.stuff);
@@ -432,6 +454,17 @@ pub struct Look {
 /// pieces.
 pub fn look(shards: &[Shard], ruin: &Ruin, falls: Vec<Fall>, most: usize, seed: u64) -> Look {
     let mut stands = Soup::default();
+    // Only reserve the visible exterior. Solids may expose extra faces
+    // where neighbouring sections have already collapsed.
+    let (vertices, indices) = shards
+        .iter()
+        .zip(&ruin.parts)
+        .filter(|(_, part)| part.stands())
+        .fold((0, 0), |(v, i), (shard, _)| {
+            (v + shard.soup.v.len(), i + shard.soup.idx.len())
+        });
+    stands.v.reserve(vertices);
+    stands.idx.reserve(indices);
     let mut burnt = Vec::new();
     for (i, p) in ruin.parts.iter().enumerate() {
         if !p.stands() {
@@ -445,9 +478,10 @@ pub fn look(shards: &[Shard], ruin: &Ruin, falls: Vec<Fall>, most: usize, seed: 
         let own = |p: &chronicles_build::ruin::Part| (p.heart, p.char(), p.flame());
         burnt.clear();
         burnt.push(own(p));
-        burnt.extend(ruin.beside(i).into_iter().map(|n| own(&ruin.parts[n])));
+        burnt.extend(ruin.neighbours(i).map(|n| own(&ruin.parts[n])));
         stands.sear(from, &burnt);
     }
+    stands.map_bays(ruin, false);
     let mut out = Look {
         stands: stands.mesh(),
         loose: Vec::new(),
@@ -489,6 +523,7 @@ pub fn look(shards: &[Shard], ruin: &Ruin, falls: Vec<Fall>, most: usize, seed: 
                 continue;
             }
             soup.sear(0, &[(p.heart, p.char(), 0.)]);
+            soup.map_bays(ruin, false);
             let (low, high) = soup.bounds();
             let mid = (low + high) * 0.5;
             for c in &mut soup.v {
@@ -521,6 +556,37 @@ mod tests {
                 (b - a).cross(c - a).length() * 0.5
             })
             .sum()
+    }
+
+    #[test]
+    fn pieces_return_to_their_curved_frontage() {
+        use chronicles_build::district::{District, Land as Use, Sketch};
+        let mut street = Sketch::default();
+        for (z, left) in [0, 1, 2, 2, 1, 0].into_iter().enumerate() {
+            for x in left..left + 4 {
+                street.put((x, z as i32), Use::House);
+            }
+        }
+        let plan = street
+            .compose(
+                &District::default(),
+                Era::Medieval,
+                CultureKey::RiverCurrent,
+                12,
+            )
+            .unwrap();
+        let bp = &plan.buildings[0];
+        let ruin = Ruin::new(bp);
+        assert!(ruin.frontage.is_some());
+        let flat = Land::flat();
+        let original = mesh::raise(bp, &flat, 1., false, false);
+        let mut all = Soup::of(&original.shell);
+        all.add(&Soup::of(&original.roof), &Transform::IDENTITY);
+        let pieces = split(bp, &flat, &ruin, false);
+        let rebuilt = Soup::of(&look(&pieces, &ruin, Vec::new(), 0, 12).stands);
+        let (lo, hi) = all.bounds();
+        let (a, b) = rebuilt.bounds();
+        assert!(lo.distance(a) < 0.01 && hi.distance(b) < 0.01);
     }
 
     #[test]

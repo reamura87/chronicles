@@ -113,18 +113,24 @@ fn limit_sources(work: &mut Activity, c: &direct::Control) {
     work.limit(Stone, stone);
 }
 
+#[cfg(test)]
 pub(crate) fn daily(f: &mut Folk, sim: &mut SimulationEngine, c: &direct::Control) {
+    village_day(f, sim, c, None);
+}
+
+pub(crate) fn village_day(f: &mut Folk, sim: &mut SimulationEngine, c: &direct::Control, village: Option<&build::Village>) {
+    let supplied = build::warehouse::distribute(f,sim,village);
     let seed = roster::world_seed();
     if !roster::is_procedural()
         || !crate::realm::folded(seed)
         || (f.society.seat.is_none() && f.commerce.is_empty())
     {
-        f.society.tick_day();
+        f.society.tick_village(None, &supplied);
         return;
     }
     register(&mut f.commerce, seed, HOME);
     let Some(home) = f.commerce.depot(HOME) else {
-        f.society.tick_day();
+        f.society.tick_village(None, &supplied);
         return;
     };
     let today = commerce::day(sim);
@@ -185,7 +191,7 @@ pub(crate) fn daily(f: &mut Folk, sim: &mut SimulationEngine, c: &direct::Contro
             }
         }
     });
-    f.society.tick_market(Some(&mut market));
+    f.society.tick_village(Some(&mut market), &supplied);
     roster::with_active(|r| provisions::rations(f, sim, r, &market.rations));
     let land = c.water.ecology.zone(None, 0., 0.);
     let mut work = Activity::default();

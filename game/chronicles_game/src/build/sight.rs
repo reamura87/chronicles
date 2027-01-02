@@ -92,7 +92,35 @@ impl Sight {
             );
         }
         // The steps, from below as well.
-        if let Some(f) = well {
+        if let Some(f) = well.filter(|f| f.shape != chronicles_build::storeys::StairShape::Wall) {
+            let cells = f.cells();
+            for (i, ((x, z), dir)) in f.runs().into_iter().enumerate() {
+                let (dx, dz) = dir.step();
+                let d = Vec3::new(f32::from(dx), 0., f32::from(dz));
+                let side = d.cross(Vec3::Y) * 0.5;
+                let origin = Vec3::new(
+                    f32::from(x) + 0.5,
+                    frame.floor + bp.rise() * i as f32 * 0.5,
+                    f32::from(z) + 0.5,
+                ) - d * 0.5;
+                for j in 0..FLIGHT / 2 {
+                    let t = j as f32 / (FLIGHT / 2) as f32;
+                    let at = origin + (d * 2. + Vec3::Y * bp.rise() * 0.5) * t;
+                    put(
+                        at - side - Vec3::Y * 0.18,
+                        at + side + (d * 2. + Vec3::Y * bp.rise() * 0.5) / (FLIGHT / 2) as f32,
+                    );
+                }
+            }
+            for &(x, z) in &cells[2..cells.len() - 2] {
+                let p = Vec3::new(
+                    f32::from(x),
+                    frame.floor + bp.rise() * 0.5 - 0.16,
+                    f32::from(z),
+                );
+                put(p, p + Vec3::new(1., 0.16, 1.));
+            }
+        } else if let Some(f) = well {
             let way = |f: Facing| Vec3::new(f32::from(f.step().0), 0., f32::from(f.step().1));
             let (up, aside) = (way(f.up), way(f.aside));
             let foot = Vec3::new(f32::from(f.cell.0) + 0.5, 0., f32::from(f.cell.1) + 0.5)
@@ -132,7 +160,7 @@ impl Sight {
 
     /// The same for storey `k`, as if it stood on the ground.
     pub fn over(bp: &Blueprint, k: u8) -> Self {
-        Self::with(&bp.storey(k), bp.flight().filter(|_| k + 1 < bp.floors))
+        Self::with(&bp.storey(k), bp.flight_from(k))
     }
 
     fn head(&self, x: f32, z: f32) -> f32 {

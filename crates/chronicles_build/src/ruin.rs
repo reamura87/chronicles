@@ -18,6 +18,7 @@ use crate::{
 use chronicles_mind::era::Era;
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 /// What the walls are made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,12 +172,84 @@ pub struct Blow {
     pub left: f32,
 }
 
+/// Each footprint cell owns a contiguous stack, including its roof. The
+/// stack order is the blueprint's sorted cell order. Damage changes neither
+/// that order nor the wall plan, so snapshots can share both.
+#[derive(Debug, Clone, PartialEq)]
+struct Stacks {
+    min: (i8, i8),
+    width: usize,
+    first: Vec<(u32, u8)>,
+    bands: u8,
+}
+
+impl Stacks {
+    fn new(bp: &Blueprint, bands: u8) -> Self {
+        let mut min = (0, 0);
+        let mut max = (0, 0);
+        if let Some((&cell, _)) = bp.cells.first_key_value() {
+            min = cell;
+            max = cell;
+        }
+        for &(x, z) in bp.projected_cells() {
+            min = (min.0.min(x), min.1.min(z));
+            max = (max.0.max(x), max.1.max(z));
+        }
+        let width = usize::from(max.0.abs_diff(min.0)) + 1;
+        let height = usize::from(max.1.abs_diff(min.1)) + 1;
+        // Two i8 coordinates and at most nine bands fit comfortably in u32.
+        let mut first = vec![(u32::MAX, 0); width * height];
+        let mut next = 0;
+        for &(x, z) in bp.projected_cells() {
+            let i = usize::from(x.abs_diff(min.0)) + width * usize::from(z.abs_diff(min.1));
+            let top = if bp.upper.is_empty() {
+                bands
+            } else {
+                bp.upper
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, level)| {
+                        let room = level.cells.get(&(x, z))?;
+                        Some((i as u8 + 1) * 2 + 2 * u8::from(room.is_indoor()))
+                    })
+                    .unwrap_or(2)
+            };
+            first[i] = (next, top);
+            next += u32::from(top) + 1;
+        }
+        Self {
+            min,
+            width,
+            first,
+            bands,
+        }
+    }
+
+    fn get(&self, (x, z, band): (i8, i8, u8)) -> Option<usize> {
+        if band > self.bands || x < self.min.0 || z < self.min.1 {
+            return None;
+        }
+        let col = usize::from(x.abs_diff(self.min.0));
+        if col >= self.width {
+            return None;
+        }
+        let row = usize::from(z.abs_diff(self.min.1));
+        let &(base, top) = self.first.get(row * self.width + col)?;
+        (base != u32::MAX && band <= top).then(|| base as usize + usize::from(band))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ruin {
     pub stuff: Stuff,
     pub parts: Vec<Part>,
-    index: BTreeMap<(i8, i8, u8), usize>,
-    walls: BTreeMap<WallEdge, WallKind>,
+    index: Arc<Stacks>,
+    /// Damage and support chains use the editable bays. Only incoming
+    /// impacts and the rendered fragments cross the curved frontage.
+    pub frontage: Option<crate::Frontage>,
+    walls: Arc<BTreeMap<WallEdge, WallKind>>,
+    upper: Vec<Arc<crate::storeys::StoreyPlan>>,
     /// The height of the lowest floor, half a storey, and how thick walls are.
     pub floor: f32,
     pub half_rise: f32,
@@ -212,8 +285,10 @@ impl Ruin {
         let mut out = Self {
             stuff,
             parts: Vec::new(),
-            index: BTreeMap::new(),
-            walls: bp.walls.clone(),
+            index: Arc::new(Stacks::new(bp, bands)),
+            frontage: bp.frontage.as_deref().copied(),
+            walls: Arc::new(bp.walls.clone()),
+            upper: bp.upper.clone(),
             floor: style.floor_height,
             half_rise,
             thick: style.wall_thickness.max(0.2),
@@ -225,7 +300,7 @@ impl Ruin {
                 Stuff::Ashlar => 26_000.,
             },
         };
-        for (&(x, z), &room) in &bp.cells {
+        for &(x, z) in bp.projected_cells() {
             let edges = [
                 WallEdge::north(x, z),
                 WallEdge::south(x, z),
@@ -234,24 +309,47 @@ impl Ruin {
             ];
             // Every wall has a room on either side, or the open air, where
             // nobody else counts it.
-            let wall: f32 = edges
-                .iter()
-                .filter_map(|e| {
-                    let full = match bp.walls.get(e)? {
-                        WallKind::Solid => 1.,
-                        WallKind::Window => 0.7,
-                        WallKind::Doorway | WallKind::Arch => 0.45,
-                    };
-                    let shared = e.neighbors().iter().all(|c| bp.cells.contains_key(c));
-                    Some(if shared { full * 0.5 } else { full })
-                })
-                .sum();
-            // Posts carry a porch.
-            let porch = room == RoomKind::Porch;
-            let bears = wall > 0. || porch;
+            let weight = |level: u8| -> f32 {
+                edges
+                    .iter()
+                    .filter_map(|e| {
+                        let walls = if level == 0 {
+                            &bp.walls
+                        } else {
+                            &bp.upper[usize::from(level - 1)].walls
+                        };
+                        let full = match walls.get(e)? {
+                            WallKind::Solid => 1.,
+                            WallKind::Window => 0.7,
+                            WallKind::Doorway | WallKind::Arch => 0.45,
+                        };
+                        let shared = e
+                            .neighbors()
+                            .iter()
+                            .all(|c| bp.level_cells(level).contains_key(c));
+                        Some(if shared { full * 0.5 } else { full })
+                    })
+                    .sum()
+            };
+            // Stop at the local roof, including each setback. No walls,
+            // rubble or fuel are created in the air above a lower wing.
+            let mut wall = weight(0);
             for band in 0..=bands {
-                let roof = band == bands;
-                let floor_here = band % 2 == 0 && !roof && !(hollow && band > 0);
+                if out.index.get((x, z, band)).is_none() {
+                    break;
+                }
+                let kind = bp.level_cells(band / 2).get(&(x, z));
+                let deck = !bp.upper.is_empty()
+                    && band >= 2
+                    && band < bands
+                    && kind == Some(&RoomKind::Porch);
+                let roof = !deck && (band == bands || out.index.get((x, z, band + 1)).is_none());
+                if band > 0 && !roof && band % 2 == 0 && !bp.upper.is_empty() {
+                    wall = weight(band / 2);
+                }
+                let porch = kind.is_none() || kind == Some(&RoomKind::Porch);
+                let bears = wall > 0. || porch;
+                let floor_here = kind.is_some() && band % 2 == 0 && !roof && !(hollow && band > 0);
                 let sort = if roof {
                     Sort::Roof
                 } else if bears {
@@ -260,7 +358,7 @@ impl Ruin {
                     Sort::Room
                 };
                 // Storeys go up over the porch as well, but its own part is open.
-                let wall = if porch && band < 2 {
+                let wall = if porch && (band < 2 || !bp.upper.is_empty()) {
                     wall.max(0.25)
                 } else {
                     wall
@@ -278,11 +376,11 @@ impl Ruin {
                 let (i, j) = (i64::from(x), i64::from(z));
                 let jit = |salt: u64| (mix(bp.seed, i * 31 + k, j, salt) - 0.5) * 2.;
                 let y = if roof {
-                    out.top() + 0.55
+                    out.floor + f32::from(band) * half_rise - BETWEEN + 0.55
                 } else {
                     out.floor + (f32::from(band) + 0.5) * half_rise + jit(0x43) * 0.16
                 };
-                out.index.insert((x, z, band), out.parts.len());
+                debug_assert_eq!(out.index.get((x, z, band)), Some(out.parts.len()));
                 out.parts.push(Part {
                     cell: (x, z),
                     band,
@@ -320,7 +418,7 @@ impl Ruin {
     }
 
     pub fn part(&self, x: i8, z: i8, band: u8) -> Option<&Part> {
-        self.index.get(&(x, z, band)).map(|&i| &self.parts[i])
+        self.index.get((x, z, band)).map(|i| &self.parts[i])
     }
 
     /// Whether anything of it is gone, burnt or on fire.
@@ -389,44 +487,47 @@ impl Ruin {
                     i8::try_from(z + dz).ok()?,
                     u8::try_from(k + dk).ok()?,
                 );
-                let &i = self.index.get(&c)?;
+                let i = self.index.get(c)?;
                 Some((i, self.parts[i].heart))
             })
     }
 
     /// The hearts of all parts next to one, whose borders it has.
     pub fn beside(&self, i: usize) -> Vec<usize> {
+        self.neighbours(i).collect()
+    }
+
+    /// Same order as beside, without a temporary vector for every flame.
+    pub fn neighbours(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
         let p = &self.parts[i];
         let (x, z) = (i32::from(p.cell.0), i32::from(p.cell.1));
         self.around(x, z, i32::from(p.band), 1)
             .map(|n| n.0)
-            .filter(|n| *n != i)
-            .collect()
+            .filter(move |n| *n != i)
     }
 
-    fn sides(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+    fn sides(&self, i: usize) -> impl Iterator<Item = usize> + Clone + '_ {
         let p = self.parts[i];
         [(1, 0), (-1, 0), (0, 1), (0, -1)]
             .into_iter()
             .filter_map(move |(dx, dz)| {
                 self.index
-                    .get(&(p.cell.0 + dx, p.cell.1 + dz, p.band))
-                    .copied()
+                    .get((p.cell.0.checked_add(dx)?, p.cell.1.checked_add(dz)?, p.band))
             })
     }
 
     fn over(&self, i: usize, by: i8) -> Option<usize> {
         let p = &self.parts[i];
         let band = p.band.checked_add_signed(by)?;
-        self.index.get(&(p.cell.0, p.cell.1, band)).copied()
+        self.index.get((p.cell.0, p.cell.1, band))
     }
 
     /// How many metres sideways it is from each part to one that stands on
     /// something, or nothing where that is too far.
     fn chains(&self, most: u8) -> Vec<Option<u8>> {
         let mut far: Vec<Option<u8>> = vec![None; self.parts.len()];
+        let mut next = VecDeque::new();
         for band in 0..=self.bands {
-            let mut next = VecDeque::new();
             for (i, p) in self.parts.iter().enumerate() {
                 if p.band != band || !p.stands() {
                     continue;
@@ -478,9 +579,10 @@ impl Ruin {
                 }
                 continue;
             }
-            let on: Vec<usize> = self.sides(i).filter(|&j| far[j] == Some(d - 1)).collect();
-            for &j in &on {
-                load[j] += all / on.len() as f32;
+            let on = self.sides(i).filter(|&j| far[j] == Some(d - 1));
+            let count = on.clone().count();
+            for j in on {
+                load[j] += all / count as f32;
             }
         }
         load
@@ -535,7 +637,7 @@ impl Ruin {
             let mut from = p.heart.y;
             let mut force = 0.;
             for band in (0..p.band).rev() {
-                let Some(&b) = self.index.get(&(p.cell.0, p.cell.1, band)) else {
+                let Some(b) = self.index.get((p.cell.0, p.cell.1, band)) else {
                     break;
                 };
                 let y = self.floor + f32::from(band) * self.half_rise;
@@ -565,26 +667,27 @@ impl Ruin {
     /// Whole pieces whose weight lies beside what they stand on tip over.
     fn leaning(&self, far: &[Option<u8>]) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
+        let mut all = Vec::new();
+        let mut seen = vec![false; self.parts.len()];
         for band in 1..=self.bands {
-            let mut seen = vec![false; self.parts.len()];
+            seen.fill(false);
             for start in 0..self.parts.len() {
                 let up = |i: usize| self.parts[i].band >= band && far[i].is_some();
                 if seen[start] || !up(start) {
                     continue;
                 }
                 seen[start] = true;
-                let mut all = vec![start];
+                all.clear();
+                all.push(start);
                 let mut k = 0;
                 while k < all.len() {
                     let i = all[k];
                     k += 1;
-                    let near: Vec<usize> = self
-                        .sides(i)
-                        .chain(self.over(i, 1))
-                        .chain(self.over(i, -1))
-                        .filter(|&j| up(j) && !seen[j])
-                        .collect();
+                    let near = self.sides(i).chain(self.over(i, 1)).chain(self.over(i, -1));
                     for j in near {
+                        if !up(j) || seen[j] {
+                            continue;
+                        }
                         seen[j] = true;
                         all.push(j);
                     }
@@ -608,7 +711,7 @@ impl Ruin {
                     || mid.z < low.z - edge
                     || mid.z > high.z + edge
                 {
-                    out.extend(all);
+                    out.extend(all.iter().copied());
                 }
             }
         }
@@ -633,7 +736,7 @@ impl Ruin {
             let cell = i8::try_from(c.0).ok().zip(i8::try_from(c.1).ok());
             let part = cell
                 .filter(|_| p.y > self.floor - 0.3 && p.y < self.top() + 2.2)
-                .and_then(|c| self.index.get(&(c.0, c.1, self.band_at(p.y))).copied());
+                .and_then(|c| self.index.get((c.0, c.1, self.band_at(p.y))));
             if let Some(i) = part.filter(|&i| self.parts[i].stands()) {
                 let q = self.parts[i];
                 let costs = match q.sort {
@@ -788,7 +891,7 @@ impl Ruin {
                 continue;
             }
             let from = self.parts[i].heart;
-            for j in self.beside(i) {
+            for j in self.neighbours(i) {
                 let q = &self.parts[j];
                 let d = q.heart - from;
                 let up = d.normalize().y;
@@ -854,7 +957,7 @@ impl Ruin {
         );
         let top = self.band_at(p.y);
         (0..=top.min(self.bands - 1)).rev().find_map(|band| {
-            let q = &self.parts[*self.index.get(&(cell.0, cell.1, band))?];
+            let q = &self.parts[self.index.get((cell.0, cell.1, band))?];
             let y = self.floor + f32::from(band) * self.half_rise;
             (band % 2 == 0 && q.stands() && y <= p.y + 0.05).then_some(y)
         })
@@ -891,11 +994,20 @@ impl Ruin {
 
     /// Whether a piece of wall is still up at the height of a band.
     pub fn stands_at(&self, edge: WallEdge, band: u8) -> bool {
-        self.walls.contains_key(&edge)
+        self.walls_at(band / 2).contains_key(&edge)
             && edge.neighbors().iter().any(|c| {
                 self.part(c.0, c.1, band)
                     .is_some_and(|p| p.stands() && p.sort == Sort::Wall)
             })
+    }
+
+    fn walls_at(&self, k: u8) -> &BTreeMap<WallEdge, WallKind> {
+        if k > 0
+            && let Some(up) = self.upper.get(usize::from(k - 1))
+        {
+            return &up.walls;
+        }
+        &self.walls
     }
 
     /// Blocks of wall as they stood: the middle, half of each side, and
@@ -903,31 +1015,38 @@ impl Ruin {
     pub fn blocks(&self) -> Vec<(Vec3, Vec3)> {
         let mut out = Vec::new();
         let t = self.thick * 0.5 - 0.035;
-        for (e, kind) in &self.walls {
-            for band in 0..self.bands {
-                let y0 = self.floor + f32::from(band) * self.half_rise;
-                let y1 = (y0 + self.half_rise).min(self.top());
-                let low = band % 2 == 0;
-                // Beside doors and windows, under sills and over lintels.
-                let spans: &[(f32, f32)] = match (kind, low) {
-                    (WallKind::Solid, _) => &[(0., 1.)],
-                    (WallKind::Window, true) => &[(0., 1.)],
-                    _ => &[(0., 0.12), (0.88, 1.)],
-                };
-                let y1 = if *kind == WallKind::Window && low {
-                    y0 + 0.75
-                } else {
-                    y1
-                };
-                for &(a, b) in spans {
-                    let (m, h) = ((a + b) * 0.5, (b - a) * 0.5);
-                    let (x, z) = (f32::from(e.x), f32::from(e.z));
-                    let y = (y0 + y1) * 0.5;
-                    let hy = (y1 - y0) * 0.5;
-                    out.push(match e.axis {
-                        WallAxis::Horizontal => (Vec3::new(x + m, y, z), Vec3::new(h, hy, t)),
-                        WallAxis::Vertical => (Vec3::new(x, y, z + m), Vec3::new(t, hy, h)),
-                    });
+        for level in 0..=self.upper.len() as u8 {
+            let bands = if self.upper.is_empty() {
+                0..self.bands
+            } else {
+                level * 2..level * 2 + 2
+            };
+            for (e, kind) in self.walls_at(level) {
+                for band in bands.clone() {
+                    let y0 = self.floor + f32::from(band) * self.half_rise;
+                    let y1 = (y0 + self.half_rise).min(self.top());
+                    let low = band % 2 == 0;
+                    // Beside doors and windows, under sills and over lintels.
+                    let spans: &[(f32, f32)] = match (kind, low) {
+                        (WallKind::Solid, _) => &[(0., 1.)],
+                        (WallKind::Window, true) => &[(0., 1.)],
+                        _ => &[(0., 0.12), (0.88, 1.)],
+                    };
+                    let y1 = if *kind == WallKind::Window && low {
+                        y0 + 0.75
+                    } else {
+                        y1
+                    };
+                    for &(a, b) in spans {
+                        let (m, h) = ((a + b) * 0.5, (b - a) * 0.5);
+                        let (x, z) = (f32::from(e.x), f32::from(e.z));
+                        let y = (y0 + y1) * 0.5;
+                        let hy = (y1 - y0) * 0.5;
+                        out.push(match e.axis {
+                            WallAxis::Horizontal => (Vec3::new(x + m, y, z), Vec3::new(h, hy, t)),
+                            WallAxis::Vertical => (Vec3::new(x, y, z + m), Vec3::new(t, hy, h)),
+                        });
+                    }
                 }
             }
         }

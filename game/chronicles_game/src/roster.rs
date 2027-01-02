@@ -30,6 +30,7 @@ use std::sync::{OnceLock, RwLock};
 /// Default resident count in a freshly generated procedural world
 /// (1 player character + 15 autonomous living NPCs).
 pub const DEFAULT_PROCEDURAL_NPCS: usize = 16;
+pub(super) const LOCAL_CAPACITY: usize = 32;
 
 /// Autonomous daily vocation assigned to each procedural resident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1031,7 +1032,7 @@ pub(super) fn add_new_npc(
     if !roster.procedural {
         return Err("Mode --debug-001 memakai 3 warga tetap");
     }
-    if roster.entries.len() >= 32 {
+    if roster.entries.len() >= LOCAL_CAPACITY {
         return Err("Populasi lokal sudah penuh (32 warga)");
     }
     let existing: BTreeSet<_> = folk.minds_slice().iter().cloned().collect();
@@ -1181,7 +1182,12 @@ pub(super) fn join(
         .filter_map(|e| engine.world().spatial_state(&e.id))
         .map(|s| (s.position().x, s.position().z))
         .collect();
-    let spawn = nearest_open_min(&control.area, at, &taken, 10);
+    // A traveller can be at a real camp outside the town navigation grid.
+    let spawn = if !control.area.bounds.contains(at) && planet::bounds().open(at) {
+        at
+    } else {
+        nearest_open_min(&control.area, at, &taken, 10)
+    };
     engine
         .execute(SimulationCommand::AddCharacter(Character {
             id: id.clone(),

@@ -66,6 +66,7 @@ mod cries;
 mod foresee;
 mod gift;
 pub(crate) mod guard;
+mod recruit;
 mod chat;
 pub(crate) mod cinematic;
 pub(crate) mod duel;
@@ -102,7 +103,7 @@ pub(super) use together::{Pair, Role, Together, footing};
 pub(super) use voice::Engine;
 
 /// How near, in metres, someone must stand to be spoken to.
-const REACH: f32 = 2.2;
+pub(crate) const REACH: f32 = 2.2;
 /// Seconds to wait for the first words once the local voice has the line,
 /// before the mind answers alone.
 const HEARING: f32 = 6.;
@@ -2055,6 +2056,7 @@ fn spot(engine: &SimulationEngine, index: usize) -> Option<Vec2> {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system parameters
 fn approach(
     keys: Res<ButtonInput<KeyCode>>,
+    view: Option<Res<crate::viewpoint::View>>,
     mut talk: ResMut<Talk>,
     mut folk: ResMut<folk::Folk>,
     control: Res<direct::Control>,
@@ -2099,6 +2101,9 @@ fn approach(
     let me = player.index;
     talk.near = None;
     if editor.open
+        || view
+            .as_deref()
+            .is_some_and(crate::viewpoint::View::surveying)
         || control.aim.is_some()
         || control.rides.is_some()
         || control.pending.is_some()
@@ -2116,13 +2121,16 @@ fn approach(
         .filter(|&i| i != me)
         .filter(|&i| {
             let id = direct::actor(i);
+            if folk.company.level(&id).is_some() {
+                return false;
+            }
             if folk.society.outlaw(folk.mind(i)) {
                 // They come over by themselves, and not for a chat.
                 false
             } else if identity::alive(engine, &id) {
-                (!ailing.lies(i) || ailing.needs(i))
+                (!ailing.lies(i) || ailing.needs(i) && ailing::reachable(&control, engine, me, i))
                     && !ailing.dying(i)
-                    && ailing.tends(i).is_none()
+                    && !ailing.helps(i)
                     && ailing.tends(me).is_none()
             } else {
                 let buried = folk
@@ -3589,6 +3597,10 @@ fn converse(
                                 journal.as_deref_mut(), residents.as_deref(), sim_session.as_deref_mut(),
                                 control.as_deref(), village.as_deref(),
                             ))
+                                .or_else(|| recruit::answer(
+                                    &line, who, &mut folk, &mut sim_session.as_deref_mut()?.0,
+                                    control.as_deref()?, ailing.busy(who[1]) || together.busy(who[1]),
+                                ))
                                 .or_else(|| guard::answer(&mut folk, who, &line))
                                 .or_else(|| healer::answer(&mut folk, sim_session.as_deref_mut()?, who, &line))
                         }).flatten();
@@ -5511,6 +5523,29 @@ mod tests {
         app.world_mut().resource_mut::<Talk>().typed.push(Typed::Hostile(HostileAction::Part));
         frame(&mut app, 16);
         assert!(tie(&app) < Tie::Smitten);
+    }
+
+    #[test]
+    fn automatic_greetings_wait_for_the_survey_camera_to_return() {
+        use crate::tests::keys;
+        use KeyCode::*;
+        let mut app = village();
+        app.add_plugins(crate::viewpoint::flight::DebugFlight);
+        keys(&mut app, &[ControlLeft, F10], 16);
+        for _ in 0..350 {
+            frame(&mut app, 100);
+        }
+        let talk = app.world().resource::<Talk>();
+        assert!(talk.session.is_none() && talk.caller.is_none());
+        assert!(app.world().resource::<crate::viewpoint::View>().surveying());
+        keys(&mut app, &[Escape], 16);
+        for _ in 0..1600 {
+            frame(&mut app, 100);
+            if app.world().resource::<Talk>().session.is_some() {
+                return;
+            }
+        }
+        panic!("greetings should resume after leaving flight");
     }
 
     /// Nobody touches Enter: she walks up and begins to talk.

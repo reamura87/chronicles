@@ -103,6 +103,7 @@ pub(super) fn show(
     village: Res<super::Village>,
     control: Res<direct::Control>,
     rig: Option<Res<CameraRig>>,
+    view: Option<Res<viewpoint::View>>,
     mats: Option<Res<Materials>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut places: Query<&mut Transform>,
@@ -110,8 +111,13 @@ pub(super) fn show(
     let Some(mats) = mats else { return };
     // A world without a town has nobody who would have cleared the land.
     // Whoever comes near another place finds it standing.
-    let here = rig.map_or(IVec2::ZERO, |r| {
-        control.global(r.target.x.round() as i32, r.target.z.round() as i32)
+    let control = viewpoint::View::render_land(view.as_deref(), &control);
+    let lens = view
+        .as_deref()
+        .and_then(viewpoint::View::flight_eye)
+        .or_else(|| rig.as_deref().map(|r| r.target));
+    let here = lens.map_or(IVec2::ZERO, |p| {
+        control.global(p.x.round() as i32, p.z.round() as i32)
     });
     let now = village.town.as_ref().and_then(|_| country::soon(here));
     let same = match (&abroad.of, &now) {

@@ -51,7 +51,7 @@ impl Crop {
     }
 
     /// Below this it does not grow, in degrees.
-    fn least_warmth(self) -> f32 {
+    pub fn least_warmth(self) -> f32 {
         match self {
             Self::Grain | Self::Cabbage => 4.,
             Self::Flax => 6.,
@@ -67,7 +67,7 @@ const THIRST: u8 = 30;
 /// Weeds come so many hours after the hoe.
 const WEEDS: u16 = 26;
 /// Soil that was never sown.
-const FRESH: u8 = 70;
+pub const FRESH: u8 = 70;
 /// How far a hand and a hoe reach, in decimetres.
 pub const REACH: i32 = 18;
 /// Seeds of each kind in every household to begin with.
@@ -253,6 +253,12 @@ impl FarmLedger {
     /// Let everything grow up to `hour`. `sky` tells how warm it is and
     /// whether it rains; it is asked once.
     pub fn grow(&mut self, hour: u64, sky: impl FnOnce() -> (f32, bool)) {
+        let sky = std::cell::LazyCell::new(sky);
+        self.grow_fields(hour, |_| *sky);
+    }
+
+    /// Local weather is sampled only once per bed when a new hour begins.
+    pub fn grow_fields(&mut self, hour: u64, mut sky: impl FnMut((i32,i32)) -> (f32,bool)) {
         if self.beds.is_empty() || self.hour == 0 || hour < self.hour {
             self.hour = hour;
             return;
@@ -262,8 +268,8 @@ impl FarmLedger {
         if hours == 0 {
             return;
         }
-        let (warmth, rain) = sky();
         for bed in &mut self.beds {
+            let (warmth, rain) = sky((bed.x,bed.z));
             for _ in 0..hours {
                 bed.hour(warmth, rain);
             }

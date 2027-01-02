@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 
 const HEARTH: GroundPoint = GroundPoint { x: 0, z: -26 };
 const NEAR: i64 = 20; // decimetres, inside the circle of seats
-const FAR: i64 = 2 * NEAR;
+pub(crate) const FAR: i64 = 2 * NEAR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -207,13 +207,23 @@ pub(crate) fn dress(i: usize, cast: &figure::Cast, edits: &mut studio::Edits) ->
 #[derive(Default)]
 pub(crate) struct Roofs {
     cells: Vec<(i32, i32)>,
+    inclined: std::collections::BTreeMap<(i32, i32), Vec<RoofPlan>>,
     pub shelters: Vec<GroundPoint>,
+}
+
+#[derive(Clone, Copy)]
+struct RoofPlan {
+    anchor: GroundPoint,
+    bearing: chronicles_build::Bearing,
+    frontage: Option<chronicles_build::Frontage>,
+    mask: [u32; chronicles_build::MAX_GRID as usize],
 }
 
 impl Roofs {
     pub fn rebuild(&mut self, ledger: &chronicles_build::VillageLedger) {
         self.cells.clear();
         self.shelters.clear();
+        self.inclined.clear();
         for record in ledger.buildings.values() {
             if !record.is_complete() || record.scorched() {
                 continue;
@@ -221,6 +231,28 @@ impl Roofs {
             let bp = &record.blueprint;
             if let Some(p) = bp.primary_interior_point() {
                 self.shelters.push(p);
+            }
+            if bp.shaped()
+                && let Some(rect) = bp.footprint_rect(0)
+            {
+                let mut mask = [0u32; chronicles_build::MAX_GRID as usize];
+                for (&(x, z), room) in &bp.cells {
+                    if room.is_indoor() {
+                        mask[z as usize] |= 1u32 << x;
+                    }
+                }
+                let plan = RoofPlan {
+                    anchor: bp.origin,
+                    bearing: bp.bearing,
+                    frontage: bp.frontage.as_deref().copied(),
+                    mask,
+                };
+                for x in rect.min.x.div_euclid(160)..=rect.max.x.div_euclid(160) {
+                    for z in rect.min.z.div_euclid(160)..=rect.max.z.div_euclid(160) {
+                        self.inclined.entry((x, z)).or_default().push(plan);
+                    }
+                }
+                continue;
             }
             for (&(x, z), room) in &bp.cells {
                 if room.is_indoor() {
@@ -235,6 +267,25 @@ impl Roofs {
     }
 
     pub fn covers(&self, p: GroundPoint) -> bool {
+        if !self.inclined.is_empty()
+            && self
+                .inclined
+                .get(&(p.x.div_euclid(160), p.z.div_euclid(160)))
+                .is_some_and(|plans| {
+                    plans.iter().any(|r| {
+                        let (x, z) = r.frontage.as_ref().map_or_else(
+                            || r.bearing.cell(r.anchor, p),
+                            |f| f.cell(r.bearing, r.anchor, p),
+                        );
+                        let side = i32::from(chronicles_build::MAX_GRID);
+                        (0..side).contains(&x)
+                            && (0..side).contains(&z)
+                            && r.mask[z as usize] & (1u32 << x) != 0
+                    })
+                })
+        {
+            return true;
+        }
         let mut first = self.cells.partition_point(|&(z, _)| z <= p.z - 10);
         while let Some(&(z, _)) = self.cells.get(first) {
             if z > p.z {

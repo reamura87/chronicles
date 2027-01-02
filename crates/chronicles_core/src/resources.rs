@@ -235,6 +235,10 @@ impl ResourceLedger {
         self.sites.get(&at.x).and_then(|row| row.get(&at.z)).copied().unwrap_or_default()
     }
 
+    pub(crate) fn unload_food(&mut self, owner: &CharacterId, quantity:u32) -> bool {
+        quantity == 0 || self.bags.get_mut(owner).is_some_and(|bag| bag.take(ResourceKind::Food,quantity).is_ok())
+    }
+
     /// Meals from the owner's own ground. False if their bag is full.
     pub(crate) fn reap(&mut self, owner: &CharacterId, meals: u32) -> bool {
         let mut bag = self.carried(owner);
@@ -336,6 +340,45 @@ impl WorldState {
             return Ok(Some(ProvisionPlan::UseBag { kind, target_level: goal.target_level }));
         }
         Ok(Some(ProvisionPlan::Visit(goal)))
+    }
+
+    /// Move only the assigned haul. Check both bags and positions before
+    /// changing either inventory, including food consumed during the trip.
+    pub fn pass_haul(
+        &mut self,
+        from: &CharacterId,
+        to: &CharacterId,
+        materials: crate::harvest::load::Load,
+        food: u32,
+        reach: u32,
+    ) -> bool {
+        let position = |id: &CharacterId| {
+            self.character_life(id).ok()?.is_alive().then_some(self.spatial_state(id)?.position())
+        };
+        let Some((a, b)) = position(from).zip(position(to)) else { return false };
+        if from == to || a.distance_squared(b) > i128::from(reach).pow(2) {
+            return false;
+        }
+        let held = self.harvest.load(from);
+        let other = self.harvest.load(to);
+        let mut left = self.resources.carried(from);
+        let mut right = self.resources.carried(to);
+        if materials.least(held) != materials
+            || other.each().into_iter().zip(materials.each()).any(|(n, m)| n.checked_add(m).is_none())
+            || left.take(ResourceKind::Food, food).is_err()
+            || right.add(ResourceKind::Food, food).is_err()
+        {
+            return false;
+        }
+        if food > 0 {
+            self.resources.bags.insert(from.clone(), left);
+            self.resources.bags.insert(to.clone(), right);
+        }
+        if !materials.is_empty() {
+            self.harvest.keep(from, held.less(materials));
+            self.harvest.keep(to, other.plus(materials));
+        }
+        true
     }
 
     fn require_resource_owner(&self, id: &CharacterId) -> Result<(), ResourceError> {

@@ -77,6 +77,9 @@ impl TryFrom<EngineCheckpoint> for SimulationEngine {
         if world.spatial.keys().any(|id| !world.characters.contains_key(id)) {
             return Err("orphaned spatial state");
         }
+        if wildlife.pastures.iter().any(|(&id, pen)| !pen.valid(id)) {
+            return Err("invalid livestock yard");
+        }
         if !world.harvest_valid() {return Err("invalid harvested material balances");}
         let mut scheduler = LifeCourseScheduler::default();
         let mut seen = std::collections::BTreeSet::new();
@@ -170,6 +173,22 @@ impl SimulationEngine {
         self.world.farm.grow(hour, sky);
     }
 
+    pub fn grow_fields(&mut self, sky: impl FnMut((i32,i32)) -> (f32,bool)) {
+        if !self.is_paused() {
+            let hour = self.tick() * 24 / u64::from(self.ticks_per_day()) + 1;
+            self.world.farm.grow_fields(hour, sky);
+        }
+    }
+
+    pub fn issue_food(&mut self, building: u64, requested: u32) -> u32 {
+        if self.is_paused() { return 0; }
+        self.world.issue_food(building, requested)
+    }
+
+    pub(crate) fn tend_livestock(&mut self, who: &chronicles_ids::CharacterId, feed: u32, meals: u32) -> bool {
+        !self.is_paused() && self.world.tend_livestock(who,feed,meals)
+    }
+
     /// See [`chronicles_core::WorldState::use_bandage`].
     pub fn use_bandage(&mut self, actor: &chronicles_ids::CharacterId) -> bool {
         !self.is_paused() && self.world.use_bandage(actor)
@@ -205,6 +224,32 @@ impl SimulationEngine {
         if self.is_paused() { return None; }
         let now = self.tick();
         self.world.pick(actor, patch, now, now.saturating_add(rest))
+    }
+
+    pub(crate) fn give_ore(&mut self,from:&chronicles_ids::CharacterId,to:&chronicles_ids::CharacterId,node:chronicles_core::harvest::NodeId,reach:u32)->bool {
+        !self.is_paused() && self.world.give_ore(from,to,node,reach)
+    }
+
+    pub(crate) fn store_haul(&mut self, who:&chronicles_ids::CharacterId,place:chronicles_core::harvest::warehouse::Warehouse,
+        stock:chronicles_core::harvest::warehouse::Stock,ore:Option<chronicles_core::harvest::NodeId>)->bool{
+        !self.is_paused() && self.world.store_haul(who,place,stock,ore)
+    }
+
+    pub fn take_stock(&mut self, who:&chronicles_ids::CharacterId,place:chronicles_core::harvest::warehouse::Warehouse,
+        want:Option<chronicles_core::harvest::load::Load>)->Option<chronicles_core::harvest::warehouse::Stock>{
+        if self.is_paused(){return None;}
+        self.world.take_stock(who,place,want)
+    }
+
+    pub(crate) fn pack_fruit(&mut self, actor: &chronicles_ids::CharacterId,
+        patch: chronicles_core::harvest::load::Patch, rest: u64) -> bool {
+        let now = self.tick();
+        !self.is_paused() && self.world.pack_fruit(actor, patch, now, now.saturating_add(rest))
+    }
+
+    pub(crate) fn pass_haul(&mut self, from: &chronicles_ids::CharacterId, to: &chronicles_ids::CharacterId,
+        materials: chronicles_core::harvest::load::Load, food: u32, reach: u32) -> bool {
+        !self.is_paused() && self.world.pass_haul(from, to, materials, food, reach)
     }
 
     /// Spend one piece of carried wood, only on a running clock.

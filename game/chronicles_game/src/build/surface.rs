@@ -669,10 +669,10 @@ fn pictures(size: usize) -> [Image; 2] {
     ]
 }
 
-pub(super) type Masonry = ExtendedMaterial<StandardMaterial, Skin>;
+pub(crate) type Masonry = ExtendedMaterial<StandardMaterial, Skin>;
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
-pub(super) struct Skin {
+pub(crate) struct Skin {
     #[uniform(100)]
     pub weather: Vec4,
     #[uniform(101)]

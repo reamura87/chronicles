@@ -66,7 +66,18 @@ pub(super) fn furnish(k: &mut Kit, site: &Site) {
         } else {
             Vec3::ZERO
         };
-        k.stand(at + aside, x.facing.yaw());
+        // Project the anchor and facing together. Rigid furniture must
+        // not fold at a bend in the street.
+        let mut at = at + aside;
+        let mut yaw = x.facing.yaw();
+        if site.bp.frontage.is_some() {
+            let p = super::shape(site.bp, at.xz());
+            let (sin, cos) = yaw.sin_cos();
+            let axis = super::shape(site.bp, at.xz() + Vec2::new(sin, cos) * 0.5) - p;
+            at = Vec3::new(p.x, at.y, p.y);
+            yaw = axis.x.atan2(axis.y);
+        }
+        k.stand(at, yaw);
         let mut r = Room {
             k,
             taste,
@@ -96,17 +107,18 @@ pub(super) fn furnish(k: &mut Kit, site: &Site) {
 
 /// Where the fire and the lamps of a house are, above its floor.
 pub(super) fn lights(bp: &chronicles_build::Blueprint) -> Vec<(Vec3, bool)> {
-    let mut out: Vec<_> = bp
-        .fixtures
-        .iter()
-        .filter_map(|x| {
+    let mut out: Vec<_> = std::iter::once(&bp.fixtures)
+        .chain(bp.upper.iter().map(|floor| &floor.fixtures))
+        .enumerate()
+        .flat_map(|(i, fixtures)| fixtures.iter().map(move |item| (i, item)))
+        .filter_map(|(i, x)| {
             let fire = x.kind == FixtureKind::Hearth;
             let at = v(
                 f32::from(x.cell.0) + 0.5,
                 if fire { 0.62 } else { 1.35 },
                 f32::from(x.cell.1) + 0.5,
             );
-            let at = at + if fire { Vec3::ZERO } else { LAMP };
+            let at = at + Vec3::Y * (bp.rise() * i as f32) + if fire { Vec3::ZERO } else { LAMP };
             (fire || x.kind == FixtureKind::Lamp).then_some((at, fire))
         })
         .collect();
@@ -1530,12 +1542,31 @@ fn chimney(k: &mut Kit, site: &Site, x: &Fixture) {
         };
         at = v(f32::from(h.cell.0) + 0.5, 0., f32::from(h.cell.1) + 0.5) + back * 0.30;
     }
-    let high = f
-        .wings
+    // A chimney over a low wing ends at its own roof, even if a taller
+    // part of the house stands next to it.
+    let was = k.up.0;
+    let cell = (at.x.floor() as i8, at.z.floor() as i8);
+    let cover = site
+        .bp
+        .upper
         .iter()
-        .map(|w| f.ridge(w)[0].y)
-        .fold(f.plate, f32::max)
-        .max(f.plate + 0.5);
+        .take_while(|up| up.cells.contains_key(&cell))
+        .count();
+    let setback = cover < site.bp.upper.len();
+    if setback {
+        k.up.0 = site.bp.rise() * cover as f32;
+    }
+    let high = if setback {
+        f.plate + chronicles_build::storeys::BETWEEN
+    } else if f.joined && !f.flat {
+        f.plate + f.lift + f.deep(at.x, at.z) * f.pitch.tan()
+    } else {
+        f.wings
+            .iter()
+            .map(|w| f.ridge(w)[0].y)
+            .fold(f.plate, f32::max)
+            .max(f.plate + 0.5)
+    };
     let top = high + 0.62;
     let low = if f.ceiling { f.plate } else { f.plate + 0.45 };
     let (s, tint) = match f.make {
@@ -1578,4 +1609,5 @@ fn chimney(k: &mut Kit, site: &Site, x: &Fixture) {
             Vec3::splat(0.9),
         );
     }
+    k.up.0 = was;
 }

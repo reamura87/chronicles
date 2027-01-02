@@ -125,6 +125,7 @@ fn refusal(lang: Lang, reason: Refusal) -> &'static str {
 // a new one. All requests go through the same path as typed speech.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
+    Company(chronicles_sim::company::Order),
     Directions,
     Quote,
     Cancel,
@@ -149,6 +150,7 @@ impl Action {
 
     pub(super) fn phrase(self, lang: Lang) -> Option<&'static str> {
         match self {
+            Self::Company(order) => Some(recruit::phrase(order, lang)),
             Self::Directions => Some(lang.pick("Show me your map", "Tunjukkan peta")),
             Self::Quote => Some(lang.pick("Buy map", "Beli peta")),
             Self::Confirm => Some(lang.pick("Confirm map purchase", "Setuju beli peta")),
@@ -173,6 +175,7 @@ pub(super) fn ready(s: &Session) -> bool {
 pub(super) struct Label(Action);
 
 pub(super) fn spawn(mut commands: Commands) {
+    use chronicles_sim::company::{Order,Role};
     use skin::{Ink, Tone};
     if bare() {
         return;
@@ -183,14 +186,19 @@ pub(super) fn spawn(mut commands: Commands) {
         Action::Cancel,
         Action::Confirm,
         Action::Trade,
-    ] {
+    ].into_iter().chain(recruit::ORDERS.map(Action::Company)) {
         // The work button occupies the first row of this column.
-        let top = if matches!(action, Action::Directions | Action::Cancel) {
-            54.
-        } else if action == Action::Trade {
-            134.
-        } else {
-            94.
+        let top = match action {
+            Action::Company(Order::Join | Order::Assign(Role::Companion | Role::Woodcutter)) => 14.,
+            Action::Company(Order::Assign(Role::Miner)) => 54.,
+            Action::Company(Order::Assign(Role::CaveMiner | Role::Farmer)) => 214.,
+            Action::Company(Order::Assign(Role::Herder)) => 254.,
+            Action::Company(Order::Assign(Role::Forager)) => 94.,
+            Action::Company(Order::Assign(Role::Settler | Role::Patrol)) => 134.,
+            Action::Company(Order::Assign(Role::Guard) | Order::Leave) => 174.,
+            Action::Directions | Action::Cancel | Action::Company(Order::Assign(Role::Builder)) => 54.,
+            Action::Trade => 134.,
+            _ => 94.,
         };
         commands
             .spawn((
@@ -202,7 +210,16 @@ pub(super) fn spawn(mut commands: Commands) {
                     position_type: PositionType::Absolute,
                     right: Val::Percent(4.),
                     top: Val::Percent(30.),
-                    margin: UiRect::top(Val::Px(top)),
+                    margin: UiRect {
+                        top: Val::Px(top),
+                        right: match action {
+                            Action::Company(Order::Assign(Role::Farmer | Role::Herder)) => Val::Px(180.),
+                            Action::Company(Order::Assign(role)) if role.works() || role == Role::Guard => Val::Px(340.),
+                            Action::Company(_) => Val::Px(180.),
+                            _ => Val::ZERO,
+                        },
+                        ..default()
+                    },
                     padding: UiRect::axes(Val::Px(12.), Val::Px(7.)),
                     ..default()
                 },
@@ -235,11 +252,15 @@ pub(super) fn show(
     let session = talk
         .session
         .as_ref()
-        .filter(|s| journal.is_some() && talk.film < 0.5 && blade.menu.is_none() && ready(s));
+        .filter(|s| talk.film < 0.5 && blade.menu.is_none() && ready(s));
     for (action, mut visibility) in &mut buttons {
         visibility.set_if_neq(
             if session.is_some_and(|s| {
                 action.applies(s)
+                    && match action {
+                        Action::Company(order) => recruit::visible(*order, &folk, s.partner),
+                        _ => journal.is_some(),
+                    }
                     && (*action != Action::Trade
                         || roster::with_active(|r| {
                             r.entries
@@ -262,6 +283,7 @@ pub(super) fn show(
     *previous = Some((lang, price));
     for (Label(action), mut text) in &mut labels {
         let label = match action {
+            Action::Company(order) => recruit::label(*order, lang),
             Action::Directions => lang.pick("Ask directions", "Minta petunjuk"),
             Action::Quote => lang.pick("See map offer", "Lihat tawaran peta"),
             Action::Cancel => lang.pick("Cancel", "Batal"),

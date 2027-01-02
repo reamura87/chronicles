@@ -1036,7 +1036,7 @@ fn greet(
 /// Short words for what no picture can say.
 fn tell(
     time: Res<Time>,
-    busy: Busy,
+    (busy, keys): (Busy, Res<ButtonInput<KeyCode>>),
     control: Option<Res<direct::Control>>,
     player: Res<market::Player>,
     mut said: Local<(String, f32)>,
@@ -1048,18 +1048,23 @@ fn tell(
     };
     let warning = control.as_deref().and_then(|c| c.wind.warning());
     let message = warning.unwrap_or(&player.feedback);
-    if message != said.0 {
+    // A shortcut in the stock readout contains '+' too. Keep the readout
+    // visible while inspecting it and let a second inspection show it again.
+    let stock = message.starts_with("Gudang");
+    let inspecting = stock && keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+        && keys.pressed(KeyCode::KeyE);
+    if message != said.0 || inspecting && keys.just_pressed(KeyCode::KeyE) {
         said.0.clear();
         said.0.push_str(message);
         // A gain has its picture, and the wheel shows the blows.
-        let plain = warning.is_some()
+        let plain = stock || warning.is_some()
             || !said.0.is_empty() && !said.0.contains('+') && !said.0.contains('/');
         said.1 = if plain { 3. } else { 0. };
         if plain && let Ok(mut t) = text.single_mut() {
             t.0.clone_from(&said.0);
         }
     }
-    said.1 = if warning.is_some() {
+    said.1 = if warning.is_some() || inspecting {
         1.
     } else {
         (said.1 - time.delta_secs()).max(0.)

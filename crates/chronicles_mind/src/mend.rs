@@ -4,6 +4,7 @@
 //! None of it is a wonder. A dressing closes one wound sooner and keeps it
 //! clean, sleep is worth some days of mending, and a healer sees to all of it
 //! at once for the wage of a day or two.
+use crate::body::FallState;
 use crate::lang::tokenize;
 use crate::era::Era;
 use crate::lang::Lang;
@@ -13,6 +14,9 @@ use crate::society::Society;
 use crate::soul::{Emotion, Need, Rank};
 use crate::work::{Trade, job};
 use chronicles_ids::CharacterId;
+
+/// Share still to heal after professional care.
+const DRESSED: f32 = 0.45;
 
 /// What a line has to do with being healed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,11 +98,14 @@ fn heals(p: &Person) -> bool {
 }
 
 impl Society {
+    pub fn is_healer(&self, who: &CharacterId) -> bool {
+        self.get(who)
+            .is_some_and(|p| p.alive() && !p.is_player && heals(p))
+    }
+
     /// Whoever of these has healing for a trade.
     pub fn healer(&self, among: &[CharacterId]) -> Option<CharacterId> {
-        let all = among.iter().filter_map(|id| self.get(id));
-        let mut able = all.filter(|p| p.alive() && !p.is_player && heals(p));
-        able.next().map(|p| p.id.clone())
+        among.iter().find(|id| self.is_healer(id)).cloned()
     }
 
     /// The same, but where nobody does it one of them takes it up: every
@@ -198,6 +205,32 @@ impl Society {
         Some((wage * (0.5 + 2.0 * need)).round().max(1.0) as u64)
     }
 
+    /// Emergency care only sets the broken leg. This is not a paid
+    /// consultation and does not treat unrelated wounds or diseases.
+    pub fn splint(&mut self, healer: &CharacterId, who: &CharacterId) -> bool {
+        if healer == who || !self.is_healer(healer) || self.condition(healer).faint {
+            return false;
+        }
+        let Some(i) = self.idx(who).filter(|&i| self.people[i].alive()) else {
+            return false;
+        };
+        let b = &mut self.people[i].body;
+        if b.fall != FallState::Stabilized {
+            return false;
+        }
+        let mut helped = false;
+        for w in b.wounds.iter_mut().filter(|w| w.fracture(&self.rules.body)) {
+            w.bound = true;
+            w.open *= DRESSED;
+            helped = true;
+        }
+        if helped {
+            self.wake_from_fall(who);
+            self.regains(who, 1.0);
+        }
+        helped
+    }
+
     /// A healer sees to everything that is the matter with somebody.
     pub fn treat(&mut self, who: &CharacterId) {
         let Some(p) = self.get_mut(who).filter(|p| p.alive()) else {
@@ -206,7 +239,7 @@ impl Society {
         let b = &mut p.body;
         for w in &mut b.wounds {
             w.bound = true;
-            w.open *= 0.45;
+            w.open *= DRESSED;
         }
         b.wounds.retain(|w| w.open > 0.05);
         if let Some(x) = &mut b.illness {
@@ -218,6 +251,7 @@ impl Society {
         b.ash *= 0.5;
         p.affect.calm(Emotion::Fear, 0.6);
         p.needs.add(Need::Comfort, 0.2);
+        b.fall = FallState::Clear;
         self.regains(who, 4.0);
     }
 }

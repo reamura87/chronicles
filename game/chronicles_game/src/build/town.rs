@@ -2155,6 +2155,30 @@ pub(super) fn hammer(pattern: Pattern) -> Mesh {
     k.mesh()
 }
 
+/// A worker's pick or axe in the same grip as the other hand tools.
+pub(super) fn field_tool(pattern: Pattern, pick: bool) -> Mesh {
+    let mut k = Kit::new(1.,false,true);
+    k.rod(v(0.,-0.28,0.), v(0.,0.59,0.),[0.019,0.015],9,Timber, Vec3::splat(0.74));
+    let head = if pattern == Pattern::Camp {Stone} else {Metal};
+    let tint = Vec3::splat(0.53);
+    let socket = v(0.,0.53,0.);
+    if pick {
+        for side in [-1.,1.] {
+            let bend=v(0.,0.515,side*0.16);
+            k.rod(socket,bend,[0.044,0.026],8,head,tint);
+            k.rod(bend,v(0.,0.47,side*0.25),[0.026,0.004],8,head,tint);
+        }
+    } else {
+        k.rod(v(0.,0.53,0.055),v(0.,0.53,-0.095),[0.042,0.032],8,head,tint);
+        for i in -3..=3 {
+            let y=i as f32*0.024;
+            k.rod(v(0.,0.53+y*0.24,-0.064),v(0.,0.53+y,-0.165+y*y*4.),
+                [0.025,0.012],6,head,tint);
+        }
+    }
+    k.mesh()
+}
+
 /// A blade across a long stick, held where an axe would be.
 pub(super) fn hoe(pattern: Pattern) -> Mesh {
     let mut k = Kit::new(1., false, true);

@@ -130,37 +130,59 @@ impl Batch {
         }
     }
 
-    // Share bit-identical vertices of a plain triangle soup through an index
-    // buffer. Every triangle keeps its exact corner values and order, so the
-    // rasterized result is unchanged while far less vertex data is uploaded.
+    /// Complete a row-major grid using the same diagonal as the ground.
+    pub(super) fn finish_grid(&mut self, start: u32, side: u32) {
+        let stride = side + 1;
+        debug_assert_eq!(self.positions.len() as u32, start + stride * stride);
+        for z in 0..side {
+            for x in 0..side {
+                let a = start + z * stride + x;
+                let b = a + stride;
+                self.indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        self.end_patch();
+    }
+
+    // Share bit-identical vertices across cells. Already indexed patches
+    // need one hash per vertex, not one per incident triangle corner.
     pub(super) fn weld(&mut self) {
-        debug_assert!(self.indices.is_empty() && self.uv.is_empty() && !self.has_bark);
+        debug_assert!(self.uv.is_empty() && !self.has_bark);
         let count = self.positions.len();
+        let indexed = !self.indices.is_empty();
+        if indexed {
+            self.begin_patch();
+        }
+        let capacity = if indexed { count } else { count / 3 };
         let mut seen =
-            bevy::platform::collections::HashMap::<[u32; 10], u32>::with_capacity(count / 3);
-        let (mut positions, mut normals, mut colors) = (
-            Vec::with_capacity(count / 3),
-            Vec::with_capacity(count / 3),
-            Vec::with_capacity(count / 3),
-        );
+            bevy::platform::collections::HashMap::<[u32; 10], u32>::with_capacity(capacity);
         let mut indices = Vec::with_capacity(count);
+        let mut unique = 0;
         for k in 0..count {
             let (p, n, c) = (self.positions[k], self.normals[k], self.colors[k]);
             let key =
                 [p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2], c[3]].map(f32::to_bits);
             let index = *seen.entry(key).or_insert_with(|| {
-                positions.push(p);
-                normals.push(n);
-                colors.push(c);
-                (positions.len() - 1) as u32
+                // Compaction only writes at or behind the current read.
+                self.positions[unique] = p;
+                self.normals[unique] = n;
+                self.colors[unique] = c;
+                unique += 1;
+                (unique - 1) as u32
             });
             indices.push(index);
         }
-        self.positions = positions;
-        self.normals = normals;
-        self.colors = colors;
-        self.indices = indices;
-        self.indexed_until = self.positions.len();
+        self.positions.truncate(unique);
+        self.normals.truncate(unique);
+        self.colors.truncate(unique);
+        if indexed {
+            for i in &mut self.indices {
+                *i = indices[*i as usize];
+            }
+        } else {
+            self.indices = indices;
+        }
+        self.indexed_until = unique;
     }
     pub(super) fn wind(&mut self, start: usize, root: Vec3, height: f32) {
         // Bake the lee gust response into the existing flex attribute once
@@ -524,7 +546,7 @@ fn build_ground(cx:i32,cz:i32,paving:&terrain::Paving,removed:&gathering::Sites,
             let indices=[k,k+stride,k+1,k+1,k+stride,k+1+stride];
             let x=cx*SIDE+i;
             let z=cz*SIDE+j;
-            let paved=paving.0.contains(&(x,z));
+            let paved=paving.0.contains(&(x,z)) && !paving.1.contains(&(x,z));
             let finish=if let Some(coast)=edge[k] && !paved {
                 frontier_finish(grid[k].0.y,grid[k].1.y,coast,false)
             } else {finish(x,z,paved,earth,zone,grid[k].0.y,grid[k].1.y)};
@@ -736,10 +758,13 @@ pub struct Chunks {
     window:Option<((i32,i32),i32,i32,bool)>,
     pub(super) revision:u64,
     pub(super) crowns:BTreeMap<Entity,CrownMeshes>,
+    pub(super) groves:BTreeMap<Entity,vegetation::Grove>,
     // Chunks whose small plants are part of the ground, as seen from above.
     whole:std::collections::BTreeSet<Entity>,
     pub(super) pending:usize,
     terrain_age:(u64,u64),
+    // Keep drawing each previous generation until its replacement is ready.
+    weathered: std::collections::BTreeSet<(i32, i32)>,
     mountain_tick:u64,
     origin:IVec2,
     fast:bool,
@@ -866,6 +891,13 @@ fn build_far(c: &direct::Control, key: (i32, i32)) -> Batch {
     m
 }
 
+fn hidden_sites(control:&direct::Control) -> gathering::Sites {
+    let mut hidden=control.removed.clone();
+    hidden.retain(|id|!control.water.ecology.sprouted(*id));
+    hidden.extend(control.water.forest.toppled().map(|entry|entry.0));
+    hidden
+}
+
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Settings>>,talk:Option<Res<talk::Talk>>,mut commands:Commands,mut chunks:ResMut<Chunks>,rig:Res<CameraRig>,view:Option<Res<viewpoint::View>>,mut images:Option<ResMut<Assets<Image>>>,
     mut meshes:ResMut<Assets<Mesh>>,mut materials:ResMut<Assets<breeze::Foliage>>,mut sward:Local<sward::Sward>,
@@ -874,7 +906,17 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
     if aerial.is_some() || talk.is_some_and(|t| t.still()) {
         return;
     }
-    let (x,z)=terrain::focus(&rig,view.as_deref());
+    let control = viewpoint::View::render_land(view.as_deref(), &control);
+    let focus = terrain::focus(&rig, view.as_deref());
+    // At survey speed whole strips would be obsolete before upload. Follow
+    // the mountain grid and let the stitched vista cover the intervening
+    // terrain. Release the movement keys to restore the full local grid.
+    let rapid = view.as_deref().is_some_and(viewpoint::View::rapid_flight);
+    let (x, z) = if rapid {
+        chunks.vista.flight_target(daylight::peaks::anchor(focus))
+    } else {
+        focus
+    };
     let camera=projection.single().ok();
     let perspective=matches!(camera,Some((Projection::Perspective(_),_,_)));
     let radius=settings.as_deref().map_or(2,|s| {
@@ -885,6 +927,11 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
     let underground=control.cave.is_some_and(|v|v.buried(control.point(rig.target)));
     let detail_radius=settings.as_deref().map_or(2,settings::Settings::detail_radius)
         .max(if control.cave.is_some(){4}else{0});
+    let (radius, detail_radius) = if rapid {
+        vista::FLIGHT_RADII
+    } else {
+        (radius, detail_radius)
+    };
     // Beyond the normal grid only stream the visible sector, with a guard
     // band for crowns, terrain at the screen edges and camera rotation.
     let sector=camera.and_then(|(projection,eye,cam)|{
@@ -901,7 +948,7 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
         let margin=38.+(1.-base)*92.;
         Some((eye.translation.xz(),ahead.xz()/base,slope*aspect/depth,margin))
     });
-    let portal=sector.and_then(|(eye,_,_,_)|galleries::Portal::new(&control,eye));
+    let portal=sector.and_then(|(eye,_,_,_)|galleries::Portal::new(control,eye));
     let looking_in=sector.is_some_and(|(_,forward,tangent,_)|portal.as_ref().is_some_and(|p|p.facing_in(forward,tangent)));
     let visible=|i:i32,j:i32| {
         if radius<=6 || (i-x).abs().max((j-z).abs())<=3 {return true;}
@@ -926,6 +973,7 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
         chunks.live.clear();
         chunks.limited.clear();
         chunks.detail.clear();
+        chunks.weathered.clear();
         chunks.zone=control.zone();
     }
     let epoch=control.water.epoch();
@@ -946,25 +994,32 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
     let age=(epoch.wear,epoch.growth);
     if chunks.terrain_age!=age {
         chunks.workers=default();
-        let plants=chunks.terrain_age.1!=age.1;
-        let mut drop=Vec::new();
-        chunks.live.retain(|&key,entity|{
-            if control.is_home_tile(key) {return true;}
-            let g=control.tile_origin(key);
+        let map = &mut *chunks;
+        let plants = map.terrain_age.1 != age.1;
+        if map.terrain_age.0 != age.0 {
+            map.vista.refresh_surface(control);
+        }
+        for &key in map.live.keys() {
+            if control.is_home_tile(key) {
+                continue;
+            }
+            let g = control.tile_origin(key);
             // Include the halo of the shared normals when testing for bank wear.
-            if !plants && !(-1..=SIDE+1).any(|z|(-1..=SIDE+1).any(|x|
-                control.surface(g+IVec2::new(x,z)).wear!=0.)) {return true;}
-            commands.entity(*entity).despawn();
-            drop.push(key);
-            false
-        });
-        for key in drop {chunks.detail.remove(&key);}
-        chunks.terrain_age=age;
+            if plants
+                || (-1..=SIDE + 1).any(|z| {
+                    (-1..=SIDE + 1).any(|x| control.surface(g + IVec2::new(x, z)).wear != 0.)
+                })
+            {
+                map.weathered.insert(key);
+            }
+        }
+        map.terrain_age = age;
     }
     let toppled=control.water.forest.toppled().collect();
     if chunks.earth!=control.earth || chunks.paving!=control.paving || chunks.removed!=control.removed || chunks.toppled!=toppled || chunks.ecology!=control.water.ecology {
         chunks.workers=default();
         let dirty:std::collections::BTreeSet<_>=chunks.paving.0.symmetric_difference(&control.paving.0)
+            .chain(chunks.paving.1.symmetric_difference(&control.paving.1))
             .map(|&(a,b)|(a.div_euclid(SIDE),b.div_euclid(SIDE)))
             .chain(chunks.earth.dirty(&control.earth))
             .chain(control.water.ecology.dirty(&chunks.ecology))
@@ -980,7 +1035,10 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
             false
         });
         for key in drop {chunks.detail.remove(&key);}
-        if chunks.earth!=control.earth || chunks.ecology!=control.water.ecology {chunks.vista.invalidate();chunks.loading.invalidate();}
+        if chunks.earth != control.earth || chunks.ecology != control.water.ecology {
+            chunks.vista.refresh_surface(control);
+            chunks.loading.invalidate();
+        }
         chunks.earth=control.earth.clone();
         chunks.ecology=control.water.ecology.clone();
         chunks.paving=control.paving.clone();
@@ -1007,8 +1065,54 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
     let vista_range=settings.as_deref().filter(|_| !underground && !looking_in && (perspective || (panoramic && camera.is_some()))).map(|s|s.render_distance);
     // The playable radius ends at the distance slider. The inexpensive
     // skirt of hills and woodland continues until atmospheric extinction.
-    chunks.vista.sync(&mut commands,&mut meshes,material.clone(),&control,(x,z),radius,detail_radius,vista_range,None);
-    let window=((x,z),radius,detail_radius,perspective);
+    chunks.workers.refresh_forecast(control);
+    let window = ((x, z), radius, detail_radius, perspective);
+    // A neighbouring window still has a complete surface underfoot. Switch
+    // its inner grid and stitched horizon together. Teleports, edits, camera
+    // changes, caves and distant travel keep their immediate rebuild path.
+    if vista_range.is_some()
+        && radius <= 6
+        && radius > detail_radius
+        && !control.rushing()
+        && before == chunks.live.len()
+        && chunks.live.len() == ((2 * radius + 1).pow(2) as usize)
+        && let Some(((i, j), old_radius, old_detail, lens)) = chunks.window
+        && (old_radius, old_detail, lens) == (radius, detail_radius, perspective)
+        && (i, j) != (x, z)
+        && (rapid || ((i - x).abs().max((j - z).abs()) == 1
+            && daylight::peaks::anchor((i, j)) == daylight::peaks::anchor((x, z))))
+    {
+        let map = &mut *chunks;
+        if map
+            .workers
+            .crossing(control, &mut map.vista, &mut meshes, (x, z))
+        {
+            map.pending = 1;
+            return;
+        }
+    }
+    // Erosion and regrowth can touch an entire ring in one tick. The old
+    // horizon remains visible while nearby tiles stream independently.
+    let map = &mut *chunks;
+    let refreshing = map.vista.refreshing
+        && map.window == Some(window)
+        && vista_range.is_some()
+        && map
+            .workers
+            .crossing(control, &mut map.vista, &mut meshes, (x, z));
+    if !refreshing {
+        chunks.vista.sync(
+            &mut commands,
+            &mut meshes,
+            material.clone(),
+            control,
+            (x, z),
+            radius,
+            detail_radius,
+            vista_range,
+            None,
+        );
+    }
     if chunks.window.replace(window)!=Some(window) || (perspective && detail_radius<=6) {
         let mut drop=Vec::new();
         chunks.live.retain(|&(i,j),entity|{
@@ -1026,8 +1130,10 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
         chunks.revision=chunks.revision.wrapping_add(1);
         let map=&mut *chunks;
         map.limited.retain(|k,_|map.live.contains_key(k));
+        map.weathered.retain(|k| map.live.contains_key(k));
         let live:std::collections::HashSet<_>=chunks.live.values().copied().collect();
         chunks.crowns.retain(|id,_|live.contains(id));
+        chunks.groves.retain(|id,_|live.contains(id));
         chunks.whole.retain(|id|live.contains(id));
     }
     // At full detail the small plants are a mesh of their own.
@@ -1063,7 +1169,13 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
             } else if !visible(key.0,key.1) {return None;}
             let near = (key.0 - x).abs().max((key.1 - z).abs()) <= detail_radius;
             match chunks.detail.get(&key) {
-                Some(&cur) if cur == near && !(near && stale.contains(&key)) => None,
+                Some(&cur)
+                    if cur == near
+                        && !chunks.weathered.contains(&key)
+                        && !(near && stale.contains(&key)) =>
+                {
+                    None
+                }
                 _ => Some((key, near)),
             }
         })
@@ -1076,44 +1188,73 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
             if !chunks.live.contains_key(&key) {holes.push(key);}
         }
     }
-    chunks.pending=missing.len();
+    chunks.pending = missing.len() + usize::from(refreshing);
     let eye=view.as_deref().and_then(viewpoint::View::landmark).unwrap_or(rig.target);
     if missing.is_empty() {
         chunks.workers.cancel_invisible();
-        let map=&mut *chunks;
-        map.loading.sync(&mut commands,&mut meshes,material,&control,(x,z),radius,detail_radius,vista_range,&holes,&map.detail);
-        sward.sync(&mut commands,&mut meshes,&chunks,&control,eye,false);
+        if !refreshing
+            && !rapid
+            && settings.is_some()
+            && radius <= 6
+            && radius > detail_radius
+            && !underground
+            && !looking_in
+        {
+            chunks.workers.anticipate(control, eye.xz(), radius);
+            let map = &mut *chunks;
+            map.workers.prepare_vista(&mut map.vista, &mut meshes);
+        }
+        let map = &mut *chunks;
+        map.loading.sync(
+            &mut commands,
+            &mut meshes,
+            material,
+            control,
+            (x, z),
+            radius,
+            detail_radius,
+            vista_range,
+            &holes,
+            &map.detail,
+        );
+        sward.sync(&mut commands, &mut meshes, &chunks, control, eye, false);
         return;
     }
-    let mut hidden=control.removed.clone();
-    hidden.retain(|id|!control.water.ecology.sprouted(*id));
-    hidden.extend(chunks.toppled.iter().map(|entry|entry.0));
+    let hidden=hidden_sites(control);
     let mut completed=Vec::new();
     if settings.is_some() {
         missing.sort_unstable_by_key(|&((i,j),_)| (!visible(i,j),(i-x).pow(2)+(j-z).pow(2)));
         if bevy::tasks::AsyncComputeTaskPool::try_get().is_some() {
             let map=&mut *chunks;
-            let layout=if split {streaming::Layout::Split(&stale)}
+            let layout=if split {streaming::Layout::Split(&stale, &map.weathered)}
                 else {streaming::Layout::Whole(&map.detail)};
-            completed=map.workers.queue(&control,&hidden,&mut missing,(x,z),layout);
+            completed=map.workers.queue(control,&hidden,&mut missing,(x,z),layout);
         } else {
             chunks.workers=default();
         }
         let swapping=missing.iter().any(|(k,_)|chunks.detail.contains_key(k));
         missing.truncate(if swapping {4} else {8});
     }
+    // Count prefetched tiles against the same limit as immediate builds.
+    missing.retain(|&(key,near)| {
+        if !near && !split && let Some(tile)=chunks.workers.take_outer(key) {
+            completed.push((key,near,tile));
+            false
+        } else {true}
+    });
     let changed=!missing.is_empty() || !completed.is_empty();
     if changed {chunks.revision=chunks.revision.wrapping_add(1);}
-    let built=parallel(&missing,|&(key,near)|streaming::generate(&control,&hidden,key,near,false,split,streaming::Detail::Full));
+    let built=parallel(&missing,|&(key,near)|streaming::generate(control,&hidden,key,near,false,split,streaming::Detail::Full));
     let immediate=missing.into_iter().zip(built).map(|((key,near),tile)|(key,near,tile,false));
     let background=completed.into_iter().map(|(key,near,tile)|(key,near,tile,split));
     for ((i,j),near,tile,prepared) in immediate.chain(background) {
         if let Some(old)=chunks.live.remove(&(i,j)) {
             commands.entity(old).despawn();
             chunks.crowns.remove(&old);
+            chunks.groves.remove(&old);
             chunks.whole.remove(&old);
         }
-        let streaming::Tile {ground:mut mesh,stones,crown,wood,plants,detail,galleries}=tile;
+        let streaming::Tile {ground:mut mesh,stones,crown,wood,plants,detail,galleries,grove}=tile;
         if detail==streaming::Detail::Full {chunks.limited.remove(&(i,j));}
         else {chunks.limited.insert((i,j),detail);}
         if prepared {mesh.asset_usage=bevy::asset::RenderAssetUsages::RENDER_WORLD;}
@@ -1128,6 +1269,7 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
             ec.insert((FarChunk, bevy::pbr::NotShadowCaster));
         }
         let id = ec.id();
+        if let Some(grove)=grove {chunks.groves.insert(id,grove);}
         if let Some(mut gallery)=galleries {
             let stone=chunks.stone.get_or_insert_with(||{
                 let mut rock=materials.get(&material).expect("terrain material").clone();
@@ -1158,11 +1300,12 @@ pub fn stream(control:Res<direct::Control>,settings:Option<Res<settings::Setting
         }
         chunks.live.insert((i, j), id);
         chunks.detail.insert((i, j), near);
+        chunks.weathered.remove(&(i, j));
     }
     holes.retain(|key|!chunks.live.contains_key(key));
     let map=&mut *chunks;
-    map.loading.sync(&mut commands,&mut meshes,material,&control,(x,z),radius,detail_radius,vista_range,&holes,&map.detail);
-    sward.sync(&mut commands,&mut meshes,&chunks,&control,eye,changed);
+    map.loading.sync(&mut commands,&mut meshes,material,control,(x,z),radius,detail_radius,vista_range,&holes,&map.detail);
+    sward.sync(&mut commands,&mut meshes,&chunks,control,eye,changed);
 }
 
 /// Grass, ferns and pebbles of one chunk.
@@ -1769,6 +1912,27 @@ fn cliff(m:&mut Batch,x:i32,z:i32,h:[f32;4],zone:Zone) {
             }
         }
     }
+}
+
+#[test]
+fn welding_a_grid_keeps_seams_and_interleaved_triangle_order() {
+    let mut batch = Batch::default();
+    let points = [Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::ONE];
+    for i in [0, 1, 2] {
+        batch.vertex(points[i], Vec3::Y, Vec3::ONE);
+    }
+    let start = batch.begin_patch();
+    for p in points {
+        batch.vertex(p, Vec3::Y, Vec3::ONE);
+    }
+    batch.finish_grid(start, 1);
+    for i in [3, 1, 0] {
+        batch.vertex(points[i], Vec3::Y, Vec3::ONE);
+    }
+    batch.weld();
+    assert_eq!(batch.positions.len(), 4);
+    assert_eq!(batch.indices, [0, 1, 2, 0, 2, 1, 1, 2, 3, 3, 1, 0]);
+    assert_eq!(batch.indexed_until, 4);
 }
 
 #[cfg(test)]

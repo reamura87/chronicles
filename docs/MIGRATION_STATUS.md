@@ -5,6 +5,7 @@ The [procedural face rig](FACE.md) uses CC0 head and eye data converted to Rust 
 **Permanent project rule: all game visuals come from code.** No imported or embedded artwork, image files, traced reference pixels or precomputed image payloads. Generate meshes, sprites, alpha and material maps algorithmically. Reference pictures guide style only. Keep screenshots outside the repository.
 
 ## Current baseline
+- [x] Village herders build a fenced yard from wood, manage feed reserves and rear chicks and kids. Old saves retain the starter hen and doe. See [follower orders](PROJECT_CONTEXT.md) for the feeding and breeding rules.
 - [x] Rust workspace scaffold
 - [x] Stable domain ID newtypes
 - [x] Shared contracts use the canonical `chronicles_time::GameDate`

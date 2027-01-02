@@ -19,4 +19,4 @@ chronicles_sim = { path = "../../crates/chronicles_sim" }
 chronicles_time = { path = "../../crates/chronicles_time" }
 chronicles_build = { path = "../../crates/chronicles_build" }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }

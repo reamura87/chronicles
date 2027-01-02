@@ -60,6 +60,14 @@ const WHOOSH_TIME: f32 = 0.28;
 const IMPACT_TIME: f32 = 0.54;
 const FALL_DURATION: f32 = 1.55;
 const TREE_HITS: u8 = 3;
+
+/// Use the same time per swing and number of impacts for hired hands.
+pub(crate) fn work_seconds(source: Source) -> (f32, u8) {
+    match source {
+        Source::Tree => (CHOP_DURATION, TREE_HITS),
+        Source::Boulder => (quarry::MINE_DURATION, quarry::ROCK_HITS),
+    }
+}
 const LIMB_HITS: u8 = 2;
 const SPLIT_HITS: u8 = 2;
 const MAX_CHIPS: usize = 110;
@@ -286,6 +294,13 @@ impl Timber {
             debug_axe: true,
             ..default()
         }
+    }
+
+    /// Keep unfinished player cuts and swings out of follower assignments.
+    pub(crate) fn reserves(&self, node: NodeId) -> bool {
+        self.swing.as_ref().is_some_and(|s| matches!(s.kind,
+            WorkKind::Mine(at) | WorkKind::ChopTree(at) if at == node))
+            || self.tree_hits.contains_key(&node) || self.mining_progress(node) != 0
     }
 
     pub fn axe_count(&self, engine: &SimulationEngine, player_index: usize) -> u32 {
@@ -617,6 +632,10 @@ impl Timber {
         match kind {
             WorkKind::Mine(node) => self.strike(node, target_pos, turn),
             WorkKind::ChopTree(node) => {
+                if control.removed.contains(&node) {
+                    self.tree_hits.remove(&node);
+                    return None;
+                }
                 let side = self.side(node, target_pos);
                 self.events.push(TimberEvent::SpawnChips {
                     at: target_pos + Vec3::new(side.x, 0., side.y) * 0.3 + Vec3::Y * 0.8,

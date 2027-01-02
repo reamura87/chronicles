@@ -532,7 +532,9 @@ fn vertex(v:Vertex)->VertexOutput {
     out.world_tangent=mesh_functions::mesh_tangent_local_to_world(matrix,v.tangent,v.instance_index);
 #endif
 #endif
+#ifdef VERTEX_UVS_A
     out.uv=v.uv;
+#endif
     out.color=vec4<f32>(v.color.rgb,1.0);
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
     out.instance_index=v.instance_index;

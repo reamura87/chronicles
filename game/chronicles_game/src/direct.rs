@@ -50,10 +50,12 @@ pub(super) struct Control {
     pub lies: bool,
     /// Cached wall colliders for placed village buildings (empty when none exist).
     pub building_obstacles: Vec<WalkRect>,
+    pub remote:build::warehouse::RemoteWalls,
     /// Cached interior floor elevations `([min_x, min_z, max_x, max_z], floor_y)` in world metres.
     pub building_floors: Vec<([f32; 4], f32)>,
     /// On which storey the player is, in a house that has more than one.
     pub aloft: Option<Box<build::aloft::Aloft>>,
+    pub occupants: std::collections::BTreeMap<usize, build::aloft::Aloft>,
     /// The player sits on a horse or a carriage, and does not walk.
     pub rides: Option<ride::Rider>,
     /// Where horses and carriages stand, as far as walkers know.
@@ -143,8 +145,10 @@ impl Default for Control {
             wind: default(),
             lies: false,
             building_obstacles: Vec::new(),
+            remote:default(),
             building_floors: Vec::new(),
             aloft: None,
+            occupants: default(),
             rides: None,
             parked: Vec::new(),
             lanes: default(),
@@ -225,6 +229,7 @@ pub(super) fn input(
     mut rig: ResMut<CameraRig>,
     mut timber: Option<ResMut<timber::Timber>>,
     (folk, cast, edits): (Option<ResMut<folk::Folk>>, Option<Res<figure::Cast>>, Option<ResMut<studio::Edits>>),
+    (residents, village): (Option<ResMut<roster::Roster>>, Option<Res<build::Village>>),
     time: Res<Time>,
 ) {
     let held = |key| i32::from(keys.pressed(key));
@@ -270,6 +275,15 @@ pub(super) fn input(
         || !identity::alive(&session.0,&actor(player.index)) {control.action=default();}
     // Who lies senseless on the ground does nothing at all.
     if !identity::alive(&session.0,&actor(player.index)) || session.0.is_paused() || control.lies || control.wind.cold.collapsed {return;}
+    if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]) && keys.pressed(KeyCode::KeyE)
+        && let Some(v)=village.as_deref() {
+        control.action=default();
+        if keys.just_pressed(KeyCode::KeyE) && !session.0.is_paused() && !control.lies && control.cave.is_none() {
+            let take=keys.any_pressed([KeyCode::ShiftLeft,KeyCode::ShiftRight]);
+            player.feedback=build::warehouse::use_store(&mut session.0,v,&actor(player.index),take);
+        }
+        return;
+    }
     if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
         && (keys.just_pressed(KeyCode::Digit8) || keys.just_pressed(KeyCode::Digit9))
     {
@@ -278,7 +292,15 @@ pub(super) fn input(
         if keys.just_pressed(KeyCode::Digit8) {
             if let Some(mut folk)=folk {
                 let camp=timber.as_deref_mut().and_then(|t| t.night.as_mut());
-                let msg=folk.warmth.kindle(&control,&mut session.0,player.index,camp);
+                let old = folk.warmth.fire;
+                let mut msg=folk.warmth.kindle(&control,&mut session.0,player.index,camp);
+                if old.is_none_or(|f| f.until <= control.water.clock)
+                    && let Some(fire) = folk.warmth.fire.filter(|f| f.until > control.water.clock)
+                    && let (Some(mut r),Some(v)) = (residents, village)
+                    && followers::visitor(&mut session.0,&mut r,&mut folk,&control,&v,fire.at)
+                {
+                    msg=folk.society.lang.pick("A traveller joined the fire. Enter to talk.", "Ada pengembara di api unggun. Enter untuk bicara.");
+                }
                 control.wind.notice=Some((msg,3.));
             }
         } else if let (Some(cast),Some(mut edits))=(cast,edits) {
@@ -318,15 +340,39 @@ pub(super) fn input(
             if keys.just_pressed(key) {control.aim=Some(offset);}
         }
         if keys.just_pressed(KeyCode::KeyG)
-            && let Some(state)=session.0.world().spatial_state(&actor(player.index))
-            && let Some((x,z))=control.target(state.position()) {
-            player.feedback=control.water.toggle(x,z).into();
+            && let Some(state) = session.0.world().spatial_state(&actor(player.index))
+            && let Some((x, z)) = control.target(state.position())
+        {
+            player.feedback = if village
+                .as_ref()
+                .is_some_and(|v| v.ledger.district.at((x, z)).is_some())
+            {
+                "Ubah petak ini di rencana desa"
+            } else {
+                control.water.toggle(x, z)
+            }
+            .into();
             return;
         }
-        let fill=keys.just_pressed(KeyCode::KeyR);
+        let fill = keys.just_pressed(KeyCode::KeyR);
         if fill || keys.just_pressed(KeyCode::KeyE) {
-            player.feedback=control.excavate(&session.0,player.index,fill).into();
-        } else if direction.x!=0 || direction.z!=0 {player.feedback.clear();}
+            let tile = session
+                .0
+                .world()
+                .spatial_state(&actor(player.index))
+                .and_then(|s| control.target(s.position()));
+            player.feedback = if tile
+                .zip(village.as_deref())
+                .is_some_and(|(p, v)| build::survey::protected(v, &session.0, &control, p))
+            {
+                "Galian mengenai tapak desa"
+            } else {
+                control.excavate(&session.0, player.index, fill)
+            }
+            .into();
+        } else if direction.x != 0 || direction.z != 0 {
+            player.feedback.clear();
+        }
         return;
     }
     if let Some(t) = timber.as_deref_mut()
@@ -398,11 +444,23 @@ pub(super) fn input(
     }
     let eat = keys.just_pressed(KeyCode::KeyC);
     if !away && keys.just_pressed(KeyCode::KeyR) {
-        if let Some(state)=session.0.world().spatial_state(&actor(player.index)) {
-            player.feedback=control.paving.toggle(state.position()).into();
+        if let Some(state) = session.0.world().spatial_state(&actor(player.index)) {
+            let p = state.position();
+            player.feedback = if village.as_ref().is_some_and(|v| {
+                v.ledger
+                    .district
+                    .at((p.x.div_euclid(10), p.z.div_euclid(10)))
+                    .is_some()
+            }) {
+                "Ubah petak ini di rencana desa"
+            } else {
+                control.paving.toggle(p)
+            }
+            .into();
         }
     } else if eat || (keys.just_pressed(KeyCode::KeyE) && control.pending.is_none()) {
-        let shut = player.closed && !eat
+        let shut = player.closed
+            && !eat
             && nearby(player.index, &session.0).is_some_and(|s| s.kind == BiologicalNeedKind::Food);
         let sleep = |engine: &SimulationEngine| engine.world().biological_needs(&actor(player.index)).map_or(0, |n| n.sleep);
         let tired = sleep(&session.0);
@@ -453,7 +511,17 @@ impl Control {
     }
 
     pub fn walk(&mut self, index: usize, engine: &mut SimulationEngine, seconds: f32) {
-        if self.rides.is_some() || self.lies || self.wind.cold.collapsed || self.wind.froze { return; }
+        if self
+            .aloft
+            .as_deref()
+            .is_some_and(build::aloft::Aloft::falling)
+            || self.rides.is_some()
+            || self.lies
+            || self.wind.cold.collapsed
+            || self.wind.froze
+        {
+            return;
+        }
         let d = self.direction;
         let moves = d.x != 0 || d.z != 0;
         // Nobody runs through water that is above the knees.
@@ -524,16 +592,37 @@ impl Control {
     }
 
     /// One step on the ground, if nothing is in the way.
-    fn step(&mut self,engine:&mut SimulationEngine,id:&CharacterId,d:GroundPoint,bounds:&WalkArea,escape:&mut Option<WalkArea>)->bool {
-        let Some(state)=engine.world().spatial_state(id) else {return false;};
-        let p=state.position();
-        let next=planet::destination(p,d,1);
-        let outside=next.x.abs().max(next.z.abs())>terrain::LIMIT;
-        let layer = if outside {
+    fn step(
+        &mut self,
+        engine: &mut SimulationEngine,
+        id: &CharacterId,
+        d: GroundPoint,
+        bounds: &WalkArea,
+        escape: &mut Option<WalkArea>,
+    ) -> bool {
+        if self
+            .aloft
+            .as_deref()
+            .is_some_and(build::aloft::Aloft::falling)
+        {
+            return false;
+        }
+        let Some(state) = engine.world().spatial_state(id) else {
+            return false;
+        };
+        let p = state.position();
+        let next = planet::destination(p, d, 1);
+        if self.aloft.as_deref().is_some_and(|a|a.climbs_lip(p,next)){
+            return false;
+        }
+        let outside = next.x.abs().max(next.z.abs()) > terrain::LIMIT;
+        let indoors = self.aloft.as_deref().is_some_and(|a| a.using_floor(next));
+        let layer = if outside && !indoors {
             let Some(layer)=self.cave_step(p,next) else {return false;};
             layer
         } else {None};
-        if outside && layer.is_none() {
+        if outside && !indoors && layer.is_none() {
+            if self.remote.blocks(p,next) {return false;}
             self.refresh_trees(p);
             let near=|id:&chronicles_core::harvest::NodeId,q:GroundPoint|
                 (id.x-q.x).abs().max((id.z-q.z).abs())<=5;
@@ -544,18 +633,36 @@ impl Control {
         // place it is entered from.
         let home=|q:GroundPoint| q.x.abs().max(q.z.abs())<=terrain::LIMIT;
         let enters=!outside && !home(p);
-        if enters && !self.on_sea(next) {
+        if enters && !indoors && !self.on_sea(next) {
             let corners=[next,GroundPoint{x:next.x,z:p.z},GroundPoint{x:p.x,z:next.z}];
             if corners.into_iter().any(|q|home(q) && !self.area.open(q)) {return false;}
         }
-        let route=if outside || enters || self.on_sea(next) {
+        let route = if !indoors && (outside || enters || self.on_sea(next)) {
             bounds
-        } else if let Some(a)=&self.aloft {a.area()} else if self.area.open(p) {&self.area} else {
-            &*escape.get_or_insert_with(||navigation_with_buildings(&self.removed,&self.earth,None,&self.building_obstacles))
+        } else if let Some(a) = &self.aloft {
+            a.area()
+        } else if self.area.open(p) {
+            &self.area
+        } else {
+            &*escape.get_or_insert_with(|| {
+                navigation_with_buildings(
+                    &self.removed,
+                    &self.earth,
+                    None,
+                    &self.building_obstacles,
+                )
+            })
         };
-        let went=matches!(engine.step_on_map(id, d, route, outside), Ok(true));
-        if went {self.cave=layer;}
-        if went && let Some(a)=&mut self.aloft {a.moved(next);}
+        let went = matches!(
+            engine.step_on_map(id, d, route, outside && !indoors),
+            Ok(true)
+        );
+        if went {
+            self.cave = layer;
+        }
+        if went && let Some(a) = &mut self.aloft {
+            a.walked(p, next);
+        }
         went
     }
 

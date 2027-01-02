@@ -41,7 +41,7 @@ const HEAVE: f32 = 0.75;
 const TURNS: f32 = 0.9;
 /// Seconds one blow of the hammer takes, when it lands, and how many of them
 /// a piece takes.
-const BLOW: f32 = 1.15;
+pub(crate) const BLOW: f32 = 1.15;
 const LANDS: f32 = 0.56;
 const BLOWS: u32 = 5;
 /// How near the player has to be to do it, in decimetres.
@@ -706,7 +706,7 @@ impl Chores {
             // A job picked on the previous frame may still be waiting for
             // its first step when the merchant sets out. Release it before
             // it can reserve the merchant for a shift back in town.
-            if lost || folk.travelling(id) || folk.resettled(i) {
+            if lost || folk.travelling(id) || folk.resettled(i) || folk.company.role(id).is_some() {
                 self.jobs[i] = None;
                 folk.works[i] = folk::Works::No;
                 continue;
@@ -1220,16 +1220,25 @@ fn cargo(
     *display = Some((id, at));
 }
 
+#[derive(Default)]
+pub(super) struct WorkProps {
+    tooled: [Vec<Entity>; 4],
+    hands: [Vec<Transform>; 4],
+    holds: Vec<Option<Transform>>,
+    known: Vec<bool>,
+}
+
 /// Shows what they carry, in their hands or where it stands.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)] // Bevy system parameters
 pub(super) fn show(
     mut commands: Commands,
+    folk: Option<Res<folk::Folk>>,
     chores: Res<Chores>,
     control: Res<direct::Control>,
     mats: Option<Res<Materials>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut looks: Local<HashMap<Load, Handle<Mesh>>>,
-    (mut tooled, village): (Local<[Vec<Entity>; 2]>, Res<Village>),
+    (mut props, village): (Local<WorkProps>, Res<Village>),
     poses: Query<(&figure::Pose, &ResidentVisual)>,
     mut seen: Query<(
         Entity,
@@ -1241,34 +1250,42 @@ pub(super) fn show(
     mut tools: Query<(&mut Transform, &mut Visibility), Without<Carried>>,
 ) {
     let Some(mats) = mats else { return };
+    let WorkProps { tooled, hands, holds, known } = &mut *props;
     let hoes = chores.hoes().next().is_some() || !tooled[1].is_empty();
-    if chores.jobs.is_empty() && seen.is_empty() && !hoes {
+    let escort = folk.as_deref().map(|f| &f.escort);
+    let builders = escort.is_some_and(|e| e.working());
+    if chores.jobs.is_empty() && seen.is_empty() && !hoes && !builders && tooled.iter().all(Vec::is_empty) {
         return;
     }
     if looks.is_empty() {
         looks.extend(Load::ALL.map(|l| (l, meshes.add(l.mesh()))));
     }
-    let mut holds: Vec<Option<Transform>> = vec![None; chores.jobs.len()];
-    // One hammer, or one hoe, for each of those who swing one.
-    let mut hands = [Vec::new(), Vec::new()];
-    if hoes || chores.smiths().next().is_some() {
+    let count = if builders { chores.jobs.len().max(roster::len()) } else { chores.jobs.len() };
+    holds.clear();
+    holds.resize(count, None);
+    for group in hands.iter_mut() { group.clear(); }
+    if builders || hoes || chores.smiths().next().is_some() {
         for (pose, who) in &poses {
             let Some(i) = roster::index_of(&who.0) else {
                 continue;
             };
-            if chores.smiths().any(|s| s == i) {
+            if let Some(source) = escort.and_then(|e| e.tool(i)) {
+                let slot = if source == chronicles_core::harvest::Source::Tree { 2 } else { 3 };
+                hands[slot].push(pose.axe());
+            } else if chores.smiths().any(|s| s == i) || escort.is_some_and(|e| e.hammer(i)) {
                 hands[0].push(pose.axe());
-            } else if chores.hoes().any(|s| s == i) {
+            } else if chores.hoes().any(|s| s == i) || escort.is_some_and(|e| e.hoe(i)) {
                 hands[1].push(pose.axe());
             }
         }
     }
-    for (kind, (iron, hands)) in tooled.iter_mut().zip(&hands).enumerate() {
+    for (kind, (iron, hands)) in tooled.iter_mut().zip(hands.iter()).enumerate() {
         while iron.len() < hands.len() {
             let pattern = village.town.as_ref().map_or(Pattern::Grown, |t| t.pattern);
             let mesh = match kind {
                 0 => town::hammer(pattern),
-                _ => town::hoe(pattern),
+                1 => town::hoe(pattern),
+                _ => town::field_tool(pattern, kind == 3),
             };
             let tool = (
                 stand::mesh_pair(meshes.add(mesh), &mats),
@@ -1290,15 +1307,17 @@ pub(super) fn show(
             }
         }
     }
+    let cargo = |i| escort.and_then(|e| e.cargo(i));
     for (pose, who) in &poses {
         if let Some(i) = roster::index_of(&who.0)
             && i < holds.len()
-            && let Some((.., Some(high))) = chores.thing(i)
+            && let Some(high) = cargo(i).map(|l| f32::from(l.high())).or_else(|| chores.thing(i)?.2)
         {
             holds[i] = Some(pose.burden(high));
         }
     }
     let place = |i: usize| -> Option<(Load, Transform)> {
+        if let Some(load) = cargo(i) { return Some((load, holds[i]?)); }
         let (load, site, held) = chores.thing(i)?;
         let t = match held {
             Some(_) => holds[i]?,
@@ -1310,7 +1329,8 @@ pub(super) fn show(
         };
         Some((load, t))
     };
-    let mut known = vec![false; chores.jobs.len()];
+    known.clear();
+    known.resize(count, false);
     for (e, mut c, mut mesh, mut t, mut v) in &mut seen {
         if c.0 >= known.len() {
             commands.entity(e).despawn();

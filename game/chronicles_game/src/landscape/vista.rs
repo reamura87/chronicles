@@ -1,6 +1,9 @@
 //! The terrain beyond the simulation grid uses one draw, with a cache of
 //! world-space heights shared across cell crossings. No physics or props.
 use super::*;
+use bevy::render::mesh::MeshAabb;
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
+use std::sync::Arc;
 
 // Both streamers must agree on diagonal tiles at maximum distance.
 pub(super) fn inside(i: i32, j: i32, radius: i32) -> bool {
@@ -139,15 +142,40 @@ impl Pages {
     }
 }
 
+type Window = (Key, i32, i32, i32, bool);
+type Stands = Vec<(Vec3, Zone, f32)>;
+
+// One detailed tile surrounded by its immediate neighbours in transit.
+pub(super) const FLIGHT_RADII: (i32, i32) = (1, 0);
+
+// Keep one candidate horizon. The worker never touches assets or the live
+// view. A wrong turn simply drops this result, including its mesh handle.
+struct Prepared {
+    window: Window,
+    epoch: hydro::world::Epoch,
+    job: Task<(Mesh, Aabb, Samples, Stands)>,
+    ready: Option<(Handle<Mesh>, Aabb, Samples, Stands)>,
+}
+
+#[derive(Default, Clone)]
+struct Samples {
+    points: bevy::platform::collections::HashMap<Key, (Vec3, Vec3, Zone)>,
+    worked: bevy::platform::collections::HashMap<Key, bool>,
+    habitats: std::collections::HashMap<Key, Zone>,
+}
+
 #[derive(Default)]
 pub(super) struct Vista {
     pub(super) mesh: Option<Entity>,
-    last: Option<(Key, i32, i32, i32, bool)>,
+    last: Option<Window>,
+    pub(super) refreshing: bool,
+    upcoming: Option<Prepared>,
     waiting: Vec<Cell>,
     world: Option<(u64, IVec2, Option<Zone>, u64)>,
-    points: BTreeMap<(i32, i32), (Vec3, Vec3, Zone)>,
-    pub(super) stands: Vec<(Vec3, Zone, f32)>,
-    habitats: std::collections::HashMap<(i32, i32), Zone>,
+    // Lookup only. Cell traversal still defines the vertex and triangle order.
+    samples: Samples,
+    vertices: bevy::platform::collections::HashMap<Key, u32>,
+    pub(super) stands: Stands,
     /// The ring begun for where the eye is about to go, and how far it has come.
     ahead: Option<(Key, i32)>,
 }
@@ -191,10 +219,24 @@ fn land_at(c: &direct::Control, u: i32, v: i32) -> (Vec3, Vec3, Zone) {
 
 impl Vista {
     pub(super) fn invalidate(&mut self) {
-        self.points.clear();
-        self.habitats.clear();
+        self.upcoming = None;
+        self.samples.points.clear();
+        self.samples.worked.clear();
+        self.vertices.clear();
+        self.samples.habitats.clear();
         self.last = None;
         self.ahead = None;
+        self.refreshing = false;
+    }
+
+    // A change in the land invalidates samples and forecasts, not the
+    // coverage of the ring that is still on screen.
+    pub(super) fn refresh_surface(&mut self, c: &direct::Control) {
+        let window = self.last;
+        self.invalidate();
+        self.world = Some((land().0, c.origin, c.zone(), c.water.epoch().wear));
+        self.last = window;
+        self.refreshing = window.is_some() && self.mesh.is_some();
     }
 
     /// Looks at a few corners a frame of the land that the next ring will
@@ -216,13 +258,71 @@ impl Vista {
         while at < end && left > 0 {
             let u = (next.0 - extent + at % across) * SIDE;
             let v = (next.1 - extent + at / across) * SIDE;
-            self.points.entry((u, v)).or_insert_with(|| {
+            self.samples.points.entry((u, v)).or_insert_with(|| {
                 left -= 1;
                 land_at(c, u, v)
             });
             at += 1;
         }
         self.ahead = Some((next, at));
+    }
+
+    pub(super) fn waiting_for(&self, key: Key) -> bool {
+        self.upcoming
+            .as_ref()
+            .is_some_and(|p| p.window.0 == key && p.ready.is_none())
+    }
+
+    // A fast camera can overtake a worker. Finish one ring before requesting
+    // the latest one, skipping intermediate crossings instead of cancelling
+    // the same expensive job every frame. Never adopt a walking forecast.
+    pub(super) fn flight_target(&self, target: Key) -> Key {
+        self.upcoming
+            .as_ref()
+            .filter(|p| (p.window.1, p.window.3) == FLIGHT_RADII)
+            .map_or(target, |p| p.window.0)
+    }
+
+    pub(super) fn anticipate(
+        &mut self,
+        key: Key,
+        data: &Arc<(direct::Control, gathering::Sites)>,
+        meshes: &mut Assets<Mesh>,
+    ) {
+        let Some((_, inner, outer, detail, maximum)) = self.last else {
+            return;
+        };
+        let window = (key, inner, outer, detail, maximum);
+        let epoch = data.0.water.epoch();
+        if let Some(p) = self.upcoming.as_mut()
+            && p.window == window
+            && p.epoch == epoch
+        {
+            // Upload on a frame with no terrain backlog. AABB must be kept
+            // since the renderer takes ownership before the entity exists.
+            if p.ready.is_none()
+                && let Some((mesh, bounds, samples, stands)) = block_on(poll_once(&mut p.job))
+            {
+                p.ready = Some((meshes.add(mesh), bounds, samples, stands));
+            }
+            return;
+        }
+        let data = Arc::clone(data);
+        let samples = self.samples.clone();
+        self.upcoming = Some(Prepared {
+            window,
+            epoch,
+            ready: None,
+            job: AsyncComputeTaskPool::get().spawn(async move {
+                let mut vista = Vista {
+                    samples,
+                    ..default()
+                };
+                let mesh = vista.bake(&data.0, window, false);
+                let bounds = mesh.compute_aabb().expect("a populated horizon");
+                (mesh, bounds, vista.samples, vista.stands)
+            }),
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -257,7 +357,11 @@ impl Vista {
         let anchor = if transient && maximum { (0, 0) } else { key };
         let next = enabled.then_some((anchor, inner, outer, detail, maximum));
         let waiting = loading.unwrap_or_default();
-        if next == self.last && self.waiting == waiting && (next.is_some() || self.mesh.is_none()) {
+        if !self.refreshing
+            && next == self.last
+            && self.waiting == waiting
+            && (next.is_some() || self.mesh.is_none())
+        {
             if !transient && next.is_some() {
                 self.prepare(c, key);
             }
@@ -266,25 +370,68 @@ impl Vista {
         if let Some(old) = self.mesh.take() {
             cmd.entity(old).try_despawn();
         }
+        self.refreshing = false;
         self.last = next;
         self.waiting = waiting;
         self.stands.clear();
-        if next.is_none() {
-            return;
+        let prepared = self.upcoming.take();
+        let Some(window) = next else { return };
+        let (handle, bounds) = if let Some((handle, bounds, samples, stands)) = prepared
+            .filter(|p| !transient && p.window == window && p.epoch == c.water.epoch())
+            .and_then(|p| p.ready)
+        {
+            self.samples = samples;
+            self.stands = stands;
+            (handle, Some(bounds))
+        } else {
+            (
+                meshes.add(self.bake(c, (key, inner, outer, detail, maximum), transient)),
+                None,
+            )
+        };
+        let mut entity = cmd.spawn((
+            Mesh3d(handle),
+            MeshMaterial3d(mat),
+            bevy::pbr::NotShadowCaster,
+            Name::new("Distant terrain"),
+        ));
+        if let Some(bounds) = bounds {
+            entity.insert(bounds);
         }
+        self.mesh = Some(entity.id());
+    }
+
+    fn bake(
+        &mut self,
+        c: &direct::Control,
+        (key, inner, outer, detail, maximum): Window,
+        transient: bool,
+    ) -> Mesh {
         let (x, z) = key;
         let (cx, cz) = daylight::peaks::anchor(key);
         let extent = daylight::peaks::EDGE;
-        self.points.retain(|&(u, v), _| {
+        let nearby = |u: i32, v: i32| {
             (u - cx * SIDE).abs().max((v - cz * SIDE).abs()) <= (extent + 9) * SIDE
-        });
+        };
+        self.samples.points.retain(|&(u, v), _| nearby(u, v));
+        self.samples.worked.retain(|&(u, v), _| nearby(u, v));
+        // Five neighbours can ask about the same road or field per tile.
+        // Cache the world answer, never its position relative to the camera.
+        let mut worked = |i: i32, j: i32| {
+            let cell = ((x + i) * SIDE, (z + j) * SIDE);
+            *self.samples.worked.entry(cell).or_insert_with(|| {
+                let g = c.global(cell.0, cell.1);
+                country::at(g).is_some_and(|l| l.worked(g))
+            })
+        };
         // The proxy is regenerated while streaming. Cache the biome at each
         // actual root, not the corner of a 16 m cell across a habitat edge.
-        self.habitats.retain(|&(u, v), _| {
+        self.samples.habitats.retain(|&(u, v), _| {
             (u - x * SIDE).abs().max((v - z * SIDE).abs()) <= (outer + 2) * SIDE
         });
         let mut sample = |u: i32, v: i32| {
             *self
+                .samples
                 .points
                 .entry((u, v))
                 .or_insert_with(|| land_at(c, u, v))
@@ -292,7 +439,8 @@ impl Vista {
         let mut batch = Batch::default();
         // Neighbouring triangles share both the height and shading normal.
         // All coordinates are integral metres, including the fan centres.
-        let mut ids = std::collections::HashMap::<(i32, i32), u32>::new();
+        let ids = &mut self.vertices;
+        ids.clear();
         // The mountain mesh begins on this same world-aligned grid.
         let ring = (cz - extent..cz + extent)
             .flat_map(|j| (cx - extent..cx + extent).map(move |i| (i - x, j - z)))
@@ -356,10 +504,6 @@ impl Vista {
                     }
                 }
             }
-            let worked = |i: i32, j: i32| {
-                let g = c.global((x + i) * SIDE, (z + j) * SIDE);
-                country::at(g).is_some_and(|l| l.worked(g))
-            };
             let inland = |i: i32, j: i32| {
                 let (a, b) = (i + x - cx, j + z - cz);
                 a.min(b) > -extent && a.max(b) < extent - 1
@@ -368,8 +512,10 @@ impl Vista {
             // to them has to share those along the edge.
             let own = inland(i, j) && worked(i, j);
             for (k, (di, dj)) in NEIGHBORS.into_iter().enumerate() {
-                let theirs = || inland(i + di, j + dj) && worked(i + di, j + dj);
-                if step[k] > 1 && !nearer[k] && (own || theirs()) {
+                if step[k] > 1
+                    && !nearer[k]
+                    && (own || inland(i + di, j + dj) && worked(i + di, j + dj))
+                {
                     step[k] = FINE;
                 }
             }
@@ -523,7 +669,7 @@ impl Vista {
                 if n < 9 && n as f32 > cover * 9. {
                     continue;
                 }
-                let habitat = *self.habitats.entry(cell).or_insert_with(|| {
+                let habitat = *self.samples.habitats.entry(cell).or_insert_with(|| {
                     if planet::home(p.x, p.y) {
                         c.water
                             .ecology
@@ -565,21 +711,97 @@ impl Vista {
         );
         let mut mesh = batch.mesh();
         mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-        self.mesh = Some(
-            cmd.spawn((
-                Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(mat),
-                bevy::pbr::NotShadowCaster,
-                Name::new("Distant terrain"),
-            ))
-            .id(),
-        );
+        mesh
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prepared_horizon_is_reused_only_for_the_requested_window() {
+        AsyncComputeTaskPool::get_or_init(default);
+        let c = direct::Control::default();
+        let data = Arc::new((streaming::snapshot(&c), c.removed.clone()));
+        let mut meshes = Assets::default();
+        let mut world = World::new();
+        let mut view = Vista::default();
+        let draw = |v: &mut Vista, w: &mut World, m: &mut Assets<Mesh>, key| {
+            v.sync(
+                &mut w.commands(),
+                m,
+                default(),
+                &c,
+                key,
+                4,
+                2,
+                Some(128.),
+                None,
+            );
+            w.flush();
+        };
+        draw(&mut view, &mut world, &mut meshes, (0, 0));
+        let next = (1, 0);
+        let old = view.mesh;
+        view.anticipate(next, &data, &mut meshes);
+        assert!(view.waiting_for(next));
+        assert!(!view.waiting_for((0, 1)));
+        assert_eq!(view.mesh, old);
+        for _ in 0..4000 {
+            view.anticipate(next, &data, &mut meshes);
+            if view.upcoming.as_ref().unwrap().ready.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!view.waiting_for(next));
+        let uploaded = view
+            .upcoming
+            .as_ref()
+            .unwrap()
+            .ready
+            .as_ref()
+            .unwrap()
+            .0
+            .id();
+        draw(&mut view, &mut world, &mut meshes, next);
+        let id = view.mesh.unwrap();
+        assert_eq!(world.get::<Mesh3d>(id).unwrap().id(), uploaded);
+        assert!(world.get::<Aabb>(id).is_some());
+        let expected = Vista::default().bake(&c, view.last.unwrap(), false);
+        let got = meshes.get(uploaded).unwrap();
+        assert_eq!(
+            got.get_index_buffer_bytes(),
+            expected.get_index_buffer_bytes()
+        );
+        assert_eq!(
+            got.create_packed_vertex_buffer_data(),
+            expected.create_packed_vertex_buffer_data()
+        );
+        view.anticipate((2, 0), &data, &mut meshes);
+        view.refresh_surface(&c);
+        assert!(view.refreshing && view.upcoming.is_none());
+        assert_eq!(view.mesh, Some(id));
+        assert!(view.samples.points.is_empty());
+        view.anticipate(next, &data, &mut meshes);
+        assert!(view.waiting_for(next));
+        for _ in 0..4000 {
+            view.anticipate(next, &data, &mut meshes);
+            assert_eq!(view.mesh, Some(id));
+            if !view.waiting_for(next) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!view.waiting_for(next));
+        draw(&mut view, &mut world, &mut meshes, next);
+        assert_ne!(view.mesh, Some(id));
+        assert!(!view.refreshing);
+        assert!(world.get_entity(id).is_err());
+        view.invalidate();
+        assert!(view.upcoming.is_none());
+    }
 
     #[test]
     fn tree_roots_follow_both_faces_of_a_stitched_bank() {

@@ -304,6 +304,7 @@ fn about(society: &chronicles_mind::Society, plea: &Plea) -> String {
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
 pub(super) fn call(
     mut hail: ResMut<Hail>,
+    view: Option<Res<crate::viewpoint::View>>,
     mut talk: ResMut<Talk>,
     mut folk: ResMut<folk::Folk>,
     mut session: ResMut<SimulationSession>,
@@ -343,6 +344,15 @@ pub(super) fn call(
         return;
     };
     deeds(hail, &mut talk, folk, engine, me, here, dt);
+
+    // The detached eye leaves the player standing still. Do not mistake
+    // that for an invitation to talk, or time out somebody already waiting.
+    if view
+        .as_deref()
+        .is_some_and(crate::viewpoint::View::surveying)
+    {
+        return;
+    }
 
     // Nobody comes for a chat while blades are out or a war calls.
     let stirs = watch.is_some_and(|w| w.stirs()) || duel.is_some_and(|d| d.fights());

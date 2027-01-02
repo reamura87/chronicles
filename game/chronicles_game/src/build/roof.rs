@@ -1,6 +1,7 @@
 //! Roofs as they are laid: ties, rafters, collars and purlins, then boards
 //! or battens, then row upon row of straw, shingles or tiles up to the
 //! ridge. The gables under them are built like the walls.
+mod joined;
 use super::{
     frame::{End, Frame, Make, Slope, Wing},
     kit::{Kit, ease},
@@ -39,6 +40,10 @@ pub(super) fn raise(k: &mut Kit, site: &Site) {
     let f = &site.f;
     if f.ceiling && !k.bare && !f.over_rooms {
         ceiling(k, site);
+    }
+    if f.joined {
+        joined::raise(k, site);
+        return;
     }
     if f.flat {
         flat(k, site);

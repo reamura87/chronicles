@@ -37,9 +37,18 @@ const NOTCH: f32 = 0.13;
 struct Soft {
     at: Vec3,
     speed: Vec3,
+    previous: Option<Vec3>,
 }
 
 impl Soft {
+    fn reset(&mut self, at: Vec3) {
+        *self = Self {
+            at,
+            previous: Some(at),
+            ..default()
+        };
+    }
+
     /// Critically damped: there after about `long` seconds, never past it.
     fn follow(&mut self, goal: Vec3, long: f32, dt: f32) -> Vec3 {
         self.follow_each(goal, Vec3::splat(long), dt)
@@ -47,12 +56,29 @@ impl Soft {
 
     /// The same with its own time for every axis.
     fn follow_each(&mut self, goal: Vec3, long: Vec3, dt: f32) -> Vec3 {
-        let rate = 4.6 / long.max(Vec3::splat(0.01));
-        let off = self.at - goal;
-        let drive = self.speed + rate * off;
-        let ebbs = (-rate * dt).exp();
-        self.at = goal + (off + drive * dt) * ebbs;
-        self.speed = (self.speed - rate * drive * dt) * ebbs;
+        if dt <= 0. {
+            return self.at;
+        }
+        // Integrate a linearly moving target over the frame. Treating its
+        // endpoint as stationary for the whole interval gave long frames
+        // extra influence, even at a constant walking speed. Evaluate small
+        // differences in f64 before returning to scene coordinates.
+        let start = self.previous.replace(goal).unwrap_or(goal);
+        let dt = f64::from(dt);
+        let rate = 4.6 / long.max(Vec3::splat(0.01)).as_dvec3();
+        let r = rate * dt;
+        let decay = (-r).exp();
+        let response = 1. - (1. + r) * decay;
+        let offset = (start - self.at).as_dvec3();
+        let travel = (goal - start).as_dvec3();
+        let speed = self.speed.as_dvec3();
+        self.at += (response * offset
+            + dt * decay * speed
+            + (1. + decay - 2. * (1. - decay) / r) * travel)
+            .as_vec3();
+        self.speed =
+            (rate * r * decay * offset + (1. - r) * decay * speed + response * travel / dt)
+                .as_vec3();
         self.at
     }
 }
@@ -308,6 +334,7 @@ fn hands(
     mut rig: ResMut<CameraRig>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     buttons: Query<&Interaction>,
+    view: Option<Res<viewpoint::View>>,
     (talk, editor, planner, settings, creation, inventory): (
         Option<Res<talk::Talk>>,
         Option<Res<studio::Editor>>,
@@ -318,7 +345,12 @@ fn hands(
     ),
 ) {
     let c = &mut *cinema;
-    let busy = talk.is_some_and(|t| t.session.is_some())
+    let flying = view
+        .as_deref()
+        .and_then(viewpoint::View::flight_eye)
+        .is_some();
+    let busy = view.is_some_and(|v| v.chart)
+        || talk.is_some_and(|t| t.session.is_some())
         || editor.is_some_and(|e| e.open)
         || planner.is_some_and(|p| p.open)
         || settings.is_some_and(|s| s.open)
@@ -344,7 +376,7 @@ fn hands(
         }
         // Nobody holds the mouse where the game plays by itself.
         let films = std::env::args().any(|a| a.starts_with("--capture"));
-        let held = c.on && !c.loose && !busy && !films;
+        let held = ((c.on && !c.loose) || (flying && window.focused)) && !busy && !films;
         if held != c.held {
             c.held = held;
             window.cursor_options.visible = !held;
@@ -450,11 +482,16 @@ fn better(sees: &impl Fn(f32, f32) -> f32, [yaw, pitch]: [f32; 2], far: f32, now
 /// A lens that has no room but the player's own is their eyes.
 fn veil(
     cinema: Res<Cinema>,
+    view: Option<Res<viewpoint::View>>,
     player: Res<market::Player>,
     mut hidden: Local<Option<usize>>,
     mut roots: Query<(&ResidentVisual, &mut Visibility), With<Pose>>,
 ) {
-    let want = (cinema.veiled && cinema.shot.is_some()).then_some(player.index);
+    let flying = view
+        .as_deref()
+        .and_then(viewpoint::View::flight_eye)
+        .is_some();
+    let want = (!flying && cinema.veiled && cinema.shot.is_some()).then_some(player.index);
     if want.is_none() && hidden.is_none() {
         return;
     }
@@ -506,7 +543,8 @@ fn frame(
 ) {
     let c = &mut *cinema;
     let me = player.index;
-    let dt = real.delta_secs().min(0.05);
+    let elapsed = real.delta_secs().min(virt.max_delta().as_secs_f32());
+    let dt = elapsed.min(0.05);
     c.clock += f64::from(dt);
     let of = |i: usize| {
         let id = direct::actor(i);
@@ -792,7 +830,8 @@ fn frame(
     };
     let first = c.look.at.x.is_infinite();
     if first {
-        (c.look.at, c.fov, c.since) = (look, fov, 9.);
+        c.look.reset(look);
+        (c.fov, c.since) = (fov, 9.);
         (c.yaw, c.pitch, c.far) = (c.hand.yaw, level + c.hand.tilt, far);
     }
     let settled = soft((c.since - 0.35) / 0.8);
@@ -802,7 +841,9 @@ fn frame(
     } else {
         slow
     };
-    let look = c.look.follow_each(look, Vec3::new(flat, slow, flat), dt);
+    let look = c
+        .look
+        .follow_each(look, Vec3::new(flat, slow, flat), elapsed);
     let mut long = long;
     let mut yaw_eff = c.yaw;
     let mut pitch_eff = c.pitch;
@@ -853,23 +894,26 @@ fn frame(
         }
     }
     if first {
-        c.eye.at = eye;
+        c.eye.reset(eye);
     }
-    let mut eye = c.eye.follow(eye, long, dt);
+    let mut eye = c.eye.follow(eye, long, elapsed);
     // Whatever it did to be smooth, it does not leave the room through a wall.
     if let Some(v) = village.as_deref().filter(|_| mine) {
         let still = v.free(&control, look, eye, LENS * 0.7);
         if still < 1. {
             eye = look.lerp(eye, still);
-            c.eye.at = eye;
+            c.eye.reset(eye);
         }
         if let Some([low, high]) = v.room(&control, eye) {
             eye.y = eye.y.min(high).max(low + 0.30);
         }
     }
     if control.cave.is_some() {
-        eye=control.cave_camera(look,eye);
-        c.eye.at=eye;
+        let clipped = control.cave_camera(look, eye);
+        if clipped != eye {
+            eye = clipped;
+            c.eye.reset(eye);
+        }
     }
     let near = eye.distance(here + Vec3::Y * (1.5 * root.scale.y));
     c.veiled = c.scene.is_none() && near < SKULL + 0.22 * c.indoor + if c.veiled { 0.08 } else { 0. };
@@ -932,6 +976,33 @@ mod tests {
             (0..t).fold(0., |_, _| s.follow(Vec3::X, 1., 1. / 60.).x)
         };
         assert!(far(3) < 0.05 && far(30) > 0.6);
+    }
+
+    #[test]
+    fn a_walking_camera_keeps_its_pace_across_uneven_frames_and_cuts() {
+        let mut smooth = Soft::default();
+        let mut uneven = Soft::default();
+        let velocity = Vec3::new(2., 0.25, -1.);
+        let axes = Vec3::new(WITH, 0.6, WITH);
+        for origin in [Vec3::ZERO, Vec3::new(112., 1., -80.)] {
+            smooth.reset(origin);
+            uneven.reset(origin);
+            for group in 0..20 {
+                for i in 1..=10 {
+                    let t = (group * 10 + i) as f32 * 0.01;
+                    smooth.follow_each(origin + velocity * t, axes, 0.01);
+                }
+                let mut t = group as f32 * 0.1;
+                for dt in [0.008, 0.012, 0.065, 0.015] {
+                    t += dt;
+                    uneven.follow_each(origin + velocity * t, axes, dt);
+                }
+                assert!(smooth.at.distance(uneven.at) < 0.0001);
+                assert!(smooth.speed.distance(uneven.speed) < 0.001);
+            }
+            let at = uneven.at;
+            assert_eq!(uneven.follow(Vec3::ZERO, WITH, 0.), at);
+        }
     }
 
     #[test]
@@ -1011,6 +1082,13 @@ mod tests {
             let w = app.world().get::<Window>(window).unwrap();
             w.cursor_options.visible
         };
+        app.update();
+        assert!(!seen(&app));
+        app.init_resource::<viewpoint::View>();
+        app.world_mut().resource_mut::<viewpoint::View>().chart = true;
+        app.update();
+        assert!(seen(&app));
+        app.world_mut().resource_mut::<viewpoint::View>().chart = false;
         app.update();
         assert!(!seen(&app));
         app.world_mut()

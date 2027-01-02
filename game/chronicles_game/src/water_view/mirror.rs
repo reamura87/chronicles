@@ -255,6 +255,7 @@ fn sync(
             s.extension.foehn = foehn;
         }
     }
+    let control = viewpoint::View::render_land(Some(&view), &control);
     let (eye, lens, layers) = *main;
     let (transform, projection, camera) = &mut *mirror;
     let quality = settings
@@ -298,7 +299,7 @@ fn sync(
         images.get_mut(&target.0).unwrap().resize(size);
     }
     let center = view.landmark().unwrap_or(rig.target);
-    let plane = level(&control, center);
+    let plane = level(control, center);
     // The test basin has two levels and a fall between them.
     let floor = if terrain::land().is_classic() && planet::home(center.x as i32, center.z as i32) {
         STEPPED

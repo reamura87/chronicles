@@ -46,6 +46,7 @@ impl Blueprint {
             Facing::West => WallEdge::west(bed.cell.0, bed.cell.1),
         };
         let free = self.cells.get(&next).is_some_and(|k| k.is_indoor())
+            && !self.stair_reserved(next)
             && !self.walls.contains_key(&edge)
             && !self
                 .fixtures
@@ -89,20 +90,26 @@ impl Blueprint {
 
     /// Cells one cannot stand in the middle of.
     pub(crate) fn full_cells(&self) -> Vec<(i8, i8)> {
+        if self.shaped() && self.floors > 1 {
+            return self.local_plan().full_cells();
+        }
         let mut boxes: Vec<_> = self
             .fixtures
             .iter()
             .filter(|f| !f.kind.is_exterior())
             .filter_map(|f| self.taken(f))
             .collect();
-        boxes.extend(self.flight().map(|f| f.body(self)));
+        if let Some(f) = self.flight() {
+            boxes.extend(f.blockers(self));
+        }
         boxes.extend(self.holy_boxes());
         self.cells
             .keys()
             .copied()
             .filter(|&(x, z)| {
-                let p = self.cell_center(x, z);
-                boxes.iter().any(|r| holds(r, p.x, p.z))
+                let a = self.origin.x + i32::from(x) * 10 + 5;
+                let b = self.origin.z + i32::from(z) * 10 + 5;
+                boxes.iter().any(|r| holds(r, a, b))
             })
             .collect()
     }
@@ -144,9 +151,10 @@ impl Blueprint {
 
     /// The open edges of a porch that nobody goes down from.
     pub fn rails(&self) -> Vec<WallEdge> {
-        let stairs = self.stairs();
-        // Without any way down it stays open all round.
-        if stairs.is_empty() {
+        let deck = self.upper_view();
+        let stairs = if deck { Vec::new() } else { self.stairs() };
+        // Balconies have a rail even opposite their doorway.
+        if !deck && stairs.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -167,6 +175,17 @@ impl Blueprint {
                     out.push(edge);
                 }
             }
+        }
+        if let Some((source, _)) = &self.view
+            && !source.guards.is_empty()
+        {
+            out.retain(|edge| source.guards.get(edge) != Some(&false));
+            out.extend(
+                source
+                    .guards
+                    .iter()
+                    .filter_map(|(&edge, &on)| on.then_some(edge)),
+            );
         }
         out
     }
@@ -211,6 +230,9 @@ impl Blueprint {
 
     /// Walls alone, with a way through every door and arch.
     pub fn wall_obstacles(&self) -> Vec<WalkRect> {
+        if self.shaped() {
+            return self.turn_obstacles(self.local_plan().wall_obstacles());
+        }
         let mut out = Vec::new();
         let r = BESIDE_WALL;
         for (&edge, &kind) in &self.walls {
@@ -243,12 +265,18 @@ impl Blueprint {
     /// somebody in or out is left out: better to brush past a chest than to
     /// never leave the bedroom.
     pub fn walk_obstacles(&self) -> Vec<WalkRect> {
+        if self.shaped() {
+            return self.turn_obstacles(self.local_plan().walk_obstacles());
+        }
         let mut out = self.wall_obstacles();
         let Some(all) = self.footprint_rect(12) else {
             return out;
         };
         let flight = self.flight();
-        out.extend(flight.map(|f| f.body(self)));
+        if let Some(f) = flight {
+            out.extend(f.blockers(self));
+        }
+        self.column_obstacles(0, &mut out);
         out.extend(self.holy_boxes());
         let mut things: Vec<WalkRect> = self
             .porch_posts()
@@ -301,6 +329,9 @@ pub(crate) struct Floor {
     from: GroundPoint,
     wide: usize,
     shut: Vec<bool>,
+    // Reuse the traversal buffer for all placements on this floor.
+    reached: Vec<bool>,
+    todo: Vec<(i32, i32)>,
 }
 
 impl Floor {
@@ -312,6 +343,8 @@ impl Floor {
             from: all.min,
             wide,
             shut: vec![false; wide * deep],
+            reached: vec![false; wide * deep],
+            todo: Vec::new(),
         };
         for r in walls {
             floor.block(r);
@@ -340,31 +373,33 @@ impl Floor {
 
     /// Whether all of `wanted` can still be reached from there with one
     /// more thing in the way.
-    pub(crate) fn still_open(&self, wanted: &[GroundPoint], more: &WalkRect) -> bool {
-        let mut seen = self.shut.clone();
+    pub(crate) fn still_open(&mut self, wanted: &[GroundPoint], more: &WalkRect) -> bool {
         let from = self.from;
-        let mut todo = vec![(from.x, from.z)];
-        let start = self.index(from.x, from.z);
-        if seen[start] || holds(more, from.x, from.z) {
+        if !holds(&self.all, from.x, from.z) {
             return false;
         }
-        seen[start] = true;
-        let mut reached = vec![false; self.shut.len()];
-        while let Some((x, z)) = todo.pop() {
-            reached[self.index(x, z)] = true;
+        let start = self.index(from.x, from.z);
+        if self.shut[start] || holds(more, from.x, from.z) {
+            return false;
+        }
+        self.reached.fill(false);
+        self.reached[start] = true;
+        self.todo.clear();
+        self.todo.push((from.x, from.z));
+        while let Some((x, z)) = self.todo.pop() {
             for (nx, nz) in [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)] {
                 if !holds(&self.all, nx, nz) || holds(more, nx, nz) {
                     continue;
                 }
                 let i = self.index(nx, nz);
-                if !seen[i] {
-                    seen[i] = true;
-                    todo.push((nx, nz));
+                if !self.reached[i] && !self.shut[i] {
+                    self.reached[i] = true;
+                    self.todo.push((nx, nz));
                 }
             }
         }
         wanted
             .iter()
-            .all(|p| !holds(&self.all, p.x, p.z) || reached[self.index(p.x, p.z)])
+            .all(|p| !holds(&self.all, p.x, p.z) || self.reached[self.index(p.x, p.z)])
     }
 }

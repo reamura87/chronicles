@@ -21,15 +21,41 @@ struct Run {
 struct Course {
     straight: bool,
     shoulder_only: bool,
+    flight: bool,
+    atlas: bool,
 }
 
+#[derive(Resource)]
+pub(super) struct ReadOnly;
+
 pub fn install(app: &mut App) {
+    if std::env::args().any(|arg| arg == "--profile-saved") {
+        app.insert_resource(ReadOnly)
+            .add_systems(Startup, save::profile_saved);
+    }
+    let atlas = std::env::args().any(|a| a == "--profile-atlas");
+    if atlas {
+        app.add_systems(
+            PreUpdate,
+            pick_city
+                .after(bevy::ui::UiSystem::Focus)
+                .before(planet::atlas::survey::show),
+        );
+    }
     app.insert_resource(Course {
         straight: std::env::args().any(|a| a == "--long-walk"),
         shoulder_only: std::env::args().any(|a| a == "--shoulder-only"),
-    }).init_resource::<Run>()
-        .add_systems(PreUpdate, drive.after(bevy::input::InputSystem))
-        .add_systems(Last, measure);
+        flight: atlas || std::env::args().any(|a| a == "--profile-flight"),
+        atlas,
+    })
+    .init_resource::<Run>()
+    .add_systems(
+        PreUpdate,
+        drive
+            .after(bevy::input::InputSystem)
+            .before(bevy::ui::UiSystem::Focus),
+    )
+    .add_systems(Last, measure);
     let mut args = std::env::args();
     if args.any(|a| a == "--without") {
         let parts = args.next().unwrap_or_default();
@@ -98,9 +124,49 @@ fn leave_out(
     }
 }
 
-fn drive(run: Res<Run>, route: Res<Course>, mut keys: ResMut<ButtonInput<KeyCode>>) {
+// Exercise the normal UI projection and city lookup without moving the
+// operating system pointer. The timer starts after the jump, as on foot.
+fn pick_city(
+    mut map: Query<
+        (&mut bevy::ui::RelativeCursorPosition, &mut Interaction),
+        With<planet::atlas::survey::Map>,
+    >,
+    mut picked: Local<bool>,
+) {
+    if *picked {
+        return;
+    }
+    let Ok((mut pointer, mut click)) = map.single_mut() else {
+        return;
+    };
+    let region = terrain::land();
+    let plates = planet::continents::current(region)
+        .plates
+        .expect("a procedural world");
+    let city = plates
+        .cities()
+        .iter()
+        .max_by_key(|c| c.at.x.abs())
+        .expect("a city");
+    pointer.normalized_visible_node_rect = Rect::from_corners(Vec2::ZERO, Vec2::ONE);
+    pointer.normalized = Some(planet::atlas::spot(region, city.at).into());
+    *click = Interaction::Pressed;
+    *picked = true;
+    println!("atlas chose {} at {:?}", city.name, city.at);
+}
+
+fn drive(
+    run: Res<Run>,
+    route: Res<Course>,
+    view: Res<viewpoint::View>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+) {
     // Walk continuously through new terrain instead of circling the spawn.
-    let phase = if route.straight { 0. } else {run.start.map_or(0., |start| start.elapsed().as_secs_f32())};
+    let phase = if route.straight {
+        0.
+    } else {
+        run.start.map_or(0., |start| start.elapsed().as_secs_f32())
+    };
     let course = [KeyCode::KeyD, KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS];
     for (i, key) in course.into_iter().enumerate() {
         if run.start.is_some() && (phase / 1.5) as usize % 4 == i {
@@ -109,7 +175,21 @@ fn drive(run: Res<Run>, route: Res<Course>, mut keys: ResMut<ButtonInput<KeyCode
             keys.release(key);
         }
     }
-    if run.shoulder || route.shoulder_only {
+    if route.flight {
+        if route.atlas && run.warmup == 3 && !run.shoulder && !view.chart {
+            keys.press(KeyCode::KeyM);
+        }
+        if view.flight_eye().is_none() && run.warmup > 0 {
+            keys.press(KeyCode::ControlLeft);
+            keys.press(KeyCode::F10);
+        } else {
+            keys.release(KeyCode::ControlLeft);
+            keys.release(KeyCode::F10);
+        }
+        if run.shoulder {
+            keys.press(KeyCode::ShiftLeft);
+        }
+    } else if run.shoulder || route.shoulder_only {
         keys.press(KeyCode::KeyT);
     }
 }
@@ -119,6 +199,8 @@ fn measure(
     mut run: ResMut<Run>,
     route: Res<Course>,
     rig: Res<CameraRig>,
+    view: Res<viewpoint::View>,
+    control: Res<direct::Control>,
     chunks: Res<landscape::Chunks>,
     windows: Query<&Window>,
     settings: Res<settings::Settings>,
@@ -126,7 +208,24 @@ fn measure(
     mut exit: EventWriter<AppExit>,
 ) {
     let now = Instant::now();
-    let pos = rig.target.xz();
+    let pos = view.flight_eye().unwrap_or(rig.target).xz();
+    if route.atlas && !run.shoulder && run.warmup == 3 {
+        assert!(
+            view.flight_eye().is_some(),
+            "keep the game window focused during the atlas test"
+        );
+        if view.chart {
+            return;
+        }
+        let land = viewpoint::View::render_land(Some(&view), &control);
+        let at = land.global(pos.x.round() as i32, pos.y.round() as i32);
+        let city = country::soon(at).expect("destination is loaded");
+        assert_eq!(at, city.middle);
+        println!(
+            "atlas arrived at {at:?}, player origin {:?}, camera origin {:?}",
+            control.origin, land.origin
+        );
+    }
     if run.start.is_none() {
         if run.warmup == 0 && route.shoulder_only {
             run.shoulder = true;
@@ -163,7 +262,13 @@ fn measure(
         .unwrap_or_default();
     println!(
         "gameplay view={} size={size:?} quality={:?} frames={n} seconds={seconds:.2} distance_m={:.1} avg_fps={:.2} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2}",
-        if run.shoulder { "shoulder" } else { "iso" },
+        match (route.flight, run.shoulder) {
+            (true, _) if view.flight_eye().is_none() => "flight-inactive",
+            (true, true) => "flight-boost",
+            (true, false) => "flight",
+            (false, true) => "shoulder",
+            (false, false) => "iso",
+        },
         settings.lod_quality,
         run.distance,
         n as f64 / seconds,
@@ -179,7 +284,8 @@ fn measure(
         run.backlog as f64 / n as f64
     );
     run.streaming.sort_unstable_by(f64::total_cmp);
-    for (phase, frames) in [("walk", &run.samples), ("streaming", &run.streaming)] {
+    let motion = if route.flight { "fly" } else { "walk" };
+    for (phase, frames) in [(motion, &run.samples), ("streaming", &run.streaming)] {
         let n = frames.len();
         if n == 0 {
             continue;

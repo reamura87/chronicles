@@ -2,7 +2,7 @@
 //! there, and the rooms they see. The world itself knows only places on the
 //! ground, so the height is kept here, beside the controls.
 use super::{
-    frame::{Frame, Make},
+    frame::Make,
     kit::Kit,
     sight::Sight,
     stand::{land_of, mesh_pair},
@@ -11,16 +11,32 @@ use super::{
 };
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use chronicles_build::Flight;
+mod falls;
+mod turns;
+pub(crate) use falls::Saved;
+mod company;
+use chronicles_build::WallEdge;
 use chronicles_build::storeys::{FOOT, RISERS, RUN};
 use chronicles_core::WalkArea;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
-/// Where the player is in a house of more than one storey.
+/// Each walker owns a height and shares the building's compiled floors.
+#[derive(Clone)]
 pub(crate) struct Aloft {
     house: BuildingId,
     player: usize,
     flight: Flight,
+    next: [Option<Flight>; 2],
     origin: GroundPoint,
-    cells: BTreeMap<(i8, i8), RoomKind>,
+    inverse: Vec2,
+    frontage: Option<chronicles_build::Frontage>,
+    cells: Arc<[[u32; chronicles_build::MAX_GRID as usize]]>,
+    gaps: Arc<[BTreeSet<WallEdge>]>,
+    path: Arc<[Vec<GroundPoint>]>,
+    last: Option<GroundPoint>,
+    fall: Option<falls::Fall>,
+    crossing: Option<company::Crossing>,
     /// The lowest floor in the heights of the world, and from one to the next.
     floor: f32,
     rise: f32,
@@ -29,7 +45,7 @@ pub(crate) struct Aloft {
     high: f32,
     /// What is in the way on each of them, and how much was in the way
     /// outside when this was worked out.
-    areas: Vec<WalkArea>,
+    areas: Vec<Arc<WalkArea>>,
     known: usize,
 }
 
@@ -43,7 +59,8 @@ impl Aloft {
     ) -> Option<Self> {
         let flight = bp.flight()?;
         let mut areas = vec![Self::ground(bp, &flight, outside)];
-        let bounds = bp.footprint_rect(0)?;
+        // A foot must be able to cross the outermost open edge.
+        let bounds = bp.footprint_rect(10)?;
         areas.extend((1..bp.floors).map(|k| WalkArea {
             bounds,
             obstacles: bp.storey_obstacles(k),
@@ -52,22 +69,72 @@ impl Aloft {
             house,
             player,
             flight,
+            next: [1, 2].map(|k| {
+                if bp.upper.is_empty() {
+                    (k + 1 < bp.floors).then_some(flight)
+                } else {
+                    bp.flight_from(k)
+                }
+            }),
             origin: bp.origin,
-            cells: bp.cells.clone(),
+            inverse: inverse_axis(axis(bp)),
+            frontage: bp.frontage.as_deref().copied(),
+            last: None,
+            fall: None,
+            crossing: None,
+            gaps: (0..bp.floors).map(|k| bp.gaps_on(k).collect()).collect(),
+            path: (0..bp.floors - 1)
+                .map(|k| {
+                    let f = if bp.upper.is_empty() {
+                        flight
+                    } else {
+                        bp.flight_from(k).unwrap_or(flight)
+                    };
+                    let [foot, head] = f.landings(bp);
+                    std::iter::once(foot)
+                        .chain(f.cells().into_iter().map(|(x, z)| bp.cell_center(x, z)))
+                        .chain([head])
+                        .collect()
+                })
+                .collect(),
+            cells: (0..bp.floors)
+                .map(|level| {
+                    let mut rows = [0u32; chronicles_build::MAX_GRID as usize];
+                    for &(x, z) in bp.level_cells(level).keys() {
+                        rows[z as usize] |= 1u32 << x;
+                    }
+                    rows
+                })
+                .collect(),
             floor,
             rise: bp.rise(),
             floors: bp.floors,
             high: 0.,
-            areas,
+            areas: areas.into_iter().map(Arc::new).collect(),
             known: outside.obstacles.len(),
         })
     }
 
     /// The whole world, but the stairs may be stepped on.
     fn ground(bp: &Blueprint, flight: &Flight, outside: &WalkArea) -> WalkArea {
+        if let Some(bounds) = bp.footprint_rect(10)
+            && (!outside.bounds.contains(bounds.min) || !outside.bounds.contains(bounds.max))
+        {
+            // Remote buildings lie beyond the town navigation rectangle.
+            return WalkArea {
+                bounds,
+                obstacles: bp.storey_obstacles(0),
+            };
+        }
         let body = flight.body(bp);
         let mut obstacles = outside.obstacles.clone();
-        obstacles.retain(|r| *r != body);
+        if !bp.shaped() && flight.shape == chronicles_build::storeys::StairShape::Wall {
+            obstacles.retain(|r| *r != body);
+        } else {
+            // Replace the compiled spans including the full stairs with
+            // those for an actor who can climb this flight.
+            exchange(&mut obstacles, &bp.walk_obstacles(), &[]);
+        }
         obstacles.extend(bp.storey_obstacles(0));
         WalkArea {
             bounds: outside.bounds,
@@ -79,6 +146,15 @@ impl Aloft {
         (self.high.round() as u8).min(self.floors - 1)
     }
 
+    pub(crate) fn building(&self) -> BuildingId {
+        self.house
+    }
+    pub(crate) fn using_floor(&self, p: GroundPoint) -> bool {
+        self.storey() > 0
+            || self
+                .within(Vec2::new(scene_units(p.x), scene_units(p.z)))
+                .is_some()
+    }
     pub fn area(&self) -> &WalkArea {
         &self.areas[usize::from(self.storey())]
     }
@@ -87,30 +163,66 @@ impl Aloft {
     /// of all that lie over each other there.
     fn storeys_at(&self, p: Vec2) -> f32 {
         let own = self.high;
-        match self.flight.height(p.x, p.y) {
-            Some(h) => (0..self.floors - 1)
-                .map(|n| f32::from(n) + h)
-                .min_by(|a, b| (a - own).abs().total_cmp(&(b - own).abs()))
-                .unwrap_or(0.),
-            None => f32::from(self.storey()),
+        let level = self.storey();
+        // Only adjacent runs can be reached from this landing. In
+        // particular, a stair two floors below is ordinary floor here.
+        let mut best = f32::from(level);
+        let mut distance = f32::INFINITY;
+        for k in level.saturating_sub(1)..=level.min(self.floors - 2) {
+            let run = if k == 0 {
+                Some(self.flight)
+            } else {
+                self.next[usize::from(k - 1)]
+            };
+            if let Some(h) = run
+                .filter(|f| {
+                    self.gaps[usize::from(level)].is_empty()
+                        || f.cells().contains(&(p.x.floor() as i8, p.y.floor() as i8))
+                })
+                .and_then(|f| f.height(p.x, p.y))
+            {
+                let y = f32::from(k) + h;
+                if (y - own).abs() < distance {
+                    distance = (y - own).abs();
+                    best = y;
+                }
+            }
         }
+        best
+    }
+
+    fn on_plan(&self, world: Vec2) -> Vec2 {
+        let p = self
+            .inverse
+            .rotate(world - Vec2::new(scene_units(self.origin.x), scene_units(self.origin.z)));
+        self.frontage
+            .as_ref()
+            .map_or(p, |f| Vec2::from_array(f.map(p.x, p.y, true)))
     }
 
     fn within(&self, world: Vec2) -> Option<Vec2> {
-        let p = world - Vec2::new(scene_units(self.origin.x), scene_units(self.origin.z));
-        let cell = (p.x.floor() as i32, p.y.floor() as i32);
-        let cell = (i8::try_from(cell.0).ok()?, i8::try_from(cell.1).ok()?);
-        self.cells.contains_key(&cell).then_some(p)
+        let p = self.on_plan(world);
+        self.has_floor(self.storey(), p).then_some(p)
+    }
+    fn has_floor(&self, level: u8, p: Vec2) -> bool {
+        let (x, z) = (p.x.floor() as i32, p.y.floor() as i32);
+        self.cells
+            .get(usize::from(level))
+            .and_then(|c| c.get(z as usize))
+            .is_some_and(|row| *row & 1u32.checked_shl(x as u32).unwrap_or(0) != 0)
     }
 
     /// They have taken a step to `p`.
     pub fn moved(&mut self, p: GroundPoint) {
-        let at = Vec2::new(scene_units(p.x), scene_units(p.z));
-        self.high = self.within(at).map_or(0., |p| self.storeys_at(p));
+        let from = self.last.unwrap_or(p);
+        self.walked(from, p);
     }
 
     /// The height of what the player walks on at a place of the world.
     pub fn floor_at(&self, world: Vec2) -> Option<f32> {
+        if let Some(f) = self.fall {
+            return Some(f.height());
+        }
         let p = self.within(world)?;
         Some(self.floor + self.rise * self.storeys_at(p))
     }
@@ -155,9 +267,8 @@ impl direct::Control {
     /// Whether it is resident `i` who is over the ground floor or on the way
     /// up from it.
     pub fn upstairs(&self, i: usize) -> bool {
-        self.aloft
-            .as_deref()
-            .is_some_and(|a| a.player == i && a.high > 0.)
+        self.walker(i)
+            .is_some_and(|a| a.high > 0. || a.fall.is_some())
     }
 }
 
@@ -167,7 +278,40 @@ pub(super) fn tend(
     mut control: ResMut<direct::Control>,
     session: Res<SimulationSession>,
     player: Res<market::Player>,
+    roster: Option<Res<roster::Roster>>,
 ) {
+    let swapped = control
+        .aloft
+        .as_ref()
+        .is_some_and(|a| a.player != player.index)
+        || control.occupants.contains_key(&player.index);
+    if swapped || (control.aloft.is_some() && village.above.is_none()) {
+        control.exchange_walker(player.index);
+        village.above = control.aloft.as_ref().and_then(|a| {
+            let bp = &village.ledger.buildings.get(&a.house)?.blueprint;
+            Some((
+                a.house,
+                (1..bp.floors).map(|k| Sight::over(bp, k)).collect(),
+            ))
+        });
+    }
+    control.occupants.retain(|&i, a| {
+        if !village.ledger.buildings.contains_key(&a.house) || village.wrecks.contains(&a.house) {
+            return false;
+        }
+        if let Some(r) = roster.as_ref() {
+            let Some(e) = r.entries.get(i) else {
+                return false;
+            };
+            let Some(p) = session.0.world().spatial_state(&e.id).map(|s| s.position()) else {
+                return false;
+            };
+            if !a.falling() && a.last != Some(p) {
+                a.moved(p);
+            }
+        }
+        a.high > 0. || a.falling() || a.crossing.is_some()
+    });
     if village.ledger.is_empty() && control.aloft.is_none() {
         return;
     }
@@ -180,12 +324,19 @@ pub(super) fn tend(
         control.aloft = None;
         return;
     };
+    if let Some(a) = control.aloft.as_deref_mut()
+        && !a.falling()
+        && a.last != Some(p)
+    {
+        a.moved(p);
+    }
     let same = |a: &Aloft| {
         a.player == player.index
             && village.ledger.buildings.contains_key(&a.house)
             && !village.wrecks.contains(&a.house)
-            && a.within(Vec2::new(scene_units(p.x), scene_units(p.z)))
-                .is_some()
+            && (a.fall.is_some()
+                || a.within(Vec2::new(scene_units(p.x), scene_units(p.z)))
+                    .is_some())
     };
     if control.aloft.as_deref().is_some_and(|a| !same(a)) {
         control.aloft = None;
@@ -194,13 +345,16 @@ pub(super) fn tend(
     if control.aloft.is_none() {
         let found = village.ledger.buildings.iter().find(|(id, b)| {
             !village.wrecks.contains(id)
-                && b.blueprint.floors > 1 && b.is_complete() && b.blueprint.inside_indoor(p)
+                && b.blueprint.floors > 1
+                && b.is_complete()
+                && b.blueprint.inside_indoor(p)
         });
         let made = found.and_then(|(&id, b)| {
             let bp = &b.blueprint;
             let base = village.base_y_for(id, bp, &control);
             let floor = base + style_for(bp.era, bp.culture).floor_height;
-            let made = Aloft::new(id, bp, floor, player.index, &control.area)?;
+            let mut made = Aloft::new(id, bp, floor, player.index, &control.area)?;
+            made.last = Some(p);
             let above = (1..bp.floors)
                 .map(|k| Sight::over(bp, k))
                 .collect::<Vec<_>>();
@@ -222,7 +376,7 @@ pub(super) fn tend(
     if let Some(area) = fresh
         && let Some(a) = control.aloft.as_deref_mut()
     {
-        a.areas[0] = area;
+        a.areas[0] = Arc::new(area);
         a.known = known;
     }
 }
@@ -312,7 +466,10 @@ fn on(f: &Flight, floor: f32, s: f32, w: f32, y: f32) -> Vec3 {
 }
 
 /// The steps from the floor at hand to the next one.
-pub(super) fn stairs(k: &mut Kit, site: &mesh::Site, f: &Flight) {
+pub(super) fn stairs(k: &mut Kit, site: &mesh::Site, f: &Flight, continues: bool) {
+    if f.shape != StairShape::Wall {
+        return turns::stairs(k, site, f, continues);
+    }
     let rise = site.bp.rise();
     let half = site.f.half;
     let at = |s: f32, w: f32, y: f32| on(f, site.f.floor, s, w, y);
@@ -368,7 +525,11 @@ pub(super) fn stairs(k: &mut Kit, site: &mesh::Site, f: &Flight) {
 
 /// The hole one comes up through: its edges, the boards before the last step
 /// and a rail round it. `last` is the floor nothing goes on from.
-pub(super) fn well(k: &mut Kit, site: &mesh::Site, f: &Flight, up: &Frame, last: bool) {
+pub(super) fn well(k: &mut Kit, site: &mesh::Site, f: &Flight, up: &mesh::Site, last: bool) {
+    if f.shape != StairShape::Wall || up.bp.open_well(f, !last) {
+        return turns::well(k, site, f, up.bp, last);
+    }
+    let up = &up.f;
     let at = |s: f32, w: f32, y: f32| on(f, site.f.floor, s, w, y);
     let end = FOOT + RUN;
     let tint = site.wood(690);
@@ -443,6 +604,232 @@ mod tests {
             }
         }
         Some(p)
+    }
+
+    #[test]
+    fn walk_between_separate_stairwells_in_both_directions() {
+        let mut bp = Blueprint::blank(
+            GroundPoint { x: 0, z: 0 },
+            Era::Medieval,
+            CultureKey::RiverCurrent,
+            5,
+        );
+        for x in 1..=12 {
+            for z in 1..=12 {
+                bp.paint_cell(x, z, RoomKind::Hall);
+            }
+        }
+        bp.walls.insert(WallEdge::south(4, 12), WallKind::Doorway);
+        let runs = [
+            Flight::manual((3, 3), Facing::East, StairShape::Straight, false),
+            Flight::manual((8, 6), Facing::South, StairShape::L, false),
+            Flight::manual((3, 9), Facing::East, StairShape::U, false),
+        ];
+        for (i, &run) in runs.iter().enumerate() {
+            if i > 0 {
+                bp.add_storey().unwrap();
+            }
+            bp.place_stair_from(i as u8, run).unwrap();
+        }
+        bp.validate().unwrap();
+        let outside = WalkArea {
+            bounds: bp.footprint_rect(30).unwrap(),
+            obstacles: bp.walk_obstacles(),
+        };
+        let mut a = Aloft::new(BuildingId(8), &bp, 0.4, 0, &outside).unwrap();
+        let mut p = runs[0].landings(&bp)[0];
+        for (i, f) in runs.iter().enumerate() {
+            let [foot, head] = f.landings(&bp);
+            p = walk(&mut a, p, foot).unwrap();
+            assert_eq!(a.storey(), i as u8);
+            for &(x, z) in f.cells().iter() {
+                p = walk(&mut a, p, bp.cell_center(x, z)).unwrap();
+            }
+            p = walk(&mut a, p, head).unwrap();
+            assert_eq!(a.storey(), i as u8 + 1);
+        }
+        for (i, f) in runs.iter().enumerate().rev() {
+            let [foot, head] = f.landings(&bp);
+            p = walk(&mut a, p, head).unwrap();
+            assert_eq!(a.storey(), i as u8 + 1);
+            for &(x, z) in f.cells().iter().rev() {
+                p = walk(&mut a, p, bp.cell_center(x, z)).unwrap();
+            }
+            p = walk(&mut a, p, foot).unwrap();
+            assert_eq!(a.storey(), i as u8);
+        }
+        let land = frame::Land::flat();
+        let rooms = mesh::raise_rooms(&bp, &land);
+        for level in 1..bp.floors {
+            let cut = mesh::cutaway(&bp, &land, level);
+            assert!(cut.shell.count_vertices() > 0);
+            assert!(rooms[usize::from(level - 1)].count_vertices() > 0);
+        }
+    }
+
+    #[test]
+    fn walk_both_ways_around_turns_and_onto_a_balcony() {
+        for shape in [StairShape::Straight, StairShape::L, StairShape::U] {
+            for left in [false, true] {
+                let mut bp = Blueprint::blank(
+                    GroundPoint { x: 0, z: 0 },
+                    Era::Medieval,
+                    CultureKey::RiverCurrent,
+                    5,
+                );
+                for x in 0..12 {
+                    for z in 0..12 {
+                        bp.paint_cell(x, z, RoomKind::Hall);
+                    }
+                }
+                bp.walls.insert(WallEdge::north(3, 0), WallKind::Doorway);
+                let f = Flight::manual((5, 5), Facing::North, shape, left);
+                bp.place_stair(f).unwrap();
+                let at = |x, z| draft::Spot::at(Vec2::new(x, z)).unwrap();
+                Planner::on_floor(
+                    &mut bp,
+                    1,
+                    Tool::Room(RoomKind::Porch),
+                    at(12.5, 4.5),
+                    at(14.5, 7.5),
+                    Facing::North,
+                )
+                .unwrap();
+                bp.validate().unwrap();
+                let outside = WalkArea {
+                    bounds: bp.footprint_rect(30).unwrap(),
+                    obstacles: bp.walk_obstacles(),
+                };
+                let mut a = Aloft::new(BuildingId(8), &bp, 0.4, 0, &outside).unwrap();
+                let [foot, head] = f.landings(&bp);
+                let mut p = foot;
+                let cells = f.cells();
+                let mut prev = 0.;
+                for &(x, z) in cells.iter() {
+                    p = walk(&mut a, p, bp.cell_center(x, z)).unwrap();
+                    assert!(a.high >= prev);
+                    prev = a.high;
+                }
+                p = walk(&mut a, p, head).unwrap();
+                assert_eq!(a.storey(), 1);
+                let edge = bp.cell_center(14, 4);
+                p = walk(&mut a, p, edge).unwrap();
+                assert_eq!(a.storey(), 1);
+                assert!(!a.area().open(bp.world_point(150, 45)));
+                p = walk(&mut a, p, head).unwrap();
+                for &(x, z) in cells.iter().rev() {
+                    p = walk(&mut a, p, bp.cell_center(x, z)).unwrap();
+                }
+                walk(&mut a, p, foot).unwrap();
+                assert_eq!(a.storey(), 0);
+                let land = frame::Land::flat();
+                let rooms = mesh::raise_rooms(&bp, &land);
+                let street = mesh::raise_far(&bp, &land);
+                let cut = mesh::cutaway(&bp, &land, 1);
+                for m in [&rooms[0], &street.roof, &street.shell, &cut.shell] {
+                    let pts = m
+                        .attribute(Mesh::ATTRIBUTE_POSITION)
+                        .unwrap()
+                        .as_float3()
+                        .unwrap();
+                    assert!(pts.iter().flatten().all(|v| v.is_finite()));
+                    assert!(pts.iter().any(|p| p[0] >= 14.9));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn player_can_climb_different_setbacks_and_return() {
+        let mut bp = Blueprint::blank(
+            GroundPoint { x: 10, z: -40 },
+            Era::Medieval,
+            CultureKey::RiverCurrent,
+            7,
+        );
+        for x in 0..14 {
+            for z in 0..12 {
+                bp.paint_cell(x, z, RoomKind::Hall);
+            }
+        }
+        bp.walls.insert(WallEdge::south(7, 11), WallKind::Doorway);
+        for k in 1..4 {
+            bp.add_storey().unwrap();
+            let mut up = bp.storey(k);
+            for z in 0..12 {
+                up.erase_cell(14 - k as i8, z);
+            }
+            up.fixtures.push(Fixture {
+                cell: (7, k as i8 + 1),
+                kind: FixtureKind::Chair,
+                facing: Facing::East,
+            });
+            bp.replace_storey(k, up).unwrap();
+            bp.validate().unwrap();
+        }
+        let outside = WalkArea {
+            bounds: bp.footprint_rect(30).unwrap(),
+            obstacles: bp.walk_obstacles(),
+        };
+        let mut a = Aloft::new(BuildingId(4), &bp, 0.4, 0, &outside).unwrap();
+        let [foot, head] = a.flight.landings(&bp);
+        let c = bp.cell_center(a.flight.cell.0, a.flight.cell.1);
+        let (dx, dz) = a.flight.up.step();
+        let on = |s: i32| GroundPoint {
+            x: c.x + i32::from(dx) * (s - 5),
+            z: c.z + i32::from(dz) * (s - 5),
+        };
+        let mut p = foot;
+        for k in 1..4 {
+            for target in [on(6), on(20), on(34), head] {
+                p = walk(&mut a, p, target).unwrap();
+            }
+            assert_eq!(a.storey(), k);
+            let edge = bp.cell_center(14 - k as i8, 5);
+            assert!(
+                a.floor_at(Vec2::new(scene_units(edge.x), scene_units(edge.z)))
+                    .is_none()
+            );
+            if k < 3 {
+                p = walk(&mut a, p, foot).unwrap();
+            }
+        }
+        for k in (0..3).rev() {
+            for target in [on(34), on(20), on(6), foot] {
+                p = walk(&mut a, p, target).unwrap();
+            }
+            assert_eq!(a.storey(), k);
+            if k > 0 {
+                p = walk(&mut a, p, head).unwrap();
+            }
+        }
+        let flat = frame::Land::flat();
+        let rooms = mesh::raise_rooms(&bp, &flat);
+        assert_eq!(rooms.len(), 4);
+        for (i, m) in rooms[..3].iter().enumerate() {
+            let points = m
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            let edge = points.iter().map(|p| p[0]).fold(0., f32::max);
+            assert!(
+                (edge - (13 - i) as f32).abs() < 0.5,
+                "level {i} extends to {edge}"
+            );
+            assert!(points.iter().all(|p| Vec3::from(*p).is_finite()));
+        }
+        let cut = mesh::cutaway(&bp, &flat, 2);
+        let top = cut
+            .shell
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        assert!(top.iter().any(|p| p[1] > bp.rise() * 2.));
+        let far = mesh::raise_far(&bp, &flat);
+        assert!(far.roof.count_vertices() > 3);
+        assert!(far.roof.count_vertices() < rooms.iter().map(Mesh::count_vertices).sum());
     }
 
     #[test]

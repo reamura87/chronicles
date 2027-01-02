@@ -40,6 +40,9 @@ struct CreationToggle;
 #[derive(Component)]
 struct InventoryToggle;
 
+#[derive(Component)]
+pub(crate) struct MapToggle;
+
 /// The way to the nearest cave.
 #[derive(Component)]
 pub(crate) struct CaveToggle;
@@ -93,7 +96,7 @@ pub(crate) fn drawn(sign: Sign) -> impl Bundle {
     )
 }
 
-fn spawn(mut commands: Commands) {
+fn spawn(mut commands: Commands, control: Option<Res<direct::Control>>) {
     if talk::films() {
         return;
     }
@@ -129,6 +132,10 @@ fn spawn(mut commands: Commands) {
                 b.spawn(drawn(Sign::World));
                 b.spawn(words("F4"));
             });
+            if control.is_some() {
+                row.spawn((MapToggle, Button, pill(), skin::Tone::Button))
+                    .with_child(words("Peta [M]"));
+            }
             row.spawn((InventoryToggle, Button, pill(), skin::Tone::Button))
                 .with_children(|b| {
                     b.spawn(drawn(Sign::Bag));

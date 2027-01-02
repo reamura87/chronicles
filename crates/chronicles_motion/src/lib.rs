@@ -12,6 +12,7 @@ pub mod breath;
 pub mod bvh;
 pub mod corpus;
 pub mod down;
+pub mod fall;
 pub mod gait;
 pub mod hand;
 pub mod ik;

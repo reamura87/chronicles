@@ -453,6 +453,20 @@ impl direct::Control {
         rocks
     }
 
+    /// A distant work party uses the same living stand and exposed stones
+    /// as a visitor walking up to this tile, independent of the camera.
+    pub(crate) fn work_sites(&self, corner: IVec2) -> impl Iterator<Item = NodeId> + '_ {
+        self.woodland(corner, true).into_iter()
+            .chain(self.rocks(corner))
+            .map(|p| p.id())
+            .chain(self.water.ecology.colonists(corner).filter_map(|tree| {
+                let id = tree.id();
+                let g = IVec2::new(id.x.div_euclid(10), id.z.div_euclid(10));
+                (!self.water.ecology.sprouted(id) && self.surface(g).site.summit.growth() >= 0.4)
+                    .then_some(id)
+            }))
+    }
+
     // Resident interaction uses a bounded catalogue. Depletion is global.
     pub fn refresh_trees(&mut self, p: GroundPoint) {
         let key = (p.x.abs().max(p.z.abs()) > terrain::LIMIT && !self.rushing())
@@ -570,11 +584,14 @@ impl direct::Control {
         }
     }
     pub fn ground_y(&self, x: f32, z: f32) -> f32 {
+        // Feet and cloth can query the same floor many times per step.
+        // A building overrides the water and terrain unconditionally.
         let g = self.global(x.floor() as i32, z.floor() as i32);
-        let sea = !home(g.x, g.y) || land().ocean(g.x as f32, g.y as f32) < 0.;
-        let base = self.floor(x, z, sea);
-        if self.building_floors.is_empty() {
-            return base;
+        if let Some(fy) = self.remote.floor(g, x, z) {
+            return fy;
+        }
+        if g.abs().max_element() > HALF + i32::from(chronicles_build::blueprint::MAX_GRID) {
+            return self.floor(x, z, true);
         }
         let wx = x + self.origin.x as f32;
         let wz = z + self.origin.y as f32;
@@ -583,7 +600,8 @@ impl direct::Control {
                 return fy;
             }
         }
-        base
+        let sea = !home(g.x, g.y) || land().ocean(g.x as f32, g.y as f32) < 0.;
+        self.floor(x, z, sea)
     }
 }
 

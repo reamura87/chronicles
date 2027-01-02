@@ -122,6 +122,8 @@ struct Session<E, V> {
     below_ground: bool,
     #[serde(default)]
     cave_level: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    floors: Vec<build::aloft::Saved>,
     speed: u8,
     remainder: f32,
     target: [f32; 3],
@@ -143,7 +145,11 @@ fn checksum(bytes: &[u8]) -> u64 {
     })
 }
 
-pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
+// Capture one consistent tick. The engine is not Clone and has transient
+// event queues. Freeze its serializable view once and embed it verbatim.
+type Snapshot = Session<Box<serde_json::value::RawValue>, Box<serde_json::value::RawValue>>;
+
+fn capture(world: &World) -> Result<Snapshot, &'static str> {
     let engine = &world.resource::<SimulationSession>().0;
     let rig = world.resource::<CameraRig>();
     let active_roster = world
@@ -173,8 +179,9 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         }),
         wood,
         market_day: market::enabled(engine),
-        engine,
-        vision: world.resource::<PreviewVision>(),
+        engine: serde_json::value::to_raw_value(engine).map_err(|_| "Cannot encode world")?,
+        vision: serde_json::value::to_raw_value(world.resource::<PreviewVision>())
+            .map_err(|_| "Cannot encode vision")?,
         maps: world.get_resource::<planet::atlas::journal::Journal>()
             .filter(|maps| direct.is_some() && !maps.is_empty()).cloned(),
         selected: actor(world.resource::<ResidentSelection>().0)?,
@@ -202,6 +209,7 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         rides: world.get_resource::<ride::Stable>().and_then(ride::Kept::capture),
         roster: active_roster,
         motor: world.get_resource::<direct::Control>().map(|c| (c.direction, c.fraction)),
+        floors:direct.map_or_else(Vec::new,direct::Control::saved_floors),
         cave_level: world.get_resource::<direct::Control>().and_then(|c|c.cave).map_or(0,|v|v.level),
         below_ground: world.get_resource::<direct::Control>().is_some_and(|c|c.cave.is_some()),
         wading: world.get_resource::<direct::Control>().is_some_and(|c|
@@ -213,6 +221,14 @@ pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
         target: rig.target.to_array(),
         distance: rig.distance,
     };
+    Ok(data)
+}
+
+pub(super) fn encode(world: &World) -> Result<Vec<u8>, &'static str> {
+    encode_snapshot(capture(world)?)
+}
+
+fn encode_snapshot(data: Snapshot) -> Result<Vec<u8>, &'static str> {
     let payload = serde_json::to_string(&data).map_err(|_| "Cannot encode world")?;
     let bytes = serde_json::to_vec(&Envelope {
         format: if data.motor.is_some() { DIRECT } else { FORMAT }.into(), checksum: checksum(payload.as_bytes()), payload,
@@ -238,6 +254,41 @@ pub(super) fn write_slot(destination: &Path, bytes: &[u8]) -> std::io::Result<()
 fn save(world: &World) -> Result<(), &'static str> {
     let bytes = encode(world)?;
     write_slot(&path(world), &bytes).map_err(|_| "Save failed")
+}
+
+/// Serialize the large village, water and memory records, checksum and
+/// sync the file away from Update. Only one writer can ever own a slot.
+#[derive(Resource)]
+struct Saving(bevy::tasks::Task<Result<(), &'static str>>);
+
+fn autosave(world: &mut World) -> Result<(), &'static str> {
+    if world.contains_resource::<Saving>() {
+        // A later edit is still dirty. Capture it after the current write.
+        return Ok(());
+    }
+    if let Some(pool) = bevy::tasks::IoTaskPool::try_get() {
+        let data = capture(world)?;
+        let destination = path(world);
+        world.insert_resource(Saving(pool.spawn(async move {
+            let bytes = encode_snapshot(data)?;
+            write_slot(&destination, &bytes).map_err(|_| "Save failed")
+        })));
+    } else {
+        save(world)?;
+    }
+    world.resource_mut::<Slot>().dirty = false;
+    Ok(())
+}
+
+// Ordinary frames call this only for finished tasks. Explicit reads, reset,
+// manual save and exit must never race the atomic file replacement.
+fn settle(world: &mut World) {
+    if let Some(Saving(task)) = world.remove_resource::<Saving>()
+        && let Err(error) = bevy::tasks::block_on(task)
+    {
+        warn!("save: autosave failed ({error})");
+        world.resource_mut::<Slot>().message = error.to_owned();
+    }
 }
 
 fn read_slot(world: &World) -> Result<Vec<u8>, &'static str> {
@@ -372,11 +423,35 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
     if data.folk.is_some() && envelope.format!=DIRECT {return Err("Wrong village scenario");}
     if data.buildings.is_some() && envelope.format!=DIRECT {return Err("Wrong building scenario");}
     let buildings_ledger = data.buildings.unwrap_or_default();
-    if !buildings_ledger.valid() {return Err("Invalid buildings");}
+    if !buildings_ledger.valid() || !build::survey::valid(&buildings_ledger.district) {
+        return Err("Invalid buildings");
+    }
+    if !build::warehouse::valid(&buildings_ledger, &data.engine) {
+        return Err("Invalid warehouse");
+    }
     let mut building_obstacles = buildings_ledger.walk_obstacles();
+    let mut rails = Vec::new();
+    for (_, pen) in data.engine.pastures().filter(|(_, p)| p.fenced()) {
+        rails.extend(build::farm::yard_walls(pen));
+    }
+    building_obstacles.extend_from_slice(&rails);
     let village = match data.folk {
         Some(village) => {
             planet::atlas::journal::caravan::validate(&village, &active_roster, &data.engine)?;
+            if !village.company.valid(&data.engine) || active_roster.entries.iter().any(|e| {
+                let Some(p) = village.company.post(&e.id) else {return false};
+                if !planet::bounds().bounds.contains(p) {return true;}
+                if village.company.role(&e.id) != Some(chronicles_sim::company::Role::CaveMiner) {
+                    return false;
+                }
+                let Some(cave) = followers::entrance(p) else {return true};
+                village.company.level(&e.id).is_some_and(|level| {
+                    level >= cave::FLOORS || !state.spatial_state(&e.id)
+                        .is_some_and(|s| cave.layer(level).fits(s.position()))
+                })
+            }) {
+                return Err("Invalid company");
+            }
             Some(village.restored(active_roster.entries.len())?)
         }
         None if world.contains_resource::<folk::Folk>() && !active_roster.procedural => {
@@ -426,9 +501,22 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
     if !state.harvest.mined_sites().all(|(id,m)|cave::valid_deposit(id,m)) {return Err("Invalid mineral site");}
     if !data.below_ground && data.cave_level!=0 {return Err("Invalid cave level");}
     let underground = if data.below_ground {
-        let pos=state.spatial_state(&data.player).ok_or("Missing miner")?.position();
-        Some(cave::Cave::restore(pos,data.cave_level).filter(|_|direct_mode).ok_or("Invalid cave position")?)
-    } else {None};
+        let pos = state
+            .spatial_state(&data.player)
+            .ok_or("Missing miner")?
+            .position();
+        Some(
+            cave::Cave::restore(pos, data.cave_level)
+                .filter(|_| direct_mode)
+                .ok_or("Invalid cave position")?,
+        )
+    } else {
+        None
+    };
+    let mut occupants = std::collections::BTreeMap::new();
+    if !data.floors.is_empty() && (!direct_mode || !world.contains_resource::<build::Village>()) {
+        return Err("Missing building for resident");
+    }
     let mut rebuilt=None;
     if let Some(control) = world.get_resource::<direct::Control>() {
         let catalog=gathering::catalog();
@@ -437,14 +525,47 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
             let key=terrain::chunk(scene_units(id.x),scene_units(id.z));
             (-terrain::CHUNKS..terrain::CHUNKS).contains(&key.0)
                 && (-terrain::CHUNKS..terrain::CHUNKS).contains(&key.1)
-                && terrain::land().anchors(key.0,key.1).iter().any(|p|p.id()==id)
-        }) {return Err("Unknown harvest site");}
-        if !water.ecology.valid(&catalog) {return Err("Invalid ecosystem");}
-        let area=direct::area_with_buildings(removed,&earth,&water,&building_obstacles);
+                && terrain::land()
+                    .anchors(key.0, key.1)
+                    .iter()
+                    .any(|p| p.id() == id)
+        }) {
+            return Err("Unknown harvest site");
+        }
+        if !water.ecology.valid(&catalog) {
+            return Err("Invalid ecosystem");
+        }
+        let area = direct::area_with_buildings(removed, &earth, &water, &building_obstacles);
+        for saved in data.floors {
+            let i = index(&saved.who)?;
+            let rec = buildings_ledger
+                .buildings
+                .get(&saved.house)
+                .filter(|b| b.is_complete())
+                .ok_or("Invalid upper floor")?;
+            let pos = state
+                .spatial_state(&saved.who)
+                .ok_or("Missing resident upstairs")?
+                .position();
+            let a = saved
+                .restore(i, &rec.blueprint, pos, &area)
+                .ok_or("Invalid stair position")?;
+            if occupants.insert(i, a).is_some() || (i == player && underground.is_some()) {
+                return Err("Conflicting floor positions");
+            }
+        }
         let (direction, fraction) = data.motor.ok_or("Missing movement")?;
-        let p = state.spatial_state(&data.player).ok_or("Missing player")?.position();
-        if !planet::bounds().open(p) || p.x==planet::EAST {return Err("Outside planet");}
-        let allowed=if p.x.abs().max(p.z.abs())>terrain::LIMIT || control.on_sea(p) {
+        let p = state
+            .spatial_state(&data.player)
+            .ok_or("Missing player")?
+            .position();
+        if !planet::bounds().open(p) || p.x == planet::EAST {
+            return Err("Outside planet");
+        }
+        let allowed = if occupants.contains_key(&player)
+            || p.x.abs().max(p.z.abs()) > terrain::LIMIT
+            || control.on_sea(p)
+        {
             true
         }else if data.wading {
             !area.open(p) && water.clock>0 && direct::navigation_with_buildings(removed,&earth,None,&building_obstacles).open(p)
@@ -463,6 +584,10 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
         let mut control = world.resource_mut::<direct::Control>();
         control.area=rebuilt.expect("validated direct movement");
         control.building_obstacles=building_obstacles;
+        control.remote.rebuild(&buildings_ledger);
+        control.lanes =
+            build::survey::lanes(town.as_ref().map(|(t, _)| t), &buildings_ledger.district);
+        control.remote.index_walls(&rails);
         control.building_floors.clear();
         control.roofs.rebuild(&buildings_ledger);
         // Mirror the saved resident now. The first movement slice can
@@ -479,27 +604,52 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
             }
         }
         control.aloft=None;
+        control.occupants.clear();
         control.cave=underground;
         control.origin=planet::origin(state.spatial_state(&data.player).expect("validated player").position());
         control.fast=0;
         control.removed=removed.clone();
         control.sites=gathering::catalog();
         control.sites.extend(water.ecology.mature());
-        control.sites.extend(removed.iter().copied().filter(|id|water.ecology.established(*id)));
-        control.sites.retain(|id|!data.cleared.contains(id));
-        control.action=default();
-        control.water=water;
-        control.nearby=None;
-        control.refresh_trees(state.spatial_state(&data.player).expect("validated player").position());
-        control.motion=default();
-        control.earth=earth;
-        control.aim=None;
-        control.paving=data.paving.unwrap_or_default();
-        control.trail=None;
+        control.sites.extend(
+            removed
+                .iter()
+                .copied()
+                .filter(|id| water.ecology.established(*id)),
+        );
+        control.sites.retain(|id| !data.cleared.contains(id));
+        control.action = default();
+        control.water = water;
+        control.nearby = None;
+        control.refresh_trees(
+            state
+                .spatial_state(&data.player)
+                .expect("validated player")
+                .position(),
+        );
+        control.motion = default();
+        control.earth = earth;
+        control.aim = None;
+        control.paving = data.paving.unwrap_or_default();
+        control
+            .paving
+            .1
+            .extend(buildings_ledger.district.cells().filter_map(|(p, k)| {
+                ((k.street() || k.gate()) && p.0.abs().max(p.1.abs()) < hydro::EXTENT).then_some(p)
+            }));
+        control.trail = None;
         control.pending = None;
         control.history = history;
         control.direction = direction;
         control.fraction = fraction;
+        for a in occupants.values_mut() {
+            a.anchor(
+                &buildings_ledger.buildings[&a.building()].blueprint,
+                &control,
+            );
+        }
+        control.aloft = occupants.remove(&player).map(Box::new);
+        control.occupants = occupants;
     }
     world.insert_resource(data.looks.unwrap_or_default());
     world.insert_resource(data.expressions.unwrap_or_default());
@@ -509,6 +659,7 @@ pub(super) fn restore(world: &mut World, bytes: &[u8]) -> Result<(), &'static st
         let (town, bridges) = town.map_or_else(default, |(t, b)| (Some(t), b));
         v.replace_town(town, bridges);
         v.replace_ledger(buildings_ledger);
+        v.rails = rails;
     }
     if let Some(mut f) = world.get_resource_mut::<fauna::Flock>() {
         f.mark_dirty();
@@ -598,6 +749,7 @@ pub(super) fn newest(directory: &Path) -> Option<Found> {
 
 /// Go on in a world that was built again from its seed.
 pub(super) fn resume(world: &mut World, found: &Found) -> Result<(), &'static str> {
+    settle(world);
     let bytes = read_file(&found.file)?;
     restore(world, &bytes)
 }
@@ -615,6 +767,7 @@ pub(super) fn set_aside(world: &World) {
 
 /// The game is being closed: nothing that was done is lost.
 pub(super) fn leave(world: &mut World) {
+    settle(world);
     world.resource_mut::<studio::Wardrobe>().settle();
     let playing = world.get_resource::<creation::Creation>().is_none_or(|c| c.playing());
     let kept = world.get_resource::<Slot>().is_some_and(|s| s.autosave)
@@ -627,6 +780,7 @@ pub(super) fn leave(world: &mut World) {
 
 /// Remove the persisted save file for the active world/debug slot so it starts fresh.
 pub(super) fn reset_world_save(world: &mut World) {
+    settle(world);
     let save_path = path(world);
     if save_path.is_file() {
         match fs::remove_file(&save_path) {
@@ -637,6 +791,19 @@ pub(super) fn reset_world_save(world: &mut World) {
     if let Some(mut slot) = world.get_resource_mut::<Slot>() {
         slot.dirty = false;
     }
+}
+
+/// Read this seed's actual session for a walking benchmark. Keep automatic
+/// writes disabled, including on exit, and report a failed load explicitly.
+pub(super) fn profile_saved(world: &mut World) {
+    assert!(!world.resource::<Slot>().autosave);
+    read_slot(world)
+        .and_then(|bytes| restore(world, &bytes))
+        .expect("the benchmark needs a valid save for this seed");
+    println!(
+        "gameplay resumed tick={}",
+        world.resource::<SimulationSession>().0.tick()
+    );
 }
 
 /// Load persisted world memories on startup when autosave is enabled for this world.
@@ -658,27 +825,36 @@ pub(super) fn autoload_world(world: &mut World) {
 }
 
 pub(super) fn handle(world: &mut World) {
+    if world.contains_resource::<gameplay_bench::ReadOnly>() {
+        return;
+    }
     if world.get_resource::<creation::Creation>().is_some_and(|c| c.open) {
         return;
     }
     let keys = world.resource::<ButtonInput<KeyCode>>();
-    let message = if keys.just_pressed(KeyCode::F9) {
-        read_slot(world).and_then(|bytes| restore(world, &bytes)).map(|()| "Loaded")
-    } else if keys.just_pressed(KeyCode::F5) {
+    let load = keys.just_pressed(KeyCode::F9);
+    let store = keys.just_pressed(KeyCode::F5);
+    if world
+        .get_resource::<Saving>()
+        .is_some_and(|job| load || store || job.0.is_finished())
+    {
+        settle(world);
+    }
+    let message = if load {
+        read_slot(world)
+            .and_then(|bytes| restore(world, &bytes))
+            .map(|()| "Loaded")
+    } else if store {
         save(world).map(|()| "Saved")
     } else {
         let should_autosave = world
             .get_resource::<Slot>()
             .is_some_and(|s| s.autosave && s.dirty)
-            && world.get_resource::<talk::Talk>().is_none_or(|t| !t.working());
-        if should_autosave {
-            match save(world) {
-                Ok(()) => {
-                    world.resource_mut::<Slot>().dirty = false;
-                    debug!("save: autosaved world memories to {}", path(world).display());
-                }
-                Err(err) => warn!("save: autosave failed ({err})"),
-            }
+            && world
+                .get_resource::<talk::Talk>()
+                .is_none_or(|t| !t.working());
+        if should_autosave && let Err(err) = autosave(world) {
+            warn!("save: autosave failed ({err})");
         }
         return;
     };
@@ -1171,6 +1347,41 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         roster::Roster::classic().activate();
+    }
+
+    #[test]
+    fn background_save_captures_one_tick_and_preserves_later_edits() {
+        bevy::tasks::IoTaskPool::get_or_init(default);
+        let mut app = crate::tests::direct_app();
+        let world = app.world_mut();
+        let dir =
+            std::env::temp_dir().join(format!("chronicles-save-queue-{}", std::process::id()));
+        world.insert_resource(Slot {
+            directory: dir.clone(),
+            autosave: true,
+            dirty: true,
+            ..default()
+        });
+        let first = encode(world).unwrap();
+        autosave(world).unwrap();
+        assert!(world.contains_resource::<Saving>());
+        assert!(!world.resource::<Slot>().dirty);
+        world.resource_mut::<SimulationSpeed>().0 = 2;
+        world.resource_mut::<Slot>().dirty = true;
+        autosave(world).unwrap();
+        settle(world);
+        assert_eq!(read_slot(world).unwrap(), first);
+        assert!(world.resource::<Slot>().dirty);
+        let second = encode(world).unwrap();
+        assert_ne!(first, second);
+        autosave(world).unwrap();
+        settle(world);
+        assert_eq!(read_slot(world).unwrap(), second);
+        autosave(world).unwrap();
+        reset_world_save(world);
+        assert!(!world.contains_resource::<Saving>());
+        assert!(!path(world).exists());
+        let _ = fs::remove_dir(dir);
     }
 
     #[test]

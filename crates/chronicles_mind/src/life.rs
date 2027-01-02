@@ -21,13 +21,25 @@ const SLOTS: u64 = 3;
 const COURTING: u8 = 1;
 const PLOTTING: u8 = 2;
 
+/// Indices in the current society for a single day's physical work and meals.
+/// Both lists are sorted. Neither a wage nor a second serving is due for these.
+#[derive(Default)]
+pub struct VillageDay {
+    pub fed: std::collections::BTreeSet<usize>,
+    pub working: std::collections::BTreeSet<usize>,
+}
+
 impl Society {
     /// Advance the community by one day.
     pub fn tick_day(&mut self) -> DayReport {
         self.tick_market(None)
     }
 
-    pub fn tick_market(&mut self, mut market: Option<&mut MarketDay>) -> DayReport {
+    pub fn tick_market(&mut self, market: Option<&mut MarketDay>) -> DayReport {
+        self.tick_village(market, &VillageDay::default())
+    }
+
+    pub fn tick_village(&mut self, mut market: Option<&mut MarketDay>, village: &VillageDay) -> DayReport {
         self.date.next_day();
         self.day += 1;
         self.forgets();
@@ -63,7 +75,23 @@ impl Society {
                 }
             }
         }
-        self.economy(&worked, &mut report, market.as_deref_mut());
+        for &i in &village.working {
+            if let Some(slots) = worked.get_mut(i) {
+                *slots = 0;
+            }
+        }
+        self.economy(&worked, &mut report, market.as_deref_mut(), village);
+        for &i in &village.fed {
+            if let Some(p) = self.people.get_mut(i).filter(|p| p.alive() && !p.is_player) {
+                p.needs.set(Need::Hunger, 1.);
+                p.needs.set(Need::Comfort, self.households[p.household as usize].comfort);
+                if let Some(m) = market.as_deref_mut() {
+                    m.rations[i] = Some(1.);
+                } else {
+                    p.body.nutrition.ration(1., &self.rules.body, self.day);
+                }
+            }
+        }
         if let Some(m) = market {
             m.worked = worked;
             for &(i, portion) in &m.road_meals {
@@ -719,6 +747,7 @@ impl Society {
         worked: &[u8],
         report: &mut DayReport,
         mut market: Option<&mut MarketDay>,
+        village: &VillageDay,
     ) {
         let tax = self.realm.laws.tax;
         let mut taxes = 0i64;
@@ -757,7 +786,8 @@ impl Society {
         self.realm.treasury += taxes;
         let mut members: Vec<Vec<usize>> = vec![Vec::new(); self.households.len()];
         for (i, p) in self.people.iter().enumerate() {
-            if p.alive() && !p.is_player && !market.as_ref().is_some_and(|m| m.away.contains(&i)) {
+            if p.alive() && !p.is_player && !village.fed.contains(&i)
+                && !market.as_ref().is_some_and(|m| m.away.contains(&i)) {
                 members[p.household as usize].push(i);
             }
         }

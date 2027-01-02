@@ -607,7 +607,7 @@ fn the_way_up_to_a_house_has_no_hole_in_it() {
         let id = village.ledger.start_construction(bp).unwrap();
         village.ledger.advance(1e6);
         assert!(village.ledger.buildings[&id].is_complete());
-        control.building_floors = village.floor_boxes(&control);
+        control.building_floors = village.floor_boxes(&mut control);
         let bp = village.ledger.buildings[&id].blueprint.clone();
         assert!(!bp.stairs().is_empty());
         for (edge, facing) in bp.stairs() {

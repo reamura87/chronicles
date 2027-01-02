@@ -18,6 +18,24 @@ pub struct GroundPoint {
 }
 
 impl GroundPoint {
+    /// End of the same straight step used by follow_road, before collision.
+    /// A walker can stop at the first missing section of floor along it.
+    pub fn road_step(self, goal: Self, pace: u32) -> Self {
+        if self == goal {
+            return self;
+        }
+        let length = (self.distance_squared(goal) - 1).isqrt() + 1;
+        let step = |a: i32, b: i32| {
+            let delta = i128::from(b) - i128::from(a);
+            let amount = (delta.abs() * i128::from(pace).min(length) + length / 2) / length;
+            (i128::from(a) + delta.signum() * amount) as i32
+        };
+        Self {
+            x: step(self.x, goal.x),
+            z: step(self.z, goal.z),
+        }
+    }
+
     pub fn distance_squared(self, other: Self) -> i128 {
         let dx = i128::from(self.x) - i128::from(other.x);
         let dz = i128::from(self.z) - i128::from(other.z);
@@ -132,8 +150,8 @@ impl SpatialState {
     fn advance(&mut self,area:Option<&WalkArea>) -> Option<WalkingStep> {
         let target = self.destination()?;
         let from = self.position;
-        if let Some(area) = area {
-            self.look_ahead(area);
+        if area.is_some_and(|area| !self.look_ahead(area)) {
+            return None;
         }
         let to = self.next_position_in(area);
         if from==to {return None;}
@@ -257,16 +275,7 @@ impl WorldState {
         if pace == 0 || goal == from || !area.bounds.contains(from) {
             return Ok(None);
         }
-        let length = (from.distance_squared(goal) - 1).isqrt() + 1;
-        let step = |a: i32, b: i32| {
-            let delta = i128::from(b) - i128::from(a);
-            let amount = (delta.abs() * i128::from(pace).min(length) + length / 2) / length;
-            (i128::from(a) + delta.signum() * amount) as i32
-        };
-        let to = GroundPoint {
-            x: step(from.x, goal.x),
-            z: step(from.z, goal.z),
-        };
+        let to = from.road_step(goal, pace);
         if !area.bounds.contains(to)
             || to == from
             || area.obstacles.iter().any(|o| {

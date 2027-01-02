@@ -348,19 +348,16 @@ impl<'a> Frame<'a> {
             }
             (p,n.normalize_or_zero(),c)
         };
-        let mut row:[_;N+1]=std::array::from_fn(|i|point(i,0));
-        let mut heights=[[0.;N+1];N+1];
-        heights[0]=row.map(|v|v.0.y);
-        for (j,level) in heights.iter_mut().enumerate().skip(1) {
-            let next:[_;N+1]=std::array::from_fn(|i|point(i,j));
-            *level=next.map(|v|v.0.y);
-            for i in 0..N {
-                for (p,n,c) in [row[i],next[i],row[i+1],row[i+1],next[i],next[i+1]] {
-                    out.vertex(p,n,c);
-                }
+        let start = out.begin_patch();
+        let mut heights = [[0.; N + 1]; N + 1];
+        for (j, row) in heights.iter_mut().enumerate() {
+            for (i, height) in row.iter_mut().enumerate() {
+                let (p, n, c) = point(i, j);
+                *height = p.y;
+                out.vertex(p, n, c);
             }
-            row=next;
         }
+        out.finish_grid(start, N as u32);
         heights
     }
 
@@ -420,13 +417,20 @@ impl<'a> Frame<'a> {
         let parts = landscape::parallel(&tiles, |&(i, j)| {
             let mut batch = Batch::default();
             let mut levels = Shallows::new();
+            // Each worker owns a single tile. Adjacent wet cells share a
+            // complete wave sample, including its normal and colour.
+            const ROW: usize = terrain::SIDE as usize + 1;
+            let mut samples = [None; ROW * ROW];
             for z in j * side..(j + 1) * side {
                 for x in i * side..(i + 1) * side {
                     let points = [(x, z), (x + 1, z), (x, z + 1), (x + 1, z + 1)];
                     if points.iter().all(|&(a, b)| self.depth(a, b) < 0.0005) {
                         continue;
                     }
-                    let corners = points.map(|(a, b)| self.sample(a, b));
+                    let corners = points.map(|(a, b)| {
+                        let k = (b - j * side) as usize * ROW + (a - i * side) as usize;
+                        *samples[k].get_or_insert_with(|| self.sample(a, b))
+                    });
                     let rocks = affected.get(&(x, z)).map_or(&[][..], Vec::as_slice);
                     if !rocks.is_empty() || points.iter().any(|&(a, b)| self.depth(a, b) == 0.) {
                         let heights = self.shallows(
@@ -578,6 +582,7 @@ pub fn draw(
     mut cache_state: Local<(f32, Option<(i32, i32)>)>,
     (spilt,settings): (Option<Res<figure::blood::Spilt>>,Option<Res<settings::Settings>>),
 ) {
+    let c = viewpoint::View::render_land(view.as_deref(), &c);
     let center = terrain::focus(&rig, view.as_deref());
     let empty = c.dry_window(center);
     if !surface.is_empty()
@@ -604,7 +609,7 @@ pub fn draw(
     let alpha = (clock.0 / TICK_SECONDS).clamp(0., 1.);
     let interval=c.motion.interval.max(1);
     let frame = Frame::new(
-        &c,
+        c,
         ((c.water.clock%interval) as f32+alpha)/interval as f32,
         ((c.water.clock % 65536) as f32 + alpha) * TICK_SECONDS,
     );
@@ -716,5 +721,9 @@ fn lattice_cache_reproduces_the_uncached_surface_exactly() {
             _ => unreachable!(),
         };
         assert_eq!(colors(&cached), colors(&plain));
+        assert_eq!(
+            cached.get_index_buffer_bytes(),
+            plain.get_index_buffer_bytes()
+        );
     }
 }

@@ -90,6 +90,11 @@ impl Casualty {
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Wildlife {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub(crate) pastures: BTreeMap<u64, crate::company::Pasture>,
+    /// Presentation invalidation only. A restored world rebuilds the visible flock.
+    #[serde(skip)]
+    pub(crate) herd_revision: u64,
     fallen: BTreeMap<AnimalId, Casualty>,
     /// Milliseconds of direct thermal exposure. Only injured animals have entries.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

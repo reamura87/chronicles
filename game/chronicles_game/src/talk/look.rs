@@ -3038,6 +3038,11 @@ fn show(
                 color.set_if_neq(TextColor(PAPER.with_alpha(c.fade)));
             }
             if *bit == Bit::DarkText {
+                let line = ailing.message(player.index);
+                if text.0 != line {
+                    text.0.clear();
+                    text.0.push_str(line);
+                }
                 let tone = DIM.with_alpha(ease(3. * dark - 2.));
                 color.set_if_neq(TextColor(tone));
             }
@@ -3064,6 +3069,33 @@ fn show(
                     }
                     (None, Some(i), Some(c)) if i == c => {
                         format!("{} ingin bicara denganmu", roster::name(i))
+                    }
+                    (None, Some(i), _) if folk.as_deref().is_some_and(|f| f.follower(i).is_some()) => {
+                        let f = folk.as_deref().unwrap();
+                        let lang = f.society.lang;
+                        use chronicles_sim::company::Role;
+                        let prefix = match f.follower(i) {
+                            Some(Role::Builder) if f.escort.hammer(i) => lang.pick("Building · ", "Membangun · "),
+                            Some(Role::Builder) => lang.pick("Builder · ", "Pembangun · "),
+                            Some(Role::Soldier) => lang.pick("Soldier · ", "Prajurit · "),
+                            Some(Role::Woodcutter) => lang.pick("Woodcutter · ", "Penebang · "),
+                            Some(Role::Miner) => lang.pick("Miner · ", "Penambang · "),
+                            Some(Role::CaveMiner) => lang.pick("Cave miner · ", "Penambang goa · "),
+                            Some(Role::Farmer) => lang.pick("Farmer · ", "Petani · "),
+                            Some(Role::Herder) => lang.pick("Livestock keeper · ", "Peternak · "),
+                            Some(Role::Forager) => lang.pick("Forager · ", "Pencari makan · "),
+                            Some(Role::Settler) => lang.pick("Village builder · ", "Pembangun desa · "),
+                            Some(Role::Patrol) => lang.pick("Patrol · ", "Patroli · "),
+                            Some(Role::Guard) => lang.pick("Guard · ", "Penjaga · "),
+                            _ => lang.pick("Companion · ", "Pengikut · "),
+                        };
+                        roster::with_active(|r| {
+                            let name = &r.entries[i].name;
+                            if text.0.strip_prefix(prefix) != Some(name.as_str()) {
+                                text.0 = format!("{prefix}{name}");
+                            }
+                        });
+                        continue;
                     }
                     (None, Some(i), _) if folk.as_deref().is_some_and(|f| f.on_road(i)) => {
                         roster::with_active(|r| {

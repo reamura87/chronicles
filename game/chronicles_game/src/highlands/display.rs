@@ -309,7 +309,7 @@ fn animate(
     mut cmd: Commands,
     mut field: Local<Field>,
     c: Option<Res<direct::Control>>,
-    rig: Option<Res<CameraRig>>,
+    (rig, view): (Option<Res<CameraRig>>, Option<Res<crate::viewpoint::View>>),
     (day, acc, aerial): (
         Res<crate::daylight::Day>,
         Res<crate::TickAccumulator>,
@@ -321,7 +321,12 @@ fn animate(
     let (Some(c), Some(rig)) = (c, rig) else {
         return;
     };
-    let g = c.global(rig.target.x.round() as i32, rig.target.z.round() as i32);
+    let c = crate::viewpoint::View::render_land(view.as_deref(), &c);
+    let focus = view
+        .as_deref()
+        .and_then(crate::viewpoint::View::flight_eye)
+        .unwrap_or(rig.target);
+    let g = c.global(focus.x.round() as i32, focus.z.round() as i32);
     let tick = c.water.clock;
     let hidden = c.rushing() || c.cave.is_some();
     if hidden && field.active.iter().all(Option::is_none) {
@@ -371,7 +376,7 @@ fn animate(
         }
         let handle = materials.add(Ejecta { cycle, wind });
         let base = (v.center - c.origin).as_vec2();
-        let mesh = meshes.add(build(v, &c, near));
+        let mesh = meshes.add(build(v, c, near));
         let entity = cmd
             .spawn((
                 Name::new("Lava, ejecta and ash"),

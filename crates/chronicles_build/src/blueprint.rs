@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Maximum drafting canvas width/depth in metres.
-pub const MAX_GRID: i8 = 10;
+pub const MAX_GRID: i8 = 20;
+/// Existing town generators position their lots around a ten-metre canvas.
+pub(crate) const PRESET_GRID: i8 = 10;
 
 /// Stable persistent identifier for a village building (never a Bevy Entity).
 #[derive(
@@ -314,6 +316,13 @@ pub enum BlueprintError {
     GridOutOfBounds,
     MissingExteriorDoorway,
     UnreachableInterior,
+    UnsupportedFloor,
+    BlockedStairs,
+    UnreachableDeck,
+    StairConflict,
+    UnsupportedDeck,
+    UpperExit,
+    TooManyFloors,
     OverlapsExisting,
 }
 
@@ -328,6 +337,29 @@ impl std::fmt::Display for BlueprintError {
             BlueprintError::UnreachableInterior => {
                 write!(f, "Ada ruang dalam yang tertutup tanpa pintu penghubung")
             }
+            BlueprintError::UnsupportedFloor => {
+                write!(f, "Lantai atas perlu ruang penopang tepat di bawahnya")
+            }
+            BlueprintError::BlockedStairs => write!(
+                f,
+                "Sisakan 4 petak lurus di sisi dinding dan ruang di kedua ujung tangga"
+            ),
+            BlueprintError::UnreachableDeck => {
+                write!(
+                    f,
+                    "Buka jalur dari setiap bagian balkon ke pintu atau lengkung"
+                )
+            }
+            BlueprintError::StairConflict => {
+                write!(f, "Pisahkan kedua tangga dan sisakan jalur antarakses")
+            }
+            BlueprintError::UnsupportedDeck => {
+                write!(f, "Tambahkan tiang pengganti di dekat tepi yang menjorok")
+            }
+            BlueprintError::UpperExit => {
+                write!(f, "Pintu lantai atas harus menuju ruangan atau balkon")
+            }
+            BlueprintError::TooManyFloors => write!(f, "Bangunan dapat memiliki 1 sampai 4 lantai"),
             BlueprintError::OverlapsExisting => {
                 write!(f, "Lokasi menumpuk dengan bangunan yang sudah ada")
             }
@@ -349,18 +381,36 @@ pub struct DoorEntry {
 pub struct Blueprint {
     pub id: BuildingId,
     pub name: String,
-    /// World origin in decimetres (snapped to 1-metre boundary).
+    /// World position of local (0, 0) in decimetres.
     pub origin: GroundPoint,
+    #[serde(default, skip_serializing_if = "crate::Bearing::straight")]
+    pub bearing: crate::Bearing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontage: Option<Box<crate::Frontage>>,
     pub width: i8,
     pub depth: i8,
     pub era: Era,
     pub culture: CultureKey,
     pub seed: u64,
     pub roof: RoofStyle,
-    /// How many storeys it has. Only the lowest is drawn here, the others
-    /// follow from it (`storey`).
+    /// The ground plan is stored inline. Generated towns and old saves can
+    /// still derive their upper rooms when no explicit plans are present.
     #[serde(default = "one")]
     pub floors: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "shared_levels")]
+    pub upper: Vec<std::sync::Arc<crate::storeys::StoreyPlan>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stair: Option<crate::Flight>,
+    /// Overrides for the runs leaving floors two and three. Older plans
+    /// repeat the first run and need no additional data.
+    #[serde(default, skip_serializing_if = "no_overrides")]
+    pub(crate) additional_stairs: [Option<crate::Flight>; 2],
+    /// A one-storey view shares the source's custom rail and post choices.
+    #[serde(skip)]
+    pub(crate) view: Option<(
+        std::sync::Arc<crate::storeys::StoreyPlan>,
+        Option<crate::Flight>,
+    )>,
     /// What it is for. Older saves know only homes.
     #[serde(default)]
     pub purpose: Purpose,
@@ -373,11 +423,32 @@ pub struct Blueprint {
     pub design_notes: Vec<String>,
 }
 
+// Only the plans are persistent. Sharing snapshots is a runtime detail.
+mod shared_levels {
+    use crate::storeys::StoreyPlan;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+    pub fn serialize<S: Serializer>(levels: &[Arc<StoreyPlan>], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(levels.iter().map(Arc::as_ref))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Arc<StoreyPlan>>, D::Error> {
+        let plans = Vec::<StoreyPlan>::deserialize(d)?;
+        if plans.len() >= usize::from(crate::storeys::MAX_FLOORS) {
+            return Err(serde::de::Error::custom("Too many storeys"));
+        }
+        Ok(plans.into_iter().map(Arc::new).collect())
+    }
+}
+
+fn no_overrides(v: &[Option<crate::Flight>; 2]) -> bool {
+    v.iter().all(Option::is_none)
+}
+
 fn one() -> u8 {
     1
 }
 
-mod map_entries {
+pub(crate) mod map_entries {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
 
@@ -412,6 +483,8 @@ impl Blueprint {
             id: BuildingId(0),
             name: "Rumah Baru".into(),
             origin: snapped,
+            bearing: crate::Bearing::default(),
+            frontage: None,
             width: MAX_GRID,
             depth: MAX_GRID,
             era,
@@ -419,6 +492,10 @@ impl Blueprint {
             seed,
             roof: RoofStyle::Auto,
             floors: 1,
+            upper: Vec::new(),
+            stair: None,
+            additional_stairs: [None; 2],
+            view: None,
             purpose: Purpose::Home,
             cells: BTreeMap::new(),
             walls: BTreeMap::new(),
@@ -428,7 +505,14 @@ impl Blueprint {
     }
 
     pub fn in_canvas(&self, x: i8, z: i8) -> bool {
-        x >= 0 && z >= 0 && x < self.width && z < self.depth
+        x >= 0
+            && z >= 0
+            && x < self.width
+            && z < self.depth
+            && self.frontage.as_ref().is_none_or(|f| {
+                let (_, _, a, b) = f.span(i32::from(x), i32::from(z));
+                a.max(b) <= i32::from(MAX_GRID)
+            })
     }
 
     /// Paint a room cell and auto-update perimeter solid walls for convenience
@@ -437,7 +521,20 @@ impl Blueprint {
         if !self.in_canvas(x, z) {
             return;
         }
-        self.cells.insert((x, z), kind);
+        let old = self.cells.insert((x, z), kind);
+        if self.upper_view() && kind == RoomKind::Porch && old.is_some_and(|r| r.is_indoor()) {
+            // Replace the former facade with an open balustrade.
+            for e in [
+                WallEdge::north(x, z),
+                WallEdge::south(x, z),
+                WallEdge::west(x, z),
+                WallEdge::east(x, z),
+            ] {
+                if e.neighbors().iter().any(|c| !self.cells.contains_key(c)) {
+                    self.walls.remove(&e);
+                }
+            }
+        }
         self.sync_cell_walls(x, z);
     }
 
@@ -452,6 +549,39 @@ impl Blueprint {
                 self.sync_cell_walls(nx, nz);
             }
         }
+    }
+
+    /// A drag in the editor removes all fixtures in the selected area.
+    /// Prune once per stroke and close only newly exposed boundaries so
+    /// hand-drawn partitions in the surviving rooms are left intact.
+    pub fn erase_region(&mut self, from: (i8, i8), to: (i8, i8)) {
+        let xs = from.0.min(to.0)..=from.0.max(to.0);
+        let zs = from.1.min(to.1)..=from.1.max(to.1);
+        let selected = |(x, z)| xs.contains(&x) && zs.contains(&z);
+        self.fixtures.retain(|item| !selected(item.cell));
+        let upper = self.upper_view();
+        let cells = &self.cells;
+        for &(x, z) in cells.keys().filter(|&&p| selected(p)) {
+            for edge in [
+                WallEdge::north(x, z),
+                WallEdge::south(x, z),
+                WallEdge::west(x, z),
+                WallEdge::east(x, z),
+            ] {
+                if edge
+                    .neighbors()
+                    .iter()
+                    .any(|&p| !selected(p) && cells.get(&p).is_some_and(|r| r.is_indoor()))
+                {
+                    let wall = self.walls.entry(edge).or_insert(WallKind::Solid);
+                    if wall.is_passable() && (upper || cells[&(x, z)].is_indoor()) {
+                        *wall = WallKind::Solid;
+                    }
+                }
+            }
+        }
+        self.cells.retain(|&p, _| !selected(p));
+        self.prune_orphaned_walls();
     }
 
     fn sync_cell_walls(&mut self, x: i8, z: i8) {
@@ -513,19 +643,16 @@ impl Blueprint {
 
     /// World decimetre center of local cell `(gx, gz)`.
     pub fn cell_center(&self, gx: i8, gz: i8) -> GroundPoint {
-        GroundPoint {
-            x: self.origin.x + i32::from(gx) * 10 + 5,
-            z: self.origin.z + i32::from(gz) * 10 + 5,
-        }
+        self.world_point(i32::from(gx) * 10 + 5, i32::from(gz) * 10 + 5)
     }
 
-    /// Bounding rectangle in world decimetres, optionally padded by `pad` decimetres.
-    pub fn footprint_rect(&self, pad: i32) -> Option<WalkRect> {
+    /// Bounds before turning, for local geometry and the editor.
+    pub fn layout_rect(&self, pad: i32) -> Option<WalkRect> {
         let mut min_x = i8::MAX;
         let mut max_x = i8::MIN;
         let mut min_z = i8::MAX;
         let mut max_z = i8::MIN;
-        for &(x, z) in self.cells.keys() {
+        for &(x, z) in self.projected_cells() {
             min_x = min_x.min(x);
             max_x = max_x.max(x);
             min_z = min_z.min(z);
@@ -566,13 +693,7 @@ impl Blueprint {
 
     /// True if `point` (in world decimetres) falls on any painted cell of this building.
     pub fn contains_point(&self, point: GroundPoint) -> bool {
-        let rx = point.x - self.origin.x;
-        let rz = point.z - self.origin.z;
-        if rx < 0 || rz < 0 {
-            return false;
-        }
-        let gx = rx.div_euclid(10);
-        let gz = rz.div_euclid(10);
+        let (gx, gz) = self.cell_at(point);
         i8::try_from(gx)
             .ok()
             .zip(i8::try_from(gz).ok())
@@ -581,13 +702,7 @@ impl Blueprint {
 
     /// True if `point` is specifically inside an indoor (roofed) cell.
     pub fn inside_indoor(&self, point: GroundPoint) -> bool {
-        let rx = point.x - self.origin.x;
-        let rz = point.z - self.origin.z;
-        if rx < 0 || rz < 0 {
-            return false;
-        }
-        let gx = rx.div_euclid(10);
-        let gz = rz.div_euclid(10);
+        let (gx, gz) = self.cell_at(point);
         i8::try_from(gx)
             .ok()
             .zip(i8::try_from(gz).ok())
@@ -712,7 +827,13 @@ impl Blueprint {
 
     /// Validate footprint, bounds, exterior entrance, and interior connectivity.
     pub fn validate(&self) -> Result<(), BlueprintError> {
-        if self.width <= 0 || self.depth <= 0 || self.width > MAX_GRID || self.depth > MAX_GRID {
+        if self.frontage.as_ref().is_some_and(|f| !f.valid())
+            || !self.bearing.valid()
+            || self.width <= 0
+            || self.depth <= 0
+            || self.width > MAX_GRID
+            || self.depth > MAX_GRID
+        {
             return Err(BlueprintError::GridOutOfBounds);
         }
         if self.cells.is_empty() || !self.cells.values().any(|k| k.is_indoor()) {
@@ -757,7 +878,7 @@ impl Blueprint {
         if seen.len() != indoor_count {
             return Err(BlueprintError::UnreachableInterior);
         }
-        Ok(())
+        self.validate_storeys()
     }
 
     /// World-space bounding boxes `(center_x, center_z, half_x, height, half_z)` of
@@ -768,16 +889,21 @@ impl Blueprint {
             if kind.is_passable() {
                 continue;
             }
-            let x0 = (self.origin.x + i32::from(edge.x) * 10) as f32 * 0.1;
-            let z0 = (self.origin.z + i32::from(edge.z) * 10) as f32 * 0.1;
-            match edge.axis {
-                WallAxis::Horizontal => {
-                    out.push(([x0 + 0.5, z0], [0.55, wall_height, 0.16]));
-                }
-                WallAxis::Vertical => {
-                    out.push(([x0, z0 + 0.5], [0.16, wall_height, 0.55]));
-                }
-            }
+            let x0 = self.origin.x as f32 * 0.1;
+            let z0 = self.origin.z as f32 * 0.1;
+            let [c, s] = self.bearing.unit();
+            let (dx, dz, w, d) = match edge.axis {
+                WallAxis::Horizontal => (0.5, 0., 0.55, 0.16),
+                WallAxis::Vertical => (0., 0.5, 0.16, 0.55),
+            };
+            let (x, z) = (f32::from(edge.x) + dx, f32::from(edge.z) + dz);
+            let center = [x0 + c * x - s * z, z0 + s * x + c * z];
+            let extent = [
+                c.abs() * w + s.abs() * d,
+                wall_height,
+                s.abs() * w + c.abs() * d,
+            ];
+            out.push((center, extent));
         }
         out
     }

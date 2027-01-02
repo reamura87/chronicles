@@ -146,6 +146,15 @@ pub struct Wound {
 }
 
 impl Wound {
+    /// A deep impact on a weight-bearing leg. A dressing or splint helps
+    /// it mend, but it remains broken until the wound has closed.
+    pub fn fracture(&self, rules: &BodyRules) -> bool {
+        self.cause == Cause::Fall
+            && matches!(self.site, Site::LeftLeg | Site::RightLeg)
+            && self.depth >= rules.blow
+            && self.open > 0.0
+    }
+
     /// How much it hurts now, `[0, 1]`: the last of it hardly at all.
     pub fn pain(&self) -> f32 {
         clamp01(self.depth) * clamp01(self.open).powf(0.7)
@@ -275,6 +284,9 @@ pub struct Body {
     /// Strength left, `[0, 1]`.
     pub vigour: f32,
     pub wounds: Vec<Wound>,
+    /// A collapse caused specifically by landing. Saved independently of
+    /// the presentation's transient pose, helper and route.
+    pub fall: FallState,
     pub illness: Option<Illness>,
     /// Accumulated missing daily portions. Malnutrition can coexist with infection.
     #[serde(default)]
@@ -287,6 +299,30 @@ pub struct Body {
     pub shock: f32,
     /// The day they last got over an illness: for a while it does not return.
     pub mended: Option<i64>,
+}
+
+/// An untreated critical fall has a finite rescue window. Its remaining
+/// fraction advances on world ticks, even if the body isn't being drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum FallState {
+    #[default]
+    Clear,
+    Down,
+    Critical(f32),
+    Stabilized,
+}
+
+impl FallState {
+    pub fn valid(self) -> bool {
+        match self {
+            Self::Critical(left) => (0.0..=1.0).contains(&left),
+            _ => true,
+        }
+    }
+
+    pub fn critical(self) -> bool {
+        matches!(self, Self::Critical(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -340,6 +376,7 @@ impl Default for Body {
             build: 0.0,
             vigour: 1.0,
             wounds: Vec::new(),
+            fall: FallState::Clear,
             illness: None,
             nutrition: Nutrition::default(),
             ash: 0.0,
@@ -474,6 +511,9 @@ pub struct Condition {
     pub shock: f32,
     /// Whether their legs give way.
     pub faint: bool,
+    pub fall: FallState,
+    /// Unhealed share of the worst broken leg, including after splinting.
+    pub fracture: f32,
     /// Unconscious until the heat deficit has fallen below onset.
     pub freezing: bool,
     /// From −1 to 1, as [`Body::weight`].
@@ -497,6 +537,7 @@ impl Condition {
             None => 0.0,
         };
         let most = (legs * self.pain)
+            .max(self.fracture)
             .max(0.9 * self.weak)
             .max(0.6 * self.fever);
         clamp01(most.max(0.75 * frailty(self.years)))
@@ -588,10 +629,76 @@ impl Society {
             worn: clamp01(0.95 * ill + 0.55 * pain + 0.7 * weak + 0.4 * b.shock),
             weak: weak.max(b.ash),
             shock: b.shock,
-            faint: (b.faint(rules) || b.cold.collapsed) && p.alive(),
+            faint: (b.faint(rules) || b.cold.collapsed || b.fall != FallState::Clear) && p.alive(),
+            fall: b.fall,
+            fracture: b
+                .wounds
+                .iter()
+                .filter(|w| w.fracture(rules))
+                .map(|w| w.open)
+                .fold(0., f32::max),
             freezing: b.cold.collapsed && p.alive(),
             weight: b.weight,
             years: p.years(self.date),
+        }
+    }
+
+    /// Charge the ordinary local injury once. Above the full-blow threshold
+    /// the impact also shocks the whole body. Existing reserves decide
+    /// whether the victim stays awake, faints or needs urgent help.
+    pub fn land_fall(&mut self, who: &CharacterId, site: Site, depth: f32) {
+        if !depth.is_finite() || depth <= 0.0 || !matches!(site, Site::LeftLeg | Site::RightLeg) {
+            return;
+        }
+        let Some(i) = self.idx(who).filter(|&i| self.people[i].alive()) else {
+            return;
+        };
+        let depth = clamp01(depth);
+        self.hurt(who, site, depth, Cause::Fall, None, Witnesses::Nearby);
+        let rules = &self.rules.body;
+        let b = &mut self.people[i].body;
+        if depth >= rules.blow {
+            b.vigour = clamp01(b.vigour - rules.shock * depth);
+        }
+        if !b.fall.critical() {
+            if b.vigour < rules.deadly {
+                b.fall = FallState::Critical(1.0);
+            } else if b.faint(rules) {
+                b.fall = FallState::Down;
+            }
+        }
+    }
+
+    /// The ordinary daily protection for the player does not postpone an
+    /// untreated fatal impact. A helper can stop this before transport.
+    pub fn advance_fall(&mut self, who: &CharacterId, elapsed: f32) -> bool {
+        if !elapsed.is_finite() || elapsed <= 0.0 {
+            return false;
+        }
+        let Some(p) = self.get_mut(who).filter(|p| p.alive()) else {
+            return false;
+        };
+        let FallState::Critical(left) = &mut p.body.fall else {
+            return false;
+        };
+        *left = (*left - elapsed).max(0.0);
+        if *left > 0.0 {
+            return false;
+        }
+        self.die(who, None);
+        true
+    }
+
+    /// After a nonfatal faint the victim can stand again. The actual
+    /// fracture, pain and impediment remain until the leg mends.
+    pub fn wake_from_fall(&mut self, who: &CharacterId) {
+        let faint = self.rules.body.faint;
+        if let Some(p) = self
+            .get_mut(who)
+            .filter(|p| p.alive() && matches!(p.body.fall, FallState::Down | FallState::Stabilized))
+        {
+            p.body.fall = FallState::Clear;
+            p.body.vigour = p.body.vigour.max(faint);
         }
     }
 
@@ -716,6 +823,7 @@ impl Society {
         let day = self.day;
         if let Some(p) = self.get_mut(who) {
             p.body.wounds.clear();
+            p.body.fall = FallState::Clear;
             if p.body.illness.take().is_some() {
                 p.body.mended = Some(day);
             }
@@ -746,7 +854,8 @@ impl Society {
         let (Some(c), Some(i)) = (self.idx(carer), self.idx(who)) else {
             return false;
         };
-        let fainted = self.people[i].body.faint(&rules);
+        let fainted =
+            self.people[i].body.faint(&rules) || self.people[i].body.fall != FallState::Clear;
         let need = self.people[i].body.need_of_care();
         if c == i || !self.people[c].alive() || !self.people[i].alive() || (need < 0.1 && !fainted)
         {
@@ -765,6 +874,12 @@ impl Society {
         let p = &mut self.people[i];
         p.affect.calm(Emotion::Fear, 0.6);
         p.needs.add(Need::Belonging, 0.1);
+        // Repeat aid still saves a life even when the good deed has
+        // already been remembered today.
+        if p.body.fall != FallState::Clear {
+            p.body.fall = FallState::Stabilized;
+            p.body.vigour = p.body.vigour.max(rules.faint);
+        }
         if before {
             return true;
         }
@@ -1237,6 +1352,18 @@ pub fn complaint(society: &Society, p: &Person, lang: Lang, turn: usize) -> Opti
     }
     if let Some(w) = b.worst().filter(|w| w.pain() > 0.06) {
         let (site, tale) = (w.site.name(), w.cause.tale());
+        if w.fracture(&society.rules.body) {
+            return Some(match lang {
+                Lang::Id => format!(
+                    "Tulang {}ku patah waktu aku jatuh. Aku masih sulit berjalan.",
+                    site.id
+                ),
+                Lang::En => format!(
+                    "I broke my {} in a fall. I still have trouble walking.",
+                    site.en
+                ),
+            });
+        }
         let by = w.by.as_ref().map(|k| society.name_of(k));
         let list: &[(&str, &str)] = match (&by, w.open < 0.5) {
             (Some(_), _) => &[
@@ -1329,6 +1456,7 @@ pub fn describe(society: &Society, p: &Person) -> Option<String> {
     }
     for w in b.wounds.iter().filter(|w| w.pain() > 0.06) {
         let how = match w.pain() {
+            _ if w.fracture(&society.rules.body) => "a fracture",
             x if x > 0.6 => "a grave wound",
             x if x > 0.3 => "a painful wound",
             _ => "a wound that still smarts",
@@ -1364,6 +1492,90 @@ pub fn describe(society: &Society, p: &Person) -> Option<String> {
             .push("still shaken by what was done to them: jumpy, and tears come easily".to_owned());
     }
     (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+#[cfg(test)]
+mod fall_tests {
+    use super::*;
+    use crate::{culture::CultureKey, era::Era};
+
+    fn village() -> (Society, [CharacterId; 3]) {
+        let mut s = Society::generate(4, Era::Medieval, CultureKey::NorthernMist, 8, Lang::Id);
+        let ids = [0, 1, 2].map(|i| {
+            let p = &mut s.people[i];
+            p.body = Body::default();
+            p.is_player = i == 0;
+            p.job = (i == 2).then(|| "healer".into());
+            p.id.clone()
+        });
+        (s, ids)
+    }
+
+    #[test]
+    fn height_and_existing_vigour_decide_the_outcome_for_either_victim() {
+        for i in 0..2 {
+            let (mut s, ids) = village();
+            let who = &ids[i];
+            s.land_fall(who, Site::LeftLeg, f32::NAN);
+            s.land_fall(who, Site::LeftLeg, 0.);
+            assert!(s.people[i].body.wounds.is_empty());
+            s.land_fall(who, Site::LeftLeg, 0.32);
+            let mild = s.condition(who);
+            assert!(!mild.faint && mild.fracture == 0.);
+            s.heal(who);
+            s.land_fall(who, Site::RightLeg, 0.66);
+            let severe = s.condition(who);
+            assert_eq!(severe.fall, FallState::Down);
+            assert!(severe.faint && severe.fracture > 0. && severe.slow() > mild.slow());
+            assert!(!s.advance_fall(who, 1.));
+            s.wake_from_fall(who);
+            assert!(!s.condition(who).faint);
+            s.land_fall(who, Site::RightLeg, 0.66);
+            assert!(s.condition(who).fall.critical());
+            s.wake_from_fall(who);
+            assert!(s.advance_fall(who, 1.));
+            assert!(!s.people[i].alive());
+            assert!(!s.advance_fall(who, 1.));
+        }
+    }
+
+    #[test]
+    fn rescue_window_survives_reload_and_treatment_only_sets_the_broken_leg_once() {
+        let (mut s, [who, aid, healer]) = village();
+        s.hurt(
+            &who,
+            Site::Chest,
+            0.1,
+            Cause::Blade,
+            None,
+            Witnesses::Nearby,
+        );
+        s.land_fall(&who, Site::LeftLeg, 1.);
+        assert!(!s.advance_fall(&who, 0.75));
+        let b = &mut s.people[0].body;
+        let mut save = serde_json::to_value(&*b).unwrap();
+        *b = serde_json::from_value(save.clone()).unwrap();
+        assert_eq!(b.fall, FallState::Critical(0.25));
+        save.as_object_mut().unwrap().remove("fall");
+        let old: Body = serde_json::from_value(save).unwrap();
+        assert_eq!(old.fall, FallState::Clear);
+        assert!(s.clone().advance_fall(&who, 0.25));
+        assert!(!s.splint(&healer, &who));
+        assert!(s.tend(&aid, &who));
+        assert!(!s.advance_fall(&who, 1.));
+        assert!(!s.splint(&aid, &who));
+        assert!(s.splint(&healer, &who));
+        assert!(!s.splint(&healer, &who));
+        let b = &s.people[0].body;
+        assert!(!b.wounds[0].bound && b.wounds[0].open == 1.);
+        assert!(b.wounds[1].bound && b.wounds[1].open < 1.);
+        assert!(!s.condition(&who).faint);
+        s.land_fall(&who, Site::RightLeg, 1.);
+        assert!(s.tend(&aid, &who));
+        assert!(!s.advance_fall(&who, 1.));
+        s.heal(&who);
+        assert_eq!(s.condition(&who).fracture, 0.);
+    }
 }
 
 #[cfg(test)]

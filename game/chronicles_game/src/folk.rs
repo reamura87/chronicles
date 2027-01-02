@@ -94,6 +94,10 @@ impl Fare {
 #[serde(deny_unknown_fields)]
 pub(super) struct Folk {
     pub society: Society,
+    #[serde(default, skip_serializing_if = "chronicles_sim::company::Company::is_empty")]
+    pub company: chronicles_sim::company::Company,
+    #[serde(skip)]
+    pub escort: followers::Escort,
     #[serde(default)]
     pub warmth: cold::Warmth,
     /// What everybody has on and carries that can be taken.
@@ -187,6 +191,8 @@ impl Folk {
             duty: default(),
             raised: false,
             caravans: default(),
+            company: default(),
+            escort: default(),
             commerce: default(),
             circuits: default(),
             provisions: default(),
@@ -339,6 +345,8 @@ impl Folk {
             duty: default(),
             raised: false,
             caravans: default(),
+            company: default(),
+            escort: default(),
             commerce: default(),
             circuits: default(),
             provisions: default(),
@@ -376,9 +384,12 @@ impl Folk {
             || self.minds.len() != expected
             || distinct != expected
             || self.minds.iter().any(|id| {
-                self.society
-                    .get(id)
-                    .is_none_or(|p| !p.body.nutrition.valid() || !p.body.cold.valid() || !(0.0..=1.0).contains(&p.body.ash))
+                self.society.get(id).is_none_or(|p| {
+                    !p.body.nutrition.valid()
+                        || !p.body.fall.valid()
+                        || !p.body.cold.valid()
+                        || !(0.0..=1.0).contains(&p.body.ash)
+                })
             })
         {
             return Err("Invalid village");
@@ -464,6 +475,18 @@ impl Folk {
                 }
                 continue;
             }
+            let person = if person.body.fall.critical() {
+                if self
+                    .society
+                    .advance_fall(id, TICK_SECONDS / talk::ailing::RESCUE_WINDOW)
+                {
+                    self.mirror(engine, i);
+                    continue;
+                }
+                self.society.get_mut(id).expect("active resident")
+            } else {
+                person
+            };
             let sheltered = me && control.cave.is_some() || control.upstairs(i);
             let clothes = self.warmth.clothes.get(i).copied().unwrap_or_default();
             let (air, loss) = cold::sample(control, &front, p, sheltered, clothes);
@@ -574,7 +597,7 @@ impl Folk {
                     self.society.nourish(id, food, rest);
                 }
             }
-            crate::planet::atlas::journal::caravan::industry::daily(self, engine, control);
+            crate::planet::atlas::journal::caravan::industry::village_day(self, engine, control, village);
         }
         let rules = &self.society.rules.nature;
         let danger = self.society.nature.severity(rules).acute() >= rules.shelter_danger;
@@ -723,11 +746,15 @@ impl Folk {
 
     /// Steps of the world a tick that a resident goes.
     pub(crate) fn pace(&self, index: usize) -> u32 {
-        let body = self.condition(index);
         let (haste, brisk) = match self.errands[index] {
             Errand::Seek { haste, brisk, .. } => (haste, brisk),
             _ => (false, false),
         };
+        self.walking_pace(index, haste, brisk)
+    }
+
+    pub(crate) fn walking_pace(&self, index: usize, haste: bool, brisk: bool) -> u32 {
+        let body = self.condition(index);
         // Even who can hardly walk drags themselves along faster then.
         let hurry = 1 + u32::from(haste);
         match body.slow() {
@@ -839,7 +866,23 @@ impl Folk {
     /// Whether they go where they go on their own account, and nobody has to
     /// send them back to their day: those outside of the law, and the watch.
     pub fn bound(&self, index: usize) -> bool {
-        self.duty.contains(&index) || self.society.outlaw(&self.minds[index])
+        self.duty.contains(&index) || self.society.outlaw(&self.minds[index]) || self.follower(index).is_some()
+    }
+
+    pub fn follower(&self, index: usize) -> Option<chronicles_sim::company::Role> {
+        if self.company.is_empty() { return None; }
+        roster::with_active(|r| self.company.role(&r.entries.get(index)?.id))
+    }
+
+    pub fn disband(&mut self, engine: &mut SimulationEngine, area: &WalkArea) {
+        if self.company.is_empty() { return; }
+        for i in 0..self.minds.len() {
+            if self.follower(i).is_some() && !self.duty.contains(&i) {
+                self.release(engine, area, i);
+            }
+        }
+        self.company = default();
+        self.escort = default();
     }
 
     /// Whether the weather is dangerous enough to send people under a roof.
@@ -854,7 +897,7 @@ impl Folk {
     }
 
     pub fn without_errand(&self, index: usize) -> bool {
-        self.errands[index] == Errand::Free
+        self.errands[index] == Errand::Free && self.follower(index).is_none()
     }
 
     /// What the hands of a resident are about.
@@ -1195,7 +1238,6 @@ impl Folk {
         home(index)
     }
 
-    #[cfg(test)]
     pub fn errand(&self, index: usize) -> &Errand {
         &self.errands[index]
     }
@@ -1288,11 +1330,9 @@ impl Folk {
             self.errands[i] = Errand::Free;
             return;
         }
-        if self
-            .society
-            .get(&self.minds[i])
-            .is_some_and(|p| p.body.cold.collapsed)
-        {
+        if self.society.get(&self.minds[i]).is_some_and(|p| {
+            p.body.cold.collapsed || p.body.fall != chronicles_mind::body::FallState::Clear
+        }) {
             if !self.along(i) {
                 self.take(engine, i);
             }
@@ -2022,6 +2062,38 @@ mod tests {
             assert_eq!(loss, 0.);
         }
         terrain::elsewhere(None);
+    }
+
+    #[test]
+    fn fallen_residents_keep_their_rescue_window_and_only_the_unaided_die() {
+        let roster = roster::Roster::classic();
+        for saved in [0, 1] {
+            let (mut engine, mut c, mut folk) = village();
+            let [player, npc, helper] = [0, 1, 2].map(|i| folk.mind(i).clone());
+            for who in [&player, &npc] {
+                folk.society
+                    .land_fall(who, chronicles_mind::body::Site::RightLeg, 1.);
+            }
+            let ticks = (talk::ailing::RESCUE_WINDOW / TICK_SECONDS) as usize;
+            for _ in 0..ticks / 2 {
+                folk.exposure(&mut engine, &mut c, &roster, 0);
+            }
+            let bytes = serde_json::to_vec(&folk).unwrap();
+            let mut folk = serde_json::from_slice::<Folk>(&bytes)
+                .unwrap()
+                .restored(3)
+                .unwrap();
+            assert!(folk.condition(0).fall.critical() && folk.condition(1).fall.critical());
+            let who = folk.mind(saved).clone();
+            assert!(folk.society.tend(&helper, &who));
+            for _ in ticks / 2..=ticks {
+                folk.exposure(&mut engine, &mut c, &roster, 0);
+            }
+            for i in 0..2 {
+                assert_eq!(folk.lives(i), i == saved);
+                assert_eq!(identity::alive(&engine, &direct::actor(i)), i == saved);
+            }
+        }
     }
 
     #[test]

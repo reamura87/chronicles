@@ -14,6 +14,7 @@
 
 use super::*;
 use bevy::render::view::RenderLayers;
+use chronicles_build::storeys::StairShape;
 use chronicles_build::{
     Blueprint, BuildingId, BuildingRecord, Facing, Fixture, FixtureKind, HousePreset, RoomKind,
     VillageLedger, WallEdge, WallKind, adapt_to_era_culture, apply_proposal, bill, generate_house,
@@ -25,11 +26,37 @@ use chronicles_mind::culture::{CULTURES, CultureKey};
 use chronicles_mind::era::Era;
 use draft::{Handle as Knob, Tool};
 pub(super) use materials::{Yard, loose_near, fruit_near, eat_fruit, ripe};
+pub(crate) use materials::{BESIDE, beside};
 pub(super) use stand::GhostVisual;
+pub(crate) use surface::Masonry;
 use stand::{GhostJob, VisualSlot};
 use std::collections::BTreeMap;
 
+/// A blueprint stays in its local metre grid. Only these transforms cross
+/// between drawing space and the floating world origin.
+fn axis(bp: &Blueprint) -> Vec2 {
+    Vec2::from_array(bp.bearing.unit())
+}
+
+fn shape(bp: &Blueprint, q: Vec2) -> Vec2 {
+    Vec2::from_array(bp.plan_point(q.x, q.y))
+}
+fn unshape(bp: &Blueprint, q: Vec2) -> Vec2 {
+    Vec2::from_array(bp.unproject(q.x, q.y))
+}
+
+fn inverse_axis(v: Vec2) -> Vec2 {
+    Vec2::new(v.x, -v.y)
+}
+
+fn placed(bp: &Blueprint, at: Vec3) -> Transform {
+    Transform::from_translation(at).with_rotation(Quat::from_rotation_y(
+        -(bp.bearing.degrees() as f32).to_radians(),
+    ))
+}
+
 mod abroad;
+pub(crate) mod warehouse;
 mod ai;
 pub(crate) mod aloft;
 pub(crate) mod bazaar;
@@ -37,13 +64,16 @@ mod campfire;
 pub(crate) mod carriage;
 pub(crate) mod chores;
 mod draft;
+mod levels;
+use levels::FloorAction;
+pub(crate) mod survey;
 pub(crate) mod farm;
 mod frame;
 pub(crate) mod hired;
 mod home;
 mod hut;
 mod kit;
-mod materials;
+pub(crate) mod materials;
 pub(super) mod mesh;
 mod roof;
 mod sacred;
@@ -62,8 +92,8 @@ pub(crate) mod war;
 /// How many signs the planner draws for its buttons.
 #[cfg(test)]
 pub(crate) fn signs() -> usize {
-    // Less and more stand on either side of each of the four dials.
-    Tool::every().count() + Knob::ALL.len() - 2 + 2 * 4
+    // Every dial shares the same two arrow images.
+    Tool::every().count() + Knob::ALL.len()
 }
 
 /// Persistent + runtime village building registry.
@@ -76,6 +106,9 @@ pub(super) struct Village {
     pub bridges: Vec<town::Bridge>,
     /// Signals `direct::Control` to rebuild `WalkArea` on the next sync.
     pub area_dirty: bool,
+    pub(crate) layout_epoch: u64,
+    /// Disposable collision cache, regenerated only when a yard closes or loads.
+    pub(crate) rails: Vec<chronicles_core::WalkRect>,
     /// Runtime mesh entities per building ID (transient presentation only).
     visuals: BTreeMap<BuildingId, VisualSlot>,
     /// Forces all cached building entities to respawn (e.g. after world seed reset).
@@ -113,7 +146,7 @@ impl Village {
     /// Compute cached world-metre floor AABBs for every completed building's
     /// exact painted cells so `Control::ground_y` smoothly steps player & NPC
     /// feet onto interior floors without elevating empty outdoor yard notches.
-    pub fn floor_boxes(&self, control: &direct::Control) -> Vec<([f32; 4], f32)> {
+    pub fn floor_boxes(&self, control: &mut direct::Control) -> Vec<([f32; 4], f32)> {
         let mut out = Vec::new();
         for rec in self.ledger.buildings.values() {
             if !rec.is_complete() || rec.blueprint.cells.is_empty() {
@@ -126,8 +159,14 @@ impl Village {
             let base = self.base_y_for(rec.blueprint.id, &rec.blueprint, control);
             let style = style_for(rec.blueprint.era, rec.blueprint.culture);
             let fy = base + style.floor_height;
-            let ox = scene_units(rec.blueprint.origin.x);
-            let oz = scene_units(rec.blueprint.origin.z);
+            let start = out.len();
+            let origin = rec.blueprint.origin;
+            let remote = rec.blueprint.shaped() || !control.area.bounds.contains(origin);
+            let (ox, oz) = if remote {
+                (0., 0.)
+            } else {
+                (scene_units(origin.x), scene_units(origin.z))
+            };
             let land = stand::land_of(&rec.blueprint, control, base);
             // The sill before the first step is floor as well.
             for (edge, facing) in rec.blueprint.stairs() {
@@ -208,6 +247,10 @@ impl Village {
                     fy,
                 ));
             }
+            if remote {
+                control.remote.floors(origin, &rec.blueprint, &out[start..]);
+                out.truncate(start);
+            }
         }
         out
     }
@@ -217,9 +260,8 @@ impl Village {
     pub fn room(&self, control: &direct::Control, at: Vec3) -> Option<[f32; 2]> {
         self.sights(control).find_map(|(sight, bp, base)| {
             let o = control.local(bp.origin);
-            sight
-                .room(at.x - o.x, at.z - o.y)
-                .map(|h| h.map(|y| y + base))
+            let local = unshape(bp, inverse_axis(axis(bp)).rotate(at.xz() - o));
+            sight.room(local.x, local.y).map(|h| h.map(|y| y + base))
         })
     }
 
@@ -237,8 +279,13 @@ impl Village {
         });
         self.sights(control).fold(walls, |most, (sight, bp, base)| {
             let o = control.local(bp.origin);
-            let from = from - Vec3::new(o.x, base, o.y);
-            most.min(sight.free(from, to - (from + Vec3::new(o.x, base, o.y)), r))
+            let inverse = inverse_axis(axis(bp));
+            let point = |p: Vec3| {
+                let q = unshape(bp, inverse.rotate(p.xz() - o));
+                Vec3::new(q.x, p.y - base, q.y)
+            };
+            let start = point(from);
+            most.min(sight.free(start, point(to) - start, r))
         })
     }
 
@@ -275,7 +322,10 @@ impl Village {
     /// Replace the ledger on save load and clear stale runtime visual entities.
     pub fn replace_ledger(&mut self, ledger: VillageLedger) {
         self.reload_fire = true;
+        self.above = None;
         self.ledger = ledger;
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.rails.clear();
         self.area_dirty = true;
         self.visuals_dirty = true;
         self.player_inside = None;
@@ -290,11 +340,14 @@ pub(super) enum Dial {
     Culture,
     Roof,
     Preset,
+    Angle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BuildAction {
     Take(Tool),
+    Floor(FloorAction),
+    Align,
     Turn(Dial, bool),
     Do(Knob),
 }
@@ -304,21 +357,27 @@ pub(super) enum BuildAction {
 pub(super) struct Planner {
     pub open: bool,
     pub draft: Blueprint,
+    board: survey::Board,
     pub tool: Tool,
     pub preset: HousePreset,
     pub facing: Facing,
     pub status: String,
     /// It could be staked out like this.
     pub good: bool,
+    /// Cached separately so an unfinished room does not tint a clear site red.
+    plot_clear: bool,
     pub ui_dirty: bool,
     pub ghost_dirty: bool,
+    /// Shared between picking, the ghost and its construction grid.
+    anchor_height: Option<f32>,
     pub start_requested: bool,
     /// Look into the rooms from above.
     pub roofless: bool,
     /// The staked plan that is drawn anew, if it is not a new one.
     pub editing: Option<BuildingId>,
-    past: Vec<Blueprint>,
-    future: Vec<Blueprint>,
+    level: u8,
+    past: Vec<(Blueprint, u8)>,
+    future: Vec<(Blueprint, u8)>,
     /// Where the pointer is, where it went down, and that in metres.
     hover: Option<draft::Spot>,
     from: Option<draft::Spot>,
@@ -341,17 +400,21 @@ impl Default for Planner {
         );
         Self {
             open: false,
+            board: default(),
             draft,
             tool: Tool::Room(RoomKind::Hall),
             preset: HousePreset::Cottage,
             facing: Facing::South,
             status: String::new(),
             good: false,
+            plot_clear: false,
             ui_dirty: true,
             ghost_dirty: true,
+            anchor_height: None,
             start_requested: false,
             roofless: true,
             editing: None,
+            level: 0,
             past: Vec::new(),
             future: Vec::new(),
             hover: None,
@@ -380,7 +443,12 @@ impl Planner {
     fn draw_new(&mut self) {
         let seed = self.next_seed();
         let d = &self.draft;
-        self.draft = generate_house(seed, d.era, d.culture, d.origin, self.preset);
+        let mut next = generate_house(seed, d.era, d.culture, d.origin, self.preset);
+        next.bearing = d.bearing;
+        next.origin = d.origin;
+        self.gaze = draft::Gaze::house(&next);
+        self.draft = next;
+        self.level = 0;
     }
 
     pub(super) fn apply_action(
@@ -390,7 +458,22 @@ impl Planner {
         control: &direct::Control,
     ) {
         match action {
-            BuildAction::Take(t) => self.tool = t,
+            BuildAction::Floor(action) => return self.change_floor(action, village, control),
+            BuildAction::Take(t) => {
+                self.tool = t;
+                if matches!(
+                    t,
+                    Tool::Stair(..) | Tool::Room(RoomKind::Porch) | Tool::Post | Tool::Guard
+                ) {
+                    self.roofless = true;
+                }
+            }
+            BuildAction::Align => {
+                if !self.face_street(village, control) {
+                    return;
+                }
+                self.judge(village, control);
+            }
             BuildAction::Turn(dial, on) => {
                 self.remember();
                 match dial {
@@ -402,6 +485,12 @@ impl Planner {
                     Dial::Roof => {
                         self.draft.roof =
                             step(&chronicles_build::RoofStyle::ALL, self.draft.roof, on);
+                    }
+                    Dial::Angle => {
+                        self.from = None;
+                        self.hover = None;
+                        let step = if on { survey::TURN } else { -survey::TURN };
+                        self.draft.turn_to(self.draft.bearing.degrees() + step);
                     }
                     Dial::Preset => {
                         self.preset = step(&HousePreset::ALL, self.preset, on);
@@ -421,16 +510,14 @@ impl Planner {
                         self.remember();
                         self.draw_new();
                     }
-                    Knob::Tidy => {
+                    Knob::Tidy | Knob::Clear => {
+                        if knob == Knob::Clear && self.level + 1 < self.draft.floors {
+                            self.status = "Hapus lantai di atasnya dahulu".into();
+                            self.ui_dirty = true;
+                            return;
+                        }
                         self.remember();
-                        adapt_to_era_culture(&mut self.draft);
-                    }
-                    Knob::Clear => {
-                        self.remember();
-                        self.draft.cells.clear();
-                        self.draft.walls.clear();
-                        self.draft.fixtures.clear();
-                        self.draft.design_notes.clear();
+                        self.reset_rooms(knob == Knob::Clear);
                     }
                     Knob::Stake => {
                         self.start_requested = true;
@@ -496,6 +583,17 @@ impl Plugin for VillageBuild {
                     .run_if(resource_exists::<direct::Control>),
             )
             .add_systems(Update, town::travel)
+            .add_systems(
+                Update,
+                (
+                    survey::show
+                        .after(try_commit_build)
+                        .run_if(resource_exists::<Assets<Mesh>>),
+                    ui::survey_input.after(toggle_and_input).before(draft::hand),
+                    ui::survey_panel.after(try_commit_build).before(ui::draw),
+                )
+                    .run_if(resource_exists::<direct::Control>),
+            )
             .add_systems(PostUpdate, town::clear_air)
             .add_systems(
                 Update,
@@ -515,6 +613,7 @@ impl Plugin for VillageBuild {
                     farm::tend.before(chores::tend),
                     farm::panel,
                     farm::show.run_if(resource_exists::<Assets<Mesh>>),
+                    farm::pasture::show.run_if(resource_exists::<Assets<Mesh>>),
                 )
                     .run_if(resource_exists::<SimulationSession>)
                     .run_if(resource_exists::<direct::Control>),
@@ -590,8 +689,11 @@ fn suggest_origin(
         player_pos,
         HousePreset::Cottage,
     );
-    let mut ways: Vec<_> = (-15..=15_i32)
-        .flat_map(|x| (-15..=15_i32).map(move |z| (x * 20 - 50, z * 20 - 50)))
+    // Away from home keep the suggested plot within one streamed tile.
+    // Moving the plan by hand still works over the whole world.
+    let span: i32 = if control.area.bounds.contains(player_pos) { 15 } else { 16 / 2 };
+    let mut ways: Vec<_> = (-span..=span)
+        .flat_map(|x| (-span..=span).map(move |z| (x * 20 - 50, z * 20 - 50)))
         .collect();
     ways.sort_by_key(|(x, z)| (x + 50).pow(2) + (z + 50).pow(2));
     for (dx, dz) in ways {
@@ -637,7 +739,11 @@ pub(super) fn clear_plot(bp: &Blueprint, control: &mut direct::Control, village:
             let gone: Vec<_> = control
                 .sites
                 .iter()
-                .filter(|id| rect.contains(id.position()))
+                .filter(|id| {
+                    rect.contains(id.position())
+                        && (!bp.shaped()
+                            || bp.distance_to_floor(id.position()).is_some_and(|d| d <= 4))
+                })
                 .copied()
                 .collect();
             for id in gone {
@@ -661,15 +767,16 @@ fn site_free(
         return Err("Denah masih kosong");
     }
     if village.ledger.overlaps_but(bp, but) {
-        return Err("Menumpuk bangunan lain");
+        return Err("Menumpuk bangunan atau zona desa");
     }
+    survey::check_access(&village.ledger.district, bp)?;
     let Some(rect) = bp.footprint_rect(4) else {
         return Err("Denah masih kosong");
     };
-    if rect.min.x.abs().max(rect.max.x.abs()) > terrain::LIMIT - 40
-        || rect.min.z.abs().max(rect.max.z.abs()) > terrain::LIMIT - 40
+    if rect.min.x.abs().max(rect.max.x.abs()) >= planet::EAST
+        || rect.min.z.abs().max(rect.max.z.abs()) >= planet::POLE
     {
-        return Err("Di luar batas lembah desa");
+        return Err("Tapak melewati batas peta");
     }
     // Keep clear of the central clearing (campfire glade in procedural mode, plaza in debug-001).
     let plaza = if roster::is_procedural() {
@@ -693,28 +800,71 @@ fn site_free(
     // Check water depth & terrain slope across every painted cell.
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
-    for &(gx, gz) in bp.cells.keys() {
-        let wx = bp.origin.x / 10 + i32::from(gx);
-        let wz = bp.origin.z / 10 + i32::from(gz);
-        if control.water.blocked(wx, wz) {
-            return Err("Lahan tergenang air/sungai");
-        }
-        let h = control.earth.height(wx as f32 + 0.5, wz as f32 + 0.5);
+    let origin = IVec2::new(bp.origin.x.div_euclid(10), bp.origin.z.div_euclid(10));
+    let region = (!planet::home(origin.x, origin.y))
+        .then(|| country::soon(origin))
+        .flatten();
+    for (wx, wz) in bp.tiles() {
+        let h = if planet::home(wx, wz) {
+            if control.water.blocked(wx, wz) {
+                return Err("Lahan tergenang air/sungai");
+            }
+            control.earth.height(wx as f32 + 0.5, wz as f32 + 0.5)
+        } else {
+            let p=GroundPoint{x:wx*10+5,z:wz*10+5};
+            let g=IVec2::new(wx,wz);
+            if cave::at(g).is_some_and(|v|v.mouth_clear(p)) {return Err("Jangan menutup mulut goa");}
+            if region.as_ref().is_some_and(|r|r.blocked(p)){return Err("Lahan sudah ditempati");}
+            let land=control.surface(g).site;
+            if land.ocean || land.water>0. {return Err("Lahan tergenang air/sungai");}
+            if land.summit.lava>0. {return Err("Ada aliran lava di tapak");}
+            land.bed
+        };
         min_y = min_y.min(h);
         max_y = max_y.max(h);
-    }
-    if max_y - min_y > 1.6 {
-        return Err("Lereng terlalu curam");
+        if max_y - min_y > chronicles_build::district::MAX_RELIEF_MM as f32 / 1000. {
+            return Err("Lereng terlalu curam");
+        }
     }
     // Whatever grows or lies there is cleared away first.
-    let stands = control.sites.iter().any(|id| {
-        let p = id.position();
-        !control.removed.contains(id)
-            && (rect.min.x..=rect.max.x).contains(&p.x)
-            && (rect.min.z..=rect.max.z).contains(&p.z)
-    });
+    let edge = |x| chronicles_core::harvest::NodeId {
+        seed: terrain::land().0,
+        x,
+        z: i32::MIN,
+        source: chronicles_core::harvest::Source::Tree,
+    };
+    let stands = control
+        .sites
+        .range(edge(rect.min.x)..edge(rect.max.x + 1))
+        .any(|id| {
+            let p = id.position();
+            !control.removed.contains(id)
+                && (rect.min.x..=rect.max.x).contains(&p.x)
+                && (rect.min.z..=rect.max.z).contains(&p.z)
+                && (!bp.shaped() || bp.distance_to_floor(p).is_some_and(|d| d <= 4))
+        });
     if stands {
         return Err(GROWN);
+    }
+    // The resident catalogue follows the player. Check unloaded tiles too
+    // when a distant settler stakes a plot or a plan crosses a tile edge.
+    if !control.area.bounds.contains(rect.min) || !control.area.bounds.contains(rect.max) {
+        for x in rect.min.x.div_euclid(160)..=rect.max.x.div_euclid(160) {
+            for z in rect.min.z.div_euclid(160)..=rect.max.z.div_euclid(160) {
+                let tile = IVec2::new(x, z);
+                if control.nearby.is_some_and(|t| (t - tile).abs().max_element() <= 1) {
+                    continue;
+                }
+                if control.work_sites(tile * 16).any(|n| {
+                    rect.contains(n.position())
+                        && !control.removed.contains(&n)
+                        && (!bp.shaped()
+                            || bp.distance_to_floor(n.position()).is_some_and(|d| d <= 4))
+                }) {
+                    return Err(GROWN);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -748,7 +898,7 @@ fn toggle_and_input(
         return;
     }
 
-    if terrain::solo() {
+    if terrain::solo() || control.cave.is_some() {
         return;
     }
     if keys.just_pressed(KeyCode::KeyB) {
@@ -786,9 +936,14 @@ fn toggle_and_input(
                     planner.draft.origin = origin;
                 }
             }
+            // Enlarge legacy editing canvases without moving their origin.
+            planner.draft.width = chronicles_build::MAX_GRID;
+            planner.draft.depth = chronicles_build::MAX_GRID;
+            planner.level = 0;
+            planner.board = default();
             planner.past.clear();
             planner.future.clear();
-            planner.gaze = draft::Gaze::default();
+            planner.gaze = draft::Gaze::house(&planner.draft);
             planner.judge(&village, &control);
         }
         planner.touch();
@@ -800,6 +955,125 @@ fn toggle_and_input(
     }
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
     let pressed = |k| keys.just_pressed(k);
+    if pressed(KeyCode::KeyV) {
+        planner.switch_board(&village, &control);
+        return;
+    }
+    if planner.board.active {
+        let knob = if pressed(KeyCode::Escape) {
+            Knob::Close
+        } else if pressed(KeyCode::Enter) {
+            Knob::Stake
+        } else if ctrl && pressed(KeyCode::KeyZ) {
+            Knob::Undo
+        } else if ctrl && pressed(KeyCode::KeyY) {
+            Knob::Redo
+        } else {
+            if pressed(KeyCode::KeyT) {
+                planner.align(&village, &control);
+                return;
+            }
+            if pressed(KeyCode::KeyR) || pressed(KeyCode::Home) {
+                let step = if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+                    -survey::TURN
+                } else {
+                    survey::TURN
+                };
+                let angle = if pressed(KeyCode::Home) {
+                    0
+                } else {
+                    planner.board.degrees() + step
+                };
+                planner.rotate_grid(angle);
+            }
+            if pressed(KeyCode::KeyC) {
+                use survey::Brush;
+                let brush = if planner.board.brush == Brush::Contour {
+                    Brush::Road
+                } else {
+                    Brush::Contour
+                };
+                planner.board.choose(brush);
+                planner.touch();
+            }
+            if pressed(KeyCode::KeyG) {
+                planner.board.cycle();
+                planner.touch();
+            }
+            let arrows = |a, b| i32::from(pressed(a)) - i32::from(pressed(b));
+            let (x, z) = (
+                arrows(KeyCode::ArrowRight, KeyCode::ArrowLeft),
+                arrows(KeyCode::ArrowDown, KeyCode::ArrowUp),
+            );
+            if (x, z) != (0, 0) {
+                let step = planner.board.snap();
+                let b = &mut planner.board;
+                b.anchor.0 = (b.anchor.0 + x * step)
+                    .clamp(-planet::EAST / 10 + 1, planet::EAST / 10 - survey::SIDE - 1);
+                b.anchor.1 = (b.anchor.1 + z * step)
+                    .clamp(-planet::POLE / 10 + 1, planet::POLE / 10 - survey::SIDE - 1);
+                b.cancel_stroke();
+                b.last = None;
+                b.revision += 1;
+            }
+            return;
+        };
+        planner.village_key(knob, &village, &control);
+        return;
+    }
+    if pressed(KeyCode::PageUp) || pressed(KeyCode::PageDown) {
+        let action = match (ctrl, pressed(KeyCode::PageUp)) {
+            (true, true) => FloorAction::Add,
+            (true, false) => FloorAction::Remove,
+            (false, true) => FloorAction::Up,
+            (false, false) => FloorAction::Down,
+        };
+        planner.change_floor(action, &village, &control);
+        return;
+    }
+    if pressed(KeyCode::KeyF) {
+        planner.apply_action(BuildAction::Align, &village, &control);
+        return;
+    }
+    if pressed(KeyCode::KeyP) || pressed(KeyCode::KeyG) {
+        let action = if pressed(KeyCode::KeyG) {
+            BuildAction::Take(Tool::Guard)
+        } else if ctrl {
+            BuildAction::Floor(FloorAction::Reset)
+        } else {
+            BuildAction::Take(Tool::Post)
+        };
+        planner.apply_action(action, &village, &control);
+        return;
+    }
+    if pressed(KeyCode::KeyJ) {
+        let kind = match planner.tool {
+            Tool::Stair(StairShape::Straight, _) => StairShape::L,
+            Tool::Stair(StairShape::L, _) => StairShape::U,
+            _ => StairShape::Straight,
+        };
+        planner.apply_action(
+            BuildAction::Take(Tool::Stair(kind, false)),
+            &village,
+            &control,
+        );
+        return;
+    }
+    if pressed(KeyCode::KeyM)
+        && let Tool::Stair(kind, left) = planner.tool
+    {
+        planner.apply_action(
+            BuildAction::Take(Tool::Stair(kind, !left)),
+            &village,
+            &control,
+        );
+        return;
+    }
+    if pressed(KeyCode::KeyR) && !matches!(planner.tool, Tool::Thing(_) | Tool::Stair(..)) {
+        let next = !keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        planner.apply_action(BuildAction::Turn(Dial::Angle, next), &village, &control);
+        return;
+    }
     let knob = if pressed(KeyCode::Escape) {
         Knob::Close
     } else if ctrl && pressed(KeyCode::KeyZ) {
@@ -837,6 +1111,7 @@ fn poll_llm(mut planner: ResMut<Planner>, village: Res<Village>, control: Res<di
     };
     planner.pending_llm = None;
     planner.remember();
+    planner.level = 0;
     match result {
         Ok(proposal) => apply_proposal(&mut planner.draft, &proposal),
         Err(_) => planner.draw_new(),
@@ -858,6 +1133,16 @@ fn try_commit_build(
         return;
     }
     planner.start_requested = false;
+    if planner.board.active {
+        survey::stake(
+            &mut planner,
+            &mut control,
+            &mut village,
+            &mut session.0,
+            &mut player,
+        );
+        return;
+    }
     let id = direct::actor(player.index);
     let old = planner.editing;
     // An empty plan in the place of a staked one takes the stakes out.
@@ -867,6 +1152,12 @@ fn try_commit_build(
     } else {
         planner.judge(&village, &control);
         if !planner.good {
+            return;
+        }
+        if farm::occupied(&session.0, &planner.draft) {
+            planner.good = false;
+            planner.status = "Tapak menutupi bedeng atau palung ternak".into();
+            planner.ui_dirty = true;
             return;
         }
         let bp = planner.draft.clone();
@@ -980,8 +1271,11 @@ fn move_heaps(control: &mut direct::Control, village: &mut Village) {
 
 /// Rebuild `direct::Control::area`, cached building colliders, and interior floor heights.
 pub(super) fn rebuild_walk_area(control: &mut direct::Control, village: &Village) {
+    control.remote.rebuild(&village.ledger);
+    control.remote.index_walls(&village.rails);
     control.roofs.rebuild(&village.ledger);
     control.building_obstacles = village.ledger.walk_obstacles();
+    control.building_obstacles.extend_from_slice(&village.rails);
     if let Some(town) = &village.town {
         control.building_obstacles.extend(town.obstacles());
         if let Some(c) = country::now() {
@@ -1009,14 +1303,18 @@ pub(super) fn rebuild_walk_area(control: &mut direct::Control, village: &Village
         &control.water,
         &control.building_obstacles,
     );
-    let lanes = town::lanes(village.town.as_ref());
+    let lanes = survey::lanes(village.town.as_ref(), &village.ledger.district);
     if !std::sync::Arc::ptr_eq(&lanes, &control.lanes) {
         control.lanes = lanes;
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn advance_construction(
     time: Res<Time>,
+    folk: Option<Res<folk::Folk>>,
+    mut sites: Local<Vec<chronicles_build::BuildingId>>,
+    mut people: Local<Vec<GroundPoint>>,
     speed: Res<SimulationSpeed>,
     mut session: ResMut<SimulationSession>,
     talk: Option<Res<talk::Talk>>,
@@ -1045,9 +1343,9 @@ fn advance_construction(
     let dt = time.delta_secs() * f32::from(speed.0.max(1));
     // Nobody is fenced in: the first post waits until the plot is clear.
     let world = session.0.world();
-    let people: Vec<_> = (0..roster::len())
-        .filter_map(|i| Some(world.spatial_state(&direct::actor(i))?.position()))
-        .collect();
+    people.clear();
+    roster::with_active(|r| people.extend(r.entries.iter()
+        .filter_map(|e| Some(world.spatial_state(&e.id)?.position()))));
     let taken = |b: &BuildingRecord| {
         b.is_plan()
             && b.blueprint
@@ -1065,17 +1363,20 @@ fn advance_construction(
     if waits && player.feedback.is_empty() {
         player.feedback = "Keluar dari tapak supaya pembangunan mulai".into();
     }
-    let open: Vec<_> = village
+    sites.clear();
+    sites.extend(village
         .ledger
         .buildings
         .iter()
         .filter(|(_, b)| !b.is_complete())
-        .map(|(&id, _)| id)
-        .collect();
-    if village.ledger.advance_where(dt, |b| !taken(b)) {
+        .map(|(&id, _)| id));
+    if village.ledger.advance_with_labour(dt, |b| {
+        if !goes(b) || taken(b) { return 0; }
+        1 + folk.as_deref().map_or(0, |f| f.escort.hands(f, &session.0, b))
+    }) {
         rebuild_walk_area(&mut control, &village);
         step_out(&mut session, &control);
-        let done = open
+        let done = sites
             .iter()
             .filter_map(|id| village.ledger.buildings.get(id))
             .find(|b| b.is_complete());
@@ -1089,20 +1390,16 @@ fn anchor_ground_y(bp: &Blueprint, control: &direct::Control) -> f32 {
     let origin = IVec2::new(bp.origin.x.div_euclid(10), bp.origin.z.div_euclid(10));
     if !planet::home(origin.x, origin.y) && !bp.cells.is_empty() {
         return bp
-            .cells
-            .keys()
-            .map(|&(x, z)| {
-                let g = origin + IVec2::new(i32::from(x), i32::from(z));
-                control.surface(g).site.bed
-            })
+            .tiles()
+            .map(|(x, z)| control.surface(IVec2::new(x, z)).site.bed)
             .fold(f32::NEG_INFINITY, f32::max);
     }
     let mut max_y = f32::NEG_INFINITY;
     let ox = scene_units(bp.origin.x);
     let oz = scene_units(bp.origin.z);
+    let basis = axis(bp);
     for &(gx, gz) in bp.cells.keys() {
-        let wx = ox + f32::from(gx);
-        let wz = oz + f32::from(gz);
+        let tile = Vec2::new(f32::from(gx), f32::from(gz));
         for (dx, dz) in [
             (0.0_f32, 0.0_f32),
             (1.0, 0.0),
@@ -1110,7 +1407,8 @@ fn anchor_ground_y(bp: &Blueprint, control: &direct::Control) -> f32 {
             (1.0, 1.0),
             (0.5, 0.5),
         ] {
-            max_y = max_y.max(control.earth.height(wx + dx, wz + dz));
+            let q = basis.rotate(shape(bp, tile + Vec2::new(dx, dz)));
+            max_y = max_y.max(control.earth.height(ox + q.x, oz + q.y));
         }
     }
     if max_y.is_finite() {

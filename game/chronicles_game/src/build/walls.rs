@@ -278,7 +278,7 @@ pub(super) fn raise(k: &mut Kit, site: &Site) {
             _ => brick(k, site),
         }
     }
-    if site.f.make != Make::Classic {
+    if site.f.make != Make::Classic && !site.bp.upper_view() {
         porch(k, site);
     }
     let n = site.f.bays.len();
@@ -352,6 +352,9 @@ fn porch(k: &mut Kit, site: &Site) {
 
 /// The open edges of a porch, as long as they run.
 pub(super) fn eaves_of_porch(site: &Site) -> Vec<(Vec3, Vec3)> {
+    if site.bp.upper_view() {
+        return Vec::new();
+    }
     let mut out: Vec<(Vec3, Vec3)> = Vec::new();
     let mut put = |a: Vec3, u: Vec3| match out
         .iter_mut()
@@ -1586,6 +1589,13 @@ pub(super) fn steps(k: &mut Kit, site: &Site) {
         );
         k.block(t.low - Vec3::Y * 0.05, t.high, s, tone);
     }
+    balustrade(k, site);
+}
+
+pub(super) fn balustrade(k: &mut Kit, site: &Site) {
+    let f = &site.f;
+    // Two adjoining rails share the upright at their common corner.
+    let mut posts = [0u32; chronicles_build::MAX_GRID as usize + 1];
     for (i, e) in site.bp.rails().iter().enumerate() {
         k.due(0.888);
         let (u, i) = match e.axis {
@@ -1594,6 +1604,46 @@ pub(super) fn steps(k: &mut Kit, site: &Site) {
         };
         let o = Vec3::new(f32::from(e.x), f.floor, f32::from(e.z));
         let rough = matches!(f.make, Make::Daub | Make::Hut);
+        if site.bp.upper_view() {
+            k.beam(
+                o - Vec3::Y * 0.09,
+                o + u - Vec3::Y * 0.09,
+                0.15,
+                0.22,
+                Vec3::Y,
+                Timber,
+                site.wood(900),
+            );
+            for p in [o, o + u] {
+                let bit = 1u32 << (p.x as usize);
+                let row = &mut posts[p.z as usize];
+                if *row & bit != 0 {
+                    continue;
+                }
+                *row |= bit;
+                k.beam(
+                    p,
+                    p + Vec3::Y * 0.9,
+                    0.085,
+                    0.085,
+                    u,
+                    Timber,
+                    site.wood(901),
+                );
+            }
+            if k.bare {
+                k.beam(
+                    o + Vec3::Y * 0.88,
+                    o + u + Vec3::Y * 0.88,
+                    0.09,
+                    0.09,
+                    Vec3::Y,
+                    Timber,
+                    site.wood(902),
+                );
+                continue;
+            }
+        }
         if f.make == Make::Classic {
             // A low wall between the columns, with a slab on it.
             let out = Vec3::Y.cross(u).abs() * 0.10;
