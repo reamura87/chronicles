@@ -27,29 +27,32 @@ pub(super) enum Make {
 
 /// The ground round a house, above the place it is anchored to.
 #[derive(Clone)]
-pub(super) struct Land(Vec<f32>);
+pub(super) struct Land(Vec<f32>, i32);
 
 impl Land {
     const LOW: i32 = -4;
-    const N: i32 = 19;
 
     pub fn new(high: impl Fn(f32, f32) -> f32) -> Self {
+        Self::sample(10, high)
+    }
+
+    pub fn sample(side: i32, high: impl Fn(f32, f32) -> f32) -> Self {
+        let n = side - 2 * Self::LOW + 1;
         let at = |i: i32| (Self::LOW + i) as f32;
-        Self(
-            (0..Self::N * Self::N)
-                .map(|k| high(at(k % Self::N), at(k / Self::N)))
-                .collect(),
-        )
+        Self((0..n * n).map(|k| high(at(k % n), at(k / n))).collect(), n)
     }
 
     pub fn flat() -> Self {
-        Self::new(|_, _| 0.)
+        Self(Vec::new(), 0)
     }
 
     pub fn at(&self, x: f32, z: f32) -> f32 {
-        let c = |v: f32| (v - Self::LOW as f32).clamp(0., (Self::N - 1) as f32 - 0.001);
+        if self.1 == 0 {
+            return 0.;
+        }
+        let c = |v: f32| (v - Self::LOW as f32).clamp(0., (self.1 - 1) as f32 - 0.001);
         let (x, z) = (c(x), c(z));
-        let g = |i: f32, j: f32| self.0[(i as i32 + j as i32 * Self::N) as usize];
+        let g = |i: f32, j: f32| self.0[(i as i32 + j as i32 * self.1) as usize];
         let (i, j) = (x.floor(), z.floor());
         let (a, b) = (
             ease(g(i, j), g(i + 1., j), x - i),
@@ -189,6 +192,7 @@ pub(super) struct Frame {
     pub bays: Vec<Bay>,
     pub posts: Vec<Post>,
     pub wings: Vec<Wing>,
+    pub joined: bool,
     /// The height of the floor and of the wall plate, and half a wall.
     pub floor: f32,
     pub plate: f32,
@@ -251,6 +255,7 @@ impl Frame {
             bays: Vec::new(),
             posts: Vec::new(),
             wings: Vec::new(),
+            joined: false,
             floor,
             plate: floor + style.wall_height,
             half: style.wall_thickness * 0.5,
@@ -332,6 +337,9 @@ impl Frame {
                 porch: false,
             });
         }
+        if bp.upper_view() {
+            return;
+        }
         for (p, corner) in bp.porch_posts() {
             self.posts.push(Post {
                 at: spot(p),
@@ -349,6 +357,20 @@ impl Frame {
         for &(x, z) in self.cells.keys() {
             low = (low.0.min(x), low.1.min(z));
             high = (high.0.max(x), high.1.max(z));
+        }
+        // One continuous roof over communicating wings. Keep special
+        // roofs and open porches on their own construction paths.
+        if self.make != Make::Hut
+            && !self.church
+            && low.0 >= 0
+            && low.1 >= 0
+            && high.0.max(high.1) < chronicles_build::MAX_GRID
+            && self.cells.len() < (high.0 - low.0 + 1) as usize * (high.1 - low.1 + 1) as usize
+            && self.cells.values().all(|r| r.is_indoor())
+        {
+            self.joined = true;
+            self.ceiling = true;
+            return;
         }
         let by_x = high.0 - low.0 >= high.1 - low.1;
         let has = |i: i8, j: i8| self.cells.contains_key(&if by_x { (i, j) } else { (j, i) });
@@ -481,7 +503,7 @@ impl Frame {
     }
 
     /// How far a place is from the open air, for a roof that swells.
-    fn deep(&self, x: f32, z: f32) -> f32 {
+    pub(super) fn deep(&self, x: f32, z: f32) -> f32 {
         let (i, j) = (x.floor() as i32, z.floor() as i32);
         let has = |i: i32, j: i32| {
             i8::try_from(i)

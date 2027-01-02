@@ -29,6 +29,7 @@ pub(crate) struct Wind {
     pub hypothermia: f32,
     pub warming: bool,
     pub froze: bool,
+    pub fracture: bool,
     pub notice: Option<(&'static str, f32)>,
     pub thick: bool,
     pub fire: bool,
@@ -48,6 +49,7 @@ impl Default for Wind {
             hypothermia: 0.,
             warming: false,
             froze: false,
+            fracture: false,
             notice: None,
             thick: false,
             fire: false,
@@ -79,6 +81,8 @@ impl Wind {
             Some("Sesak terkena abu vulkanik · Cari udara bersih")
         } else if let Some((notice, _)) = self.notice {
             Some(notice)
+        } else if self.fracture && self.asked {
+            Some("Tulang kaki masih patah. Kamu belum bisa berlari.")
         } else if self.hypothermia > 0. {
             Some(if self.cold.air == 0. || self.warming {
                 "Hipotermia. Tubuh mulai menghangat"
@@ -111,6 +115,7 @@ impl Wind {
             && !self.spent
             && able >= FIT
             && self.ash < 1. - ENOUGH
+            && !self.fracture
             && self.hypothermia == 0.;
         self.left += if runs {
             -dt / LASTS * (1. + self.ash + self.cold.load)
@@ -214,6 +219,20 @@ mod tests {
         assert_eq!(run(&mut w, true, 1., 1.), 1.);
         run(&mut w, false, 1., 8.);
         assert_eq!(w.left, 1.);
+    }
+
+    #[test]
+    fn even_a_mending_fracture_prevents_sprinting_until_it_closes() {
+        let mut w = Wind {
+            asked: true,
+            fracture: true,
+            ..default()
+        };
+        assert_eq!(w.step(true, 1., 1.), 1.);
+        assert_eq!(w.left, 1.);
+        assert!(w.warning().unwrap().contains("patah"));
+        w.fracture = false;
+        assert!(w.step(true, 1., 1.) > 1.);
     }
 
     #[test]

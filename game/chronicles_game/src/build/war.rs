@@ -94,6 +94,7 @@ struct Broken {
     glow: std::sync::OnceLock<Option<(Vec3, f32)>>,
     /// Where its own zero is in the world.
     zero: Vec3,
+    turn: Quat,
     seed: u64,
     shards: Option<Arc<Vec<Shard>>>,
     split: Option<Task<Vec<Shard>>>,
@@ -118,6 +119,7 @@ impl Broken {
             ruin,
             glow: default(),
             zero,
+            turn: Quat::IDENTITY,
             seed,
             shards: None,
             split: None,
@@ -132,6 +134,28 @@ impl Broken {
             drawn: 0.,
             still: 0.,
         }
+    }
+
+    fn oriented(mut self, bp: &Blueprint) -> Self {
+        self.turn = placed(bp, self.zero).rotation;
+        self
+    }
+
+    fn local(&self, at: Vec3) -> Vec3 {
+        let p = self.turn.inverse() * (at - self.zero);
+        self.ruin
+            .frontage
+            .as_ref()
+            .map_or(p, |f| f.map_position(p, true))
+    }
+
+    fn world(&self, at: Vec3) -> Vec3 {
+        let p = self
+            .ruin
+            .frontage
+            .as_ref()
+            .map_or(at, |f| f.map_position(at, false));
+        self.zero + self.turn * p
     }
 
     fn glow(&self) -> Option<(Vec3,f32)> {
@@ -380,12 +404,7 @@ fn house_at(village: &Village, p: Vec3) -> Option<BuildingId> {
 }
 
 fn inside(bp: &Blueprint, p: GroundPoint) -> bool {
-    let (x, z) = (
-        (p.x - bp.origin.x).div_euclid(10),
-        (p.z - bp.origin.z).div_euclid(10),
-    );
-    let cell = i8::try_from(x).ok().zip(i8::try_from(z).ok());
-    cell.is_some_and(|c| bp.cells.contains_key(&c))
+    bp.contains_point(p)
 }
 
 fn zero(village: &Village, id: BuildingId, control: &direct::Control) -> Option<Vec3> {
@@ -424,7 +443,8 @@ fn stand_by(war: &mut War, village: &Village, control: &direct::Control, id: Bui
     };
     let bp = &village.ledger.buildings[&id].blueprint;
     let (ruin, seed) = (Ruin::new(bp), bp.seed);
-    war.broken.insert(id, Broken::new(ruin, zero, seed));
+    war.broken
+        .insert(id, Broken::new(ruin, zero, seed).oriented(bp));
 }
 
 /// How loud and from which side something is heard.
@@ -565,7 +585,9 @@ fn weak_spot(
         .collect();
     let mid = standing.iter().map(|p| p.heart).sum::<Vec3>() / standing.len().max(1) as f32;
     let high = f32::from(ruin.bands) * 0.5 + 0.3;
-    let mut p = zero + Vec3::new(mid.x, ruin.floor + high * ruin.half_rise, mid.z);
+    let [x, z] = bp.plan_point(mid.x, mid.z);
+    let mut p =
+        placed(bp, zero).transform_point(Vec3::new(x, ruin.floor + high * ruin.half_rise, z));
     let back = ((from - p) * Vec3::new(1., 0., 1.)).normalize_or(Vec3::X) * 0.25;
     for _ in 0..60 {
         let q = p + back - zero;
@@ -591,8 +613,8 @@ fn lay_fires(
     commands: &mut Commands,
 ) {
     let far = |b: &BuildingRecord| {
-        let o = b.blueprint.origin;
-        Vec2::new(scene_units(o.x) + 3., scene_units(o.z) + 3.).distance(at.xz())
+        let o = b.blueprint.world_point(30, 30);
+        Vec2::new(scene_units(o.x), scene_units(o.z)).distance(at.xz())
     };
     let mut all: Vec<_> = village
         .ledger
@@ -631,10 +653,8 @@ fn inundate(war: &mut War, village: &mut Village, control: &direct::Control) {
         let bp = &record.blueprint;
         let o = bp.origin;
         let cell = |(x, z): (i8, i8)| {
-            IVec2::new(
-                (o.x + 5).div_euclid(10) + i32::from(x),
-                (o.z + 5).div_euclid(10) + i32::from(z),
-            )
+            let at = bp.cell_center(x, z);
+            IVec2::new(at.x.div_euclid(10), at.z.div_euclid(10))
         };
         let Some(vent) = highlands::activity::Hazard::at(cell((0, 0)), clock) else {
             continue;
@@ -653,6 +673,7 @@ fn inundate(war: &mut War, village: &mut Village, control: &direct::Control) {
                 Vec3::new(scene_units(o.x), y, scene_units(o.z)),
                 bp.seed,
             )
+            .oriented(bp)
         });
         let before = b.falls.len();
         b.glow.take();
@@ -703,8 +724,10 @@ pub(super) fn command(
             if let Some(ruin) = record.ruin()
                 && let Some(at) = zero(&village, id, &control)
             {
-                war.broken
-                    .insert(id, Broken::new(ruin, at, record.blueprint.seed));
+                war.broken.insert(
+                    id,
+                    Broken::new(ruin, at, record.blueprint.seed).oriented(&record.blueprint),
+                );
             }
         }
     }
@@ -772,8 +795,8 @@ pub(super) fn command(
         // Whoever says where to shoot has the machine for themselves.
         war.auto = 0;
         let far = |b: &BuildingRecord| {
-            let o = b.blueprint.origin;
-            Vec2::new(scene_units(o.x) + 3., scene_units(o.z) + 3.).distance(p)
+            let o = b.blueprint.world_point(30, 30);
+            Vec2::new(scene_units(o.x), scene_units(o.z)).distance(p)
         };
         let all = village.ledger.buildings.iter();
         let best = all.min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
@@ -798,8 +821,8 @@ pub(super) fn command(
                 .filter(|b| b.1.is_complete());
             let best = seen
                 .map(|(id, b)| {
-                    let o = b.blueprint.origin;
-                    let mid = Vec3::new(scene_units(o.x) + 3., lens.at.y, scene_units(o.z) + 3.);
+                    let o = b.blueprint.world_point(30, 30);
+                    let mid = Vec3::new(scene_units(o.x), lens.at.y, scene_units(o.z));
                     let way = (mid - lens.at) * Vec3::new(1., 0., 1.);
                     let off = way
                         .normalize_or(Vec3::X)
@@ -1079,7 +1102,7 @@ pub(super) fn fly(
                 if let Some(id) = house_at(&village, p) {
                     prepare(&mut war, &village, &control, id, lens.at.distance(p) < 45.);
                     let b = &war.broken[&id];
-                    let q = p - b.zero;
+                    let q = b.local(p);
                     let part = &b.ruin.parts[b.ruin.nearest(q)];
                     if part.stands() && q.y < b.ruin.top() + 1.6 && q.y > 0. {
                         hits = Some((Some(id), p));
@@ -1116,14 +1139,16 @@ pub(super) fn fly(
         if let Some(id) = id {
             let b = war.broken.get_mut(&id).expect("prepared");
             b.glow.take();
-            let blow = b.ruin.strike(p - b.zero, speed, engine::STONE);
+            let blow = b
+                .ruin
+                .strike(b.local(p), b.turn.inverse() * speed, engine::STONE);
             info!(
                 "war: house {} hit at {:.1}, {} parts come down",
                 id.0,
                 blow.at,
                 blow.falls.len()
             );
-            at = blow.end + b.zero;
+            at = b.world(blow.end);
             left = speed.normalize_or_zero() * (2. * blow.left / engine::STONE).sqrt() * 0.7;
             if burns {
                 b.ruin.kindle(blow.at);
@@ -1353,13 +1378,13 @@ pub(super) fn tumble(
             ..
         } = look;
         let b = war.broken.get_mut(&id).expect("just seen");
-        let (zero, stuff, top) = (b.zero, b.ruin.stuff, b.ruin.floor);
+        let (zero, turn, stuff, top) = (b.zero, b.turn, b.ruin.stuff, b.ruin.floor);
         b.mesh = Some(meshes.add(stands));
         b.hung = None;
         village.wrecks.insert(id);
         for f in rest {
             let p = &b.ruin.parts[f.part];
-            let at = p.heart + zero;
+            let at = b.world(p.heart);
             dust.push((
                 f64::from(f.after),
                 at,
@@ -1385,7 +1410,15 @@ pub(super) fn tumble(
             let speed = push + Vec3::new(r(1), 0.2 * r(2), r(3)) * 1.3;
             let spin = Vec3::new(r(4), r(5), r(6)) * 3.2 + push.cross(Vec3::Y) * -0.25;
             let wait = f32::from(after) * 0.11 + (r(7) + 0.5) * 0.16 * f32::from(after.min(1));
-            let chunk = Chunk::new(at + zero, half, mass, speed, spin, wait);
+            let mut chunk = Chunk::new(
+                zero + turn * at,
+                half,
+                mass,
+                turn * speed,
+                turn * spin,
+                wait,
+            );
+            chunk.turn = turn;
             let volume = mass / stuff.dense() * rubble::LOOSE * 0.75 * (1. - 0.6 * black[part]);
             add_piece(
                 war,
@@ -1448,7 +1481,9 @@ pub(super) fn tumble(
             let ground = |q: Vec3| base(house, &control, q);
             let wall = |a: Vec3, b: Vec3| {
                 let h = house?;
-                h.ruin.wall_between(a - h.zero, b - h.zero)
+                h.ruin
+                    .wall_between(h.local(a), h.local(b))
+                    .map(|normal| h.turn * normal)
             };
             let world = rubble::World {
                 ground: &ground,
@@ -1549,7 +1584,7 @@ fn b_seed(id: BuildingId, part: usize) -> u64 {
 /// where the heap grows, the storeys are not.
 fn base(house: Option<&Broken>, control: &direct::Control, q: Vec3) -> (f32, Bed) {
     if let Some(h) = house {
-        let p = q - h.zero;
+        let p = h.local(q);
         let cell = i8::try_from(p.x.floor() as i32)
             .ok()
             .zip(i8::try_from(p.z.floor() as i32).ok());
@@ -1666,7 +1701,7 @@ pub(super) fn burn(
                 continue;
             }
             b.glow.take();
-            let falls = b.ruin.burn(step, wind, wet);
+            let falls = b.ruin.burn(step, b.turn.inverse() * wind, wet);
             if let Some(record) = village
                 .ledger
                 .buildings
@@ -1677,7 +1712,7 @@ pub(super) fn burn(
                 village.area_dirty |= !falls.is_empty();
             }
             if falls.len() > 6 {
-                let at = b.zero + b.ruin.parts[falls[0].part].heart;
+                let at = b.world(b.ruin.parts[falls[0].part].heart);
                 lens.hear(sound.as_deref(), TimberSfx::Collapse, at, 0.9, 1.05);
                 war.frights.push(Fright {
                     at,
@@ -1689,11 +1724,11 @@ pub(super) fn burn(
             b.falls.extend(falls);
             if let Some((at, much)) = b.glow() {
                 if active < FIRES {
-                    glows[active] = (id, at + b.zero, much);
+                    glows[active] = (id, b.world(at), much);
                     active += 1;
                 }
                 war.frights.push(Fright {
-                    at: at + b.zero,
+                    at: b.world(at),
                     loud: 11. + much.min(10.),
                     seen: 22. + 2. * much.min(14.),
                     much: 0.10,
@@ -1715,8 +1750,8 @@ pub(super) fn burn(
                     .iter()
                     .filter(|(other, b)| **other != id && b.is_complete())
                     .filter_map(|(other, b)| {
-                        let o = b.blueprint.origin;
-                        let mid = Vec2::new(scene_units(o.x) + 3., scene_units(o.z) + 3.);
+                        let o = b.blueprint.world_point(30, 30);
+                        let mid = Vec2::new(scene_units(o.x), scene_units(o.z));
                         let close = mid.distance(at.xz()) < 9. && much > 4.;
                         let lit = spark_target == Some(*other);
                         (close || lit).then_some((*other, lit))
@@ -1727,10 +1762,10 @@ pub(super) fn burn(
                     let b = war.broken.get_mut(&other).expect("prepared");
                     if lit {
                         let roof = Vec3::new(lands.x, b.zero.y + b.ruin.top() + 0.5, lands.z);
-                        b.heat(roof - b.zero, 1.6, 1.5);
+                        b.heat(b.local(roof), 1.6, 1.5);
                     } else {
                         let heat = 0.045 * (much / 10.).min(1.6) * step * (1. - 0.8 * wet);
-                        b.heat(at - b.zero, 9., heat);
+                        b.heat(b.local(at), 9., heat);
                     }
                 }
             }
@@ -1740,7 +1775,7 @@ pub(super) fn burn(
     let mut lit = [(f32::INFINITY, BuildingId(0)); LIGHTS];
     for (&id, b) in &war.broken {
         if let Some((at, much)) = b.glow() {
-            let far = (at + b.zero).distance(lens.at);
+            let far = (b.world(at)).distance(lens.at);
             loud += (much / 9.).min(1.) / (1. + (far / 11.).powi(2));
             if far < lit[LIGHTS - 1].0 {
                 lit[LIGHTS - 1] = (far, id);
@@ -1774,7 +1809,7 @@ pub(super) fn burn(
                     Mesh3d(mesh),
                     MeshMaterial3d(air.clone()),
                     NoFrustumCulling,
-                    Transform::from_translation(b.zero),
+                    Transform::from_translation(b.zero).with_rotation(b.turn),
                     Visibility::Inherited,
                     ChildOf(root),
                 );
@@ -1797,7 +1832,7 @@ pub(super) fn burn(
                         shadows_enabled: false,
                         ..default()
                     },
-                    Transform::from_translation(b.zero + at + Vec3::Y * 1.8),
+                    Transform::from_translation(b.world(at) + Vec3::Y * 1.8),
                     ChildOf(root),
                 );
                 b.light = Some(commands.spawn(e).id());

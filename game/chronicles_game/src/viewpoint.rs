@@ -5,6 +5,8 @@ use bevy::pbr::CascadeShadowConfig;
 use bevy::render::camera::ScalingMode;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 
+pub(crate) mod flight;
+
 // One framing per studio shot. Zoom around the cursor by shifting the
 // view direction, never pushing the near plane into the character.
 #[derive(Default,Clone,Copy)]
@@ -41,6 +43,8 @@ pub struct View {
     blink_pulse:f32,
     overview:bool,
     survey:u8,
+    flight: Option<flight::Flight>,
+    pub(crate) chart: bool,
 }
 
 #[derive(Clone,Copy,Default,Eq,PartialEq)]
@@ -56,7 +60,9 @@ pub fn look(editor:Res<studio::Editor>,keys:Res<ButtonInput<KeyCode>>, time: Res
     if mode!=Mode::Iso || control.is_some_and(|c|c.origin!=IVec2::ZERO)
         || keys.any_pressed([KeyCode::KeyW,KeyCode::KeyA,KeyCode::KeyS,KeyCode::KeyD,KeyCode::Escape]) {
         view.survey=0;
-    } else if keys.just_pressed(KeyCode::F10) {
+    } else if keys.just_pressed(KeyCode::F10)
+        && !keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+    {
         view.survey=(view.survey+1)%6;
     }
     // Reproducible scenery view for the existing automated screenshot run.
@@ -175,6 +181,9 @@ impl View {
         if self.eye_detail {3} else if self.full_length {1} else if self.hair_panel {2} else {0}
     }
     pub fn landmark(&self)->Option<Vec3> {
+        if let Some(flight) = &self.flight {
+            return Some(flight.ground());
+        }
         let (x,z)=match self.survey {
             1=>(terrain::land().river(relief::FALL),relief::FALL),
             2=>(terrain::land().river(110.),110.),
@@ -210,6 +219,12 @@ pub fn sync((control,survey,cut,cinema,settings,mut held):(Res<direct::Control>,
 ) {
     let Ok((mut t,mut projection))=camera.single_mut() else {return};
     let cam_far=settings.as_deref().map_or(daylight::SKY_RADIUS+1000.,settings::Settings::camera_far);
+    if let Some(flight) = &view.flight {
+        *t = flight.transform();
+        flight.lens(&mut projection, cam_far);
+        *held = true;
+        return;
+    }
     // A conversation takes the camera for its own shot. Its far plane stops
     // where its fog closes, so the world behind is not drawn at all.
     if let Some(c)=cut.as_deref() && let Some((shot,fov))=c.shot {
@@ -518,6 +533,7 @@ pub fn shade(view:Res<View>, selection:Res<ResidentSelection>, camera:Query<(&Tr
 pub fn hint(view:Res<View>, cinema:Option<Res<cinema::Cinema>>, mut hud:Query<&mut Text,With<SimulationHud>>) {
     if let Ok(mut text)=hud.single_mut() {
         let text=text.bypass_change_detection();
+        text.0.push_str("\nM /  Peta perjalanan    Ctrl+F10  Terbang debug");
         text.0.push_str(match view.mode {
             Mode::Iso if view.survey!=0=>"\nScenery   F10 Next   Esc Return",
             Mode::Iso if view.overview=>"\nTerrain overview   Release F3",

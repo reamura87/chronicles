@@ -361,6 +361,7 @@ pub(crate) fn carry(
     let board = &folk.society.board;
     if board.outlaws.is_empty()
         && folk.society.army.is_empty()
+        && folk.company.is_empty()
         && duel.fencers.is_empty()
         && worn.is_empty()
         && !mine
@@ -378,14 +379,16 @@ pub(crate) fn carry(
             mine || duel.stage != Stage::Peace
                 || duel.fencers.contains_key(&i)
         } else {
+            // The volunteer carries a service blade while assigned. Never add
+            // it to the inventory, where changing roles could mint swords.
             i < roster::len()
-                && known(i).map_or_else(
+                && (folk.follower(i).is_some_and(chronicles_sim::company::Role::armed) || known(i).map_or_else(
                     || {
                         folk.society.outlaw(folk.mind(i))
                             || folk.society.serves(folk.mind(i)).is_some()
                     },
                     |s| s.is_some(),
-                )
+                ))
         }
     };
     let has = |i: usize| armed(i) && !bound(i);

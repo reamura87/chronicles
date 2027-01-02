@@ -285,6 +285,12 @@ impl Pair {
         self.begun
     }
 
+    /// Only NPCs lift unconscious patients. A corpse is lifted by the
+    /// player instead. The passenger never controls an emergency carry.
+    fn rescue(&self) -> bool {
+        self.common.limp && self.of != Some(self.who[0])
+    }
+
     fn lasts(&self) -> bool {
         self.common.deed.lasts() && !(self.common.resisted && self.common.deed == Deed::HandInHand)
     }
@@ -444,14 +450,22 @@ impl Together {
 
     /// `me` picks up a corpse and carries it limp in their arms.
     pub(super) fn carry_corpse(&mut self, me: usize, corpse: usize) {
+        self.lift(me, corpse, Some(me));
+    }
+
+    pub(super) fn carry_patient(&mut self, by: usize, of: usize, player: usize) {
+        self.lift(by, of, (of == player).then_some(player));
+    }
+
+    fn lift(&mut self, by: usize, of: usize, player: Option<usize>) {
         self.want(Wanted {
-            who: [me, corpse],
+            who: [by, of],
             deed: Deed::Carry,
             warmth: 0.,
             comfort: 0.,
             wait: [0., 0.],
             by: 0,
-            of: Some(me),
+            of: player,
             lasting: f32::INFINITY,
             place: None,
             resisted: false,
@@ -548,13 +562,14 @@ impl Together {
             k == 0
                 && p.common.deed == Deed::Carry
                 && p.common.limp
+                && !p.rescue()
                 && p.begun
                 && p.common.aloft()
                 && p.common.leave.is_none()
         })
     }
 
-    /// Whether `i` is a corpse currently carried limp inside a `Pair`.
+    /// Whether `i` is carried limp, unconscious or dead.
     pub(super) fn limp_carried(&self, i: usize) -> bool {
         self.pair(i)
             .is_some_and(|(p, k)| k == 1 && p.common.deed == Deed::Carry && p.common.limp && p.begun)
@@ -671,7 +686,7 @@ impl Together {
     pub(super) fn offer(&self, me: usize) -> Option<&'static str> {
         let (p, k) = self
             .pair(me)
-            .filter(|(p, _)| p.lasts() && p.common.leave.is_none())?;
+            .filter(|(p, _)| p.lasts() && !p.rescue() && p.common.leave.is_none())?;
         Some(match (p.common.deed, k) {
             (Deed::Carry, 0) if p.common.limp && p.begun && p.common.aloft() => "Letakkan",
             (Deed::Carry, 0) if p.common.limp => "Batal angkat",
@@ -723,14 +738,25 @@ fn fit(common: Common, a: Partner, b: Partner) -> Result<Task<Plan>, Box<Plan>> 
 /// Takes the place the world has a resident at to where they are drawn, by
 /// steps the simulation allows.
 pub(super) fn follow(engine: &mut SimulationEngine, c: &direct::Control, i: usize, at: Vec3) {
-    let id = direct::actor(i);
-    let goal = c.point(at);
-    if !identity::alive(engine, &id) {
-        let _ = engine.move_body(&id, goal, &c.area);
+    roster::with_active(|r| {
+        if let Some(e) = r.entries.get(i) {
+            follow_body(engine, c, &e.id, c.point(at));
+        }
+    });
+}
+
+fn follow_body(
+    engine: &mut SimulationEngine,
+    c: &direct::Control,
+    id: &chronicles_ids::CharacterId,
+    goal: GroundPoint,
+) {
+    if !identity::alive(engine, id) {
+        let _ = engine.move_body(id, goal, &c.area);
         return;
     }
     for _ in 0..8 {
-        let Some(p) = engine.world().spatial_state(&id).map(|s| s.position()) else {
+        let Some(p) = engine.world().spatial_state(id).map(|s| s.position()) else {
             return;
         };
         let (dx, dz) = (goal.x - p.x, goal.z - p.z);
@@ -738,7 +764,7 @@ pub(super) fn follow(engine: &mut SimulationEngine, c: &direct::Control, i: usiz
             return;
         }
         if dx.abs().max(dz.abs()) > 15 {
-            let _ = engine.relocate_debug(&id, goal, &c.area);
+            let _ = engine.relocate_debug(id, goal, &c.area);
             return;
         }
         let ways = [
@@ -747,7 +773,7 @@ pub(super) fn follow(engine: &mut SimulationEngine, c: &direct::Control, i: usiz
             (0, dz.signum()),
         ];
         let went = ways.into_iter().filter(|d| *d != (0, 0)).any(|(x, z)| {
-            let step = engine.step_on_map(&id, GroundPoint { x, z }, &c.area, false);
+            let step = engine.step_on_map(id, GroundPoint { x, z }, &c.area, false);
             matches!(step, Ok(true))
         });
         if !went {
@@ -812,7 +838,8 @@ pub(super) fn tend(
     buttons: Query<&Interaction, (Changed<Interaction>, With<look::Release>)>,
     (time, real): (Res<Time>, Option<Res<Time<Real>>>),
     cast: Res<figure::Cast>,
-    poses: Query<(&ResidentVisual, &figure::Pose)>,
+    poses: Query<(Entity, &ResidentVisual, &figure::Pose)>,
+    mut bodies: Local<Vec<Option<Entity>>>,
 ) {
     let engine = &mut session.0;
     let talking = talk.session.is_some();
@@ -823,10 +850,15 @@ pub(super) fn tend(
         .filter(|_| talking)
         .map_or(world, |r| r.delta_secs().min(0.1));
     let count = roster::len();
-    let mut bodies = vec![None; count];
-    for (resident, pose) in &poses {
-        if let Some(i) = roster::index_of(&resident.0) && i < count {
-            bodies[i] = Some(pose);
+    if !together.pairs.is_empty() || !together.wanted.is_empty() {
+        bodies.clear();
+        bodies.resize(count, None);
+        for (entity, resident, _) in &poses {
+            if let Some(i) = roster::index_of(&resident.0)
+                && i < count
+            {
+                bodies[i] = Some(entity);
+            }
         }
     }
     let me = player.index;
@@ -864,13 +896,19 @@ pub(super) fn tend(
         let mine = p.who.contains(&me);
         let companion = p.who[1 - p.by];
         let (deed, lasts, is_limp) = (p.common.deed, p.lasts(), p.common.limp);
-        // Whoever has fallen lets go of everything (except a carried corpse).
-        let stands = |i: usize| identity::alive(engine, &direct::actor(i)) && !ailing.lies(i);
-        let [Some(a), Some(b)] = p.who.map(|i| bodies[i]) else {
+        let rescue = p.rescue();
+        // A patient can be unconscious. A carrier must still be standing.
+        let stands = |i: usize| ailing::alive(engine, i) && !ailing.lies(i);
+        let [Some(a), Some(b)] = p.who.map(|i| {
+            let entity = (*bodies.get(i)?)?;
+            Some(poses.get(entity).ok()?.2)
+        }) else {
             return false;
         };
         let alive = if is_limp && deed == Deed::Carry {
-            stands(p.who[0]) && !b.buried()
+            stands(p.who[0])
+                && !b.buried()
+                && (!rescue || (ailing.lies(p.who[1]) && ailing::alive(engine, p.who[1])))
         } else {
             p.who.iter().all(|&i| stands(i))
         };
@@ -886,6 +924,7 @@ pub(super) fn tend(
 
         // Throwing a carried corpse with G launches it on a ballistic arc.
         if mine
+            && !rescue
             && is_limp
             && deed == Deed::Carry
             && p.begun
@@ -915,10 +954,16 @@ pub(super) fn tend(
         let far = (at[1] - at[0]).with_y(0.).length() > 6.;
         // Nobody goes along for ever: hunger, thirst and sleep call (corpses have no needs).
         let long = lasts && !is_limp && p.common.age > LONG && p.common.leave.is_none();
-        let calls = needs::pressing(engine, companion).filter(|_| long);
+        let calls = if long {
+            needs::pressing(engine, companion)
+        } else {
+            None
+        };
         // Two residents have their own day to get on with.
         let own_way = lasts && !is_limp && (p.common.age > p.lasting || folk.danger());
-        let enough = if mine {
+        let enough = if rescue {
+            false
+        } else if mine {
             (talking && !(p.common.resisted && deed == Deed::Carry)) || enough
         } else {
             spoken_to || own_way
@@ -932,7 +977,7 @@ pub(super) fn tend(
             };
             talk.notice = Some((format!("{name} {why} dan pamit sebentar"), 0.));
         }
-        let off = lasts && (edge || wet || control.fast > 0 || calls.is_some()) || far;
+        let off = lasts && (edge || wet || !rescue && control.fast > 0 || calls.is_some()) || far;
         if off && lasts && edge && p.common.leave.is_none() && mine {
             let name = roster::name(companion);
             talk.notice = Some((format!("{name} tidak mau pergi lebih jauh dari lembah"), 0.));
@@ -1031,7 +1076,7 @@ pub(super) fn tend(
         if role != Role::Free {
             follow(engine, &control, companion, at[1 - p.by]);
         }
-        if !mine && lasts && p.begun && p.common.leave.is_none() && folk.along(leader) {
+        if !mine && !rescue && lasts && p.begun && p.common.leave.is_none() && folk.along(leader) {
             if let Some(mut at) = place(engine).filter(|_| !p.way.is_empty()) {
                 folk.lead(engine, leader, &p.way);
                 // Long enough to get there and to stay a little.

@@ -5,8 +5,10 @@ use chronicles_core::{WalkArea,WalkRect};
 
 pub const SIDE:i32=16;
 pub const LIMIT:i32=1280;
-pub const CHUNKS:i32=LIMIT/10/SIDE;
-pub const WATER:f32=-0.18;
+/// Maximum rise across a walkable metre, shared with village road routing.
+pub(crate) const WALK_RISE: f32 = 0.87;
+pub const CHUNKS: i32 = LIMIT / 10 / SIDE;
+pub const WATER: f32 = -0.18;
 pub fn solo() -> bool {
     static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SOLO.get_or_init(|| !cfg!(test) && std::env::args().any(|a| a == "--debug-004"))
@@ -429,8 +431,10 @@ impl Region {
                 let high=ys.into_iter().fold(f32::NEG_INFINITY,f32::max);
                 let unsafe_ground=match water {
                     // A bridge carries one over water and bank.
-                    Some(w)=>!w.decks.contains(&(x,z)) && (w.blocked(x,z) || high-low>0.87),
-                    None=>self.ocean(x as f32,z as f32)< -1.5 || high-low>1.5,
+                    Some(w) => {
+                        !w.decks.contains(&(x, z)) && (w.blocked(x, z) || high - low > WALK_RISE)
+                    }
+                    None => self.ocean(x as f32, z as f32) < -1.5 || high - low > 1.5,
                 };
                 if x<limit && unsafe_ground {
                     run.get_or_insert(x);
@@ -564,7 +568,14 @@ mod tests {
 
 // Sparse authored layer. Save coordinates, never the generated mesh.
 #[derive(Clone,Debug,Default,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
-pub struct Paving(pub std::collections::BTreeSet<(i32,i32)>);
+#[serde(transparent)]
+pub struct Paving(
+    pub std::collections::BTreeSet<(i32, i32)>,
+    /// The district draws its own stone surface. Keep the soil underneath
+    /// clear of grass, without stamping a second square texture at a bend.
+    #[serde(skip)]
+    pub(crate) std::collections::BTreeSet<(i32, i32)>,
+);
 
 impl Paving {
     pub fn valid(&self)->bool {
@@ -782,6 +793,13 @@ impl Earth {
         y+interpolate(x,z,|i,j|water.depth(i,j))
     }
 
+    pub(crate) fn walkable_grade(&self, (x, z): (i32, i32)) -> bool {
+        let ys = self.corners(x, z);
+        let low = ys.into_iter().fold(f32::INFINITY, f32::min);
+        let high = ys.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        high - low <= WALK_RISE
+    }
+
     fn corners(&self,x:i32,z:i32)->[f32;4] {
         [self.vertex(x,z),self.vertex(x+1,z),self.vertex(x,z+1),self.vertex(x+1,z+1)]
     }
@@ -792,9 +810,10 @@ impl Earth {
 
     pub fn empty(&self)->bool {self.0.is_empty() && self.1.is_empty()}
 
-    fn allowed(x:i32,z:i32)->bool {
-        x.unsigned_abs().max(z.unsigned_abs())<40 && x*x+z*z>=49
-            && base(x,z)>WATER
+    fn allowed(x: i32, z: i32) -> bool {
+        x.unsigned_abs().max(z.unsigned_abs()) < hydro::EXTENT as u32
+            && x * x + z * z >= 49
+            && base(x, z) > WATER
     }
 
     pub fn valid(&self)->bool {
@@ -803,6 +822,41 @@ impl Earth {
             && self.soil()>=0
             && self.1.iter().all(|&(x,z,d)|Self::exposed(x,z) && d!=0 && (-450..=180).contains(&d))
             && self.1.windows(2).all(|w|(w[0].0,w[0].1)<(w[1].0,w[1].1))
+    }
+
+    /// A district moves soil in one operation. A bank may be west of
+    /// its ditch, so only the final balance matters, never iteration order.
+    pub fn graded(
+        &self,
+        edits: &std::collections::BTreeMap<(i32, i32), i8>,
+    ) -> Result<Self, &'static str> {
+        let mut work = self
+            .0
+            .iter()
+            .map(|&(x, z, d)| ((x, z), d))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (&(x, z), &by) in edits {
+            if !Self::allowed(x, z) {
+                return Err("Gali di darat dalam cekungan, di luar pusat kota");
+            }
+            let step = self.steps(x, z).saturating_add(by);
+            if step.unsigned_abs() > 12 {
+                return Err("Batas perubahan tanah 3 m");
+            }
+            if step == 0 {
+                work.remove(&(x, z));
+            } else {
+                work.insert((x, z), step);
+            }
+        }
+        let next = Self(
+            work.into_iter().map(|((x, z), d)| (x, z, d)).collect(),
+            self.1.clone(),
+        );
+        if next.soil() < 0 {
+            return Err("Tanah kurang untuk timbunan. Gali parit dahulu");
+        }
+        Ok(next)
     }
 
     pub fn change(&mut self,(x,z):(i32,i32),fill:bool)->Result<(),&'static str> {

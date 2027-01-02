@@ -72,7 +72,7 @@ pub enum Loose {
     /// A fallen branch.
     Branch,
     Stone,
-    /// Ripe fruit. It is eaten on the spot and goes into no bag.
+    /// Eaten on the spot, or packed as a serving by a forager.
     Fruit,
 }
 
@@ -163,6 +163,14 @@ impl super::HarvestLedger {
 }
 
 impl WorldState {
+    /// A packed fruit uses the same depletion and regrowth as a bite on site.
+    pub fn pack_fruit(&mut self, actor: &CharacterId, patch: Patch, now: u64, back: u64) -> bool {
+        if patch.kind != Loose::Fruit || back <= now || self.resources.carried(actor).food == u32::MAX {
+            return false;
+        }
+        self.pick(actor, patch, now, back).is_some() && self.resources.reap(actor, 1)
+    }
+
     /// Take what a patch has. It is there again at tick `back`.
     pub fn pick(&mut self, actor: &CharacterId, patch: Patch, now: u64, back: u64) -> Option<Load> {
         let alive = self.character_life(actor).is_ok_and(|l| l.is_alive());

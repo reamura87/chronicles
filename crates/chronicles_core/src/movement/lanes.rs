@@ -27,6 +27,8 @@ pub enum Tread {
 pub struct Lanes {
     reach: i32,
     cells: Vec<u8>,
+    /// Player streets can be well outside the compact town raster.
+    streets: std::collections::BTreeSet<(i32, i32)>,
 }
 
 fn middle((x, z): (i32, i32)) -> Point {
@@ -70,11 +72,23 @@ impl Lanes {
                 cells.push(at(x, z) as u8);
             }
         }
-        Self { reach, cells }
+        Self {
+            reach,
+            cells,
+            streets: Default::default(),
+        }
+    }
+
+    pub fn with_streets(&self, laid: impl Iterator<Item = (i32, i32)>) -> Self {
+        Self {
+            reach: self.reach,
+            cells: self.cells.clone(),
+            streets: laid.collect(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cells.iter().all(|c| *c == Tread::Grass as u8)
+        self.streets.is_empty() && self.cells.iter().all(|c| *c == Tread::Grass as u8)
     }
 
     pub fn at(&self, p: Point) -> Tread {
@@ -82,6 +96,9 @@ impl Lanes {
     }
 
     fn cell(&self, (x, z): (i32, i32)) -> Tread {
+        if !self.streets.is_empty() && self.streets.contains(&(x, z)) {
+            return Tread::Laid;
+        }
         let r = self.reach;
         if x < -r || z < -r || x >= r || z >= r {
             return Tread::Grass;
@@ -104,7 +121,10 @@ impl Lanes {
         who: u64,
     ) -> Option<Vec<Point>> {
         let direct = |a: Point, b: Point| (a.x.abs_diff(b.x) + a.z.abs_diff(b.z)) as i32;
-        if self.cells.is_empty() || direct(start, end) < 80 || !area.open(end) {
+        if (self.cells.is_empty() && self.streets.is_empty())
+            || direct(start, end) < 80
+            || !area.open(end)
+        {
             return None;
         }
         let (out, a) = self.onto(area, start)?;

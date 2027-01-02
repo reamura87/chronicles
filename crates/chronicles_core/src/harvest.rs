@@ -4,6 +4,7 @@ pub mod craft;
 pub mod load;
 pub mod minerals;
 pub mod stall;
+pub mod warehouse;
 use crate::{GroundPoint, WorldState};
 use chronicles_ids::CharacterId;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,8 @@ impl Source {
 #[derive(Debug,Default,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarvestLedger {
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    stores:BTreeMap<u64,warehouse::Stock>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     deposits:Vec<minerals::Extraction>,
     #[serde(default)]
@@ -153,6 +156,13 @@ impl WorldState {
         if u64::from(built.wood)>available.0 || u64::from(built.stone)>available.1 {return false;}
         available.0-=u64::from(built.wood);
         available.1-=u64::from(built.stone);
+        for (&id, stock) in &self.harvest.stores {
+            if stock.produce.limited(stock.food) != stock.produce {return false;}
+            let m = stock.materials;
+            if id == 0 || u64::from(m.wood)>available.0 || u64::from(m.stone)>available.1 {return false;}
+            available.0-=u64::from(m.wood);
+            available.1-=u64::from(m.stone);
+        }
         if self.harvest.loose.iter().any(|(id,l)|!self.characters.contains_key(id) || l.wood+l.stone>0) {return false;}
         for (id, goods) in &self.harvest.products {
             let (wood, stone) = goods.inputs();

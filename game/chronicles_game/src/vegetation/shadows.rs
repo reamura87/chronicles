@@ -99,9 +99,16 @@ impl Receivers {
     }
 }
 
-type FoliageCasters = (
-    With<MeshMaterial3d<breeze::Foliage>>,
+// Buildings and resident parts have conservative bounds too. Never apply
+// these bounds to particle shaders, falling trees or unbounded effects.
+type BoundedCasters = (
+    Or<(
+        With<MeshMaterial3d<breeze::Foliage>>,
+        With<MeshMaterial3d<build::Masonry>>,
+        With<figure::Part>,
+    )>,
     Without<timber::TimberVisual>,
+    Without<bevy::render::view::NoFrustumCulling>,
 );
 
 fn prune(
@@ -114,11 +121,16 @@ fn prune(
         ),
         With<daylight::KeyLight>,
     >,
-    foliage: Query<(&GlobalTransform, &Aabb), FoliageCasters>,
+    casters: Query<(&GlobalTransform, &Aabb), BoundedCasters>,
     mut volume: Local<Receivers>,
 ) {
-    let Ok((view, eye, projection @ Projection::Perspective(_))) = camera.single() else {
+    let Ok((view, eye, projection)) = camera.single() else {
         return;
+    };
+    let start = match projection {
+        Projection::Perspective(p) => p.near.min(0.001),
+        Projection::Orthographic(o) => o.near.min(0.),
+        _ => return,
     };
     for (light, config, mut visible) in &mut lights {
         let Some(cascades) = visible.entities.get_mut(&view) else {
@@ -127,7 +139,7 @@ fn prune(
         let to_sun = Vec3A::from(*light.back());
         for (index, (entities, &far)) in cascades.iter_mut().zip(&config.bounds).enumerate() {
             let near = if index == 0 {
-                0.001
+                start
             } else {
                 config.bounds[index - 1] * (1. - config.overlap_proportion)
             };
@@ -138,7 +150,7 @@ fn prune(
             // full frustum, including both sides of the cascade blend region.
             volume.build(corners, to_sun, 1.45 + far * 0.018);
             entities.entities.retain(|&id| {
-                let Ok((transform, bounds)) = foliage.get(id) else {
+                let Ok((transform, bounds)) = casters.get(id) else {
                     return true;
                 };
                 let t = transform.affine();
@@ -187,5 +199,20 @@ mod tests {
         assert!(!r.intersects(Vec3A::new(10., 7., -2.), Vec3A::ONE));
         assert!(r.intersects(Vec3A::new(10., 40., -2.), Vec3A::splat(5.)));
         assert!(r.intersects(Vec3A::new(0., 60., -7.), Vec3A::ONE));
+    }
+
+    #[test]
+    fn orthographic_cascades_keep_casters_behind_the_camera_and_in_the_overlap() {
+        let mut r = Receivers::default();
+        let mut camera = OrthographicProjection::default_3d();
+        camera.area = Rect::new(-7., -4., 7., 4.);
+        let sun = Vec3A::new(1., 1., 1.).normalize();
+        let points = camera.get_frustum_corners(2., -14.);
+        r.build(points, sun, 1.);
+        for corner in points {
+            assert!(r.intersects(corner + 50. * sun, Vec3A::ONE));
+        }
+        assert!(r.intersects(Vec3A::new(-8., 0., -13.), Vec3A::ONE));
+        assert!(!r.intersects(Vec3A::new(-28., 0., -13.), Vec3A::ONE));
     }
 }

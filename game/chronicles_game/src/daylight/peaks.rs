@@ -66,6 +66,7 @@ pub(super) fn sync(
         cache.stamp = None;
         return;
     }
+    let c = viewpoint::View::render_land(Some(&view), &c);
     let center = anchor(terrain::focus(&rig, Some(&view)));
     let stamp = (
         terrain::land().0,
@@ -82,7 +83,7 @@ pub(super) fn sync(
             let stamp = (stamp.0, stamp.1, to, stamp.3, stamp.4);
             let made = |n: &(MountainStamp, bool, _)| (n.0, n.1) == (stamp, aerial);
             if !cache.next.as_ref().is_some_and(made) {
-                let c = landscape::snapshot(&c);
+                let c = landscape::snapshot(c);
                 let task = pool.spawn(async move { build(&c, to, aerial) });
                 cache.next = Some((stamp, aerial, task));
             }
@@ -105,12 +106,12 @@ pub(super) fn sync(
         && let Some(pool) = AsyncComputeTaskPool::try_get()
     {
         cache.next = next.or_else(|| {
-            let c = landscape::snapshot(&c);
+            let c = landscape::snapshot(c);
             Some((stamp, aerial, pool.spawn(async move { build(&c, center, aerial) })))
         });
         return;
     }
-    let mesh = ready.unwrap_or_else(|| build(&c, center, aerial));
+    let mesh = ready.unwrap_or_else(|| build(c, center, aerial));
     cache.stamp = Some(stamp);
     if let Some(id) = cache.mesh.take() {
         cmd.entity(id).try_despawn();

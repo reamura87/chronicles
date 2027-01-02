@@ -4,6 +4,47 @@ use chronicles_mind::culture::CultureKey;
 
 const STONE: f32 = 90.;
 
+#[test]
+fn stacks_preserve_sparse_cell_lookup_and_neighbour_order() {
+    let mut bp = tall(Era::Medieval, 2);
+    let room = *bp.cells.values().next().unwrap();
+    bp.cells.clear();
+    for cell in [(-2, -2), (-1, -2), (-2, -1), (0, -1), (1, 0)] {
+        bp.cells.insert(cell, room);
+    }
+    let r = Ruin::new(&bp);
+    let old: BTreeMap<_, _> = r
+        .parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| ((p.cell.0, p.cell.1, p.band), i))
+        .collect();
+    for x in -4..=4 {
+        for z in -4..=4 {
+            for band in 0..=r.bands + 1 {
+                assert_eq!(r.index.get((x, z, band)), old.get(&(x, z, band)).copied());
+            }
+        }
+    }
+    for (i, p) in r.parts.iter().enumerate() {
+        let expected: Vec<_> = old
+            .iter()
+            .filter_map(|(&(x, z, band), &j)| {
+                (i != j
+                    && x.abs_diff(p.cell.0) <= 1
+                    && z.abs_diff(p.cell.1) <= 1
+                    && band.abs_diff(p.band) <= 1)
+                    .then_some(j)
+            })
+            .collect();
+        assert_eq!(r.beside(i), expected);
+    }
+    let mut other = r.clone();
+    other.parts[0].whole = 0.;
+    assert!(Arc::ptr_eq(&other.index, &r.index));
+    assert!(r.parts[0].stands());
+}
+
 fn houses(era: Era) -> Vec<Blueprint> {
     lay_out(11, era, CultureKey::RiverCurrent, &|_, _| Some(1.)).houses
 }

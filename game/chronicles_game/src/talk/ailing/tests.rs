@@ -43,6 +43,202 @@ fn body(app: &mut App, who: usize, change: impl Fn(&mut chronicles_mind::body::B
     change(&mut folk.society.get_mut(&id).unwrap().body);
 }
 
+/// Luna comes first. Selena is the only professional healer.
+fn fall_scene() -> App {
+    let mut app = square((100, 0), (35, 10));
+    let mut folk = app.world_mut().resource_mut::<folk::Folk>();
+    let [patient, doctor, helper] = [ME, SENA, WIFE].map(|i| folk.mind(i).clone());
+    folk.society.get_mut(&doctor).unwrap().job = Some("healer".into());
+    let person = folk.society.get_mut(&helper).unwrap();
+    person.job = None;
+    person.traits.agreeableness = 1.;
+    folk.society.land_fall(&patient, Site::LeftLeg, 1.);
+    app
+}
+
+#[test]
+fn a_fallen_player_is_lifted_walked_to_a_real_healer_and_set_down() {
+    let mut app = fall_scene();
+    let start = where_is(&app, ME);
+    let mut carried = false;
+    let mut journey = false;
+    let mut handed_over = false;
+    let up = until(&mut app, 60., |app| {
+        let a = ailing(app);
+        let t = app.world().resource::<Together>();
+        if t.limp_carried(ME) {
+            assert!(a.lies(ME));
+            assert!(t.offer(ME).is_none());
+            carried = true;
+            let moved = hail::metres(start, where_is(app, ME));
+            journey |= moved > 2. && moved < 7.;
+        }
+        if a.tends(SENA) == Some(ME) && carried {
+            handed_over = true;
+        }
+        !a.lies(ME) && a.cases[ME].falls > 0
+    });
+    assert!(
+        up.is_some() && carried && journey && handed_over,
+        "up={up:?}, carried={carried}, journey={journey}, doctor={handed_over}, {:?} {:?}",
+        ailing(&app).help,
+        where_is(&app, ME)
+    );
+    let f = app.world().resource::<folk::Folk>();
+    let p = f.society.get(f.mind(ME)).unwrap();
+    assert!(p.body.wounds[0].bound && p.body.wounds[0].open < 1.);
+    assert_eq!(p.body.fall, FallState::Clear);
+    assert!(f.condition(ME).slow() > 0.);
+    assert!(hail::metres(where_is(&app, ME), where_is(&app, SENA)) < REACH);
+    assert!(!ailing(&app).busy(WIFE) && !ailing(&app).busy(SENA));
+}
+
+#[test]
+fn a_companion_carries_another_resident_to_a_fourth_resident_and_resumes_following() {
+    use chronicles_sim::company::{Order, Role};
+    let mut app = square((60, 0), (100, 10));
+    let mut f = app.world_mut().remove_resource::<folk::Folk>().unwrap();
+    let mut session = app
+        .world_mut()
+        .remove_resource::<SimulationSession>()
+        .unwrap();
+    let mut r = app.world_mut().remove_resource::<roster::Roster>().unwrap();
+    let c = app.world().resource::<direct::Control>();
+    let doctor = f
+        .society
+        .people
+        .iter()
+        .find(|p| {
+            p.alive()
+                && !p.is_player
+                && !f.minds_slice().contains(&p.id)
+                && p.age(f.society.date) >= 18
+        })
+        .unwrap()
+        .id
+        .clone();
+    let at = GroundPoint { x: -65, z: 0 };
+    roster::join(&mut r, &mut session.0, &mut f, c, doctor.clone(), at, at).unwrap();
+    let person = f.society.get_mut(&doctor).unwrap();
+    person.job = Some("healer".into());
+    person.body = default();
+    let [patient, helper] = [SENA, WIFE].map(|i| f.mind(i).clone());
+    f.society.get_mut(&helper).unwrap().job = None;
+    let member = direct::actor(WIFE);
+    let me = direct::actor(ME);
+    session
+        .0
+        .relocate_debug(&member, GroundPoint { x: 15, z: 0 }, &c.area)
+        .unwrap();
+    assert!(f.company.order(&session.0, &me, &member, Order::Join, 22));
+    f.take(&mut session.0, WIFE);
+    f.society.land_fall(&patient, Site::RightLeg, 1.);
+    app.insert_resource(r)
+        .insert_resource(session)
+        .insert_resource(f);
+    let mut lifted = false;
+    let mut handoff = false;
+    let up = until(&mut app, 70., |app| {
+        let a = ailing(app);
+        let together = app.world().resource::<Together>();
+        lifted |= together.limp_carried(SENA) && together.with(WIFE, SENA);
+        handoff |= lifted && a.tends(3) == Some(SENA);
+        !a.lies(SENA) && a.cases[SENA].falls > 0
+    });
+    let f = app.world().resource::<folk::Folk>();
+    assert!(
+        up.is_some() && lifted && handoff,
+        "{up:?}, lifted={lifted}, handoff={handoff}, {:?}, {:?}, {:?}, {:?}",
+        ailing(&app).help,
+        where_is(&app, WIFE),
+        where_is(&app, SENA),
+        where_is(&app, 3)
+    );
+    assert!(f.society.get(&patient).unwrap().body.wounds[0].bound);
+    assert_eq!(f.follower(WIFE), Some(Role::Companion));
+    assert!(!ailing(&app).busy(WIFE) && !f.seeking(WIFE));
+    roster::Roster::classic().activate();
+}
+
+#[test]
+fn losing_the_healer_during_carry_releases_the_patient_and_preserves_first_aid() {
+    let mut app = fall_scene();
+    assert!(
+        until(&mut app, 40., |app| {
+            app.world().resource::<Together>().role(WIFE) == Some(together::Role::Bears)
+        })
+        .is_some()
+    );
+    let where_before = where_is(&app, ME);
+    let mut sim = app.world_mut().resource_mut::<SimulationSession>();
+    sim.0
+        .execute(SimulationCommand::KillCharacter(direct::actor(SENA)))
+        .unwrap();
+    assert!(until(&mut app, 20., |app| !ailing(app).lies(ME)).is_some());
+    let f = app.world().resource::<folk::Folk>();
+    assert!(f.lives(ME) && !f.seeking(WIFE));
+    assert!(!app.world().resource::<Together>().busy(ME));
+    assert!(hail::metres(where_before, where_is(&app, ME)) < REACH);
+    assert_eq!(f.condition(ME).fall, FallState::Clear);
+    assert!(!f.society.get(f.mind(ME)).unwrap().body.wounds[0].bound);
+}
+
+#[test]
+fn aid_does_not_cross_a_wall() {
+    let mut area = direct::Control::default().area;
+    let a = GroundPoint { x: -5, z: 0 };
+    let b = GroundPoint { x: 5, z: 0 };
+    area.obstacles.clear();
+    assert!(rescue::in_reach(&area, a, b));
+    area.obstacles.push(direct::rect(0, 0, 1, 10));
+    assert!(!rescue::in_reach(&area, a, b));
+    assert!(!rescue::in_reach(&area, b, a));
+}
+
+#[test]
+fn an_injured_npc_can_receive_emergency_care_from_the_healer_on_site() {
+    let mut app = square((60, 0), (100, 10));
+    {
+        let mut f = app.world_mut().resource_mut::<folk::Folk>();
+        let [patient, healer] = [SENA, WIFE].map(|i| f.mind(i).clone());
+        f.society.get_mut(&healer).unwrap().job = Some("healer".into());
+        f.society.land_fall(&patient, Site::RightLeg, 1.);
+    }
+    let mut helped = false;
+    let up = until(&mut app, 45., |app| {
+        let a = ailing(app);
+        helped |= a.tends(WIFE) == Some(SENA);
+        helped && !a.lies(SENA)
+    });
+    assert!(up.is_some());
+    let f = app.world().resource::<folk::Folk>();
+    assert!(f.society.get(f.mind(SENA)).unwrap().body.wounds[0].bound);
+    assert_eq!(f.condition(SENA).fall, FallState::Clear);
+    assert!(!ailing(&app).busy(WIFE));
+}
+
+#[test]
+fn first_aid_without_a_healer_ends_the_emergency_but_leaves_the_fracture() {
+    let mut app = fall_scene();
+    {
+        let mut f = app.world_mut().resource_mut::<folk::Folk>();
+        let id = f.mind(SENA).clone();
+        f.society.get_mut(&id).unwrap().job = None;
+    }
+    let start = where_is(&app, ME);
+    let up = until(&mut app, 45., |app| {
+        let a = ailing(app);
+        assert!(!app.world().resource::<Together>().limp_carried(ME));
+        a.cases[ME].falls > 0 && !a.lies(ME)
+    });
+    assert!(up.is_some());
+    assert!(hail::metres(start, where_is(&app, ME)) < REACH);
+    let f = app.world().resource::<folk::Folk>();
+    assert!(!f.society.get(f.mind(ME)).unwrap().body.wounds[0].bound);
+    assert!(f.condition(ME).fracture > 0.);
+    assert_eq!(f.condition(ME).fall, FallState::Clear);
+}
+
 fn spent(b: &mut chronicles_mind::body::Body) {
     b.vigour = 0.18;
 }

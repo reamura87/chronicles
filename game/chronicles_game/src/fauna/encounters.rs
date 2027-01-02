@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-struct Track {
+pub(super) struct Track {
     id: AnimalId,
     species: Species,
     pos: Vec2,
@@ -48,6 +48,7 @@ pub(super) fn interact(
     player: Res<market::Player>,
     view: Res<viewpoint::View>,
     mut animals: Query<&mut Animal>,
+    mut tracks: Local<Vec<Track>>,
     time: Res<Time>,
     inputs: (
         Option<Res<ButtonInput<KeyCode>>>,
@@ -135,20 +136,13 @@ pub(super) fn interact(
 
     // A single snapshot prevents the outcome from depending on which prey
     // happened to move first. Only predators scan it, never every pair.
-    const CAPACITY: usize = {
-        let mut i = 0;
-        let mut n = 0;
-        while i < HABITATS.len() {
-            n += HABITATS[i].3;
-            i += 1;
-        }
-        n
-    };
-    let mut tracks = [None; CAPACITY];
-    for (slot, mut a) in tracks.iter_mut().zip(animals.iter_mut()) {
+    // Keep the buffer across frames. A village may have more animals
+    // than the natural habitat count, including goats exposed to predators.
+    tracks.clear();
+    for mut a in &mut animals {
         a.threat = None;
         a.chase = None;
-        *slot = Some(Track {
+        tracks.push(Track {
             id: a.id,
             species: a.species,
             pos: a.pos,
@@ -158,7 +152,7 @@ pub(super) fn interact(
             fallen: session.0.casualty(a.id),
         });
     }
-    let tracks = tracks.iter().flatten();
+    let tracks = tracks.iter();
     for mut a in &mut animals {
         if !matches!(
             a.species,

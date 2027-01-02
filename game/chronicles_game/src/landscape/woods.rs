@@ -351,6 +351,7 @@ pub(crate) fn show(
     let (Some(control), Some(rig), Some(material)) = (control, rig, &chunks.material) else {
         return;
     };
+    let control = viewpoint::View::render_land(Some(&view), &control);
     // Older worlds are seen through the mist they always had.
     let now = country::now().filter(|_| !view.portrait() && control.cave.is_none());
     let same = match (&woods.of, &now) {

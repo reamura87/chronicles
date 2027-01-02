@@ -426,7 +426,8 @@ pub(super) fn play(
         let work = chores
             .as_deref()
             .zip(control.as_deref())
-            .and_then(|(chores, c)| chores.work(i, c));
+            .and_then(|(chores, c)| chores.work(i, c))
+            .or_else(|| folk?.escort.work(i, control.as_deref()?, part.clock));
         let share = together.share(i);
         let glance = unit(who.seed, 991, (part.clock / GLANCE) as u64);
         let taken = share.as_ref().is_some_and(|s| s.begun || s.stand.is_some());

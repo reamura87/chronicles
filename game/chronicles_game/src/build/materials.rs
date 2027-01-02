@@ -16,9 +16,9 @@ use chronicles_core::harvest::{
 };
 
 /// Metres between the places that may have something.
-const GRID: i32 = 4;
+pub(crate) const GRID: i32 = 4;
 /// How many of those are looked at to each side of the player.
-const ROUND: i32 = 9;
+pub(crate) const ROUND: i32 = 9;
 /// Up to this share of the places it is looked at whether something is loose.
 const LOOSE: f32 = 0.5;
 /// The reach of both together, in decimetres.
@@ -26,11 +26,11 @@ const CLEAR: i32 = 30;
 /// What one fruit does against hunger, as in the first night.
 const BITE: u8 = 18;
 /// Three days of the village.
-const REST: u64 = 3 * needs::MARKET_DAY_TICKS as u64;
+pub(crate) const REST: u64 = 3 * needs::MARKET_DAY_TICKS as u64;
 /// Seconds of work for one patch.
-const WORK: f32 = 1.3;
+pub(crate) const WORK: f32 = 1.3;
 /// So near to a plot one can hand things over, in decimetres.
-const BESIDE: i32 = 16;
+pub(crate) const BESIDE: i32 = 16;
 
 pub(crate) const ITEMS: [ItemKind; 4] = [
     ItemKind::Wood,
@@ -71,10 +71,32 @@ pub(crate) struct Yard {
 }
 
 /// Whether the land has something at this place of the grid.
-pub(super) fn patch(control: &direct::Control, i: i32, j: i32) -> Option<Patch> {
+pub(crate) fn patch(control: &direct::Control, i: i32, j: i32) -> Option<Patch> {
     let r = |k| roll(profile::SEED ^ 0x0C1A, i * 7 + k, j);
     let (x, z) = (i * GRID + (r(1) * 3.) as i32, j * GRID + (r(2) * 3.) as i32);
     let chance = r(3);
+    // Beyond the valley the same climate and water as the visible land
+    // determine the clay banks, fibre beds and wild fruit.
+    if !planet::home(x, z) {
+        if chance >= LOOSE || x.abs() >= planet::EAST/10 || z.abs() >= planet::POLE/10 {
+            return None;
+        }
+        let g=IVec2::new(x,z);
+        let s=control.surface(g).site;
+        let at=GroundPoint{x:x*10+5,z:z*10+5};
+        if s.ocean || s.water>0. || s.summit.lava>0. || s.summit.ice>0.1 || s.summit.trail>0.1
+            || control.roofs.covers(at) || cave::at(g).is_some_and(|c|c.mouth_clear(at)) {return None;}
+        let kind=if chance<0.13 {
+            if [IVec2::X,IVec2::Y,IVec2::NEG_X,IVec2::NEG_Y].into_iter().any(|d|
+                control.surface(g+d*3).site.water>0.) {Loose::Clay}
+            else if !s.zone().bare() {Loose::Fibre}
+            else {return None;}
+        } else {
+            if crowded(control,at) {return None;}
+            crate::first_night::wild(control,x,z)?
+        };
+        return Some(Patch{x:at.x,z:at.z,kind});
+    }
     if chance > 0.5 || control.water.blocked(x, z) {
         return None;
     }
@@ -385,7 +407,10 @@ pub(crate) fn eat_fruit(
 }
 
 /// How far a point is from a plot, in decimetres.
-fn beside(bp: &Blueprint, p: GroundPoint) -> Option<i32> {
+pub(crate) fn beside(bp: &Blueprint, p: GroundPoint) -> Option<i32> {
+    if bp.shaped() {
+        return bp.distance_to_floor(p);
+    }
     let r = bp.footprint_rect(0)?;
     let dx = (r.min.x - p.x).max(p.x - r.max.x).max(0);
     let dz = (r.min.z - p.z).max(p.z - r.max.z).max(0);
@@ -430,6 +455,8 @@ pub(super) fn work(
     yard.aim = None;
     yard.site = None;
     let busy = terrain::solo()
+        || keys.any_pressed([KeyCode::ControlLeft,KeyCode::ControlRight])
+        || control.cave.is_some()
         || planner.open
         || editor.is_some_and(|e| e.open)
         || talk.is_some_and(|t| t.session.is_some())

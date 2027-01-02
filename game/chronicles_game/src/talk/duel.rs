@@ -45,7 +45,7 @@ const LEADERS: f32 = 0.35;
 const HEARD: f32 = 26.;
 /// How far one looks for somebody of the other side, and how much nearer
 /// another one has to be before one turns to them.
-const LOOKS: f32 = 14.;
+pub(crate) const LOOKS: f32 = 14.;
 const TURNS: f32 = 1.2;
 /// Of a life so much is left when a bandit goes down.
 const FALLS: f32 = 30.;
@@ -321,7 +321,7 @@ impl Duel {
         !self.fray[1].is_empty()
     }
 
-    pub(super) fn leads(&self, i: usize) -> bool {
+    pub(crate) fn leads(&self, i: usize) -> bool {
         self.leads.contains(&i)
     }
 
@@ -573,18 +573,24 @@ pub(super) fn tend(
     }
     duel.clash = duel.clash.filter(|c| c.age < 0.7);
     duel.shouts = duel.shouts.map(|t| t + dt).filter(|t| *t < 1.8);
-    let frays = duel.fray.iter().any(|s| !s.is_empty());
-    if duel.fencers.is_empty() && !duel.fights() && !frays && !duel.out {
+    if duel.fencers.is_empty() && !duel.fights() && duel.fray.iter().all(|s| s.is_empty()) && !duel.out {
         return;
     }
     let me = player.index;
+    // The town watch owns duel.fray. Add the player's volunteers only to
+    // this exchange, so they never become guards or pursue a civilian.
+    let mut fray = duel.fray.clone();
+    if !folk.company.is_empty() && (duel.fights() || duel.at_war()) {
+        super::recruit::defend(&mut fray, &folk, engine, me, &ailing, &band, duel.fights());
+    }
+    let frays = fray.iter().any(|s| !s.is_empty());
     let mut stands: BTreeMap<usize, Stands> = BTreeMap::new();
     for (resident, pose) in &poses {
         if let Some(i) = roster::index_of(&resident.0)
             && (i == me
                 || band.roused.contains(&i)
                 || duel.fencers.contains_key(&i)
-                || duel.fray.iter().any(|s| s.contains(&i)))
+                || fray.iter().any(|s| s.contains(&i)))
         {
             stands.insert(i, Stands::of(pose));
         }
@@ -620,7 +626,6 @@ pub(super) fn tend(
     if duel.out && !armed.contains(&me) && up(&ailing, me) {
         armed.push(me);
     }
-    let fray = duel.fray.clone();
     armed.extend(fray.iter().flatten().copied().filter(|&i| up(&ailing, i)));
     // Swords come out, and go back when it is over.
     for &i in &armed {
@@ -638,8 +643,13 @@ pub(super) fn tend(
         let before = f.turn;
         let fresh = f.age == 0. && f.turn == 1;
         f.goes(dt);
-        if !armed.contains(&i) && f.act == Act::Guard {
-            f.begin(Act::Sheathe);
+        if !armed.contains(&i) {
+            if folk.follower(i).is_some() {
+                f.foe = None;
+            }
+            if f.act == Act::Guard {
+                f.begin(Act::Sheathe);
+            }
         }
         let at = stands.get(&i).map_or(ear, |s| s.chest);
         if fresh || f.turn != before && f.act == Act::DrawSword {
@@ -778,7 +788,7 @@ pub(super) fn tend(
                 .iter()
                 .filter(|(i, b)| {
                     let to = (b.at - a.at).with_y(0.);
-                    **i != me && to.length() < 1.9 && a.faces.dot(to.normalize_or_zero()) > 0.6
+                    **i != me && folk.follower(**i).is_none() && to.length() < 1.9 && a.faces.dot(to.normalize_or_zero()) > 0.6
                 })
                 .min_by(|x, y| x.1.at.distance(a.at).total_cmp(&y.1.at.distance(a.at)))
                 .map(|(i, _)| *i)

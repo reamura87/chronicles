@@ -346,7 +346,8 @@ fn listen(
     let pos = landmark
         .or_else(|| actor.map(|(_, t, _)| t.translation))
         .unwrap_or(rig.target);
-    let mut levels = environment(&control, pos.xz(), *day, time.elapsed_secs_wrapped());
+    let land = viewpoint::View::render_land(Some(&view), &control);
+    let mut levels = environment(land, pos.xz(), *day, time.elapsed_secs_wrapped());
     levels[RAIN] = weather.rain();
     levels[THUNDER] = weather.thunder;
     let happens = heard.now(blade.as_deref(), pos, &roots);

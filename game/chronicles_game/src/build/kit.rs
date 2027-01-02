@@ -1,6 +1,7 @@
 //! The joiner's bench: every piece of a house is put into one mesh here.
 //! A piece knows when in the work it is due, so a house that is half built
 //! simply lacks the pieces that come later.
+mod bend;
 use super::surface::Surface;
 use bevy::prelude::*;
 use bevy::render::{

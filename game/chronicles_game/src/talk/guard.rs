@@ -32,8 +32,8 @@ const SPIES: f32 = 15.;
 /// Metres to a foe at which a player who serves draws.
 const DRAWS: f32 = 9.;
 /// Metres from one another at which they fence, and where others wait.
-const FENCES: f32 = 1.65;
-const RING: f32 = 3.0;
+pub(crate) const FENCES: f32 = 1.65;
+pub(crate) const RING: f32 = 3.0;
 /// Seconds the player stands at a post for a watch, and how near.
 const WATCH: f32 = 60.;
 const POST: f32 = 12.;
@@ -726,6 +726,18 @@ fn fight(
         .filter(|&i| !fled && sees(i, &all))
         .collect();
     all = men.to_vec();
+    // A village sentry can spot an invader even when the leader and town
+    // watch are elsewhere. The sentry still moves on their own orders.
+    if !folk.company.is_empty() {
+        roster::with_active(|r| {
+            all.extend(r.entries.iter().enumerate().filter_map(|(i, e)| {
+                use chronicles_sim::company::Role;
+                (matches!(folk.company.role(&e.id), Some(Role::Guard | Role::Patrol))
+                    && !ailing.busy(i) && identity::alive(engine, &e.id)
+                    && !folk.condition(i).faint).then_some(i)
+            }));
+        });
+    }
     if me.fair {
         all.push(me.i);
     }

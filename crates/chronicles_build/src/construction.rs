@@ -229,10 +229,42 @@ impl BuildingRecord {
         } else if self.is_plan() {
             Vec::new()
         } else {
-            self.blueprint
-                .footprint_rect(walk::BESIDE_WALL)
-                .into_iter()
-                .collect()
+            let bp = &self.blueprint;
+            let pad = walk::BESIDE_WALL;
+            // A rectangular cottage and its porch still share one fence.
+            if !bp.shaped()
+                && bp.upper.is_empty()
+                && let Some((x, z, a, b)) = bp.indoor_cell_bounds()
+                && (a - x + 1) as usize * (b - z + 1) as usize
+                    == bp.cells.values().filter(|r| r.is_indoor()).count()
+            {
+                return bp.footprint_rect(pad).into_iter().collect();
+            }
+            // Keys are ordered by (x, z). Merge adjoining bays in a run,
+            // stopping at courtyards, alleys and other missing cells.
+            let mut spans: Vec<WalkRect> = Vec::new();
+            for &(i, j) in bp.projected_cells() {
+                let x = bp.origin.x + i32::from(i) * 10;
+                let z = bp.origin.z + i32::from(j) * 10;
+                if let Some(last) = spans.last_mut()
+                    && last.min.x == x - pad
+                    && last.max.z == z + pad
+                {
+                    last.max.z += 10;
+                } else {
+                    spans.push(WalkRect {
+                        min: chronicles_core::GroundPoint {
+                            x: x - pad,
+                            z: z - pad,
+                        },
+                        max: chronicles_core::GroundPoint {
+                            x: x + 10 + pad,
+                            z: z + 10 + pad,
+                        },
+                    });
+                }
+            }
+            bp.turn_obstacles(spans)
         }
     }
 

@@ -13,6 +13,7 @@ pub mod mesh;
 mod motion;
 mod pose;
 use chronicles_ids::AnimalId;
+use chronicles_sim::company::{Domestic, Pasture};
 pub use chronicles_sim::wildlife::Species;
 use mesh::Appearance;
 use motion::PANT_DURATION;
@@ -89,8 +90,36 @@ enum State {
     Flee,
 }
 
+#[derive(Clone, Copy)]
+struct Yard {
+    building: u64,
+    center: Vec2,
+    adult_scale: f32,
+    stock: Domestic,
+    ready: Option<u64>,
+}
+
+impl Yard {
+    fn size(self, sim: &SimulationEngine) -> f32 {
+        if self.stock.adult() { return self.adult_scale; }
+        // Interpolate only the current paid day, including after a reload.
+        let fraction = self.ready.map_or(0., |end| {
+            1. - (end.saturating_sub(sim.tick()) as f32 / sim.ticks_per_day() as f32).min(1.)
+        });
+        let growth = (f32::from(self.stock.age) + fraction) / f32::from(self.stock.maturity);
+        let start = if self.stock.species == Species::Chicken { 0.33 } else { 0.5 };
+        self.adult_scale * (start + (1. - start) * growth)
+    }
+
+    fn inside(self, pos: Vec2) -> bool {
+        let d = (pos - self.center).abs();
+        d.max_element() <= Pasture::HALF as f32 * 0.1 - 0.6 && (d.x > 0.9 || d.y > 0.55)
+    }
+}
+
 #[derive(Component)]
 pub(crate) struct Animal {
+    yard: Option<Yard>,
     id: AnimalId,
     pub species: Species,
     jaw: Option<Entity>,
@@ -139,6 +168,8 @@ pub(crate) struct Animal {
 pub(crate) struct Flock {
     spawned: bool,
     dirty: bool,
+    pastures: (usize, u64),
+    present_stock: Vec<AnimalId>,
     world_seed: u64,
     region: IVec2,
     zone: Option<biome::Zone>,
@@ -310,6 +341,7 @@ fn point_clear(control: &direct::Control, p: Vec2) -> bool {
         let g = p.floor().as_ivec2();
         let sample = control.surface(g);
         return !sample.site.ocean
+            && !control.roofs.covers(dm)
             && !sample.channel
             && !sample.flood
             && sample.site.water <= 0.
@@ -450,8 +482,10 @@ fn spawn_flock(
     images: &mut Assets<Image>,
     session: &SimulationSession,
     region: IVec2,
+    adding: bool,
 ) {
     flock.spawned = true;
+    flock.pastures = (session.0.pastures().len(), session.0.herd_revision());
     flock.dirty = false;
     flock.world_seed = terrain::land().0;
     flock.region = region;
@@ -473,19 +507,53 @@ fn spawn_flock(
             || Species::ALL
                 .iter()
                 .any(|&prey| present[prey as usize] && species.hunts(prey));
-        for idx in 0..count {
-            let id = species.slot(region.to_array(), idx as u8);
+        if adding && !matches!(species, Species::Chicken | Species::Goat) {
+            continue;
+        }
+        let count = if adding { 0 } else { count };
+        let local = (0..count).map(|idx| (idx, species.slot(region.to_array(), idx as u8), None));
+        // Stream village herds with the same rigs, voices, predators and
+        // casualty records as the wild flock. Keep the usual spawn slots.
+        let domestic = session.0.pastures()
+            .take(if matches!(species, Species::Chicken | Species::Goat) { usize::MAX } else { 0 })
+            .filter_map(|(building, pen)| {
+                let pos = Vec2::new(scene_units(pen.at.x), scene_units(pen.at.z));
+                ((pos - center).abs().max_element() <= REGION).then_some((building, pen, pos))
+            })
+            .flat_map(|(building, pen, center)| {
+                pen.residents(building).filter(move |a| a.species == species).map(move |stock| {
+                    (stock.stall, stock.id, Some(Yard {
+                        building, center, adult_scale: 1., stock, ready: pen.ready,
+                    }))
+                })
+            });
+        for (idx, id, mut pen) in local.chain(domestic) {
+            if adding && flock.present_stock.binary_search(&id).is_ok() { continue; }
             let casualty = session.0.casualty(id);
             let mut rng = Rng::new(flock.world_seed ^ id.0 ^ 0xFA0A_2026);
             let variant = (idx as u8
                 + ((flock.world_seed ^ (id.0 >> 16)) as u8 % species.variant_count()))
                 % species.variant_count();
-            let wild_goat = species == Species::Goat && (region != IVec2::ZERO || terrain::solo());
-            let variant = if wild_goat { 1 } else { variant };
+            let wild_goat = pen.is_none() && species == Species::Goat && (region != IVec2::ZERO || terrain::solo());
+            let variant = match (pen.is_some(), species) {
+                (true, Species::Chicken) if pen.is_some_and(|p| p.stock.male) => 0,
+                (true, Species::Chicken) => 1 + variant % 2,
+                (true, Species::Goat) if pen.is_some_and(|p| p.stock.male) => 2,
+                (true, Species::Goat) => 0,
+                _ if wild_goat => 1,
+                _ => variant,
+            };
             let yaw = casualty.map_or(rng.range(0., TAU), |c| f32::from(c.heading_mrad) * 0.001);
-            let scale = base_scale * rng.range(0.92, 1.10);
+            let mut scale = base_scale * rng.range(0.92, 1.10);
+            if let Some(yard) = &mut pen {
+                yard.adult_scale = scale;
+                scale = yard.size(&session.0);
+            }
             let pos = if let Some(c) = casualty {
                 Vec2::new(scene_units(c.at.x), scene_units(c.at.z))
+            } else if let Some(yard) = pen {
+                let side = if idx % 2 == 0 { 1. } else { -1. };
+                yard.center + Vec2::new(1.25 * side, (idx / 2) as f32 * 1.3 - 1.3)
             } else if supported
                 && let Some(pos) = find_spawn(&mut rng, control, min_r, max_r, species, center)
             {
@@ -630,6 +698,7 @@ fn spawn_flock(
             let mut a_rng = Rng::new(seed);
             let voice_timer = initial_call_delay(species, &mut a_rng);
             root_ec.insert(Animal {
+                yard: pen,
                 id,
                 species,
                 variant,
@@ -645,9 +714,9 @@ fn spawn_flock(
                 chase: None,
                 threat: None,
                 feeding: None,
-                home: pos,
+                home: pen.map_or(pos, |yard| yard.center),
                 wild_goat,
-                roam_radius: roam_r,
+                roam_radius: if pen.is_some() { Pasture::HALF as f32 * 0.1 - 0.6 } else { roam_r },
                 pos,
                 target: pos,
                 yaw,
@@ -701,7 +770,7 @@ fn sync_world_seed(
     mut art: FlockAssets,
     session: Res<SimulationSession>,
     player: Res<market::Player>,
-    existing: Query<Entity, With<Animal>>,
+    mut existing: Query<(Entity, &mut Animal)>,
 ) {
     let Some(control) = control.as_deref() else {
         return;
@@ -710,18 +779,46 @@ fn sync_world_seed(
         return;
     }
     let cell = region(&session, &player);
-    if flock.spawned
-        && !flock.dirty
+    let resident = flock.spawned && !flock.dirty
         && flock.world_seed == terrain::land().0
         && flock.region == cell
-        && flock.zone == control.zone()
-    {
+        && flock.zone == control.zone();
+    if resident && flock.pastures == (session.0.pastures().len(), session.0.herd_revision()) {
         return;
     }
-    for entity in &existing {
-        commands.entity(entity).despawn();
+    flock.present_stock.clear();
+    if resident {
+        // Refresh only the existing animal's age. Preserve its gait, pose,
+        // voice and petting target across births and feeding visits.
+        for (entity, mut animal) in &mut existing {
+            let Some(mut yard) = animal.yard else { continue; };
+            let stock = session.0.pasture(yard.building).and_then(|pen| {
+                yard.ready = pen.ready;
+                yard.center = Vec2::new(scene_units(pen.at.x), scene_units(pen.at.z));
+                pen.residents(yard.building).find(|s| s.id == animal.id)
+            });
+            if let Some(stock) = stock {
+                yard.stock = stock;
+                if animal.home != yard.center && session.0.casualty(stock.id).is_none() {
+                    let shift = yard.center - animal.home;
+                    animal.pos += shift;
+                    animal.target += shift;
+                    animal.home = yard.center;
+                }
+                animal.yard = Some(yard);
+                flock.present_stock.push(stock.id);
+            } else {
+                if petting.animal == Some(entity) { *petting = default(); }
+                commands.entity(entity).despawn();
+            }
+        }
+        flock.present_stock.sort_unstable();
+    } else {
+        for (entity, _) in &existing {
+            commands.entity(entity).despawn();
+        }
+        *petting = default();
     }
-    *petting = default();
     spawn_flock(
         &mut commands,
         control,
@@ -732,6 +829,7 @@ fn sync_world_seed(
         &mut art.images,
         &session,
         cell,
+        resident,
     );
 }
 
@@ -949,6 +1047,9 @@ fn animate_and_ai(
     let mut nearest_pettable: Option<(Entity, Species, Vec3, f32)> = None;
 
     for (idx, (entity, mut a, mut tf, mut vis)) in animals.iter_mut().enumerate() {
+        if let Some(yard) = a.yard {
+            a.scale = yard.size(&session.0);
+        }
         let dist_player = a.pos.distance(player_xz);
         let dist_cam = a.pos.distance(cam_pos.xz());
         if let Some(mut casualty) = session.0.casualty(a.id) {
@@ -1141,10 +1242,13 @@ fn animate_and_ai(
                                 for _ in 0..8 {
                                     let ang = a.rng.range(0.0, TAU);
                                     let max_r = a.roam_radius;
-                                    let rad = a.rng.range(2.5, max_r);
+                                    let min_r = if a.yard.is_some() { 0.75 } else { 2.5 };
+                                    let rad = a.rng.range(min_r, max_r);
                                     let cand = a.home + Vec2::new(ang.cos() * rad, ang.sin() * rad);
-                                    if point_clear(control, cand)
-                                        && suitable(control, cand, a.species, !a.wild_goat)
+                                    if a.yard.map_or_else(
+                                        || point_clear(control, cand) && suitable(control, cand, a.species, !a.wild_goat),
+                                        |yard| yard.inside(cand),
+                                    )
                                     {
                                         a.target = cand;
                                         a.state = State::Walk;
@@ -1200,7 +1304,7 @@ fn animate_and_ai(
                         };
                         let next =
                             a.pos + Vec2::new(a.yaw.sin(), a.yaw.cos()) * (spd * dt).min(rem);
-                        if point_clear(control, next) {
+                        if a.yard.map_or_else(|| point_clear(control, next), |yard| yard.inside(next)) {
                             a.pos = next;
                         } else {
                             a.state = State::Idle;
@@ -1429,6 +1533,9 @@ fn animate_and_ai(
         let idle = *dynamics.clock * 1.9 + (a.id.0 & 255) as f32 * (TAU / 256.);
         // Head pitch/yaw animation (warm petting lean, pecking, grazing, stalking, idle).
         if let Ok(mut ht) = parts.get_mut(a.head) {
+            if let Some(yard) = a.yard {
+                ht.scale = Vec3::splat(1. + 0.35 * (1. - a.scale / yard.adult_scale));
+            }
             let (hp, hy, hr) = if a.pet_hold > 0.0 {
                 match a.species {
                     Species::Chicken => (

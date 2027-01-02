@@ -2,9 +2,13 @@
 //! the house and what it takes on the right. Everything on it is changed only
 //! when something about the plan has changed.
 use super::{
-    BuildAction, Dial, Knob, Planner, Tool, Village, Yard, bill, materials::ITEMS, symbols,
+    BuildAction, Dial, FloorAction, Knob, Planner, Tool, Village, Yard, bill, materials::ITEMS,
+    symbols,
 };
 use crate::skin::Shows;
+#[path = "survey_ui.rs"]
+mod survey_controls;
+pub(super) use survey_controls::{survey_input, survey_panel};
 use crate::{SimulationSession, direct, market, timber};
 use bevy::prelude::*;
 use chronicles_build::{FixtureKind, RoomKind};
@@ -24,6 +28,7 @@ pub(super) enum Says {
     Hint,
     Status,
     Name,
+    Level,
     Of(Dial),
     /// How much of a material it takes, and how much one has.
     Need(usize),
@@ -96,16 +101,30 @@ fn paper(node: Node) -> impl Bundle {
     )
 }
 
-struct Pens<'a>(Option<&'a mut Assets<Image>>);
+struct Pens<'a> {
+    images: Option<&'a mut Assets<Image>>,
+    arrows: [Option<Handle<Image>>; 2],
+}
 
 impl Pens<'_> {
     fn key(&mut self, to: &mut ChildSpawnerCommands, action: BuildAction, side: f32) {
-        let picture = match action {
-            BuildAction::Take(t) => symbols::tool(t),
-            BuildAction::Do(k) => symbols::knob(k),
-            BuildAction::Turn(_, on) => symbols::knob(if on { Knob::More } else { Knob::Less }),
-        };
-        let picture = self.0.as_mut().map(|i| i.add(symbols::image(picture)));
+        let picture = self.images.as_mut().map(|images| {
+            let pixels = match action {
+                BuildAction::Take(t) => symbols::tool(t),
+                BuildAction::Align | BuildAction::Floor(_) => symbols::knob(Knob::Turn),
+                BuildAction::Do(k) => symbols::knob(k),
+                BuildAction::Turn(_, on) => {
+                    let arrow = &mut self.arrows[usize::from(on)];
+                    return arrow
+                        .get_or_insert_with(|| {
+                            let k = if on { Knob::More } else { Knob::Less };
+                            images.add(symbols::image(symbols::knob(k)))
+                        })
+                        .clone();
+                }
+            };
+            images.add(symbols::image(pixels))
+        });
         to.spawn((
             Button,
             Press(action),
@@ -123,8 +142,12 @@ impl Pens<'_> {
 }
 
 pub(super) fn spawn(mut commands: Commands, images: Option<ResMut<Assets<Image>>>) {
+    survey_controls::spawn_panel(&mut commands);
     let mut images = images;
-    let mut pens = Pens(images.as_deref_mut());
+    let mut pens = Pens {
+        images: images.as_deref_mut(),
+        arrows: default(),
+    };
     commands
         .spawn((
             Sheet,
@@ -280,14 +303,108 @@ fn looks(root: &mut ChildSpawnerCommands, pens: &mut Pens) {
     }))
     .with_children(|p| {
         p.spawn(write(Says::Name, 18., INK));
-        for dial in [Dial::Era, Dial::Culture, Dial::Roof, Dial::Preset] {
+        p.spawn(Node {
+            justify_content: JustifyContent::SpaceBetween,
+            ..line(3.)
+        })
+        .with_children(|r| {
+            r.spawn(write(Says::Level, 14., INK));
+            for (action, label) in [
+                (FloorAction::Down, "<"),
+                (FloorAction::Up, ">"),
+                (FloorAction::Add, "+ Baru"),
+                (FloorAction::Remove, "Hapus"),
+            ] {
+                r.spawn((
+                    Button,
+                    Press(BuildAction::Floor(action)),
+                    BackgroundColor(KEY),
+                    BorderRadius::all(Val::Px(5.)),
+                    Node {
+                        padding: UiRect::axes(Val::Px(6.), Val::Px(5.)),
+                        ..default()
+                    },
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        Text::new(label),
+                        TextFont {
+                            font_size: 13.,
+                            ..default()
+                        },
+                        TextColor(INK),
+                    ));
+                });
+            }
+        });
+        p.spawn(Node {
+            justify_content: JustifyContent::SpaceBetween,
+            ..line(4.)
+        })
+        .with_children(|row| {
+            use chronicles_build::storeys::StairShape;
+            row.spawn((
+                Text::new("Tangga"),
+                TextFont {
+                    font_size: 13.,
+                    ..default()
+                },
+                TextColor(INK),
+            ));
+            for kind in [StairShape::Straight, StairShape::L, StairShape::U] {
+                pens.key(row, BuildAction::Take(Tool::Stair(kind, false)), 30.);
+            }
+            row.spawn((
+                Button,
+                Press(BuildAction::Take(Tool::Room(RoomKind::Porch))),
+                BackgroundColor(KEY),
+                BorderRadius::all(Val::Px(5.)),
+                Node {
+                    padding: UiRect::axes(Val::Px(9.), Val::Px(5.)),
+                    ..default()
+                },
+            ))
+            .with_children(|b| {
+                b.spawn((
+                    Text::new("Balkon"),
+                    TextFont {
+                        font_size: 13.,
+                        ..default()
+                    },
+                    TextColor(INK),
+                ));
+            });
+        });
+        for dial in [
+            Dial::Era,
+            Dial::Culture,
+            Dial::Roof,
+            Dial::Preset,
+            Dial::Angle,
+        ] {
             p.spawn(Node {
                 justify_content: JustifyContent::SpaceBetween,
                 ..line(6.)
             })
             .with_children(|r| {
                 pens.key(r, BuildAction::Turn(dial, false), 28.);
-                r.spawn(write(Says::Of(dial), 14., INK));
+                if dial == Dial::Angle {
+                    r.spawn((
+                        Button,
+                        Press(BuildAction::Align),
+                        BackgroundColor(KEY),
+                        BorderRadius::all(Val::Px(5.)),
+                        Node {
+                            padding: UiRect::all(Val::Px(5.)),
+                            ..default()
+                        },
+                    ))
+                    .with_children(|b| {
+                        b.spawn(write(Says::Of(dial), 14., INK));
+                    });
+                } else {
+                    r.spawn(write(Says::Of(dial), 14., INK));
+                }
                 pens.key(r, BuildAction::Turn(dial, true), 28.);
             });
         }
@@ -322,7 +439,7 @@ fn looks(root: &mut ChildSpawnerCommands, pens: &mut Pens) {
             BorderRadius::all(Val::Px(6.)),
         ))
         .with_children(|b| {
-            if let Some(i) = pens.0.as_mut() {
+            if let Some(i) = pens.images.as_mut() {
                 let picture = i.add(symbols::image(symbols::knob(Knob::Stake)));
                 b.spawn((square(34.), ImageNode::new(picture).with_color(INK)));
             }
@@ -344,7 +461,7 @@ pub(super) fn interact(
     control: Res<direct::Control>,
     keys: Query<(&Interaction, &Press), Changed<Interaction>>,
 ) {
-    if !planner.open {
+    if !planner.open || planner.board.active {
         return;
     }
     let mut any = false;
@@ -391,19 +508,22 @@ pub(super) fn draw(
     mut texts: Query<(&Says, &mut Text, &mut TextColor)>,
 ) {
     if let Ok(mut v) = sheet.single_mut() {
-        v.set_if_neq(if planner.open {
+        v.set_if_neq(if planner.open && !planner.board.active {
             Visibility::Visible
         } else {
             Visibility::Hidden
         });
     }
-    if !planner.open || !planner.ui_dirty {
+    if !planner.open || planner.board.active || !planner.ui_dirty {
         return;
     }
     planner.ui_dirty = false;
     for (key, over, mut back, inside) in &mut keys {
         let stake = key.0 == BuildAction::Do(Knob::Stake);
         let held = match key.0 {
+            BuildAction::Take(Tool::Stair(kind, _)) => {
+                matches!(planner.tool,Tool::Stair(current,_) if kind==current)
+            }
             BuildAction::Take(t) => t == planner.tool,
             BuildAction::Do(Knob::Roof) => !planner.roofless,
             _ => false,
@@ -435,6 +555,16 @@ pub(super) fn draw(
         .each();
     for (says, mut text, mut color) in &mut texts {
         let (now, ink) = match *says {
+            Says::Tool if planner.level > 0 && planner.tool == Tool::Room(RoomKind::Porch) => {
+                ("Balkon / teras".into(), INK)
+            }
+            Says::Tool if matches!(planner.tool, Tool::Stair(..)) => {
+                let from = planner.level.min(bp.floors.saturating_sub(2)) + 1;
+                (
+                    format!("{} · {} → {}", planner.tool.name(), from, from + 1),
+                    INK,
+                )
+            }
             Says::Tool => (planner.tool.name().into(), INK),
             Says::Hint => (planner.tool.hint().into(), PALE),
             Says::Status => (
@@ -442,6 +572,8 @@ pub(super) fn draw(
                 if planner.good { GOOD } else { BAD },
             ),
             Says::Name => (bp.name.clone(), INK),
+            Says::Level => (format!("Lantai {}/{}", planner.level + 1, bp.floors), INK),
+            Says::Of(Dial::Angle) => (format!("{}° · Ikuti jalan [F]", bp.bearing.degrees()), INK),
             Says::Of(Dial::Era) => (bp.era.name().get(Lang::Id).into(), INK),
             Says::Of(Dial::Culture) => (culture(bp.culture).name.get(Lang::Id).into(), INK),
             Says::Of(Dial::Roof) => (bp.roof.label_id().into(), INK),

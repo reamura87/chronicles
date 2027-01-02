@@ -362,8 +362,10 @@ pub(crate) fn illuminate(
     let colors = d.palette(cloud, flash);
     let horizon = colors.horizon;
     let (eye, projection, mut fog, grading) = camera.into_inner();
-    let ash = control
+    let land = control
         .as_deref()
+        .map(|c| viewpoint::View::render_land(Some(&view), c));
+    let ash = land
         .filter(|c| !view.portrait() && c.cave.is_none())
         .and_then(|c| {
             let g = c.global(
@@ -405,11 +407,17 @@ pub(crate) fn illuminate(
         // Above the valley haze the near mesh must stay visible right up to
         // the mountain rings, including when the eye looks down from above.
         let altitude = smooth((eye.translation.y - highlands::FOOT) / 530.);
-        let aerial = rig.as_deref().map_or(0., |r| {
-            smooth((eye.translation.y - r.target.y - 32.) / 340.)
-        });
+        let aerial = view
+            .landmark()
+            .or_else(|| rig.as_deref().map(|r| r.target))
+            .map_or(0., |at| smooth((eye.translation.y - at.y - 32.) / 340.));
         let thin = altitude * clarity * (1. - 0.8 * cloud);
         let limit = 0.0013_f32.lerp(0.00019, aerial);
+        let density = if view.flight_eye().is_some() {
+            density.min(limit)
+        } else {
+            density
+        };
         let density = density.lerp(density.min(limit), smooth(thin * 1.35));
         // Fog takes the blue out of the air: it is as grey as the light in it.
         let air = haze.lerp(horizon * 0.91, mist);
@@ -556,7 +564,7 @@ pub(crate) fn illuminate(
         position.translation = eye.translation;
         let linear = |v| Vec4::from_array(rgb(v).to_linear().to_f32_array());
         if let Some(mat) = materials.get_mut(&handle.0) {
-            let origin = control.as_deref().map_or(IVec2::ZERO, |c| c.origin);
+            let origin = land.map_or(IVec2::ZERO, |c| c.origin);
             let focus = view.landmark().or_else(|| rig.as_deref().map(|r| r.target));
             let height = focus.map_or(0., |p| eye.translation.y - p.y);
             let range = settings.as_deref().map_or(120., |s| s.render_distance);

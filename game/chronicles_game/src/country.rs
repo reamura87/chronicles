@@ -218,7 +218,7 @@ fn get(city: Option<usize>) -> Option<Arc<Country>> {
     let c = Arc::new(match city {
         None => Country::new(seed, era, culture, realm, None),
         Some(k) => {
-            let c = &plates()?.cities()[k];
+            let c = plates()?.cities().get(k)?;
             let realm = realm::Realm {
                 standing: c.standing,
                 belt: c.belt,
@@ -243,6 +243,17 @@ fn plates() -> Option<&'static Plates> {
 /// The country round the town where the world began.
 pub fn now() -> Option<Arc<Country>> {
     get(None)
+}
+
+/// Only the selected city needs a full plan. Run on a worker, never from
+/// pointer motion. The cartographic point can be up to STRAY metres away.
+pub(crate) fn survey_city(seed: u64, index: usize) -> Option<IVec2> {
+    if land().0 != seed {
+        return None;
+    }
+    get(Some(index))
+        .filter(|c| c.seed == seed)
+        .map(|c| c.middle)
 }
 
 /// The country a point of the world belongs to. Out in the wilds it is the
@@ -793,6 +804,27 @@ impl Country {
                 }
             })
             .collect()
+    }
+
+    /// Project the nearby collision buckets into world decimetres for a
+    /// walking party, using the same wrapped coordinates as blocked().
+    pub(crate) fn obstacles_near(&self, p: GroundPoint, out: &mut Vec<WalkRect>) {
+        let cell = IVec2::new(p.x.div_euclid(10), p.z.div_euclid(10));
+        let local = self.square(cell);
+        if local.abs().max_element() > FAR + 200 {
+            return;
+        }
+        let shift = (cell - local) * 10;
+        let world = |q: GroundPoint| GroundPoint { x: q.x + shift.x, z: q.z + shift.y };
+        let x = local.x.div_euclid(8);
+        let z = local.y.div_euclid(8);
+        for i in x-1..=x+1 {
+            for j in z-1..=z+1 {
+                if let Some(bucket) = self.solid.get(&(i, j)) {
+                    out.extend(bucket.iter().map(|r| WalkRect { min: world(r.min), max: world(r.max) }));
+                }
+            }
+        }
     }
 
     /// Whether a mill, a stack or somebody's wall stands there.

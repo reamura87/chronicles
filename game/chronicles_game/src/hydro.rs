@@ -187,13 +187,26 @@ impl Water {
         }
     }
     pub fn field(&self, x: i32, z: i32) -> Option<u32> {
-        if x.unsigned_abs().max(z.unsigned_abs()) >= 40 {
+        if x.unsigned_abs().max(z.unsigned_abs()) >= EXTENT as u32 {
             return None;
         }
         self.fields[index(x, z)]
     }
+    /// Removing a field returns its retained litres to the same cell.
+    pub(crate) fn irrigate(&mut self, (x, z): (i32, i32), active: bool) {
+        if x.unsigned_abs().max(z.unsigned_abs()) >= EXTENT as u32 {
+            return;
+        }
+        let i = index(x, z);
+        if active {
+            self.fields[i].get_or_insert(0);
+        } else if let Some(stored) = self.fields[i].take() {
+            self.litres[i] += stored;
+        }
+    }
+
     pub fn toggle(&mut self, x: i32, z: i32) -> &'static str {
-        if x.unsigned_abs().max(z.unsigned_abs()) >= 40
+        if x.unsigned_abs().max(z.unsigned_abs()) >= EXTENT as u32
             || x * x + z * z < 49
             || land().vertex(x, z) <= WATER
         {
@@ -303,6 +316,25 @@ impl Water {
                 let soak = (120 - *stored).min(6).min(self.litres[i]);
                 self.litres[i] -= soak;
                 *stored += soak;
+                // Wet banks can supply the same infiltration allowance.
+                // No lifting water out of a deep, nearly empty trench.
+                if soak < 6 && *stored < 120 {
+                    let (x, z) = point(i);
+                    for (a, b) in [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)] {
+                        if a.abs().max(b.abs()) > EXTENT {
+                            continue;
+                        }
+                        let j = index(a, b);
+                        let head = m.heads[j] + self.litres[j] as i32;
+                        if self.litres[j] == 0 || head < m.heads[i] - 250 {
+                            continue;
+                        }
+                        let take = (6 - soak).min(120 - *stored).min(self.litres[j]);
+                        self.litres[j] -= take;
+                        *stored += take;
+                        break;
+                    }
+                }
             }
         }
         self.litres
@@ -366,6 +398,26 @@ mod tests {
         water.litres.fill(0);
         water.litres[index(0, 0)] = 400;
         water
+    }
+
+    #[test]
+    fn a_wet_ditch_supplies_only_nearby_roots_and_returns_the_water_on_clear() {
+        let mut w = pool();
+        let mut m = Motion::default();
+        w.prepare(&Earth::default(), &mut m);
+        w.irrigate((1, 0), true);
+        m.heads.fill(1000);
+        m.heads[index(0, 0)] = 350;
+        w.flow(&mut m);
+        assert_eq!(w.field(1, 0), Some(6));
+        assert_eq!(w.at(1, 0), 0);
+        assert_eq!(w.at(0, 0), 394);
+        w.flow(&mut m);
+        assert_eq!(w.field(1, 0), Some(6));
+        w.irrigate((1, 0), false);
+        assert_eq!(w.field(1, 0), None);
+        assert_eq!(w.at(1, 0), 6);
+        assert_eq!(w.total(), 400);
     }
 
     #[test]

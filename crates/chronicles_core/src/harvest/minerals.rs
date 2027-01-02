@@ -14,9 +14,11 @@ pub enum Mineral {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Extraction {
-    node: NodeId,
-    mineral: Mineral,
-    owner: Option<CharacterId>,
+    pub(super) node: NodeId,
+    pub(super) mineral: Mineral,
+    pub(super) owner: Option<CharacterId>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(super) warehouse: Option<u64>,
 }
 
 impl HarvestLedger {
@@ -60,6 +62,7 @@ impl WorldState {
         seams.windows(2).all(|p| p[0].node < p[1].node)
             && seams.iter().all(|e| {
                 e.node.source == Source::Boulder
+                    && e.warehouse.is_none_or(|id| id != 0 && e.owner.is_none() && self.harvest.stores.contains_key(&id))
                     && e.owner
                         .as_ref()
                         .is_none_or(|id| self.characters.contains_key(id))
@@ -99,6 +102,7 @@ impl WorldState {
                 node,
                 mineral,
                 owner: Some(actor.clone()),
+                warehouse: None,
             },
         );
         Ok(mineral)

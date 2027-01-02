@@ -7,23 +7,24 @@
 //! next cough comes, when the legs give way, how long they lie there, who
 //! comes running, and when they open their eyes again.
 //!
-//! Whoever lies there goes nowhere. The world keeps them in their place, and
-//! has them where they got up once they are on their feet. Somebody near who
+//! Only a rescuer can move somebody who has fainted. Somebody near who
 //! has a heart for them goes over and kneels down beside them, and they come
 //! to sooner. The player can do the same, and when it is the player who lies
 //! there, somebody does it for them. Both of them remember it.
 //!
 //! The dead lie where they fell until the day is over.
 //!
-//! Nothing here enters a save: somebody who is still too weak when the game
-//! is loaded falls again, and the dead lie where they lay.
+//! A save keeps the injury, the rescue window and world positions.
+//! Poses and assignments are rebuilt on load.
+mod rescue;
 use super::style::unit;
 use super::*;
-use chronicles_mind::body::{Ailment, Cause, Condition, Site};
+use chronicles_mind::body::{Ailment, Cause, Condition, FallState, Site};
 use chronicles_mind::{Society, society::Witnesses};
 use chronicles_motion::ail::{Fit, Place};
 use chronicles_motion::breath::Cough;
 use chronicles_motion::down::{Down, ROUND};
+use rescue::{Dispatch, Transport};
 
 /// Seconds from one cough to the next, for the worst cough and the least.
 const COUGHS: [f32; 2] = [3.5, 14.];
@@ -35,6 +36,8 @@ const CATCHES: f32 = 1.5;
 /// watch it.
 const LIES: [f32; 2] = [15., 38.];
 const WAITS: [f32; 2] = [9., 12.];
+/// In world seconds, the longest ordinary unattended faint, for everyone.
+pub(crate) const RESCUE_WINDOW: f32 = LIES[1];
 /// How much further round than they would somebody falls for want of room.
 const TURNS: [f32; 7] = [0., 0.55, -0.55, 0.9, -0.9, ROUND, -ROUND];
 /// Seconds on their feet before the legs of somebody too weak give way again.
@@ -93,6 +96,9 @@ struct Case {
     /// Whether they were alive when they were looked at last.
     lived: Option<bool>,
     settles: u8,
+    searched: Option<u64>,
+    // Try a different volunteer next tick if a wall blocked this one.
+    blocked: Option<(usize, f32)>,
     mortal: Option<Mortal>,
 }
 
@@ -167,6 +173,8 @@ impl Case {
 
     fn falls(&mut self, seed: u64, gone: bool, lies: [f32; 2], room: impl Fn(&Down) -> usize) {
         self.falls += 1;
+        self.blocked = None;
+        self.searched = None;
         self.fit = None;
         // Not into a wall or a bed, if there is another way to fall. As it
         // comes if there is room, and else round to where some is.
@@ -247,7 +255,12 @@ impl Case {
                 let out = !d.gone && d.age > d.lands() + m.lives;
                 return out.then_some(News::Ends);
             }
-            if !d.gone && d.lies() && !self.now.freezing && d.age > self.until {
+            if !d.gone
+                && d.lies()
+                && !self.now.freezing
+                && !self.now.fall.critical()
+                && d.age > self.until
+            {
                 d.up = Some(0.);
                 return Some(News::Stirs);
             }
@@ -263,7 +276,11 @@ impl Case {
             return None;
         }
         self.holds -= dt;
-        if self.now.faint && (self.holds <= 0. || self.now.freezing) && firm && alive {
+        if self.now.faint
+            && (self.holds <= 0. || self.now.freezing || self.now.fall != FallState::Clear)
+            && firm
+            && alive
+        {
             self.falls(seed, false, lies, room);
             return Some(News::Falls);
         }
@@ -284,6 +301,7 @@ struct Help {
     beside: Option<f32>,
     /// It has done its good.
     done: bool,
+    transport: Option<Transport>,
 }
 
 /// How it stands with everybody's body, for the scene and for whoever has to
@@ -337,7 +355,8 @@ impl Ailing {
     /// Whom `i` looks after, once they are there.
     pub fn tends(&self, i: usize) -> Option<usize> {
         let mut all = self.help.iter();
-        all.find(|h| h.by == i && h.beside.is_some()).map(|h| h.of)
+        all.find(|h| h.beside.is_some() && h.kneels(i))
+            .map(|h| h.of)
     }
 
     /// Who is at the side of `i`.
@@ -348,12 +367,17 @@ impl Ailing {
 
     /// To whom `i` is on the way, or whom they look after.
     pub fn comes_to(&self, i: usize) -> Option<usize> {
-        self.help.iter().find(|h| h.by == i).map(|h| h.of)
+        self.help
+            .iter()
+            .find(|h| h.by == i && h.transport.is_none())
+            .map(|h| h.of)
     }
 
     /// Whether `i` is on the way to somebody who has fallen, or with them.
     pub fn helps(&self, i: usize) -> bool {
-        self.help.iter().any(|h| h.by == i)
+        self.help
+            .iter()
+            .any(|h| h.by == i || h.transport.is_some_and(|t| t.healer == i))
     }
 
     /// Whether nothing else may have `i` just now.
@@ -391,6 +415,7 @@ impl Ailing {
             walked: 0.,
             beside: Some(0.),
             done: false,
+            transport: None,
         });
     }
 
@@ -451,9 +476,37 @@ fn heart(folk: &folk::Folk, by: usize, of: usize) -> Option<f32> {
     Some((near + if same { 0.4 } else { 0. }).clamp(0., 1.))
 }
 
+pub(super) fn reachable(
+    control: &direct::Control,
+    engine: &SimulationEngine,
+    by: usize,
+    of: usize,
+) -> bool {
+    let Some(area) = control.shared_floor(by, of) else {
+        return false;
+    };
+    place(engine, by)
+        .zip(place(engine, of))
+        .is_some_and(|(a, b)| rescue::in_reach(area, a, b))
+}
+
+pub(super) fn alive(engine: &SimulationEngine, i: usize) -> bool {
+    roster::with_active(|r| {
+        r.entries
+            .get(i)
+            .is_some_and(|e| identity::alive(engine, &e.id))
+    })
+}
+
 fn place(engine: &SimulationEngine, i: usize) -> Option<GroundPoint> {
-    let state = engine.world().spatial_state(&direct::actor(i))?;
-    Some(state.position())
+    roster::with_active(|r| {
+        Some(
+            engine
+                .world()
+                .spatial_state(&r.entries.get(i)?.id)?
+                .position(),
+        )
+    })
 }
 
 /// Sees to everybody who suffers, before the world goes on.
@@ -465,7 +518,7 @@ pub(super) fn tend(
     mut session: ResMut<SimulationSession>,
     mut control: ResMut<direct::Control>,
     (player, editor): (Res<market::Player>, Res<studio::Editor>),
-    (together, chats): (Res<Together>, Res<chat::Chats>),
+    (mut together, chats): (ResMut<Together>, Res<chat::Chats>),
     cast: Res<figure::Cast>,
     poses: Query<(&ResidentVisual, &figure::Pose)>,
     mut scratch: Local<(Stands, Vec<Quat>)>,
@@ -503,9 +556,13 @@ pub(super) fn tend(
         let Some((dt, at)) = stands[i].map(|(dt, s)| (dt, s.at)) else {
             continue;
         };
-        let id = direct::actor(i);
-        let seed = cast.profiles.get(&id).map_or(i as u64, |p| p.seed);
-        let alive = identity::alive(engine, &id);
+        let (seed, alive) = roster::with_active(|r| {
+            let id = &r.entries[i].id;
+            (
+                cast.profiles.get(id).map_or(i as u64, |p| p.seed),
+                identity::alive(engine, id),
+            )
+        });
         let case = &mut ailing.cases[i];
         case.now = folk.condition(i);
         let words = talk.session.as_ref().filter(|s| s.partner == i);
@@ -518,14 +575,23 @@ pub(super) fn tend(
             together.role(i),
             Some(together::Role::Bears | together::Role::Borne)
         );
-        let firm = !editor.open && !held && !control.afloat(at.x, at.z);
+        let firm = !editor.open
+            && !held
+            && !control.afloat(at.x, at.z)
+            && !control.walker(i).is_some_and(|a| a.falling());
         let lies = if i == me { WAITS } else { LIES };
         let room = |d: &Down| {
             let way = turned[i] * d.along().extend(0.).xzy();
             let open = |far: &&f32| together::footing(Some(&control), at + way * **far);
             [-0.85, -0.45, 0.4, 0.8].iter().filter(open).count()
         };
+        let dt = if engine.is_paused() { 0. } else { dt };
         let news = case.goes(seed, (alive, firm), lies, room, dt);
+        if news == Some(News::Stirs) && case.now.fall != FallState::Clear {
+            let who = folk.mind(i).clone();
+            folk.society.wake_from_fall(&who);
+            folk.mirror(engine, i);
+        }
         if let Some(d) = &mut case.down
             && d.gone
             && d.wound.is_none()
@@ -539,8 +605,8 @@ pub(super) fn tend(
         {
             blade::dies(folk, engine, m.by, i);
         }
-        let name = roster::name(i);
         if matches!(news, Some(News::Falls | News::Dies)) {
+            let name = roster::name(i);
             let bled = case.mortal.is_some();
             info!("body: {name} {}", if alive { "falls" } else { "dies" });
             // Nobody goes on talking to somebody who lies there.
@@ -548,10 +614,14 @@ pub(super) fn tend(
                 s.leaving = true;
             }
             // Whoever falls in a fight falls without a word about it.
-            let fought = folk.bound(i);
+            let fought = folk.bound(i) && case.now.fall == FallState::Clear;
             if i != me && !fought && far(i, me) < NOTICED {
                 let what = if alive && bled {
                     "roboh bersimbah darah"
+                } else if alive && case.now.fall.critical() {
+                    "kritis setelah terjatuh"
+                } else if alive && case.now.fracture > 0. {
+                    "pingsan karena patah tulang kaki"
                 } else if alive && case.now.freezing {
                     "pingsan karena hipotermia"
                 } else if alive {
@@ -580,17 +650,27 @@ pub(super) fn tend(
                 talk.notice = Some((format!("Kamu siuman. {who} ada di sampingmu"), -2.5));
             }
             (Some(News::Stirs), Some(by)) if by == me => {
-                talk.notice = Some((format!("{name} siuman"), 0.));
+                talk.notice = Some((format!("{} siuman", roster::name(i)), 0.));
             }
             _ => {}
         }
     }
 
     let slow = f64::from(ailing.cases[me].now.slow());
-    control.lies = ailing.lies(me);
-    let load = folk.gear.rack(&direct::actor(me));
-    let load = f64::from(load.map_or(1., gear::Rack::pace));
-    control.pace *= if control.lies { 0. } else { (1. - 0.55 * slow) * load };
+    control.lies = ailing.lies(me) || ailing.condition(me).fall != FallState::Clear;
+    control.wind.fracture = ailing.condition(me).fracture > 0.;
+    let load = roster::with_active(|r| {
+        f64::from(
+            folk.gear
+                .rack(&r.entries[me].id)
+                .map_or(1., gear::Rack::pace),
+        )
+    });
+    control.pace *= if control.lies {
+        0.
+    } else {
+        (1. - 0.55 * slow) * load
+    };
     if editor.open || engine.is_paused() {
         return;
     }
@@ -600,7 +680,7 @@ pub(super) fn tend(
         folk,
         engine,
         &control,
-        (&together, &chats),
+        (&mut together, &chats),
         me,
         stands,
     );
@@ -624,7 +704,7 @@ fn helpers(
     folk: &mut folk::Folk,
     engine: &mut SimulationEngine,
     control: &direct::Control,
-    (together, chats): (&Together, &chat::Chats),
+    (together, chats): (&mut Together, &chat::Chats),
     me: usize,
     stands: &Stands,
 ) {
@@ -632,12 +712,39 @@ fn helpers(
     let walks = control.direction.x != 0 || control.direction.z != 0;
     let mut help = std::mem::take(&mut ailing.help);
     help.retain_mut(|h| {
-        let dt = stands[h.by].map_or(0., |s| s.0);
-        let rises = ailing.cases[h.of].down.filter(|d| !d.gone);
-        // They are on their feet, or beyond help.
-        let Some(d) = rises else { return false };
-        if ailing.lies(h.by) || !identity::alive(engine, &direct::actor(h.by)) {
+        let Some((dt, _)) = stands.get(h.by).copied().flatten() else {
+            h.cancel(folk, engine, control, together);
             return false;
+        };
+        let Some(d) = ailing.down(h.of).filter(|d| !d.gone) else {
+            h.cancel(folk, engine, control, together);
+            return false;
+        };
+        if ailing.lies(h.by) || !alive(engine, h.by) || !alive(engine, h.of) {
+            h.cancel(folk, engine, control, together);
+            return false;
+        }
+        let case = &mut ailing.cases[h.of];
+        let injury = case.now.fall != FallState::Clear;
+        if injury && (h.transport.is_some() || (!h.done && h.beside.is_some())) {
+            case.until = case.until.max(d.age + WAKES);
+        }
+        if h.transport.is_some() {
+            let mut dispatch = Dispatch {
+                folk,
+                engine,
+                control,
+                together,
+                chats,
+                talk,
+                me,
+            };
+            if !dispatch.travel(h, dt) {
+                h.cancel(folk, engine, control, together);
+                case.until = d.age + WAKES;
+                h.transport = None;
+            }
+            return true;
         }
         let Some(at) = place(engine, h.by) else {
             return false;
@@ -646,6 +753,7 @@ fn helpers(
             h.walked += dt;
             if h.by == me || !folk.seeking(h.by) || h.walked > COMES || d.up.is_some_and(|t| t > 4.)
             {
+                h.cancel(folk, engine, control, together);
                 return false;
             }
             if hail::metres(at, h.goal) < THERE {
@@ -662,10 +770,28 @@ fn helpers(
             folk.take(engine, h.by);
         }
         if !h.done && *beside > TENDS {
+            if injury && !reachable(control, engine, h.by, h.of) {
+                return false;
+            }
             h.done = true;
             let (by, of) = (folk.mind(h.by).clone(), folk.mind(h.of).clone());
-            folk.society.tend(&by, &of);
-            let case = &mut ailing.cases[h.of];
+            if folk.society.tend(&by, &of) {
+                folk.mirror(engine, h.of);
+                if injury && case.now.fracture > 0. && h.by != me {
+                    let mut dispatch = Dispatch {
+                        folk,
+                        engine,
+                        control,
+                        together,
+                        chats,
+                        talk,
+                        me,
+                    };
+                    if dispatch.start(h, at) {
+                        return true;
+                    }
+                }
+            }
             case.until = case.until.min(d.age + WAKES);
         }
         // They see them on their feet.
@@ -675,12 +801,31 @@ fn helpers(
 
     for (of, them) in stands.iter().enumerate() {
         let lies = |d: Down| !d.gone && d.up.is_none() && d.age > d.lands() + SEES;
-        let calls = ailing.cases[of].down.is_some_and(lies);
-        if !calls || ailing.dying(of) || ailing.help.iter().any(|h| h.of == of) {
+        let Some(down) = ailing.cases[of].down.filter(|d| lies(*d)) else {
+            continue;
+        };
+        if ailing.dying(of) || ailing.help.iter().any(|h| h.of == of) {
+            continue;
+        }
+        // Scan for volunteers at most once per world tick per patient.
+        let upstairs = control.upstairs(of);
+        if ailing.cases[of].searched.replace(engine.tick()) == Some(engine.tick()) {
             continue;
         }
         let Some(to) = place(engine, of) else {
             continue;
+        };
+        let injury = ailing.condition(of).fall != FallState::Clear;
+        let blocked = ailing.cases[of]
+            .blocked
+            .filter(|(_, until)| *until > down.age);
+        let available = |i| folk.free(i) || injury && rescue::companion(folk, i);
+        let same_floor = |i| {
+            if upstairs {
+                reachable(control, engine, i, of)
+            } else {
+                !control.upstairs(i)
+            }
         };
         let able = |i: &usize| {
             let i = *i;
@@ -688,15 +833,28 @@ fn helpers(
             i != of
                 && i != me
                 && !own
+                && blocked.is_none_or(|(failed, _)| i != failed)
+                && same_floor(i)
+                && stands[i].is_some()
+                && !folk.minor(i)
+                && !ailing.condition(i).faint
+                && (!injury || ailing.condition(i).fracture == 0.)
                 && !ailing.busy(i)
                 && !together.busy(i)
                 && !chats.holds(i)
-                && folk.free(i)
-                && identity::alive(engine, &direct::actor(i))
+                && available(i)
+                && alive(engine, i)
         };
         let comes = (0..roster::len()).filter(able).filter_map(|i| {
             let far = hail::metres(place(engine, i)?, to);
-            let near = heart(folk, i, of)?;
+            if far >= KNOWS {
+                return None;
+            }
+            let near = if injury && rescue::companion(folk, i) {
+                1.
+            } else {
+                heart(folk, i, of)?
+            };
             (far < between([HEARS, KNOWS], near)).then_some((i, near - 0.02 * far))
         });
         let Some((by, _)) = comes.max_by(|a, b| a.1.total_cmp(&b.1)) else {
@@ -708,14 +866,36 @@ fn helpers(
         let Some((_, them)) = them else {
             continue;
         };
-        let side = beside(control, them, from);
-        let goal = side.unwrap_or_else(|| hail::beside(area, to, from));
-        let over = [them.at, them.eyes].map(|p| control.point(p));
-        if folk.seek_past(engine, area, by, goal, over) {
-            folk.hasten(by);
+        // Upstairs aid is given in place, using the actual floor's
+        // obstacles. Ground routes cannot be used to climb between rooms.
+        let goal = if upstairs {
+            from
+        } else {
+            beside(control, them, from)
+                .filter(|p| rescue::in_reach(area, *p, to))
+                .unwrap_or_else(|| hail::beside(area, to, from))
+        };
+        let here = hail::metres(from, goal) < THERE;
+        let sent = if !upstairs && !rescue::in_reach(area, goal, to) {
+            false
+        } else if here {
+            folk.take(engine, by);
+            true
+        } else if injury {
+            // A fall can be fatal. Only commit a helper if the ground
+            // route is open. Keep the route and the old patrol together.
+            folk.bolt(engine, area, by, goal)
+        } else {
+            let over = [them.at, them.eyes].map(|p| control.point(p));
+            folk.seek_past(engine, area, by, goal, over)
+        };
+        if sent {
+            if !injury {
+                folk.hasten(by);
+            }
             let name = roster::name;
             info!("body: {} goes to help {}", name(by), name(of));
-            if of == me && talk.notice.is_none() {
+            if of == me && !here && talk.notice.is_none() {
                 talk.notice = Some((format!("{} berlari ke arahmu", name(by)), -1.));
             }
             ailing.help.push(Help {
@@ -723,9 +903,12 @@ fn helpers(
                 of,
                 goal,
                 walked: 0.,
-                beside: None,
+                beside: here.then_some(0.),
                 done: false,
+                transport: None,
             });
+        } else {
+            ailing.cases[of].blocked = Some((by, down.age + TENDS));
         }
     }
 }

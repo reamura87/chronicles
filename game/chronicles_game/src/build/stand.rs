@@ -148,9 +148,9 @@ pub(super) fn sync_ghost(
             mesh.0 = if g.roof { roof.clone() } else { walls.clone() };
         }
     }
-    let at = planner.open.then(|| {
+    let at = (planner.open && !planner.board.active).then(|| {
         let o = control.local(planner.draft.origin);
-        Vec3::new(o.x, anchor_ground_y(&planner.draft, &control), o.y)
+        Vec3::new(o.x, planner.base(&control), o.y)
     });
     let roofless = planner.roofless;
     for (_, g, _, _, mut place, mut vis) in &mut ghost {
@@ -159,41 +159,71 @@ pub(super) fn sync_ghost(
         } else {
             Visibility::Visible
         });
-        if let Some(at) = at
-            && place.translation != at
-        {
-            place.translation = at;
+        if let Some(at) = at {
+            place.set_if_neq(placed(&planner.draft, at));
         }
     }
-    if !planner.open || !planner.ghost_dirty || job.0.is_some() {
+    if !planner.open || planner.board.active || !planner.ghost_dirty || job.0.is_some() {
         return;
     }
     planner.ghost_dirty = false;
-    let good = site_free(&planner.draft, &control, &village, planner.editing).is_ok();
+    // A pointer preview does not move the committed footprint. Dragging
+    // the site is the exception. Staking always checks the land again.
+    let good = if planner.tool == Tool::Move && planner.from.is_some() {
+        site_free(&planner.draft, &control, &village, planner.editing).is_ok()
+    } else {
+        planner.plot_clear
+    };
     for (_, _, _, mut mat, ..) in &mut ghost {
         let want = if good { &mats.plan } else { &mats.refused };
         if mat.0 != *want {
             mat.0 = want.clone();
         }
     }
-    let base = anchor_ground_y(&planner.draft, &control);
+    let base = planner.base(&control);
     let bp = planner.shown();
-    let land = land_of(&bp, &control, base);
-    job.0 = Some(
-        AsyncComputeTaskPool::get().spawn(async move { mesh::raise(&bp, &land, 1., false, true) }),
-    );
+    let level = planner.level;
+    let cut = roofless && !bp.upper.is_empty();
+    let land = if cut && level > 0 {
+        Land::flat()
+    } else {
+        land_of(&bp, &control, base)
+    };
+    job.0 = Some(AsyncComputeTaskPool::get().spawn(async move {
+        if cut {
+            mesh::cutaway(&bp, &land, level)
+        } else {
+            mesh::raise(&bp, &land, 1., false, true)
+        }
+    }));
 }
 
 pub(super) fn land_of(bp: &Blueprint, control: &direct::Control, base: f32) -> Land {
     let origin = IVec2::new(bp.origin.x.div_euclid(10), bp.origin.z.div_euclid(10));
+    let basis = axis(bp);
+    let side = bp
+        .projected_cells()
+        .map(|&(x, z)| i32::from(x.max(z)) + 1)
+        .max()
+        .unwrap_or(1);
     if !planet::home(origin.x, origin.y) {
-        return Land::new(|x, z| {
-            let g = origin + Vec2::new(x, z).round().as_ivec2();
+        let offset = Vec2::new(
+            scene_units(bp.origin.x.rem_euclid(10)),
+            scene_units(bp.origin.z.rem_euclid(10)),
+        );
+        return Land::sample(side, |x, z| {
+            let g = origin
+                + (offset + basis.rotate(super::shape(bp, Vec2::new(x, z))))
+                    .round()
+                    .as_ivec2();
             control.surface(g).site.bed - base
         });
     }
     let o = (scene_units(bp.origin.x), scene_units(bp.origin.z));
-    Land::new(|x, z| control.earth.height(o.0 + x, o.1 + z) - base)
+    Land::sample(side, |x, z| {
+        let q = basis.rotate(super::shape(bp, Vec2::new(x, z)));
+        control.earth.height(o.0 + q.x, o.1 + q.y) - base
+    })
 }
 
 /// Where people look from, near enough.
@@ -201,13 +231,16 @@ fn eye(
     session: &SimulationSession,
     player: &market::Player,
     rig: Option<&CameraRig>,
+    control: &direct::Control,
+    flight: Option<Vec3>,
 ) -> (Option<GroundPoint>, Vec2) {
     let at = session
         .0
         .world()
         .spatial_state(&direct::actor(player.index))
         .map(|s| s.position());
-    let focus = at.map_or_else(
+    // Keep physical occupancy on the actor, and visual range on the lens.
+    let focus = flight.map(|eye| control.point(eye)).or(at).map_or_else(
         || rig.map_or(Vec2::ZERO, |r| Vec2::new(r.target.x, r.target.z)),
         |p| Vec2::new(scene_units(p.x), scene_units(p.z)),
     );
@@ -224,7 +257,7 @@ fn middle(bp: &Blueprint) -> Vec2 {
                 f32::from(z0) + f32::from(z1) + 1.,
             ) * 0.5
         });
-    o + half
+    o + axis(bp).rotate(super::shape(bp, half))
 }
 
 /// Put up, renew and take down the meshes of the village.
@@ -236,6 +269,7 @@ pub(super) fn sync_visuals(
     session: Res<SimulationSession>,
     player: Res<market::Player>,
     rig: Option<Res<CameraRig>>,
+    view: Option<Res<viewpoint::View>>,
     mats: Option<Res<Materials>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut places: Query<&mut Transform>,
@@ -249,21 +283,32 @@ pub(super) fn sync_visuals(
     let all = std::mem::take(&mut village.visuals_dirty);
     let stale = std::mem::take(&mut village.stale);
     let ledger = &village.ledger;
+    let flight = view.as_deref().and_then(viewpoint::View::flight_eye);
+    let control = viewpoint::View::render_land(view.as_deref(), &control);
+    let (_, focus) = eye(&session, &player, rig.as_deref(), control, flight);
+    let resident = |bp: &Blueprint| {
+        control.area.bounds.contains(bp.origin)
+            || Vec2::new(scene_units(bp.origin.x), scene_units(bp.origin.z))
+                .distance_squared(focus) <= (country::FAR as f32).powi(2)
+    };
     village.visuals.retain(|id, slot| {
-        let keep = !all && !stale.contains(id) && ledger.buildings.contains_key(id);
+        let keep = !all && !stale.contains(id)
+            && ledger.buildings.get(id).is_some_and(|b| resident(&b.blueprint));
         if !keep {
             commands.entity(slot.root).despawn();
         }
         keep
     });
-    let (_, focus) = eye(&session, &player, rig.as_deref());
     let many = village.ledger.buildings.len() >= MANY;
     for (&id, record) in &village.ledger.buildings {
         let bp = &record.blueprint;
+        if !resident(bp) {
+            continue;
+        }
         let slot = village
             .visuals
             .entry(id)
-            .or_insert_with(|| put_up(&mut commands, &mut meshes, &mats, bp, &control));
+            .or_insert_with(|| put_up(&mut commands, &mut meshes, &mats, bp, control));
         // The origin of the world moves with the player.
         let at = control.local(bp.origin);
         if let Ok(mut t) = places.get_mut(slot.root)
@@ -282,8 +327,11 @@ pub(super) fn sync_visuals(
         if let Some(made) = slot.job.as_mut().and_then(|t| block_on(poll_once(t))) {
             slot.job = None;
             slot.shown = Some(made.look);
-            let mut hang = |e: Entity, m: Mesh| {
+            let mut hang = |e: Entity, mut m: Mesh| {
                 if let Ok(mut shape) = shapes.get_mut(e) {
+                    // The blueprint owns all later edits. Damage and LOD
+                    // changes replace these meshes rather than reading them.
+                    m.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
                     shape.0 = meshes.add(m);
                 }
             };
@@ -302,6 +350,7 @@ pub(super) fn sync_visuals(
             }
         }
         let far = middle(bp).distance(focus);
+        let far = flight.map_or(far, |eye| far.hypot(eye.y - slot.base_y));
         let had = slot.shown.map_or(0, |s| s.1);
         let [near, near_off, mid, mid_off] = if many {
             TOWN
@@ -320,7 +369,7 @@ pub(super) fn sync_visuals(
         };
         let look = (step, level);
         if slot.job.is_none() && slot.shown != Some(look) {
-            let land = land_of(bp, &control, slot.base_y);
+            let land = land_of(bp, control, slot.base_y);
             let bp = bp.clone();
             slot.job = Some(AsyncComputeTaskPool::get().spawn(async move {
                 let now = if step == 120 {
@@ -354,7 +403,10 @@ fn put_up(
     let empty = meshes.add(kit::Kit::new(1., false, false).mesh());
     let style = style_for(bp.era, bp.culture);
     let root = commands
-        .spawn((Transform::from_xyz(at.x, base_y, at.y), Visibility::Visible))
+        .spawn((
+            placed(bp, Vec3::new(at.x, base_y, at.y)),
+            Visibility::Visible,
+        ))
         .id();
     let mut part = |material: &Handle<Masonry>| {
         commands
@@ -387,6 +439,8 @@ fn put_up(
         .into_iter()
         .take(3)
         .map(|(at, fire)| {
+            let [x, z] = bp.plan_point(at.x, at.z);
+            let at = Vec3::new(x, at.y, z);
             let light = PointLight {
                 color: Color::srgb(1.0, 0.70, 0.40),
                 intensity: 0.0,
@@ -496,7 +550,9 @@ pub(super) fn tend(
         }
         return;
     }
-    let (at, focus) = eye(&session, &player, rig.as_deref());
+    let flight = view.as_deref().and_then(viewpoint::View::flight_eye);
+    let land = viewpoint::View::render_land(view.as_deref(), &control);
+    let (at, focus) = eye(&session, &player, rig.as_deref(), land, flight);
     let inside = at.and_then(|p| {
         village
             .ledger
@@ -510,9 +566,13 @@ pub(super) fn tend(
     if village.player_inside != inside {
         village.player_inside = inside;
     }
-    let reach = settings
-        .as_deref()
-        .map_or(f32::INFINITY, |s| s.render_distance + 24.0);
+    let reach = if flight.is_some() {
+        country::FAR as f32
+    } else {
+        settings
+            .as_deref()
+            .map_or(f32::INFINITY, |s| s.render_distance + 24.0)
+    };
     let cull = view.as_deref().and_then(|v| {
         camera
             .single()
@@ -536,8 +596,10 @@ pub(super) fn tend(
         };
         let mid = middle(&rec.blueprint);
         let far = mid.distance(focus);
-        let mine = inside == Some(id);
-        let behind = !mine && cull.is_some_and(|c| c.behind(mid, 16.0));
+        let mine = flight.is_none() && inside == Some(id);
+        let local_mid = land.local(rec.blueprint.origin)
+            + (mid - Vec2::new(scene_units(rec.blueprint.origin.x), scene_units(rec.blueprint.origin.z)));
+        let behind = !mine && cull.is_some_and(|c| c.behind(local_mid, 16.0));
         show(slot.root, far <= reach && !behind, Visibility::Visible);
         let rooms = slot.rooms.as_ref().is_some_and(|r| !r.parts.is_empty());
         let off = mine && (rooms || !cinema.as_deref().is_some_and(|c| c.on));

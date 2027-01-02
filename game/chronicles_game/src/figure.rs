@@ -285,9 +285,11 @@ use body_motion::{Body,Place,Travel,Wool};
 /// afterwards. Bevy tells its own renderer so a frame too late, and for that
 /// frame somebody could be drawn with the body of another. This tells it in
 /// the frame it happens.
-pub(super) fn announce(mut events:EventReader<AssetEvent<Mesh>>,mut drawn:Query<&mut Mesh3d>) {
-    let changed:std::collections::HashSet<AssetId<Mesh>>=events.read()
-        .filter_map(|e|match e {AssetEvent::Modified {id}=>Some(*id),_=>None}).collect();
+pub(super) fn announce(mut events:EventReader<AssetEvent<Mesh>>,mut drawn:Query<&mut Mesh3d>,
+    mut changed:Local<bevy::platform::collections::HashSet<AssetId<Mesh>>>) {
+    changed.clear();
+    changed.extend(events.read()
+        .filter_map(|e|match e {AssetEvent::Modified {id}=>Some(*id),_=>None}));
     if changed.is_empty() {return;}
     for mut mesh in &mut drawn {
         if changed.contains(&mesh.id()) {mesh.set_changed();}
@@ -1290,9 +1292,17 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         let [Some(a),Some(b)]=pair.who().map(|i|crowd[i]) else {continue};
         if let Ok([mut a,mut b])=roots.get_many_mut([a,b]) {stride::both(pair,[&mut a.2,&mut b.2],&others);}
     }
-    for (_,mut t,mut pose,resident) in &mut roots {
+    // Everyone now has a route based on the same snapshot of the crowd.
+    // The independent bodies can solve in parallel, then the joined pairs
+    // still advance together with their original contact constraints.
+    let together=&*together;
+    let tick=*frame;
+    let advance=|(_,mut t,mut pose,resident):(Entity,Mut<Transform>,Mut<Pose>,&ResidentVisual)| {
         let who=known(&resident.0);
         let direction=pose.direction;
+        let gallery=who.and_then(|i|folk.as_deref()?.escort.underground(i));
+        let walker=who.and_then(|i|motor.as_deref()?.walker(i));
+        let drop=walker.and_then(build::aloft::Aloft::descent).filter(|_|!editor.open && direction.down.is_none());
         let mut s=pose.stride;
         let borne=who.and_then(|i|together.role(i))==Some(talk::Role::Borne);
         let mount=motor.as_ref().and_then(|c|c.rides).filter(|_|me.as_ref()==Some(&resident.0));
@@ -1320,13 +1330,15 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
             s.place=Place {root:t.translation,facing:th.facing,scale:pose.profile.scale()};
         } else {
             let stand=pose.at();
-            s.afloat=afloat(stand);
-            s.flat=s.afloat || view.portrait();
-            s.level=own(me.as_ref()==Some(&resident.0),stand.x,stand.z).unwrap_or(s.position.y)+if s.afloat {0.09} else {0.};
+            s.afloat=walker.is_none() && gallery.is_none() && afloat(stand);
+            s.flat=s.afloat || view.portrait() || gallery.is_some() || drop.is_some();
+            s.level=gallery.zip(motor.as_deref()).map(|(v,c)|c.cavern(v,stand.x,stand.z).0)
+                .or_else(||walker.and_then(|a|a.floor_at(stand.xz()+motor.as_deref()?.origin.as_vec2())))
+                .or_else(||own(me.as_ref()==Some(&resident.0),stand.x,stand.z)).unwrap_or(s.position.y)+if s.afloat {0.09} else {0.};
             t.translation=stand.with_y(s.level);
             t.rotation=Quat::from_rotation_y(pose.facing);
             s.place=Place {root:t.translation,facing:pose.facing,scale:pose.profile.scale()};
-            if s.jumped || s.afloat || borne {s.travel=Travel::Carried;}
+            if s.jumped || s.afloat || borne || drop.is_some() {s.travel=Travel::Carried;}
         }
         let stride=view.study();
         if let Some(phase)=stride {
@@ -1366,6 +1378,14 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
                 goal.press=goal.press.max(0.28*shiver);
                 goal.chin=goal.chin.max(0.18*shiver);
             }
+        }
+        if let Some((air,recovery))=drop {
+            let reach=(air*2.).min(1.)*(1.-recovery);
+            goal.smile*=1.-reach;
+            goal.open=goal.open.max(0.48*reach);
+            goal.inner=goal.inner.max(0.65*reach);
+            goal.lids=goal.lids.max(0.72*reach*(1.-air*air));
+            goal.squint=goal.squint.max((std::f32::consts::PI*recovery).sin());
         }
         // Speech parts the lips over whatever the mood holds.
         goal.open=goal.open.max(direction.speech);
@@ -1410,27 +1430,34 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         };
         (s.eased,s.gaze)=(eased,gaze);
         pose.stride=s;
-        if who.is_some_and(|i|together.joined(i)) {continue;}
+        if who.is_some_and(|i|together.joined(i)) {return;}
         // Culled far / behind-camera NPCs skip articulated IK/body simulation on CPU;
         // mid and far NPCs stagger IK updates across frames while keeping smooth elapsed time.
         if pose.lod>=3 {
             pose.lod_dt=0.;
-            continue;
+            return;
         }
         let slot = who.unwrap_or(0) as u32;
         let run_ik = editor.open || pose.direction.awake || match pose.lod {
             0 => true,
-            1 => (*frame + slot) % 2 == 0,
-            _ => (*frame + slot) % 3 == 0,
+            1 => tick.wrapping_add(slot) % 2 == 0,
+            _ => tick.wrapping_add(slot) % 3 == 0,
         };
         if !run_ik {
             pose.lod_dt += s.passed;
-            continue;
+            return;
         }
         let step_dt = s.passed + std::mem::take(&mut pose.lod_dt);
         let mine=me.as_ref()==Some(&resident.0);
-        let ground=|x:f32,z:f32| own(mine,x,z).filter(|_|!s.flat).unwrap_or(s.level);
+        let ground=|x:f32,z:f32| if s.flat {s.level} else if let (Some(a),Some(c))=(walker,motor.as_deref()){
+            a.floor_at(Vec2::new(x,z)+c.origin.as_vec2()).unwrap_or(s.level)
+        }else{own(mine,x,z).unwrap_or(s.level)};
         pose.landing=pose.body.step(s.place,s.travel,step_dt,&s.ask,&ground).filter(|_|!editor.open && !s.afloat);
+        if let Some((air,recovery))=drop{
+            let b=&mut pose.body.person.body;
+            b.joints=chronicles_motion::fall::brace(&b.skeleton,&b.pose,air,recovery);
+            pose.landing=None;
+        }
         let lies=s.ask.down.is_some();
         if let Some(by)=pose.body.rose.take() {
             // They got up a step away. From now on that is where they stand.
@@ -1445,13 +1472,19 @@ pub(super) fn animate(motor:Option<Res<direct::Control>>,editor:Res<studio::Edit
         if lies || pose.slip!=Vec3::ZERO {
             pose.slip=if !lies && gap.length()<0.002 {Vec3::ZERO} else {pose.slip+gap*(1.-(-1.6*wall).exp())};
         }
+    };
+    // The test harness isolates world seeds and rosters on the test thread.
+    if count<=1 || cfg!(test) {
+        roots.iter_mut().for_each(advance);
+    } else {
+        roots.par_iter_mut().for_each(advance);
     }
     for pair in together.pairs.iter().filter(|p|p.begun()) {
         let [Some(a),Some(b)]=pair.who().map(|i|crowd[i]) else {continue};
         let Ok([mut a,mut b])=roots.get_many_mut([a,b]) else {continue};
         let (a,b)=(&mut *a.2,&mut *b.2);
         let [s,o]=[a.stride,b.stride];
-        let ground=|x:f32,z:f32| height(x,z).filter(|_|!s.flat).unwrap_or(s.level);
+        let ground=|x:f32,z:f32| if s.flat {s.level} else {height(x,z).unwrap_or(s.level)};
         [a.landing,b.landing]=Body::both([&mut a.body,&mut b.body],[s.place,o.place],[s.travel,o.travel],s.passed,
             [&s.ask,&o.ask],(&pair.common,&pair.plan),&ground);
     }

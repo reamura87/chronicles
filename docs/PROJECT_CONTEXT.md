@@ -562,6 +562,10 @@ The local valley samples 16 climate regions, with existing bank, ridge, grass an
 
 The playable bounds are now ±128 metres. The saved 81 × 81 water grid covers only the original valley. Procedural regional water is rendered and blocks travel outside the valley without joining its closed water budget. Climate sampling uses the immutable relief. F10 cycles scenic camera locations, Esc or movement returns to the player. Keep the established taiga pine and spruce silhouette. Broadleaf crowns use a single closed, seed-deformed surface per tree.
 
+Ctrl+F10 toggles the outdoor debug camera in direct play. It moves the rendering focus for terrain, buildings, water and atmosphere. Player coordinates, the floating origin and the observer's travel history remain tied to the simulation. A rapid horizontal flight follows the mountain grid with a small patch of detailed terrain surrounded by the stitched vista. Releasing the controls restores the configured detail.
+
+M, / and the Peta button open the player's travel map during ordinary play. In debug flight they instead open the full atlas of the active seed. Its north-up relief uses the same projection as World Creation. The atlas caches one background and one marker layer. Zooming keeps the point under the cursor fixed. A left click on a marker resolves the chosen town's generated centre on a worker. Right clicks bypass markers. Only rendering uses the detached origin after a distant jump. Esc closes the atlas or cancels a pending jump, then a second Esc returns the camera to the player.
+
 ### Stage 32.10 — Weathering and vegetation detail
 
 Regional relief is weathered once during generation. Keep the original valley hydrology and pre-erosion resource IDs stable. One continuous crown supports individual folded leaves at close range. Keep pine and spruce whorls. The animated foliage material uses an in-memory WGSL vertex shader in breeze.rs. No external scene or shader asset is required.
@@ -878,6 +882,231 @@ Owner request: talk with NPCs inside the game, with a calm, good-looking and ver
 
 No key reaches the game while a conversation is open, so typing never walks, saves or switches resident.
 
+**Village planning.** On the surface in ordinary building mode, `B` opens the
+house plan and `V` switches between the house and village layers. The two
+drafts and their undo histories stay separate. Closing with `B` discards the
+unapplied village sketch. The village layer uses a movable 40 × 40 m window.
+Arrows shift the window by a grid step along the world axes. `G` cycles
+1, 2 and 5 m. `R` and `Shift+R` turn the grid by 15° in opposite directions.
+`T` aligns it to the connected road under or near the cursor. Point at one
+branch a few metres away from an ambiguous crossroads. `Home` returns to 0°.
+Turning changes future strokes. Already painted cells keep their world positions.
+WASD, right drag and the wheel control the camera.
+Left drag paints, a right click clears, `Ctrl+Z` and `Ctrl+Y` undo and redo.
+`Esc` returns to the house. `Enter` applies the whole village sketch.
+
+- Choose **Jalan kontur** or press `C` to switch between contour and straight
+  roads. Shift-click a steering point before dragging the two endpoints.
+  Right-click cancels the pending point. The search stays within the grid,
+  checks the entire width and favours shorter routes with less climbing.
+  A quadratic through the steering point guides equal-cost alternatives.
+  If the road cannot fit, the cursor turns red and the sketch stays intact.
+- Houses and stores keep the survey frame used to paint their lot. Paint
+  connected strokes in the same frame for an L or U. The planner retains
+  connected wings and courtyards even after rotation. A rotated floor bay
+  needs clearance on every world tile it touches. All touched terrain
+  tiles must fit the site's 1.6 m relief allowance,
+  with room for at least a 2 × 2 m interior. The preview shows unused land.
+  The planner cuts 2 m alleys across oversized blocks. Each building fits
+  the 20 × 20 m editor. Road-facing entrances,
+  rooms and furnishings use the current era and culture. Plans enter the
+  ordinary construction queue. Stand beside a staked plan and press `B`
+  to revise rooms or fixtures. Supply it yourself or order **Bangun desa**.
+- Draw the road first and paint up to it. For gradual tapers or bends
+  with at least 2 m of overlap between rows, the blueprint stores both
+  frontage edges in decimetres. Chords stay inside the reserved tiles.
+  Corners, steep changes and gaps retain the actual footprint. The editor
+  projects local bays onto the frontage and reverses that projection for
+  picking and shelter. Older plans without a frontage keep their old shape.
+- A flood from the entrance and distant usable areas assigns connected
+  rooms by walking distance. Furniture leaves thresholds and narrow links
+  free. Enclosed wings share one roof surface based on distance from
+  exposed edges, including the edges of a courtyard. Roof construction
+  and splitting long faces at bends happen when generating the meshes.
+- In the house editor, `F` or **Ikuti jalan** aligns the front door with a
+  nearby street. The arrows beside the angle rotate the entire plan by 15°
+  around its footprint centre. `R` and `Shift+R` do the same unless a fixture
+  tool is selected, in which case `R` turns the fixture. `T` toggles the roof.
+  The saved blueprint holds a whole-degree bearing, defaulting to 0° for old
+  saves. Walls, roofs, fixtures and cursor picks use the local grid. Ground
+  heights and shelter use spatial buckets. Construction changes compile wall
+  and furniture obstacles into world decimetre spans with gaps through doors.
+- The house editor supports four storeys including the ground floor.
+  `Ctrl+PageUp` adds a hall above the indoor footprint. `PageUp` and
+  `PageDown` select a floor in cutaway. `Ctrl+PageDown` removes the selected
+  top floor. Undo and redo restore the selected floor with its plan.
+  Leave four clear cells along a wall and a clear cell beside each end
+  for the automatic stair. Tents, sacred buildings and Paleolithic
+  shelters stay outside this editor feature.
+- Click the stair icons or use `J` to cycle the manual stair shapes.
+  `R` rotates the ascent and `M` mirrors the bend. Click the bottom
+  tread to edit the flight going up from the selected floor. On the top
+  floor this edits the last incoming flight. Straight stairs take four
+  cells. L stairs take five cells and U stairs take six, including the
+  landing. Leave both approaches clear and a route between the flights.
+  Each floor has an opening for the incoming flight. Only the outgoing
+  flight determines the opening in the ceiling. Old saves share one
+  flight until edited. Adding a floor repeats the last flight.
+- Select **Balkon** upstairs to paint an open terrace using porch cells.
+  The editor looks for a clear door location when drawing or trimming a
+  terrace. An existing entrance is preserved. Manually closing the last
+  door requires adding a new door or arch before staking the plan.
+  The outer edge receives rails. Press `G` to toggle a rail or drag in
+  a straight line. The first edge sets the state of the whole stroke.
+  Railings between terrace cells can divide a balcony. Keep an open
+  route to all parts of the terrace. The same tool removes and restores
+  individual guards around the incoming stairwell. It leaves the normal
+  stair approaches and the divider in a U turn alone.
+  Room strokes upstairs can also extend the enclosed floor. The plan
+  records support permission on that floor. The game derives the posts
+  from the corners of each projection down to the nearest roof, terrace
+  or ground. The union of all floors reserves the land, including when
+  the plan is rotated. Erasing the extension removes its support posts.
+  Press `P` to toggle a post at a free corner on the floor being supported.
+  A removed automatic post needs a bearing one grid edge away. Add the
+  replacement first. Caps show the selected floor's supports in cutaway.
+  `Ctrl+P` restores automatic supports and railings on this floor.
+  Shorten the upper outline to leave a roof over a lower wing.
+- An unguarded edge is walkable. The player and residents upstairs fall
+  to the first tread, lower floor or terrain under the crossing. The
+  vertical trajectory uses game gravity and pauses with gameplay. A drop
+  through one normal riser is harmless. Beyond that, fall wound depth
+  increases linearly with drop height up to the height of three storeys.
+  Only the first contact applies a leg wound. Deep impacts at or above
+  `BodyRules::blow` fracture the leg and apply whole-body shock. Remaining
+  vigour determines collapse and critical injury using the ordinary faint
+  and deadly thresholds. At the default settings a healthy two-storey drop
+  can cause unconsciousness and a full three-storey drop is critical.
+  Contact and injury are independent of camera distance and animation LOD.
+  Companions and following soldiers use stair landings and share cached
+  walking areas with the player. Saves store actor and building IDs,
+  floor height and pending falls. Loading rebuilds collision geometry.
+  Saves without this data still start on the ground floor.
+- Explicit upper plans store their own walls, cells and furnishings.
+  Undo snapshots share unchanged upper plans. Legacy generated towns
+  keep their original 10 m rotation frame and procedural upper rooms.
+  Street meshes omit upper furnishings. Entering the house generates
+  the detailed floors and per-floor walking obstacles. Contiguous planks
+  and ceiling beams share a span up to the next opening.
+- Roads join the walking network. Walls and gates spend carried materials
+  immediately. **Gerbang** places an open gate. Clicking it again changes
+  between open (yellow) and closed (red) without a second material charge.
+  Closed gates and walls block movement. Clear the site before construction.
+- **Ladang** reserves beds within 36 m of the **Bertani** order. **Kandang**
+  reserves a level 5 × 5 m yard within 36 m of the store origin. Use
+  **Beternak** near a finished store to have a keeper build the fence.
+  Leave working space beside buildings. Workers continue tending existing
+  beds and herds. They select designated sites for new work when available.
+- **Gali** and **Timbun** share the valley's earthworks and soil balance.
+  Each pass moves a vertex by 25 cm, up to 3 m from its original grade.
+  A ditch needs water from the terrain or weather. A wet bank up to 25 cm
+  below a neighbouring bed supplies the remaining infiltration allowance.
+  Clearing an unused field releases retained water. Active beds, pastures
+  and foundations are protected.
+
+`chronicles_build::district` turns a sketch into ordinary blueprints and a
+sparse ground ledger. The ledger defaults to empty on older saves. The
+client rebuilds collision and road data on load. Road edges use adjoining cells
+across chunk boundaries to round bends. The underlying grass exclusion mask
+persists, and the extra road surface mask is derived on load. Routing reuses
+height samples and search buffers while dragging. The overlay redraws the
+current stroke separately from the plan. Permanent geometry is batched in
+16 m chunks near the player.
+
+**Followers in procedural worlds.** In towns and in the wilderness, press
+`Enter` within talking distance and select **Rekrut** or type “Mau bergabung
+denganku?” The invitation goes to the current speaker. An adult can decline
+because of a bad relationship, service in the town watch, captivity, illness,
+a delivery or a trip. Followers keep their existing identity, family and
+belongings. The fixed casts and the solo first-night scenario stay unchanged.
+
+Outside town, `Ctrl+8` spends one wood on a campfire. When a new fire has an
+open, dry seat, a previously unseen adult from the world's population can
+appear there. The ordinary local population limit applies. Refuelling the
+fire leaves its visitor unchanged. The traveller joins only after a conversation.
+
+| Indonesian control | English control | Effect |
+|---|---|---|
+| Rekrut | Recruit | Invite a new follower. |
+| Bantu membangun | Build together | Help at the nearest supplied plan within 9 m of the player. Use `B` to plan, `Enter` to stake and `E` to deliver. Each builder at the edge contributes one more worker's time. Material costs and site clearance still apply. |
+| Tebang pohon | Fell trees | Find mature trees near the order point and bring back wood. |
+| Tambang batu | Mine stone | Work surface boulders for building stone. |
+| Tambang mineral | Mine cave ore | Give this order above ground within 36 m of a cave mouth. The miner enters, follows galleries and ramps, works one unclaimed seam, then returns through the entrance with the ore. |
+| Kumpulkan makanan | Gather food | Pick wild fruit where the habitat allows and carry a serving back. |
+| Bertani | Farm crops | Work up to 20 beds near the order. Till, sow grain or cabbage, weed, water and reap. Sow beans to restore spent soil. |
+| Beternak | Raise livestock | Build a pen from stored wood or branches, bring fibre, rear chicks and kids, and deliver eggs and milk to the nearest store. |
+| Bangun desa | Build a village | Gather materials and work through unfinished plans within 36 m of the order point. With no plans, stake one cottage with a storage room. Surface plots can be outside the valley. Leave cave entrances, existing buildings, trees and rocks clear. Avoid water, lava and plots with over 1.6 m of relief. |
+| Jadi prajurit | Serve as soldier | Carry a service blade and help against active bandits and invading soldiers nearby. This grants no town rank or wages. |
+| Patroli desa | Patrol here | Walk a circuit around the order point, skip blocked stops and resume after combat. |
+| Jaga desa | Guard here | Hold the order point, respond to nearby threats and return to the post. |
+| Ikuti aku | Follow | Return to travelling together between tasks. |
+| Lepas pengikut | Dismiss | Leave the company and resume ordinary life. |
+
+`chronicles_sim::company` stores membership and assignments by character ID
+in the world's `Folk` save, including work areas, guard posts and a record of
+the goods collected on duty. Older saves start with an empty company. A worker
+keeps the load until reaching the nearest finished, unscorched player building
+with a Gudang (Storage) room within 768 m of the order point. Without a store,
+wood and stone can go to a nearby plan. Other loads go to the player.
+Builders can fetch just the missing supplies and work through multiple plans.
+Cancelling one does not start an endless cycle of new cottages.
+
+Inside the building or within 1.6 m of it, `Ctrl+E` shows the stock and
+`Ctrl+Shift+E` takes it all. The harvest ledger indexes stock by building
+number. A mineral changes custody on the original extraction record so
+the same seam stays depleted for the player and every worker. Saved miners
+retain their cave level and cargo. They reconstruct a route to the entrance
+before starting another trip.
+
+Orders for farm work use the same 36 m search area, tools, seed inventory,
+soil, crop growth, watering and harvest yields as the existing farm system.
+Distant beds sample their local temperature. Farm and pasture searches share
+the group's staggered search budget. A store supports one starter herd. Its
+first feed reserves a clear 5 × 5 m site for a hen and a doe. A keeper
+fetches wood from that store or collects fallen branches between visits.
+Each of the four sides consumes one wood through the construction ledger.
+The last side adds a shelter and a gate. Old feeding points retain both
+animal IDs and move to a checked site when the first side is installed.
+
+The keeper pays one fibre per two living animals, rounding up. Each paid
+day ends on a visit, so an unattended herd accumulates at most one batch.
+The keeper fetches or cuts fibre for the present herd before expanding.
+A finished yard has space for a rooster, a buck and one female offspring
+of each species in addition to the starter females. The starter males
+join once when both the next ration and a full bundle can be covered.
+A pair must spend a fed cycle together before breeding. With a spare
+bundle to cover the enlarged herd, one egg is withheld for incubation.
+Hatching takes one fed day and kidding takes one grain season (two days).
+Births wait through shortages. Existing young grow for two such stages
+and only females already adult at the start of a cycle produce food.
+An empty trough stops the next cycle without removing livestock.
+
+The simulation saves family progress, construction, feed and the individual
+offspring ordinal. Animal IDs use the building number and the high half of
+the species' ordinal range. A replacement never reuses a casualty ID.
+The local flock shares its meshes and rigs with the yard. Only nearby
+animals are shown, with size interpolated through the current paid day.
+Harvest, eggs and milk are subtotals of food, so collecting all goods or
+serving daily meals cannot count them twice.
+
+At the daily meal, the hungriest NPCs have first claim on the nearest
+operating store within 36 m of their home or assignment. Travelling
+companions use their current position. The player, migrants and residents
+travelling between markets are excluded. A serving goes to a hungry resident
+or someone whose household cannot cover today's meals. The household and
+market schedule skips that mouth for the day. Farm and herd workers forgo
+the abstract earnings of their old jobs. If there is no village supply,
+households follow the existing food and shortage rules.
+
+Orders use the player's position at the time of the conversation. Only the
+player's explicit orders change roles. The client guides movement on world
+ticks with the normal walking cost, collisions and interpolation. The group
+shares one new resource search or site probe and one detour search per tick.
+Miners in the same cave share an incremental route survey. Remote workers
+survey one 16 m resource tile at a time when the player is away. Travelling
+companions wait outside caves. A death removes that follower. The company disbands when
+the leader dies, the player changes character or a new life begins.
+
 **Mind and voice.** `talk.rs` opens a `chronicles_mind::dialogue::Conversation` between the player's mind and the resident's mind in `folk::Folk`.
 
 - Each line is prepared by the mind, then voiced by the bundled local model (`chronicles_voice`).
@@ -1119,7 +1348,11 @@ Owner request, in short: a fully rigged body animated as if by motion capture, w
 
 **Touch** (`dialogue/touch.rs`, `talk/together.rs`). Either side can ask. The mind answers from the bond, custom, onlookers, mood and nature: gladly, willingly, shyly, not now, or no, and a forced touch costs far more than a refused one. Under eighteen there is only a handshake and a *salim*. Kin do not kiss on the lips unless they are married.
 
-**Bodies in the mind** (`chronicles_mind::body`; `BodyRules`). Wounds with a place and a cause, four ailments, vigour, shock and weight. The weather wounds for real, wet and hungry people fall ill, one infects the house, the old are frailer. Somebody who falls below the threshold faints. Care by a relative shortens an illness. Ordinary vigour loss spares the player. Severe environmental hypothermia can still kill them. Residents can die of it, and the engine records the death. The game tells the engine's `HealthCondition` records about each wound and illness.
+**Bodies in the mind** (`chronicles_mind::body`; `BodyRules`). Wounds with a place and a cause, four ailments, vigour, shock and weight. The weather wounds for real, wet and hungry people fall ill, one infects the house, the old are frailer. Somebody who falls below the threshold faints. Care by a relative shortens an illness. Ordinary vigour loss spares the player. Severe environmental hypothermia and untreated critical falls can still kill them. Residents can die of it, and the engine records the death. The game tells the engine's `HealthCondition` records about each wound and illness.
+
+**Rescue after a fall** (`body::FallState`, `talk/ailing/rescue.rs`). A critical fall uses the longest ordinary faint interval (38 simulation seconds) as a rescue window. Fixed world ticks advance it for both player and residents. Saves retain the remaining fraction, stabilization, wounds and world positions. Loading rebuilds the volunteer assignment and poses. A critical victim cannot wake on the ordinary faint timer. First aid by a volunteer or the player stops the countdown, even on a second incident the same day.
+
+Volunteers use the existing hearing and relationship checks, at most once per victim per world tick. Unposted companions and soldiers can help between duties. They keep their place in the party. A failed approach gives another volunteer a turn. Aid on an upper floor requires someone already within reach on that floor. For an unconscious patient with a broken leg, the rescuer reserves an available healer within the existing 60 m local radius. The two-body carry rig lifts the patient before the rescuer starts the route. A healer already within reach can work on site. Both participants must be within reach at handoff. If the route fails the patient keeps the benefit of first aid. Automatic carriers do not climb stairs. Emergency splinting speeds leg recovery without charging coins or treating other conditions. The player cannot sprint until the fracture heals. The normal paid consultation stays available.
 
 **Its director in the game** (`talk/ailing.rs`). Coughs, stabs of pain, the faint, who runs to help, what the player sees and hears of it. Whoever faints falls to a side where there is room, not into a bed or a wall. A helper runs right to their side without stepping over them, and drops to their knees. Everybody else walks round whoever lies there (`pass::skirt`). The condition enters every face: pallor, tired lids, and fear, tears or a blank look by turns.
 
@@ -1145,7 +1378,7 @@ Owner request, in short: a fully rigged body animated as if by motion capture, w
 
 In six villages over six years: 49–55 people living, about one illness each a year (a tenth of them lung fever), ill for 2% of the days, too weak to stand for 0.04%, one to three deaths of it.
 
-**Not there yet.** Ages 0–17, which the owner has set aside for their own session. A sound for the cough, and a voice for residents who talk with each other. Lying in the beds of the hamlet, and lifting somebody who has fainted. Hands do not push hair aside in a hug.
+**Not there yet.** Ages 0–17, which the owner has set aside for their own session. A sound for the cough, and a voice for residents who talk with each other. Lying in the beds of the hamlet. Hands do not push hair aside in a hug.
 
 ### Fauna and hunting
 

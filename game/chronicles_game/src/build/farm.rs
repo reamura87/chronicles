@@ -1,6 +1,8 @@
 //! Beds in the ground: the hoe, the seed, the water and the harvest of the
 //! player, and of those in town who live off the land. What a bed does is
 //! decided by [`chronicles_core::farm`]; here it is worked and drawn.
+pub(super) mod pasture;
+pub(crate) use pasture::yard_walls;
 use super::{
     chores::Chores,
     kit::{self, Kit},
@@ -17,10 +19,10 @@ use std::f32::consts::{PI, TAU};
 
 /// Seconds for a bed, for the player and for somebody who does it all day.
 const WORK: f32 = 1.2;
-const TOIL: f32 = 4.;
+pub(crate) const TOIL: f32 = 4.;
 /// How many live off the land, and what each of them looks after.
 const FARMERS: usize = 3;
-const FIELD: (i32, i32) = (5, 4);
+pub(crate) const FIELD: (i32, i32) = (5, 4);
 /// Beds are drawn by the square, this many metres wide.
 const SIDE: i32 = 8;
 /// Farther away nothing of it is drawn, in metres.
@@ -53,11 +55,49 @@ fn cell(p: GroundPoint) -> Cell {
     (p.x.div_euclid(10), p.z.div_euclid(10))
 }
 
+/// Reserve all of the yard even while the keeper is still gathering timber.
+pub(crate) fn occupied(engine: &SimulationEngine, bp: &Blueprint) -> bool {
+    let Some(r) = bp.footprint_rect(4) else {return false};
+    let beds = engine.world().farm.beds();
+    let start = beds.partition_point(|b| b.place().x < r.min.x);
+    beds[start..].iter().take_while(|b| b.place().x <= r.max.x)
+        .any(|b| r.contains(b.place()))
+        || engine.pastures().any(|(_,p)| {
+            let yard = p.footprint();
+            r.min.x <= yard.max.x && r.max.x >= yard.min.x
+                && r.min.z <= yard.max.z && r.max.z >= yard.min.z
+        })
+}
+
 /// Whether the ground here can be tilled.
-fn fits(control: &direct::Control, at: Cell) -> bool {
+pub(crate) fn fits(control: &direct::Control, at: Cell) -> bool {
     let p = spot(at);
+    if !planet::home(at.0, at.1) {
+        if at.0.abs() >= planet::EAST / 10 || at.1.abs() >= planet::POLE / 10 {
+            return false;
+        }
+        let g = IVec2::new(at.0, at.1);
+        let land = control.surface(g);
+        if land.site.ocean || land.channel || land.flood || land.site.water > 0.
+            || land.site.zone().bare() || land.site.summit.ice > 0.1
+            || land.site.summit.lava > 0. || land.site.summit.trail > 0.1
+            || land.site.climate.temp < Crop::Grain.least_warmth()
+            || control.roofs.covers(p) || cave::at(g).is_some_and(|v|v.mouth_clear(p))
+            || country::soon(g).is_some_and(|c| c.blocked(p)) {
+            return false;
+        }
+        let mut low = land.site.bed;
+        let mut high = low;
+        for offset in [IVec2::X, IVec2::Y, IVec2::ONE] {
+            let h = control.surface(g+offset).site.bed;
+            low = low.min(h);
+            high = high.max(h);
+        }
+        return high - low < 0.45;
+    }
     let edge = terrain::LIMIT / 10 - 3;
     if at.0.abs().max(at.1.abs()) > edge
+        || !terrain::dry(at.0,at.1)
         || control.lanes.at(p) != Tread::Grass
         || control.water.depth(at.0, at.1) > 0.
         || !control.area.open(p)
@@ -71,10 +111,15 @@ fn fits(control: &direct::Control, at: Cell) -> bool {
         let (x, z) = (at.0 as f32 + 0.5, at.1 as f32 + 0.5);
         x > f.0[0] && z > f.0[1] && x < f.0[2] && z < f.0[3]
     };
-    top - low < 0.45 && !control.building_floors.iter().any(inside)
+    top - low < 0.45
+        && !control.building_floors.iter().any(inside)
+        && control
+            .remote
+            .floor(IVec2::new(at.0, at.1), 0.5, 0.5)
+            .is_none()
 }
 
-fn act(task: Task) -> bool {
+pub(crate) fn act(task: Task) -> bool {
     matches!(task, Task::Till | Task::Weed | Task::Clear)
 }
 
@@ -103,7 +148,7 @@ fn why(e: FarmError) -> &'static str {
 
 /// Keeps the ground under the beds free of grass.
 fn bare(control: &mut direct::Control, at: Cell, on: bool) {
-    if control.paving.0.contains(&at) == on {
+    if !planet::home(at.0, at.1) || control.paving.0.contains(&at) == on {
         return;
     }
     if on {
@@ -142,6 +187,7 @@ pub(super) fn input(
     mut farm: ResMut<Farm>,
     mut chores: ResMut<Chores>,
     mut session: ResMut<SimulationSession>,
+    village: Option<Res<Village>>,
     mut access: ParamSet<(hired::Busy, ResMut<direct::Control>)>,
     mut player: ResMut<market::Player>,
     mut yard: ResMut<Yard>,
@@ -216,7 +262,18 @@ pub(super) fn input(
     let task = match known {
         Some(b) if b.owner == *id => b.wants(),
         Some(_) => None,
-        None => fits(&control, bed).then_some(Task::Till),
+        None => (fits(&control, bed)
+            && village.as_ref().is_none_or(|v| {
+                matches!(
+                    v.ledger.district.at(bed),
+                    None | Some(chronicles_build::district::Land::Field)
+                )
+            })
+            && !session
+                .0
+                .pastures()
+                .any(|(_, p)| p.footprint().contains(spot(bed))))
+        .then_some(Task::Till),
     };
     let Some(task) = task else {
         return;
@@ -234,13 +291,32 @@ pub(super) fn input(
         lacks: task == Task::Sow && session.0.world().farm.seeds(id, crop) == 0,
         drags: false,
     });
-    if farm.work.is_none() && still && keys.just_pressed(KeyCode::KeyE) {
+    if farm.work.is_none() && still && keys.just_pressed(KeyCode::KeyE)
+        && !keys.any_pressed([KeyCode::ControlLeft,KeyCode::ControlRight]) {
         keys.clear_just_pressed(KeyCode::KeyE);
         keys.release(KeyCode::KeyE);
         farm.work = Some((bed, 0.));
         farm.turn += 1;
         chores.digs(me, Some((foot, act(task), farm.turn)));
     }
+}
+
+pub(crate) fn grow(engine: &mut SimulationEngine, control: &direct::Control, rains: bool) {
+    let mut valley = None;
+    engine.grow_fields(|(x, z)| {
+        if planet::home(x, z) {
+            (
+                *valley.get_or_insert_with(|| biome::climate(0., 0.).temp),
+                rains || control.water.field(x, z).is_some_and(|litres| litres > 0),
+            )
+        } else {
+            let land = control.surface(IVec2::new(x,z));
+            let warmth = if land.site.summit.ice > 0.1 || land.site.summit.lava > 0. {
+                0.
+            } else { land.site.climate.temp };
+            (warmth, land.soil > 0. && rains)
+        }
+    });
 }
 
 /// The sky over the beds, and those who live off them.
@@ -281,7 +357,7 @@ fn step(
     rains: bool,
     dt: f32,
 ) {
-    engine.grow_beds(|| (biome::climate(0., 0.).temp, rains));
+    grow(engine, control, rains);
     farm.next -= dt;
     if farm.next <= 0. {
         farm.next = 2.;
@@ -295,7 +371,8 @@ fn step(
         let i = hand.who;
         let Some(entry) = roster.entries.get(i) else { continue; };
         let id = &entry.id;
-        let own = i != me && !folk.resettled(i) && identity::alive(engine, id);
+        let own = i != me && !folk.resettled(i) && folk.company.role(id).is_none()
+            && identity::alive(engine, id);
         let state = engine.world().spatial_state(id);
         let there = state.map(|s| (s.position(), s.destination().is_none()));
         let (Some((at, still)), true) = (there, own && day) else {
@@ -366,7 +443,7 @@ fn settle(
             || roster.entries[i].role == roster::LifeRole::Farmer
     };
     let taken = |i: usize| farm.hands.iter().any(|h| h.who == i);
-    let who = (0..roster.entries.len()).find(|&i| i != me && lives(i) && !taken(i));
+    let who = (0..roster.entries.len()).find(|&i| i != me && lives(i) && !taken(i) && folk.company.role(&roster.entries[i].id).is_none());
     let Some(who) = who else {
         // Nobody else lives off the land.
         farm.next = 60.;

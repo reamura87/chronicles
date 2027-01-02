@@ -30,14 +30,16 @@ pub enum HousePreset {
     FamilyHome,
     ScholarHome,
     VillageHall,
+    Lodge,
 }
 
 impl HousePreset {
-    pub const ALL: [HousePreset; 4] = [
+    pub const ALL: [HousePreset; 5] = [
         HousePreset::Cottage,
         HousePreset::FamilyHome,
         HousePreset::ScholarHome,
         HousePreset::VillageHall,
+        HousePreset::Lodge,
     ];
 
     pub fn next(self) -> Self {
@@ -51,6 +53,7 @@ impl HousePreset {
             HousePreset::FamilyHome => "Rumah Keluarga",
             HousePreset::ScholarHome => "Rumah Cendekia",
             HousePreset::VillageHall => "Balai Pertemuan",
+            HousePreset::Lodge => "Wisma Besar",
         }
     }
 }
@@ -168,6 +171,28 @@ pub fn generate_house(
             }
             bp.name = default_house_name(era, culture, preset, seed);
         }
+        HousePreset::Lodge => {
+            bp.name = default_house_name(era, culture, preset, seed);
+            for x in 1..=14 {
+                for z in 1..=12 {
+                    let room = match (x, z) {
+                        (1..=4, 1..=5) => RoomKind::Kitchen,
+                        (11..=14, 1..=5) => RoomKind::Storage,
+                        _ => RoomKind::Hall,
+                    };
+                    bp.paint_cell(x, z, room);
+                }
+            }
+            bp.walls.insert(WallEdge::south(8, 12), WallKind::Doorway);
+            // Leave the west side of the hall free for a flight.
+            adapt_plan(&mut bp, Some(&|x, z| x > 2 || z < 6));
+            if bp.add_storey().is_ok() {
+                lodge_rooms(&mut bp);
+                // Only the one-storey version needs a bed in the hall.
+                bp.fixtures.retain(|item| item.kind != FixtureKind::Bed);
+            }
+            return bp;
+        }
         HousePreset::VillageHall => {
             // Grand 6x6 meeting hall with front colonnade porch (communal fire lodge in Paleolithic)
             for x in 1..7 {
@@ -199,6 +224,30 @@ pub fn generate_house(
     bp
 }
 
+/// The guest room is in the wing opposite the stair. The shorter wing
+/// ends in a flat roof above the hall. Both plans remain ordinary rooms.
+fn lodge_rooms(bp: &mut Blueprint) {
+    let Some(f) = bp.stair else {
+        return;
+    };
+    let steps = f.cells();
+    let west = steps[0].0 + steps[3].0 <= 15;
+    let x = |i| if west { i } else { 15 - i };
+    let mut up = bp.storey(1);
+    up.erase_region((x(11), 8), (x(14), 12));
+    for i in 11..=14 {
+        for z in 1..=5 {
+            up.paint_cell(x(i), z, RoomKind::Bedroom);
+        }
+    }
+    let door = WallEdge::south(x(12), 5);
+    up.walls.insert(door, WallKind::Doorway);
+    let clearance = BTreeSet::from(door.neighbors());
+    furnish_rooms(&mut up, &clearance, Some(&|x, z| !f.reserved((x, z))));
+    bp.replace_storey(1, up)
+        .expect("the lodge has its upper hall");
+}
+
 /// Apply an optional LLM architectural proposal onto a blueprint and run the
 /// deterministic AI composer to guarantee valid, walkable, era-authentic layout.
 pub fn apply_proposal(bp: &mut Blueprint, proposal: &AiPlanProposal) {
@@ -217,7 +266,10 @@ pub fn apply_proposal(bp: &mut Blueprint, proposal: &AiPlanProposal) {
     };
 
     if bp.cells.is_empty() {
+        let (origin, bearing) = (bp.origin, bp.bearing);
         *bp = generate_house(bp.seed, bp.era, bp.culture, bp.origin, preset);
+        bp.origin = origin;
+        bp.bearing = bearing;
     }
 
     if let Some(roof) = proposal.roof.as_deref() {
@@ -278,9 +330,16 @@ pub fn apply_proposal(bp: &mut Blueprint, proposal: &AiPlanProposal) {
 /// 5. Exterior elements (steps, lantern, chimney, planters/bench).
 /// 6. Clear Indonesian architectural rationale in `design_notes`.
 pub fn adapt_to_era_culture(bp: &mut Blueprint) {
+    adapt_plan(bp, None);
+}
+
+pub(crate) fn adapt_plan(bp: &mut Blueprint, usable: Option<&dyn Fn(i8, i8) -> bool>) {
     // If empty, seed a compact 4x4 cottage so AI always produces a buildable house.
     if !bp.cells.values().any(|k| k.is_indoor()) {
+        let (origin, bearing) = (bp.origin, bp.bearing);
         *bp = generate_house(bp.seed, bp.era, bp.culture, bp.origin, HousePreset::Cottage);
+        bp.origin = origin;
+        bp.bearing = bearing;
         return;
     }
 
@@ -322,6 +381,14 @@ pub fn adapt_to_era_culture(bp: &mut Blueprint) {
     // 2. Guarantee at least one exterior front Doorway (preferring south edge or porch boundary).
     let mut main_door: Option<DoorEntry> = bp.exterior_entries().into_iter().next();
     if main_door.is_none() {
+        let size = if indoor_cells
+            .iter()
+            .any(|&(x, _)| x >= crate::blueprint::PRESET_GRID)
+        {
+            bp.width
+        } else {
+            crate::blueprint::PRESET_GRID
+        };
         let mut candidates: Vec<(i32, DoorEntry)> = Vec::new();
         for &(x, z) in &indoor_cells {
             let room = bp.cells[&(x, z)];
@@ -341,7 +408,7 @@ pub fn adapt_to_era_culture(bp: &mut Blueprint) {
                     0
                 };
                 let hall_bonus = if room == RoomKind::Hall { 25 } else { 0 };
-                let center_bonus = 10 - (i32::from(x) - i32::from(bp.width / 2)).abs();
+                let center_bonus = 10 - (i32::from(x) - i32::from(size / 2)).abs();
                 candidates.push((
                     dir_score + porch_bonus + hall_bonus + center_bonus,
                     DoorEntry {
@@ -401,7 +468,7 @@ pub fn adapt_to_era_culture(bp: &mut Blueprint) {
     }
 
     // 6. Auto-furnish interior rooms (keeping any player-placed fixtures intact, adding missing essentials).
-    furnish_rooms(bp, &clearance);
+    furnish_rooms(bp, &clearance, usable);
 
     // 7. Auto-compose exterior fixtures (steps at main door, lantern, chimney over hearth, planters).
     compose_exterior(bp, main_door, style.foundation);
@@ -415,7 +482,15 @@ pub fn adapt_to_era_culture(bp: &mut Blueprint) {
         crate::style::RoofProfile::DomedYurt => "atap kubah rangka ringan",
         crate::style::RoofProfile::FlatModern => "atap datar beton & kanopi modern",
     };
-    let indoor_area = indoor_cells.len();
+    let indoor_area = if bp.frontage.is_some() {
+        indoor_cells
+            .iter()
+            .map(|&c| bp.area_of(c))
+            .sum::<f32>()
+            .round() as usize
+    } else {
+        indoor_cells.len()
+    };
     let room_types: BTreeSet<RoomKind> = bp.cells.values().copied().collect();
     let glazing = if style.glass_windows {
         "jendela berkaca"
@@ -522,11 +597,17 @@ fn connect_interior_rooms(bp: &mut Blueprint) {
     }
 }
 
-fn furnish_rooms(bp: &mut Blueprint, clearance: &BTreeSet<(i8, i8)>) {
+fn furnish_rooms(
+    bp: &mut Blueprint,
+    clearance: &BTreeSet<(i8, i8)>,
+    usable: Option<&dyn Fn(i8, i8) -> bool>,
+) {
     // Group indoor cells by RoomKind.
     let mut by_room: BTreeMap<RoomKind, Vec<(i8, i8)>> = BTreeMap::new();
     for (&cell, &kind) in &bp.cells {
-        if kind.is_indoor() {
+        if kind.is_indoor()
+            && usable.is_none_or(|can| can(cell.0, cell.1) && !clearance.contains(&cell))
+        {
             by_room.entry(kind).or_default().push(cell);
         }
     }
@@ -695,6 +776,10 @@ fn furnish_rooms(bp: &mut Blueprint, clearance: &BTreeSet<(i8, i8)>) {
 
     // Ensure at least a Bed exists in a 1-room cottage.
     if !has_kind(&bp.fixtures, FixtureKind::Bed)
+        && !bp
+            .upper
+            .iter()
+            .any(|up| has_kind(&up.fixtures, FixtureKind::Bed))
         && let Some(cells) = by_room.get(&RoomKind::Hall)
         && let Some((cell, facing)) = pick_wall_cell(cells, bp, &occupied, true)
     {
@@ -788,6 +873,7 @@ fn default_house_name(era: Era, culture: CultureKey, preset: HousePreset, seed: 
             HousePreset::FamilyHome => "Gubuk Kulit",
             HousePreset::ScholarHome => "Pondok Batu",
             HousePreset::VillageHall => "Balai Api Suku",
+            HousePreset::Lodge => "Balai Besar",
         };
         return format!("{label} {word}");
     }

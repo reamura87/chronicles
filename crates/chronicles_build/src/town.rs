@@ -1368,6 +1368,9 @@ fn design(
 ) -> Blueprint {
     let mut bp = Blueprint::blank(GroundPoint { x: 0, z: 0 }, era, culture, seed);
     let camp = era == Era::Paleolithic;
+    // Seeded town lots rotate around their historical ten-metre centre.
+    bp.width = crate::blueprint::PRESET_GRID;
+    bp.depth = crate::blueprint::PRESET_GRID;
     let (x0, z0) = ((bp.width - w) / 2, (bp.depth - d) / 2);
     let ring = kind == Purpose::Temple;
     let porch = match kind {

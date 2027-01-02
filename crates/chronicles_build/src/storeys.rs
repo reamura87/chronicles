@@ -1,16 +1,21 @@
 //! The rooms over the ground floor, and the stairs that go up to them.
 //!
-//! Stairs run straight along a wall, four cells long, and lie over each other
-//! from storey to storey. One steps onto them from the room beside their foot
-//! and leaves them the same way beside their head, so they fit into a house
-//! that is no more than four metres deep.
+//! Each adjacent pair can share a shaft or use a different run.
+mod decks;
+mod fittings;
+mod path;
+#[cfg(test)]
+mod project_tests;
 use crate::blueprint::{
     Blueprint, Facing, Fixture, FixtureKind, RoomKind, WallAxis, WallEdge, WallKind,
 };
+pub use path::{StairPath, StairShape};
+mod plans;
 use crate::mix;
 use crate::style::style_for;
 use crate::walk::Floor;
 use chronicles_core::{GroundPoint, WalkRect};
+pub use plans::{MAX_FLOORS, StoreyPlan};
 
 /// Cells a flight takes.
 const LONG: i8 = 4;
@@ -23,8 +28,8 @@ pub const RISERS: i32 = 14;
 /// Beams and boards between two storeys.
 pub const BETWEEN: f32 = 0.26;
 
-/// One straight flight of stairs, the same in every storey.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The aligned stairwell shared by the storeys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Flight {
     /// The cell its foot is in.
     pub cell: (i8, i8),
@@ -32,14 +37,11 @@ pub struct Flight {
     pub up: Facing,
     /// The way into the room beside it.
     pub aside: Facing,
+    #[serde(default)]
+    pub shape: StairShape,
 }
 
 impl Flight {
-    pub fn cells(&self) -> [(i8, i8); LONG as usize] {
-        let (dx, dz) = self.up.step();
-        [0, 1, 2, 3].map(|i| (self.cell.0 + dx * i, self.cell.1 + dz * i))
-    }
-
     /// How far along the flight a place is and how far from its wall, in
     /// metres. `x` and `z` count from the corner of the plot.
     pub fn along(&self, x: f32, z: f32) -> (f32, f32) {
@@ -55,6 +57,9 @@ impl Flight {
     /// The share of a storey one has gone up at a place, if that is on it.
     pub fn height(&self, x: f32, z: f32) -> Option<f32> {
         let (s, w) = self.along(x, z);
+        if self.shape != StairShape::Wall {
+            return self.manual_height(s, w);
+        }
         let on = (0.0..=f32::from(LONG)).contains(&s) && (0.0..=1.0).contains(&w);
         on.then(|| climbed(s))
     }
@@ -88,13 +93,25 @@ impl Flight {
 
     /// Where one stands beside its foot, and beside its head a storey higher.
     pub fn landings(&self, bp: &Blueprint) -> [GroundPoint; 2] {
-        [6, 34].map(|s| self.rect(bp, [s, s], [15, 15]).min)
+        let ((ux, uz), (ax, az)) = (self.up.step(), self.aside.step());
+        if self.shape != StairShape::Wall {
+            return self.accesses().map(|(x, z)| bp.cell_center(x, z));
+        }
+        [6, 34].map(|s| {
+            bp.world_point(
+                i32::from(self.cell.0) * 10 + 5 + i32::from(ux) * (s - 5) + i32::from(ax) * 10,
+                i32::from(self.cell.1) * 10 + 5 + i32::from(uz) * (s - 5) + i32::from(az) * 10,
+            )
+        })
     }
 
     /// What keeps one from falling off it, on the way from storey `k`.
-    fn rails(&self, bp: &Blueprint, k: u8) -> Vec<WalkRect> {
+    fn rails(&self, bp: &Blueprint, below: bool, above: bool) -> Vec<WalkRect> {
+        if self.shape != StairShape::Wall || (below && bp.open_well(self, above)) {
+            return self.manual_rails(bp, below, above);
+        }
         let mut out = vec![self.rect(bp, [9, 31], [8, 12])];
-        if k == 0 {
+        if !below {
             // Nobody walks in under the steps.
             out.push(self.rect(bp, [31, 40], [8, 12]));
             out.push(self.rect(bp, [38, 42], [0, 12]));
@@ -102,7 +119,7 @@ impl Flight {
             // What is a wall below may be the middle of the room up here.
             out.push(self.rect(bp, [0, 40], [-2, 2]));
         }
-        if k + 1 >= bp.floors {
+        if !above {
             // Nothing goes on from the last floor, there is only the hole.
             out.push(self.rect(bp, [0, 9], [8, 12]));
             out.push(self.rect(bp, [-2, 2], [0, 12]));
@@ -129,6 +146,12 @@ impl Blueprint {
         if self.floors < 2 || self.purpose.sacred() {
             return None;
         }
+        if let Some(f) = self.stair {
+            return self.in_canvas(f.cell.0, f.cell.1).then_some(f);
+        }
+        if self.shaped() {
+            return self.local_plan().flight();
+        }
         self.flights()
             .into_iter()
             .find(|f| self.in_the_way(f).is_empty() && self.leaves_ways(f))
@@ -147,7 +170,12 @@ impl Blueprint {
         for &cell in self.cells.keys() {
             for up in [Facing::North, Facing::East, Facing::South, Facing::West] {
                 for aside in [up.turn(), up.turn().turn().turn()] {
-                    let f = Flight { cell, up, aside };
+                    let f = Flight {
+                        cell,
+                        up,
+                        aside,
+                        shape: StairShape::Wall,
+                    };
                     let back = aside.turn().turn();
                     let cells = f.cells();
                     if !cells.iter().all(indoor)
@@ -162,7 +190,8 @@ impl Blueprint {
                     let opens = indoor(&beside(cells[0]))
                         && !self.walls.contains_key(&edge(cells[0], aside))
                         && self.cells.contains_key(&beside(cells[3]));
-                    let walls = cells.map(|c| self.walls.get(&edge(c, back)).copied());
+                    let walls =
+                        [0, 1, 2, 3].map(|i| self.walls.get(&edge(cells[i], back)).copied());
                     let door = cells.iter().any(|&c| {
                         [up, aside, back, up.turn().turn()]
                             .iter()
@@ -257,6 +286,18 @@ impl Blueprint {
     /// the roof beams, with windows in turn and what people keep up there.
     #[must_use]
     pub fn storey(&self, k: u8) -> Self {
+        if k == 0 {
+            return self.clone();
+        }
+        if let Some(level) = self.upper.get(usize::from(k - 1)) {
+            return self.view_of(level, k);
+        }
+        if self.shaped() {
+            let mut up = self.local_plan().storey(k);
+            up.bearing = self.bearing;
+            up.frontage = self.frontage.clone();
+            return up;
+        }
         let mut up = self.clone();
         up.walls.clear();
         up.fixtures.clear();
@@ -312,7 +353,10 @@ impl Blueprint {
         let most = (self.cells.len() / 5).clamp(2, 9);
         let kinds = [Bed, Chest, Shelf, Bed, Desk, Chair, Table, Chest, Bed];
         let turn = (self.seed as usize + usize::from(k)) % 3;
-        let mut have = Vec::new();
+        let next = (k + 1 < self.floors).then_some(*f);
+        let mut blocked = self.storey_barriers(f, next);
+        let walls = blocked.len();
+        let mut have = 0;
         for &(_, cell, facing) in &spots {
             if self.fixtures.len() >= most {
                 break;
@@ -323,10 +367,13 @@ impl Blueprint {
                 facing,
             });
             // Only what leaves the way to the stairs free.
-            if self.storey_things(f, k).len() == have.len() {
+            blocked.truncate(walls);
+            self.add_storey_things(f, next, &mut blocked);
+            let count = blocked.len() - walls;
+            if count == have {
                 self.fixtures.pop();
             } else {
-                have = self.storey_things(f, k);
+                have = count;
             }
         }
         let busy = |c: &(i8, i8)| steps.contains(c) || self.fixtures.iter().any(|x| x.cell == *c);
@@ -342,47 +389,66 @@ impl Blueprint {
         }
     }
 
-    /// The things of a storey that are in the way and shut nobody in.
-    fn storey_things(&self, f: &Flight, k: u8) -> Vec<WalkRect> {
-        let Some(all) = self.footprint_rect(0) else {
-            return Vec::new();
-        };
+    fn storey_barriers(&self, f: &Flight, next: Option<Flight>) -> Vec<WalkRect> {
         let mut walls = self.wall_obstacles();
-        walls.extend(f.rails(self, k));
-        let [foot, head] = f.landings(self);
-        let mut wanted = vec![head, f.rect(self, [20, 20], [5, 5]).min];
-        if k + 1 < self.floors {
-            wanted.push(foot);
+        walls.extend(f.rails(self, true, next == Some(*f)));
+        if let Some(other) = next.filter(|other| other != f) {
+            walls.extend(other.rails(self, false, true));
         }
-        let mut floor = Floor::new(all, &walls).from(head);
-        let mut out = Vec::new();
+        walls
+    }
+
+    /// Test furniture against the same barriers the player walks around.
+    fn add_storey_things(&self, f: &Flight, next: Option<Flight>, out: &mut Vec<WalkRect>) {
+        if self.fixtures.is_empty() {
+            return;
+        }
+        let Some(all) = self.footprint_rect(0) else {
+            return;
+        };
+        let head = f.landings(self)[1];
+        let wanted = [
+            head,
+            self.cell_center(f.cell.0, f.cell.1),
+            next.map_or(head, |f| f.landings(self)[0]),
+        ];
+        let mut floor = Floor::new(all, out).from(head);
         for thing in self.fixtures.iter().filter_map(|x| self.taken(x)) {
             if floor.still_open(&wanted, &thing) {
                 floor.block(&thing);
                 out.push(thing);
             }
         }
-        out
     }
 
     /// Everything in the way for somebody who is `k` storeys up, or half way
     /// there. On the ground that is what the house has anyway, but for the
     /// stairs themselves.
     pub fn storey_obstacles(&self, k: u8) -> Vec<WalkRect> {
+        if self.shaped() {
+            return self.turn_obstacles(self.local_plan().storey_obstacles(k));
+        }
         let Some(f) = self.flight() else {
             return self.walk_obstacles();
         };
         if k == 0 {
-            let body = f.body(self);
             let mut out = self.walk_obstacles();
-            out.retain(|r| *r != body);
-            out.extend(f.rails(self, 0));
+            for body in f.blockers(self) {
+                out.retain(|r| *r != body);
+            }
+            out.extend(f.rails(self, false, true));
             return out;
         }
         let up = self.storey(k);
-        let mut out = up.wall_obstacles();
-        out.extend(f.rails(self, k));
-        out.extend(up.storey_things(&f, k));
+        let f = up.stair.unwrap_or(f);
+        let next = if self.upper.is_empty() {
+            (k + 1 < self.floors).then_some(f)
+        } else {
+            self.flight_from(k)
+        };
+        let mut out = up.storey_barriers(&f, next);
+        self.column_obstacles(k, &mut out);
+        up.add_storey_things(&f, next, &mut out);
         out
     }
 }

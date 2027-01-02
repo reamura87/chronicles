@@ -3,6 +3,7 @@
 //! - `shell`: everything up to the wall plate, and the furniture.
 //! - `roof`: rafters, ceiling and cover on an entity of its own, so the view
 //!   from above can take it off.
+mod levels;
 use super::{
     aloft,
     frame::{Bay, Frame, Land, Make},
@@ -16,6 +17,7 @@ use bevy::prelude::*;
 use chronicles_build::{
     Blueprint, BuildingRecord, Flight, FoundationKind, RoomKind, ScaffoldKind, WallAxis,
 };
+pub(super) use levels::cutaway;
 
 pub struct BuildingMeshes {
     pub shell: Mesh,
@@ -106,7 +108,7 @@ pub fn build_meshes(record: &BuildingRecord) -> BuildingMeshes {
 /// Which way the house reaches out over the street: a little wider with
 /// every storey, but only along its way in, for its neighbours stand close.
 fn jetty(site: &Site, n: usize) -> (Vec3, Vec3) {
-    let Some((x0, z0, x1, z1)) = site.bp.footprint_rect(0).map(|r| {
+    let Some((x0, z0, x1, z1)) = site.bp.layout_rect(0).map(|r| {
         let m = |v: i32, o: i32| (v - o) as f32 / 10.;
         let o = site.bp.origin;
         (
@@ -119,7 +121,7 @@ fn jetty(site: &Site, n: usize) -> (Vec3, Vec3) {
         return (Vec3::ZERO, Vec3::ONE);
     };
     let mid = Vec3::new((x0 + x1) * 0.5, 0., (z0 + z1) * 0.5);
-    if site.f.make != Make::Framed || site.f.church {
+    if site.f.make != Make::Framed || site.f.church || !site.bp.upper.is_empty() {
         return (mid, Vec3::ONE);
     }
     let wide = |w: f32| 1. + 0.44 * n as f32 / w.max(1.);
@@ -162,7 +164,16 @@ impl<'a> Upper<'a> {
             },
             s,
             tint,
-            flight: site.bp.flight(),
+            flight: plan.stair.or_else(|| site.bp.flight()),
+        }
+    }
+
+    fn access(&self, k: &mut Kit, site: &Site, next: Option<Flight>) {
+        if let Some(f) = self.flight {
+            aloft::well(k, site, &f, &self.site, next != Some(f));
+        }
+        if let Some(f) = next {
+            aloft::stairs(k, site, &f, self.flight == Some(f));
         }
     }
 
@@ -172,23 +183,29 @@ impl<'a> Upper<'a> {
 
     /// The walls of storey `i` on its beams, and the ceiling below it.
     fn raise(&self, k: &mut Kit, site: &Site, i: usize) {
-        let (f, s, tint) = (&site.f, self.s, self.tint);
+        let (f, s, tint) = (&self.site.f, self.s, self.tint);
         let (mid, wide) = jetty(site, i);
         k.up = (site.bp.rise() * i as f32, mid, wide);
         k.due(0.60);
         k.sky = 0.45;
         let nave = site.bp.purpose.sacred();
-        for &(x, z) in f.cells.keys().filter(|c| !nave && !self.hole(**c)) {
-            let o = Vec3::new(f32::from(x), f.floor - 0.10, f32::from(z));
-            k.patch(
-                o,
-                Vec3::X,
-                Vec3::Z,
-                [0., 1.],
-                [0., 1.],
-                Vec3::NEG_Y,
-                s,
-                tint,
+        if !nave && !k.bare {
+            levels::strips(
+                f,
+                |c| self.hole(c),
+                |x, z, len| {
+                    let o = Vec3::new(f32::from(x), f.floor - 0.10, f32::from(z));
+                    k.patch(
+                        o,
+                        Vec3::X,
+                        Vec3::Z,
+                        [0., len],
+                        [0., 1.],
+                        Vec3::NEG_Y,
+                        s,
+                        tint,
+                    );
+                },
             );
         }
         k.sky = 1.;
@@ -214,14 +231,32 @@ impl<'a> Upper<'a> {
 
     /// The boards one walks on up there, as wide as the walls stand apart.
     fn boards(&self, k: &mut Kit, site: &Site, i: usize) {
-        let f = &site.f;
+        let f = &self.site.f;
         let (mid, wide) = jetty(site, i);
         k.up = (site.bp.rise() * i as f32, Vec3::ZERO, Vec3::ONE);
         k.sky = 0.55;
         let classic = f.make == Make::Classic;
         let tint = hue(f.style.floor_color, 0.35) * if classic { 0.95 } else { 0.80 };
+        if !site.bp.upper.is_empty() {
+            levels::boards(k, self, tint);
+            k.sky = 1.;
+            return;
+        }
         for &(x, z) in f.cells.keys().filter(|c| !self.hole(**c)) {
             let o = Vec3::new(f32::from(x), f.floor, f32::from(z));
+            if !k.fine || k.bare {
+                k.patch(
+                    o,
+                    Vec3::X,
+                    Vec3::Z,
+                    [0., 1.],
+                    [0., 1.],
+                    Vec3::Y,
+                    Timber,
+                    tint,
+                );
+                continue;
+            }
             let past = |d: (i8, i8), edge: f32, mid: f32, wide: f32| {
                 if f.cells.contains_key(&(x + d.0, z + d.1)) {
                     0.
@@ -276,21 +311,18 @@ fn joists(k: &mut Kit, site: &Site, hole: impl Fn((i8, i8)) -> bool) {
     let was = std::mem::replace(&mut k.up, (0., Vec3::ZERO, Vec3::ONE));
     k.up.0 = was.0;
     k.sky = 0.5;
-    for (j, &(x, z)) in site.f.cells.keys().enumerate() {
-        if hole((x, z)) {
-            continue;
-        }
+    levels::strips(&site.f, hole, |x, z, len| {
         let a = Vec3::new(f32::from(x), site.f.plate + 0.05, f32::from(z) + 0.5);
         k.beam(
             a,
-            a + Vec3::X,
+            a + Vec3::X * len,
             0.12,
             0.16,
             Vec3::Y,
             Timber,
-            site.wood(j as i32 + 320),
+            site.wood(i32::from(z) + 320),
         );
-    }
+    });
     k.sky = 1.;
     k.up = was;
 }
@@ -313,41 +345,69 @@ pub(super) fn raise_rooms(bp: &Blueprint, land: &Land) -> Vec<Mesh> {
         let up = Upper::new(&site, &plan);
         up.raise(&mut k, &site, i);
         up.boards(&mut k, &site, i);
-        home::furnish(&mut k, &up.site);
+        levels::deck(&mut k, &up.site, false);
+        let room_up = k.up;
         let last = i + 1 == n;
-        if let Some(f) = up.flight {
-            aloft::well(&mut k, &site, &f, &up.site.f, last);
-            if !last {
-                aloft::stairs(&mut k, &site, &f);
-            }
-        }
+        let next = if last {
+            None
+        } else if bp.upper.is_empty() {
+            up.flight
+        } else {
+            bp.flight_from(i as u8)
+        };
+        up.access(&mut k, &site, next);
         if framed {
-            joists(&mut k, &site, |c| !last && up.hole(c));
+            joists(&mut k, &up.site, |c| {
+                if last {
+                    !up.site.f.cells[&c].is_indoor()
+                } else {
+                    next.is_some_and(|f| f.cells().contains(&c))
+                        || !bp.level_cells(i as u8 + 1).contains_key(&c)
+                }
+            });
         }
         if last {
             // Boards under the rafters.
             k.sky = 0.45;
-            for &(x, z) in site.f.cells.keys() {
-                let o = Vec3::new(f32::from(x), site.f.plate + 0.12, f32::from(z));
-                k.patch(
-                    o,
-                    Vec3::X,
-                    Vec3::Z,
-                    [0., 1.],
-                    [0., 1.],
-                    Vec3::NEG_Y,
-                    up.s,
-                    up.tint,
-                );
-            }
+            levels::strips(
+                &up.site.f,
+                |c| !up.site.f.cells[&c].is_indoor(),
+                |x, z, len| {
+                    let o = Vec3::new(f32::from(x), site.f.plate + 0.12, f32::from(z));
+                    k.patch(
+                        o,
+                        Vec3::X,
+                        Vec3::Z,
+                        [0., len],
+                        [0., 1.],
+                        Vec3::NEG_Y,
+                        up.s,
+                        up.tint,
+                    );
+                },
+            );
         }
+        k.fit(bp);
+        k.up = room_up;
+        home::furnish(&mut k, &up.site);
         out.push(k.mesh());
     }
     let mut top = Kit::new(1., false, true);
     let (mid, wide) = jetty(&site, n - 1);
     top.up = (bp.rise() * (n - 1) as f32, mid, wide);
-    roof::raise(&mut top, &site);
+    if bp.upper.is_empty() {
+        roof::raise(&mut top, &site);
+    } else {
+        for i in 1..n {
+            levels::setback(&mut top, &site, i);
+        }
+        let plan = bp.storey(n as u8 - 1);
+        let up = Upper::new(&site, &plan);
+        top.up.0 = bp.rise() * (n - 1) as f32;
+        levels::cover(&mut top, &up.site);
+    }
     home::outside(&mut Kit::new(1., false, true), &mut top, &site);
+    top.fit(bp);
     out.push(top.mesh());
     out
 }
@@ -390,6 +450,7 @@ fn raise_as(
         stakes(&mut shell, &site);
     }
     ground(&mut shell, &site);
+    levels::supports(&mut shell, &site);
     if !bare {
         floors(&mut shell, &site);
     }
@@ -402,10 +463,14 @@ fn raise_as(
         } else {
             walls::raise(&mut shell, &site);
         }
-        if bp.floors > 1 {
-            storeys(&mut top, &site, usize::from(bp.floors.min(4)));
+        if !bp.upper.is_empty() {
+            levels::exterior(&mut top, &site);
+        } else {
+            if bp.floors > 1 {
+                storeys(&mut top, &site, usize::from(bp.floors.min(4)));
+            }
+            roof::raise(&mut top, &site);
         }
-        roof::raise(&mut top, &site);
         sacred::crown(&mut top, &site);
         if !rest && (0.24..0.95).contains(&now) {
             scaffold(&mut shell, &site);
@@ -413,14 +478,18 @@ fn raise_as(
     }
     walls::steps(&mut shell, &site);
     if !bare {
-        home::furnish(&mut shell, &site);
         sacred::furnish(&mut shell, &site);
         if let Some(f) = bp.flight() {
             shell.due(0.88);
-            aloft::stairs(&mut shell, &site, &f);
+            aloft::stairs(&mut shell, &site, &f, false);
         }
     }
     home::outside(&mut shell, &mut top, &site);
+    shell.fit(bp);
+    top.fit(bp);
+    if !bare {
+        home::furnish(&mut shell, &site);
+    }
     BuildingMeshes {
         shell: shell.mesh(),
         roof: top.mesh(),
@@ -429,7 +498,7 @@ fn raise_as(
 
 /// Pegs and a cord round the plot, until the house itself marks it.
 fn stakes(k: &mut Kit, site: &Site) {
-    let Some(r) = site.bp.footprint_rect(4) else {
+    let Some(r) = site.bp.layout_rect(4) else {
         return;
     };
     let m = |v: i32, o: i32| (v - o) as f32 / 10.;

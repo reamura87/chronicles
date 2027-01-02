@@ -12,6 +12,9 @@ use surface::{Drawing, Materials, Surface};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tool {
     Room(RoomKind),
+    Stair(StairShape, bool),
+    Post,
+    Guard,
     Wall,
     Door,
     Window,
@@ -22,11 +25,13 @@ pub(crate) enum Tool {
 }
 
 impl Tool {
-    pub const HANDS: [Self; 6] = [
+    pub const HANDS: [Self; 8] = [
         Self::Wall,
         Self::Door,
         Self::Window,
         Self::Arch,
+        Self::Post,
+        Self::Guard,
         Self::Erase,
         Self::Move,
     ];
@@ -36,6 +41,10 @@ impl Tool {
             .into_iter()
             .map(Self::Room)
             .chain(Self::HANDS)
+            .chain(
+                [StairShape::Straight, StairShape::L, StairShape::U]
+                    .map(|kind| Self::Stair(kind, false)),
+            )
             .chain(FixtureKind::INTERIOR.into_iter().map(Self::Thing))
             .chain(FixtureKind::EXTERIOR.into_iter().map(Self::Thing))
     }
@@ -43,6 +52,13 @@ impl Tool {
     pub fn name(self) -> &'static str {
         match self {
             Self::Room(r) => r.label_id(),
+            Self::Stair(StairShape::L, false) => "Tangga L kanan",
+            Self::Stair(StairShape::L, true) => "Tangga L kiri",
+            Self::Stair(StairShape::U, false) => "Tangga U kanan",
+            Self::Stair(StairShape::U, true) => "Tangga U kiri",
+            Self::Stair(..) => "Tangga lurus",
+            Self::Post => "Tiang penopang",
+            Self::Guard => "Pagar balkon dan tangga",
             Self::Wall => "Dinding",
             Self::Door => "Pintu",
             Self::Window => "Jendela",
@@ -55,12 +71,18 @@ impl Tool {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Room(_) => "Seret di tanah untuk menggambar ruang",
+            Self::Stair(..) => "Klik kaki tangga · R putar · M cermin · J bentuk",
+            Self::Room(RoomKind::Porch) => "Seret beranda atau balkon · tiang otomatis",
+            Self::Room(_) => "Seret untuk menggambar ruang",
+            Self::Post => {
+                "Klik sudut lantai atas · pasang pengganti sebelum melepas · Ctrl+P otomatis"
+            }
+            Self::Guard => "Klik atau seret tepi balkon atau lubang tangga · Ctrl+P otomatis",
             Self::Wall => "Seret sepanjang tepi kotak",
             Self::Door | Self::Window | Self::Arch => "Klik pada dinding",
             Self::Thing(_) => "Klik untuk menaruh, R untuk memutar",
             Self::Erase => "Klik atau seret yang mau dihapus",
-            Self::Move => "Seret seluruh tapak ke tempat lain",
+            Self::Move => "Seret tapak · R / Shift+R putar · F ikuti jalan",
         }
     }
 }
@@ -105,6 +127,7 @@ impl Handle {
 pub(crate) struct Spot {
     pub cell: (i8, i8),
     pub edge: WallEdge,
+    pub corner: (i8, i8),
     /// How far the edge is, in metres.
     pub off: f32,
 }
@@ -129,6 +152,7 @@ impl Spot {
         .min_by(|a, b| a.0.total_cmp(&b.0))?;
         Some(Self {
             cell: (x, z),
+            corner: (q.x.round() as i8, q.y.round() as i8),
             edge,
             off,
         })
@@ -140,15 +164,23 @@ fn between(a: i8, b: i8) -> std::ops::RangeInclusive<i8> {
 }
 
 /// All edges from the first one on along its line to where the hand is now.
-fn along(from: WallEdge, to: Spot) -> Vec<WallEdge> {
-    match from.axis {
-        WallAxis::Horizontal => between(from.x, to.cell.0)
-            .map(|x| WallEdge { x, ..from })
-            .collect(),
-        WallAxis::Vertical => between(from.z, to.cell.1)
-            .map(|z| WallEdge { z, ..from })
-            .collect(),
-    }
+pub(super) fn along(from: WallEdge, to: Spot) -> impl Iterator<Item = WallEdge> + Clone {
+    let (a, b) = match from.axis {
+        WallAxis::Horizontal => (from.x, to.cell.0),
+        WallAxis::Vertical => (from.z, to.cell.1),
+    };
+    // Preserve the starting edge even when dragging north or west.
+    let step = (b - a).signum();
+    (0..=(b - a).abs()).map(move |i| match from.axis {
+        WallAxis::Horizontal => WallEdge {
+            x: a + i * step,
+            ..from
+        },
+        WallAxis::Vertical => WallEdge {
+            z: a + i * step,
+            ..from
+        },
+    })
 }
 
 /// Do with a plan what `tool` does from one place to another. Returns why it
@@ -162,11 +194,20 @@ pub(super) fn apply(
 ) -> Result<(), &'static str> {
     let held = |bp: &Blueprint, e: WallEdge| e.neighbors().iter().any(|c| bp.cells.contains_key(c));
     match tool {
+        Tool::Stair(kind, left) => bp
+            .place_stair_from(
+                0,
+                chronicles_build::Flight::manual(to.cell, facing, kind, left),
+            )
+            .map_err(|_| "Kosongkan kedua ujung dan jalur antartangga")?,
+        Tool::Guard | Tool::Post => return Err("Pilih lantai atas dahulu"),
         Tool::Room(kind) => {
             for x in between(from.cell.0, to.cell.0) {
                 for z in between(from.cell.1, to.cell.1) {
+                    let keep_deck =
+                        bp.upper_view() && bp.cells.get(&(x, z)) == Some(&RoomKind::Porch);
                     bp.paint_cell(x, z, kind);
-                    if !kind.is_indoor() {
+                    if !kind.is_indoor() && !keep_deck {
                         bp.fixtures
                             .retain(|f| f.cell != (x, z) || f.kind.is_exterior());
                     }
@@ -174,10 +215,7 @@ pub(super) fn apply(
             }
         }
         Tool::Wall => {
-            let edges: Vec<_> = along(from.edge, to)
-                .into_iter()
-                .filter(|&e| held(bp, e))
-                .collect();
+            let edges: Vec<_> = along(from.edge, to).filter(|&e| held(bp, e)).collect();
             if edges.is_empty() {
                 return Err("Dinding perlu lantai di sampingnya");
             }
@@ -199,7 +237,13 @@ pub(super) fn apply(
         Tool::Thing(kind) => {
             let ground = bp.cells.get(&to.cell).map(|r| r.is_indoor());
             let inside = !kind.is_exterior() || kind == FixtureKind::Chimney;
-            if inside && ground != Some(true) {
+            let outside_seat = bp.upper_view()
+                && ground == Some(false)
+                && matches!(
+                    kind,
+                    FixtureKind::Chair | FixtureKind::Table | FixtureKind::Lamp
+                );
+            if inside && ground != Some(true) && !outside_seat {
                 return Err("Taruh di dalam ruangan");
             }
             if !inside && ground == Some(true) {
@@ -239,12 +283,7 @@ pub(super) fn apply(
                     }
                 }
             }
-            for x in between(from.cell.0, to.cell.0) {
-                for z in between(from.cell.1, to.cell.1) {
-                    bp.erase_cell(x, z);
-                    bp.fixtures.retain(|f| f.cell != (x, z));
-                }
-            }
+            bp.erase_region(from.cell, to.cell);
         }
         Tool::Move => {
             shift(
@@ -258,9 +297,8 @@ pub(super) fn apply(
 }
 
 pub(super) fn shift(bp: &mut Blueprint, dx: i32, dz: i32) {
-    let keep = |v: i32| v.clamp(-terrain::LIMIT + 80, terrain::LIMIT - 80);
-    bp.origin.x = keep(bp.origin.x + 10 * dx);
-    bp.origin.z = keep(bp.origin.z + 10 * dz);
+    bp.origin.x = (bp.origin.x + 10 * dx).clamp(-planet::EAST, planet::EAST);
+    bp.origin.z = (bp.origin.z + 10 * dz).clamp(-planet::POLE, planet::POLE);
 }
 
 /// From where the plot is looked at.
@@ -272,6 +310,40 @@ pub(super) struct Gaze {
     /// The middle of the picture, from the corner of the plot.
     mid: Vec2,
     now: Option<(Vec3, Vec3)>,
+}
+
+impl Gaze {
+    /// Frame a large or off-centre site when opening it, without overriding
+    /// the player's zoom as they work or switch storeys.
+    pub(super) fn house(bp: &Blueprint) -> Self {
+        let mut g = Self::default();
+        if let Some(rect) = bp.layout_rect(0) {
+            let width = (rect.max.x - rect.min.x).max(rect.max.z - rect.min.z);
+            if rect.max.x - bp.origin.x > 100 || rect.max.z - bp.origin.z > 100 {
+                let (x, z) = bp.pivot();
+                let [u, v] = bp.plan_point(x as f32 * 0.1, z as f32 * 0.1);
+                g.mid = Vec2::new(u, v);
+                g.far *= (width as f32 / 100.).max(1.);
+            }
+        }
+        g
+    }
+
+    /// Widen the initial framing when a corner swings towards the camera.
+    /// A player who has already zoomed in keeps their working distance.
+    pub(super) fn fit_grid(&mut self, degrees: i32) {
+        let base = survey::SIDE as f32 * 1.35;
+        if self.far >= base {
+            let (s, c) = (degrees as f32).to_radians().sin_cos();
+            self.far = self.far.max(base * (s.abs() + c.abs()));
+        }
+    }
+    pub(super) fn village(&mut self) {
+        self.mid = Vec2::splat(survey::SIDE as f32 / 2.);
+        self.pitch = 1.24;
+        self.far = survey::SIDE as f32 * 1.35;
+        self.yaw = 0.;
+    }
 }
 
 impl Default for Gaze {
@@ -297,6 +369,7 @@ pub(super) fn hand(
     mut planner: ResMut<Planner>,
     village: Res<Village>,
     control: Res<direct::Control>,
+    session: Res<SimulationSession>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), water_view::mirror::MainCamera>,
     buttons: Query<&Interaction>,
@@ -308,9 +381,25 @@ pub(super) fn hand(
         return;
     }
     let dt = time.map_or(0., |t| t.delta_secs()).min(0.05);
-    let base = anchor_ground_y(&p.draft, &control);
-    let floor = base + style_for(p.draft.era, p.draft.culture).floor_height;
-    let o = control.local(p.draft.origin);
+    let board = p.board.active;
+    let (o, floor) = if board {
+        let (x, z) = p.board.anchor;
+        let corner = control.local(GroundPoint {
+            x: x * 10,
+            z: z * 10,
+        });
+        (
+            corner,
+            control.ground_y(corner.x + p.gaze.mid.x, corner.y + p.gaze.mid.y),
+        )
+    } else {
+        let base = p.base(&control);
+        p.anchor_height = Some(base);
+        (
+            control.local(p.draft.origin),
+            base + style_for(p.draft.era, p.draft.culture).floor_height + p.lift(),
+        )
+    };
 
     // The eye.
     let held = |a, b| f32::from(i8::from(keys.pressed(a)) - i8::from(keys.pressed(b)));
@@ -321,6 +410,7 @@ pub(super) fn hand(
     let drags = mouse
         .as_ref()
         .is_some_and(|m| m.pressed(MouseButton::Middle));
+    let basis = if board { Vec2::X } else { axis(&p.draft) };
     let g = &mut p.gaze;
     let moved = motion.map_or(Vec2::ZERO, |m| m.delta);
     if turns {
@@ -341,15 +431,30 @@ pub(super) fn hand(
     if drags {
         pan += (ahead * moved.y - right * moved.x) * g.far * 0.0016;
     }
-    g.mid = (g.mid + pan).clamp(Vec2::splat(-6.), Vec2::splat(16.));
+    g.mid = (g.mid + inverse_axis(basis).rotate(pan)).clamp(
+        Vec2::splat(-6.),
+        Vec2::splat(if board {
+            survey::SIDE as f32 + 6.
+        } else {
+            f32::from(MAX_GRID) + 6.
+        }),
+    );
     if let Some(s) = scroll {
         let notches = match s.unit {
             MouseScrollUnit::Line => s.delta.y,
             MouseScrollUnit::Pixel => s.delta.y / 40.,
         };
-        g.far = (g.far * (-0.12 * notches).exp()).clamp(4., 26.);
+        g.far = (g.far * (-0.12 * notches).exp()).clamp(
+            4.,
+            if board {
+                survey::SIDE as f32 * 2.
+            } else {
+                f32::from(MAX_GRID) * 2.6
+            },
+        );
     }
-    let look = Vec3::new(o.x + g.mid.x, floor + 0.6, o.y + g.mid.y);
+    let centre = o + basis.rotate(g.mid);
+    let look = Vec3::new(centre.x, floor + 0.6, centre.y);
     let way = Quat::from_rotation_y(g.yaw) * Quat::from_rotation_x(-g.pitch) * Vec3::Z;
     let mut eye = look + way * g.far;
     eye.y = eye.y.max(control.floor(eye.x, eye.z, true) + 0.5);
@@ -369,10 +474,40 @@ pub(super) fn hand(
             .find_map(|(c, t)| c.viewport_to_world(t, at).ok())
     });
     let spot = ray.and_then(|r| {
-        let t = (floor - r.origin.y) / r.direction.y;
+        let mut t = (floor - r.origin.y) / r.direction.y;
+        if board && r.direction.y < -0.01 {
+            for _ in 0..3 {
+                let at = r.origin + *r.direction * t;
+                if !at.is_finite()
+                    || (at.x - o.x).abs().max((at.z - o.y).abs()) > survey::SIDE as f32 * 2.
+                {
+                    return None;
+                }
+                t = (control.ground_y(at.x, at.z) - r.origin.y) / r.direction.y;
+            }
+        }
         let hit = r.origin + *r.direction * t;
         (t > 0. && t.is_finite()).then_some(Vec2::new(hit.x - o.x, hit.z - o.y))
     });
+    if board {
+        if let Some(m) = mouse {
+            if m.just_pressed(MouseButton::Right) {
+                p.swung = 0.;
+            }
+            let hover = spot.and_then(|uv| p.board.at(uv));
+            if p.board.pointer(
+                &m,
+                over,
+                hover,
+                p.swung,
+                keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]),
+                (&village, &control, &session.0),
+            ) {
+                p.survey(&village, &control);
+            }
+        }
+        return;
+    }
     // The plot itself is dragged by where it was taken hold of.
     if p.tool == Tool::Move && p.from.is_some() {
         if let (Some(at), Some(took)) = (spot, p.took) {
@@ -384,15 +519,29 @@ pub(super) fn hand(
         }
     }
     let hover = spot
+        .map(|pos| unshape(&p.draft, inverse_axis(basis).rotate(pos)))
         .filter(|_| !over || p.from.is_some())
         .and_then(Spot::at);
-    let same = |a: &Spot, b: &Spot| a.cell == b.cell && a.edge == b.edge;
+    // A turn changes the arrow even if the cursor is still. Conversely
+    // moving within one bay cannot change a stair or fixture preview.
+    let by_edge = matches!(
+        p.tool,
+        Tool::Wall | Tool::Window | Tool::Door | Tool::Arch | Tool::Erase | Tool::Guard
+    );
+    let same = |a: &Spot, b: &Spot| {
+        if p.tool == Tool::Post {
+            return a.corner == b.corner;
+        }
+        a.cell == b.cell && (!by_edge || (a.edge == b.edge && (a.off < 0.22) == (b.off < 0.22)))
+    };
     if match (&hover, &p.hover) {
         (Some(a), Some(b)) => !same(a, b),
         (a, b) => a.is_some() != b.is_some(),
     } {
         p.hover = hover;
-        p.ghost_dirty = true;
+        // Posts and guards have their own cursor marks. Moving the pointer
+        // alone does not require rebuilding the whole working floor.
+        p.ghost_dirty |= !matches!(p.tool, Tool::Post | Tool::Guard);
     }
 
     let Some(mouse) = mouse else { return };
@@ -401,7 +550,7 @@ pub(super) fn hand(
     }
     if mouse.just_released(MouseButton::Right)
         && p.swung < 6.
-        && let Some(at) = p.hover
+        && let Some(at) = hover
     {
         // A click without a turn takes away what is there.
         p.from = None;
@@ -453,16 +602,26 @@ impl Planner {
         self.touch();
     }
 
+    pub(super) fn base(&self, control: &direct::Control) -> f32 {
+        self.anchor_height
+            .unwrap_or_else(|| anchor_ground_y(&self.draft, control))
+    }
+
     /// Something about the plan is new.
     pub(super) fn touch(&mut self) {
+        self.anchor_height = None;
         self.ui_dirty = true;
         self.ghost_dirty = true;
     }
 
     /// Keep the plan as it is now, to come back to.
     pub(super) fn remember(&mut self) {
-        if self.past.last() != Some(&self.draft) {
-            self.past.push(self.draft.clone());
+        if self
+            .past
+            .last()
+            .is_none_or(|(bp, k)| bp != &self.draft || *k != self.level)
+        {
+            self.past.push((self.draft.clone(), self.level));
         }
         if self.past.len() > 60 {
             self.past.remove(0);
@@ -471,15 +630,23 @@ impl Planner {
     }
 
     pub(super) fn undo(&mut self) {
-        if let Some(old) = self.past.pop() {
-            self.future.push(std::mem::replace(&mut self.draft, old));
+        if let Some((old, k)) = self.past.pop() {
+            self.future
+                .push((std::mem::replace(&mut self.draft, old), self.level));
+            self.level = k;
+            self.from = None;
+            self.hover = None;
             self.touch();
         }
     }
 
     pub(super) fn redo(&mut self) {
-        if let Some(new) = self.future.pop() {
-            self.past.push(std::mem::replace(&mut self.draft, new));
+        if let Some((new, k)) = self.future.pop() {
+            self.past
+                .push((std::mem::replace(&mut self.draft, new), self.level));
+            self.level = k;
+            self.from = None;
+            self.hover = None;
             self.touch();
         }
     }
@@ -493,7 +660,7 @@ impl Planner {
         control: &direct::Control,
     ) {
         let mut next = self.draft.clone();
-        match apply(&mut next, tool, from, to, self.facing) {
+        match Self::on_floor(&mut next, self.level, tool, from, to, self.facing) {
             Err(why) => self.status = why.into(),
             Ok(()) if next != self.draft => {
                 self.remember();
@@ -507,7 +674,9 @@ impl Planner {
 
     /// Say whether it can be staked out like this, and if not, why.
     pub(super) fn judge(&mut self, village: &Village, control: &direct::Control) {
-        let why = site_free(&self.draft, control, village, self.editing)
+        let plot = site_free(&self.draft, control, village, self.editing);
+        self.plot_clear = plot.is_ok();
+        let why = plot
             .map_err(String::from)
             .and_then(|()| self.draft.validate().map_err(|e| e.to_string()));
         self.good = why.is_ok();
@@ -519,11 +688,12 @@ impl Planner {
     pub(super) fn shown(&self) -> Blueprint {
         let mut bp = self.draft.clone();
         if let Some(to) = self.hover
-            && self.tool != Tool::Move
+            && !matches!(self.tool,Tool::Move|Tool::Post|Tool::Guard)
             // Nothing vanishes before it is clicked.
             && (self.tool != Tool::Erase || self.from.is_some())
+            && Self::on_floor(&mut bp,self.level,self.tool,self.from.unwrap_or(to),to,self.facing).is_err()
         {
-            let _ = apply(&mut bp, self.tool, self.from.unwrap_or(to), to, self.facing);
+            return self.draft.clone();
         }
         bp
     }
@@ -535,13 +705,32 @@ impl Planner {
             return 0.;
         };
         let ahead = (look - eye).normalize_or(Vec3::NEG_Y);
-        let corner = look - Vec3::new(self.gaze.mid.x, 0.6, self.gaze.mid.y);
-        let side = f32::from(MAX_GRID);
-        let tall = if self.roofless { 3.4 } else { 6.5 };
+        let basis = if self.board.active {
+            Vec2::from_angle((self.board.degrees() as f32).to_radians())
+        } else {
+            axis(&self.draft)
+        };
+        let side = if self.board.active {
+            survey::SIDE as f32
+        } else {
+            f32::from(MAX_GRID)
+        };
+        let tall = if self.roofless {
+            3.4
+        } else {
+            6.5 + self.draft.rise() * f32::from(self.draft.floors - 1 - self.level)
+        };
         (0..8)
             .map(|k| {
                 let at = |bit: i32, far: f32| if k & bit == 0 { -0.5 } else { far + 0.5 };
-                let p = corner + Vec3::new(at(1, side), at(2, tall), at(4, side));
+                let corner = Vec2::new(at(1, side), at(4, side));
+                let offset = if self.board.active {
+                    let mid = Vec2::splat(side * 0.5);
+                    mid + basis.rotate(corner - mid) - self.gaze.mid
+                } else {
+                    basis.rotate(corner - self.gaze.mid)
+                };
+                let p = look + Vec3::new(offset.x, at(2, tall) - 0.6, offset.y);
                 (p - eye).dot(ahead)
             })
             .fold(f32::MAX, f32::min)
@@ -564,6 +753,20 @@ pub(crate) struct Marks {
     grid: bool,
 }
 
+fn grid_marks(k: &mut Kit) {
+    let side = f32::from(MAX_GRID);
+    for i in 0..=MAX_GRID {
+        let at = f32::from(i);
+        let w = if i % 5 == 0 { 0.022 } else { 0.010 };
+        for (a, b) in [
+            (Vec3::new(at - w, 0., 0.), Vec3::new(at + w, 0.012, side)),
+            (Vec3::new(0., 0., at - w), Vec3::new(side, 0.012, at + w)),
+        ] {
+            k.block(a, b, Surface::Plaster, Vec3::ONE);
+        }
+    }
+}
+
 pub(super) fn spawn_marks(
     mut commands: Commands,
     mats: Option<Res<Materials>>,
@@ -573,17 +776,7 @@ pub(super) fn spawn_marks(
     for grid in [true, false] {
         let mut k = Kit::new(1., false, true);
         if grid {
-            let side = f32::from(MAX_GRID);
-            for i in 0..=MAX_GRID {
-                let at = f32::from(i);
-                let w = if i % 5 == 0 { 0.022 } else { 0.010 };
-                for (a, b) in [
-                    (Vec3::new(at - w, 0., 0.), Vec3::new(at + w, 0.012, side)),
-                    (Vec3::new(0., 0., at - w), Vec3::new(side, 0.012, at + w)),
-                ] {
-                    k.block(a, b, Surface::Plaster, Vec3::ONE);
-                }
-            }
+            grid_marks(&mut k);
         }
         commands.spawn((
             Marks { grid },
@@ -604,7 +797,8 @@ pub(super) fn mark(
     planner: Res<Planner>,
     control: Res<direct::Control>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut was: Local<Option<(Tool, Option<Spot>, Option<Spot>)>>,
+    mut was: Local<Option<(Tool, Facing, Option<Spot>, Option<Spot>)>>,
+    mut form: Local<Option<chronicles_build::Frontage>>,
     mut marks: Query<(
         Entity,
         &Marks,
@@ -614,38 +808,79 @@ pub(super) fn mark(
         &MeshMaterial3d<Drawing>,
     )>,
 ) {
-    let show = if planner.open {
+    let show = if planner.open && !planner.board.active {
         Visibility::Visible
     } else {
         Visibility::Hidden
     };
-    let now = (planner.tool, planner.from, planner.hover);
-    let new = planner.open && was.replace(now) != Some(now);
+    let now = (planner.tool, planner.facing, planner.from, planner.hover);
+    let active = planner.open && !planner.board.active;
+    let changed = active && form.as_ref() != planner.draft.frontage.as_deref();
+    if changed {
+        *form = planner.draft.frontage.as_deref().copied();
+    }
+    let new = active && (was.replace(now) != Some(now) || changed);
     let o = control.local(planner.draft.origin);
-    let y = anchor_ground_y(&planner.draft, &control)
-        + style_for(planner.draft.era, planner.draft.culture).floor_height;
+    let y = if planner.open && !planner.board.active {
+        planner.base(&control)
+            + style_for(planner.draft.era, planner.draft.culture).floor_height
+            + planner.lift()
+    } else {
+        0.
+    };
     for (e, m, mut shape, mut place, mut vis, _) in &mut marks {
         vis.set_if_neq(show);
-        if !planner.open {
+        if !planner.open || planner.board.active {
             continue;
         }
-        place.set_if_neq(Transform::from_xyz(o.x, y + 0.02, o.y));
-        if m.grid || !new {
+        place.set_if_neq(placed(&planner.draft, Vec3::new(o.x, y + 0.02, o.y)));
+        if (m.grid && !changed) || !new {
             continue;
         }
         let mut k = Kit::new(1., false, true);
-        if let Some(to) = planner.hover {
+        if m.grid {
+            grid_marks(&mut k);
+        } else if let Some(to) = planner.hover {
             let from = planner.from.unwrap_or(to);
             let mut bar =
                 |a: Vec3, b: Vec3| k.block(a.min(b), a.max(b), Surface::Plaster, Vec3::ONE);
             match planner.tool {
-                Tool::Wall | Tool::Door | Tool::Window | Tool::Arch => {
-                    let first = if planner.tool == Tool::Wall {
+                Tool::Stair(kind, left) => {
+                    let f = chronicles_build::Flight::manual(to.cell, planner.facing, kind, left);
+                    let point =
+                        |(x, z): (i8, i8)| Vec3::new(f32::from(x) + 0.5, 0.08, f32::from(z) + 0.5);
+                    let mut prev = point(f.accesses()[0]);
+                    for c in f.cells().into_iter().chain([f.accesses()[1]]) {
+                        let next = point(c);
+                        bar(prev - Vec3::splat(0.045), next + Vec3::splat(0.045));
+                        prev = next;
+                    }
+                    let dir = (prev - point(*f.cells().last().unwrap())).normalize();
+                    for side in [-1., 1.] {
+                        let tip = prev - dir * 0.35 + Vec3::Y.cross(dir) * 0.24 * side;
+                        k.beam(
+                            tip,
+                            prev,
+                            0.075,
+                            0.075,
+                            Vec3::Y,
+                            Surface::Plaster,
+                            Vec3::ONE,
+                        );
+                    }
+                }
+                Tool::Post => {
+                    let (x, z) = to.corner;
+                    let p = Vec3::new(f32::from(x), 0.12, f32::from(z));
+                    bar(p - Vec3::splat(0.14), p + Vec3::splat(0.14));
+                }
+                Tool::Wall | Tool::Door | Tool::Window | Tool::Arch | Tool::Guard => {
+                    let first = if matches!(planner.tool, Tool::Wall | Tool::Guard) {
                         from.edge
                     } else {
                         to.edge
                     };
-                    let to = if planner.tool == Tool::Wall {
+                    let to = if matches!(planner.tool, Tool::Wall | Tool::Guard) {
                         to
                     } else {
                         Spot {
@@ -680,6 +915,7 @@ pub(super) fn mark(
         commands
             .entity(e)
             .remove::<bevy::render::primitives::Aabb>();
+        k.fit(&planner.draft);
         shape.0 = meshes.add(k.mesh());
     }
 }
@@ -690,6 +926,43 @@ mod tests {
 
     fn spot(x: f32, z: f32) -> Spot {
         Spot::at(Vec2::new(x, z)).unwrap()
+    }
+
+    #[test]
+    fn selecting_the_lodge_frames_both_wings_and_previews_each_floor() {
+        let mut p = Planner::default();
+        let v = Village::default();
+        let c = direct::Control::default();
+        p.apply_action(BuildAction::Turn(Dial::Preset, false), &v, &c);
+        assert_eq!(p.preset, HousePreset::Lodge);
+        assert_eq!(p.draft.floors, 2);
+        assert!(p.gaze.far > Gaze::default().far);
+        assert_eq!(p.gaze.mid, Vec2::new(8., 7.));
+        let land = frame::Land::flat();
+        for level in 0..2 {
+            if level > 0 {
+                p.change_floor(FloorAction::Up, &v, &c);
+            }
+            let preview = mesh::cutaway(&p.draft, &land, p.level);
+            assert!(preview.shell.count_vertices() > 3);
+            let pos = preview
+                .shell
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .unwrap()
+                .as_float3()
+                .unwrap();
+            assert!(pos.iter().flatten().all(|v| v.is_finite()));
+            assert!(pos.iter().any(|pnt| pnt[1] > p.lift() + 1.));
+        }
+        let street = mesh::raise_far(&p.draft, &land);
+        assert!(street.roof.count_vertices() > 3);
+        let top = street
+            .roof
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .unwrap()
+            .as_float3()
+            .unwrap();
+        assert!(top.iter().any(|pnt| pnt[1] > 2. * p.draft.rise()));
     }
 
     #[test]
@@ -788,6 +1061,7 @@ mod tests {
         assert_eq!(spot(3.9, 4.5).edge, WallEdge::west(4, 4));
         assert_eq!(spot(3.5, 4.9).edge, WallEdge::north(3, 5));
         assert!(Spot::at(Vec2::new(-0.2, 5.)).is_some());
-        assert!(Spot::at(Vec2::new(11., 5.)).is_none());
+        assert!(Spot::at(Vec2::new(19.8, 5.)).is_some());
+        assert!(Spot::at(Vec2::new(f32::from(MAX_GRID) + 1., 5.)).is_none());
     }
 }

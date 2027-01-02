@@ -48,6 +48,7 @@ mod studio;
 mod surface;
 mod profile;
 mod gameplay_bench;
+mod mesh_updates;
 mod figure;
 mod viewpoint;
 mod cinema;
@@ -61,6 +62,7 @@ mod sprint;
 mod cold;
 mod ride;
 mod folk;
+mod followers;
 mod talk;
 mod vision;
 
@@ -718,6 +720,7 @@ fn main() {
         app.insert_resource(player).insert_resource(control);
     }
     if !legacy && !patrol {
+        app.add_plugins(viewpoint::flight::DebugFlight);
         app.add_systems(Startup,skiff::setup).add_systems(Update,skiff::follow.after(direct::follow));
         app.add_systems(Update,(cave::display,cave::guide).after(planet::rebase));
         app.add_systems(PreUpdate,biome::cycle.after(bevy::input::InputSystem))
@@ -747,6 +750,7 @@ fn main() {
     }
     if !legacy && !patrol {
         vegetation::install_shadow_culling(&mut app);
+        mesh_updates::install(&mut app);
         // A growing vertex slab copies all of its resident meshes. Many small
         // terrain uploads used to trigger copies of hundreds of MiB mid-turn.
         if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
@@ -829,7 +833,7 @@ impl Plugin for PreviewControls {
             .init_resource::<Assets<bevy::render::mesh::skinning::SkinnedMeshInverseBindposes>>()
             .init_resource::<studio::Edits>().init_resource::<studio::Editor>().init_resource::<studio::Wardrobe>().init_resource::<studio::Generator>().init_resource::<studio::Desk>().init_resource::<studio::Mixer>().init_resource::<viewpoint::View>().init_resource::<figure::Cast>().init_resource::<figure::Hairdos>().init_resource::<figure::blood::Spilt>().init_resource::<Assets<portrait::Portrait>>().init_resource::<Assets<cloth::Cloth>>().init_resource::<Assets<figure::blood::liquid::Blood>>();
         let reset = std::env::args().any(|a| a == "--reset");
-        if reset {
+        if reset && !app.world().contains_resource::<gameplay_bench::ReadOnly>() {
             app.add_systems(Startup, save::reset_world_save);
         } else if !std::env::args().any(|a| a == "--fresh") {
             app.add_systems(Startup, save::autoload_world);
@@ -1078,7 +1082,7 @@ fn advance_simulation(
     mut animals: Query<&mut fauna::Animal>,
     mut motor: Option<ResMut<direct::Control>>,
     mut folk: Option<ResMut<folk::Folk>>,
-    village: Option<Res<build::Village>>,
+    mut village: Option<ResMut<build::Village>>,
     mut roster: Option<ResMut<roster::Roster>>,
     edits: Option<Res<studio::Edits>>,
     mut player: ResMut<market::Player>,
@@ -1088,6 +1092,7 @@ fn advance_simulation(
     speed: Res<SimulationSpeed>,
     mut session: ResMut<SimulationSession>,
     talk: Option<Res<talk::Talk>>,
+    escort: followers::CompanyState,
 ) {
     // Refresh only on roster, save or outfit changes, even when the next
     // world tick is still several frames away.
@@ -1100,6 +1105,9 @@ fn advance_simulation(
         return;
     }
 
+    if let Some(c) = motor.as_deref_mut() {
+        c.advance_falls(&mut session.0, folk.as_deref_mut(), time.delta_secs());
+    }
     let scale = f32::from(speed.0.max(1));
     let mut remaining = time.delta_secs() * scale;
     // Slice input at world boundaries so each walking interval is charged
@@ -1133,9 +1141,12 @@ fn advance_simulation(
                 session.0.drain_events();
                 continue;
             }
-            if let (Some(f), Some(c)) = (folk.as_deref_mut(), motor.as_deref()) {
+            if let (Some(f), Some(c)) = (folk.as_deref_mut(), motor.as_deref_mut()) {
                 f.tick_with_village(&mut session.0, c, player.index, village.as_deref());
                 if let Some(r) = roster.as_mut() {
+                    if !f.company.is_empty() {
+                        followers::advance(&mut session.0, r, f, c, village.as_deref_mut(), player.index, &escort);
+                    }
                     planet::atlas::journal::caravan::advance(&mut session.0, r, f, c, player.index);
                     if f.migration.refresh {
                         planet::atlas::journal::caravan::migration::refresh(r,f,c,&session.0);
@@ -1164,16 +1175,25 @@ fn render_residents(
     folk: Option<Res<folk::Folk>>,
     session: Res<SimulationSession>,
     accumulator: Res<TickAccumulator>,
-    mut visuals: Query<(&ResidentVisual, &mut Transform)>,
+    mut visuals: Query<(&ResidentVisual, &mut Transform, Option<&figure::Pose>)>,
     // A way through a town is long to find, and stays the same for a tick.
     mut ways: Local<std::collections::BTreeMap<CharacterId, NextStep>>,
 ) {
     let fraction = (accumulator.0 / TICK_SECONDS).clamp(0.0, 1.0);
-    for (resident, mut transform) in &mut visuals {
+    for (resident, mut transform, pose) in &mut visuals {
         let Some(state) = session.0.world().spatial_state(&resident.0) else {
             continue;
         };
         let from = state.position();
+        if let Some(c) = motor.as_deref()
+            && let Some(previous) = folk.as_ref().filter(|f|f.company.role(&resident.0).is_some())
+                .and_then(|f| f.escort.previous(&resident.0, from, session.0.tick()))
+        {
+            let at = c.local(previous).lerp(c.local(from), fraction);
+            transform.translation.x = at.x;
+            transform.translation.z = at.y;
+            continue;
+        }
         if let Some(c) = motor.as_deref()
             && let Some(j) = folk.as_ref().and_then(|f| f.journey(&resident.0).or_else(||f.migration.street(&resident.0)))
             && j.position() == from
@@ -1183,13 +1203,26 @@ fn render_residents(
             transform.translation.z = at.y;
             continue;
         }
+        // Hidden bodies still follow the committed simulation position for
+        // culling. Only visible bodies need a route preview between ticks.
         let key = (session.0.tick(), from, state.destination());
-        let known = ways.get(&resident.0).filter(|w| (w.0, w.1, w.2) == key).map(|w| w.3);
-        let to = known.unwrap_or_else(|| {
-            let to = state.next_position_in(motor.as_ref().map(|m|&m.area));
-            ways.insert(resident.0.clone(), (key.0, key.1, key.2, to));
-            to
-        });
+        let to = if key.2.is_none() || pose.is_some_and(|p| p.lod >= 3) {
+            from
+        } else {
+            let slot = ways.get_mut(&resident.0);
+            if let Some(w) = slot.as_deref().filter(|w| (w.0, w.1, w.2) == key) {
+                w.3
+            } else {
+                let next = state.next_position_in(motor.as_ref().map(|m| &m.area));
+                let value = (key.0, key.1, key.2, next);
+                if let Some(slot) = slot {
+                    *slot = value;
+                } else {
+                    ways.insert(resident.0.clone(), value);
+                }
+                next
+            }
+        };
         let start = Vec2::new(scene_units(from.x), scene_units(from.z));
         let end = Vec2::new(scene_units(to.x), scene_units(to.z));
         let point = if let Some(c)=motor.as_deref(){c.local(from).lerp(c.local(to),fraction)}
@@ -1886,6 +1919,9 @@ mod tests {
     }
 
     pub(crate) fn direct_app() -> App {
+        // A preview can run on its own, before any other test has created
+        // the worker pool used by parallel cloth and portrait updates.
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let mut app = controls();
         let mut engine = preview_engine(true);
         let player = direct::initialize(&mut engine);

@@ -10,6 +10,7 @@ use crate::{
     biome::Zone,
     build, creation, direct, market, planet, roster, talk,
     terrain::{self, SIDE},
+    viewpoint,
 };
 use bevy::prelude::*;
 use chronicles_core::GroundPoint;
@@ -176,7 +177,7 @@ pub(crate) fn observe(
     control: Option<Res<direct::Control>>,
     ailing: Option<Res<talk::ailing::Ailing>>,
 ) {
-    if !creation.playing() || control.is_none() {
+    if creation.open || creation.sculpting() || control.is_none() {
         return;
     }
     let stamp = (roster.world_seed, session.0.tick());
@@ -580,7 +581,7 @@ fn draw(
             TextFont::from_font_size(14.), TextColor(Color::srgb(0.92, 0.78, 0.53)),
         ));
         panel.spawn((
-            Text::new("Klik untuk ganti skala    |    Tanya warga \"Tunjukkan peta\" atau \"Beli peta\"    |    /  Tutup"),
+            Text::new("Klik untuk ganti skala    |    Tanya warga \"Tunjukkan peta\" atau \"Beli peta\"    |    Tutup dengan M, / atau Esc"),
             TextFont::from_font_size(13.), TextColor(Color::srgb(0.71, 0.84, 0.86)),
         ));
     });
@@ -589,7 +590,7 @@ fn draw(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show(
     mut commands: Commands,
-    keys: Res<ButtonInput<KeyCode>>,
+    camera: Res<viewpoint::View>,
     mut view: Local<View>,
     mut images: ResMut<Assets<Image>>,
     maps: Res<Journal>,
@@ -609,15 +610,16 @@ pub(crate) fn show(
             && std::env::args().any(|s| s == "--atlas-004")
             && std::env::args().any(|s| s == "--capture-004")
     });
-    let toggle = keys.just_pressed(KeyCode::Slash);
     let open = view.owner.is_some();
-    if !open && !toggle && !capture {
+    let chart = camera.chart && camera.flight_eye().is_none();
+    if !open && !chart && !capture {
         return;
     }
     let owner = (roster.world_seed, player.index);
-    let close = !creation.playing()
+    let close = creation.open
+        || creation.sculpting()
         || talk.is_some_and(|t| t.session.is_some())
-        || open && (toggle || keys.just_pressed(KeyCode::Escape) || view.owner != Some(owner));
+        || open && ((!chart && !capture) || view.owner != Some(owner));
     let here = roster.entries.get(player.index).and_then(|person| {
         let pos = session.0.world().spatial_state(&person.id)?.position();
         Some((metres(pos), maps.notes.get(&person.id)))
@@ -709,6 +711,83 @@ pub(crate) fn show(
 mod tests {
     use super::*;
     use crate::tests::{direct_app, frame};
+
+    #[test]
+    fn map_button_shortcuts_and_flight_keep_the_chart_with_the_player() {
+        use crate::tests::{keys, where_is};
+        use KeyCode::*;
+        let mut app = direct_app();
+        app.add_plugins(viewpoint::flight::DebugFlight)
+            .init_resource::<Journal>()
+            .init_resource::<Assets<Image>>()
+            .insert_resource(creation::Creation::startup(
+                false,
+                terrain::land().0,
+                chronicles_mind::era::Era::Medieval,
+                4,
+            ))
+            .add_systems(Update, (observe, show).chain().after(planet::rebase));
+        let open = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query_filtered::<Entity, With<Page>>()
+                .single(world)
+                .is_ok()
+        };
+        let actor = app.world().resource::<roster::Roster>().entries[0]
+            .id
+            .clone();
+        let origin = where_is(&app, 0);
+        keys(&mut app, &[KeyM], 16);
+        assert!(open(&mut app));
+        let world = app.world_mut();
+        *world
+            .query_filtered::<&mut Interaction, With<Zoom>>()
+            .single_mut(world)
+            .unwrap() = Interaction::Pressed;
+        keys(&mut app, &[KeyD], 500);
+        let world = app.world_mut();
+        assert!(
+            world
+                .query::<&Text>()
+                .iter(world)
+                .any(|text| text.0.contains("WILAYAH"))
+        );
+        assert_eq!(where_is(&app, 0), origin);
+        keys(&mut app, &[Slash], 16);
+        assert!(!open(&mut app));
+        app.world_mut()
+            .spawn((crate::overlay::MapToggle, Interaction::Pressed));
+        frame(&mut app, 16);
+        assert!(open(&mut app));
+        keys(&mut app, &[Escape], 16);
+        assert!(!open(&mut app));
+        keys(&mut app, &[ControlRight, F10], 16);
+        keys(&mut app, &[KeyW, ShiftLeft], 100);
+        let eye = app
+            .world()
+            .resource::<viewpoint::View>()
+            .flight_eye()
+            .unwrap();
+        keys(&mut app, &[Slash], 16);
+        assert!(!open(&mut app));
+        assert!(app.world().resource::<viewpoint::View>().chart);
+        keys(&mut app, &[Escape], 16);
+        assert!(!open(&mut app));
+        assert_eq!(
+            app.world().resource::<viewpoint::View>().flight_eye(),
+            Some(eye)
+        );
+        assert_eq!(app.world().resource::<Journal>().notes[&actor].count(), 1);
+        assert_eq!(where_is(&app, 0), origin);
+        keys(&mut app, &[ControlLeft, F10], 16);
+        assert!(
+            app.world()
+                .resource::<viewpoint::View>()
+                .flight_eye()
+                .is_none()
+        );
+    }
 
     #[test]
     fn rumours_have_a_source_and_visits_take_precedence_without_revealing_the_route() {

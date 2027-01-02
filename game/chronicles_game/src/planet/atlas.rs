@@ -20,6 +20,7 @@ use bevy::{
 use chronicles_mind::standing::Standing;
 
 pub(crate) mod journal;
+pub(crate) mod survey;
 
 fn palette(zone: Zone) -> Vec3 {
     use Zone::*;
@@ -294,8 +295,8 @@ pub(crate) fn show(
     mut caption: Query<&mut Text, With<Caption>>,
     creation: Res<creation::Creation>,
 ) {
-    // Only the editor may display a complete chart. Gameplay uses a separate
-    // set of entities and textures, with no access to this cached handle.
+    // The editor follows the draft seed. The debug survey always uses
+    // the live seed and the ordinary journal only shows known places.
     if !creation.open || !creation.atlas_open {
         if state.open.take().is_some() {
             if let Ok(id) = root.single() {

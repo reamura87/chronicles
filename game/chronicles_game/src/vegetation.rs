@@ -605,6 +605,15 @@ fn canopy(key:(i32,i32),control:&direct::Control,near:bool,lean:bool)->Cards {
 
 #[derive(Clone,Copy,PartialEq)]
 enum Leaves {Sparse,Far,Lean,Folded}
+
+pub(super) struct Grove(pub(super) Option<Mesh>);
+
+// The same build is used for a predicted strip and a camera cut.
+pub(super) fn distant_leaves(key:(i32,i32), control:&direct::Control) -> Grove {
+    let mut cards=distant_grove(key,control);
+    if !control.rushing() {slope_sprays(&mut cards,key,control,true);}
+    Grove((!cards.uv.is_empty()).then(||cards.mesh()))
+}
 /// Beyond this many chunks two sprays of leaves share one card.
 pub(super) const FAR:i32=8;
 
@@ -710,6 +719,7 @@ pub fn stream(
         return;
     }
     let (x, z) = terrain::focus(&rig, view.as_deref());
+    let control = viewpoint::View::render_land(view.as_deref(), &control);
     let desert = control.water.desert;
     let most=settings.as_deref().is_some_and(|s|s.lod_quality==settings::LodQuality::Max);
     let (near_r, canopy_r, shrub_r) = settings.as_deref().map_or((1, i32::MAX, i32::MAX), |s| {
@@ -790,7 +800,7 @@ pub fn stream(
     let mut pending = Vec::new();
     for (&key, &parent) in &chunks.live {
         if control.is_home_tile(key) && !cache.live.contains_key(&parent) && let Some(wood)=&chunks.material {
-            windfall::spawn(terrain::tile(key),parent,&control,&mut commands,&mut meshes,wood,&material);
+            windfall::spawn(terrain::tile(key),parent,control,&mut commands,&mut meshes,wood,&material);
         }
         let dist = (key.0 - x).abs().max((key.1 - z).abs());
         if dist<=fall_radius && control.is_home_tile(key) {
@@ -836,7 +846,6 @@ pub fn stream(
         pending.sort_by_key(|&(key, _, _, _)| (key.0 - x).pow(2) + (key.1 - z).pow(2));
         pending.truncate(budget);
     }
-    let control = &*control;
     sources.sort_by_key(|&((i,j),_)| (i-x).pow(2)+(j-z).pow(2));
     sources.truncate(3);
     let leaves=landscape::parallel(&sources, |&(key,_)| {
@@ -852,7 +861,11 @@ pub fn stream(
         )).id());
         cache.falling.insert(parent,id);
     }
-    let built = landscape::parallel(&pending, |&(key, _, near, with_shrubs)| {
+    let built = landscape::parallel(&pending, |&(key, parent, near, with_shrubs)| {
+        if near==Leaves::Sparse && !with_shrubs && chunks.is_far(key)==Some(true) {
+            if chunks.groves.contains_key(&parent) {return None;}
+            return distant_leaves(key,control).0.map(|mesh|(mesh,None));
+        }
         let mut cards = if chunks.is_far(key)==Some(true) {
             distant_grove(key,control)
         } else {
@@ -875,12 +888,19 @@ pub fn stream(
         Some((cards.mesh(),shade))
     });
     for ((_, parent, near, with_shrubs), built) in pending.into_iter().zip(built) {
+        let built=match chunks.groves.remove(&parent) {
+            Some(Grove(mesh)) if near==Leaves::Sparse && !with_shrubs=>mesh.map(|m|(m,None)),
+            _=>built,
+        };
         // Retire only the replacements selected for this frame.
         // Queued chunks retain their current canopy until their turn.
         if let Some((_,_,_,Some(old)))=cache.live.remove(&parent) {
             commands.entity(old).despawn();
         }
-        let child = built.map(|(mesh,shade)| {
+        let child = built.map(|(mut mesh,shade)| {
+            // Static cards move with the wind shader. Keep their CPU data
+            // only in worlds that have no renderer (e.g. geometry tests).
+            if settings.is_some() { mesh.asset_usage=bevy::asset::RenderAssetUsages::RENDER_WORLD; }
             let mut ec = commands.spawn((
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(material.clone()),
@@ -895,7 +915,10 @@ pub fn stream(
             let id=ec.id();
             if near==Leaves::Folded {
                 let cached=chunks.crowns.get(&parent).and_then(Option::as_ref);
-                if let Some(shade)=shade.map(|m|meshes.add(m)).or_else(||Some(cached?.0[0].clone())) {
+                if let Some(shade)=shade.map(|mut m|{
+                    if settings.is_some() {m.asset_usage=bevy::asset::RenderAssetUsages::RENDER_WORLD;}
+                    meshes.add(m)
+                }).or_else(||Some(cached?.0[0].clone())) {
                     let mut shadow=commands.spawn((landscape::Shade,Mesh3d(shade),MeshMaterial3d(material.clone()),
                         Transform::default(),ChildOf(id),Name::new("Leaf shadows")));
                     if let Some((_,bounds))=cached {shadow.insert(*bounds);}

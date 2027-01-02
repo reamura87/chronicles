@@ -7,9 +7,14 @@
 //! independently of rendering.
 
 pub mod architect;
+mod bearing;
+pub use bearing::Bearing;
 pub mod bill;
 pub mod blueprint;
 pub mod construction;
+pub mod district;
+mod frontage;
+pub use frontage::Frontage;
 pub mod rubble;
 pub mod ruin;
 pub mod sacred;
@@ -52,11 +57,13 @@ pub fn mix(seed: u64, a: i64, b: i64, salt: u64) -> f32 {
 pub struct VillageLedger {
     next_id: u64,
     pub buildings: BTreeMap<BuildingId, BuildingRecord>,
+    #[serde(default, skip_serializing_if = "district::District::is_empty")]
+    pub district: district::District,
 }
 
 impl VillageLedger {
     pub fn is_empty(&self) -> bool {
-        self.buildings.is_empty()
+        self.buildings.is_empty() && self.district.is_empty()
     }
 
     pub fn len(&self) -> usize {
@@ -93,6 +100,22 @@ impl VillageLedger {
         record.progress = 1.;
         self.buildings.insert(id, record);
         Ok(id)
+    }
+
+    /// Atomic batch. Roll back allocated numbers as well as records if a
+    /// later footprint collides. Do not copy the rest of a generated town.
+    pub fn stake_block(&mut self, plans: Vec<Blueprint>) -> Result<(), BlueprintError> {
+        let before = self.next_id;
+        for bp in plans {
+            if let Err(e) = self.stake(bp) {
+                while self.next_id > before {
+                    self.buildings.remove(&BuildingId(self.next_id));
+                    self.next_id -= 1;
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Stake out a plan. It is built from what people bring to it.
@@ -139,6 +162,9 @@ impl VillageLedger {
 
     /// The same, without the one that is being drawn anew.
     pub fn overlaps_but(&self, candidate: &Blueprint, but: Option<BuildingId>) -> bool {
+        if self.district.conflicts(candidate) {
+            return true;
+        }
         let Some(cand) = candidate.footprint_rect(10) else {
             return false;
         };
@@ -146,9 +172,9 @@ impl VillageLedger {
             .iter()
             .filter(|(id, _)| Some(**id) != but)
             .any(|(_, b)| {
-                b.blueprint
-                    .footprint_rect(0)
-                    .is_some_and(|existing| rects_overlap(cand, existing))
+                b.blueprint.footprint_rect(0).is_some_and(|existing| {
+                    rects_overlap(cand, existing) && footprints_touch(candidate, &b.blueprint, 20)
+                })
             })
     }
 
@@ -161,13 +187,20 @@ impl VillageLedger {
 
     /// The same, at the sites where work can go on.
     pub fn advance_where(&mut self, dt_secs: f32, goes: impl Fn(&BuildingRecord) -> bool) -> bool {
+        self.advance_with_labour(dt_secs, |b| usize::from(goes(b)))
+    }
+
+    /// Labour counts only at this site. Every hand contributes the same elapsed
+    /// time and the normal stock limit and fencing transitions still apply.
+    pub fn advance_with_labour(&mut self, dt_secs: f32, hands: impl Fn(&BuildingRecord) -> usize) -> bool {
         let mut completed_any = false;
         for record in self.buildings.values_mut() {
-            if !goes(record) {
+            let count = hands(record);
+            if count == 0 {
                 continue;
             }
             let plan = record.is_plan();
-            let done = record.advance(dt_secs);
+            let done = record.advance(dt_secs * count as f32);
             // A site is fenced off as soon as something stands on it.
             if done || plan != record.is_plan() {
                 completed_any = true;
@@ -178,7 +211,7 @@ impl VillageLedger {
 
     /// All collision rectangles for every building in the village.
     pub fn walk_obstacles(&self) -> Vec<WalkRect> {
-        let mut out = Vec::new();
+        let mut out = self.district.walls().collect::<Vec<_>>();
         for record in self.buildings.values() {
             out.extend(record.walk_obstacles());
         }
@@ -229,11 +262,14 @@ impl VillageLedger {
 
     /// Validate deserialized ledger before swapping live state.
     pub fn valid(&self) -> bool {
+        if !self.district.valid() {
+            return false;
+        }
         for (&id, record) in &self.buildings {
             if record.blueprint.id != id || id.0 == 0 || id.0 > self.next_id {
                 return false;
             }
-            if !record.valid() {
+            if !record.valid() || self.district.conflicts(&record.blueprint) {
                 return false;
             }
         }
@@ -246,13 +282,28 @@ impl VillageLedger {
                 let Some(rb) = self.buildings[b].blueprint.footprint_rect(0) else {
                     return false;
                 };
-                if rects_overlap(ra, rb) {
+                if rects_overlap(ra, rb)
+                    && footprints_touch(
+                        &self.buildings[a].blueprint,
+                        &self.buildings[b].blueprint,
+                        11,
+                    )
+                {
                     return false;
                 }
             }
         }
         true
     }
+}
+
+/// Bounding rectangles can overlap around a bend even when the footprints
+/// leave a clear street. Only refine pairs which pass the broad check.
+fn footprints_touch(a: &Blueprint, b: &Blueprint, exclusive: u32) -> bool {
+    if a.shaped() || b.shaped() {
+        return bearing::overlap(a, b, exclusive);
+    }
+    bearing::grid_overlap(a, b, exclusive)
 }
 
 fn rects_overlap(a: WalkRect, b: WalkRect) -> bool {

@@ -125,7 +125,12 @@ fn apply(world: &mut World, start: Start, keep: bool) -> Result<(), &'static str
         .0
         .relocate_debug(&id, place, &planet::bounds())
         .map_err(|_| "Tidak bisa dimulai lagi")?;
-    world.resource_mut::<folk::Folk>().society.begin_anew(&mind);
+    world.resource_scope(|world, mut folk: Mut<folk::Folk>| {
+        world.resource_scope(|world, mut engine: Mut<SimulationSession>| {
+            folk.disband(&mut engine.0, &world.resource::<direct::Control>().area);
+        });
+        folk.society.begin_anew(&mind);
+    });
     if let Some(e) = world.resource_mut::<roster::Roster>().entries.get_mut(me) {
         // Nobody's house is theirs.
         e.home_building = None;
@@ -141,6 +146,7 @@ fn apply(world: &mut World, start: Start, keep: bool) -> Result<(), &'static str
         let mut c = world.resource_mut::<direct::Control>();
         c.direction = GroundPoint { x: 0, z: 0 };
         (c.fraction, c.fast) = (0., 0);
+        c.occupants.clear();
         (c.trail, c.aim, c.cave, c.aloft, c.pending) = (None, None, None, None, None);
         c.action = default();
         c.motion = default();
@@ -192,8 +198,12 @@ fn near(at: GroundPoint, far: i32, good: impl Fn(GroundPoint) -> bool) -> Option
 
 /// Deep among trees, out of sight of the town: dry ground that is neither
 /// frozen nor steep. The best there is if no wood is thick enough.
+pub(super) fn town_reach(village: &build::Village) -> i32 {
+    village.town.as_ref().map_or(40, |t| t.reach)
+}
+
 fn woods(control: &direct::Control, village: &build::Village) -> Option<GroundPoint> {
-    let reach = village.town.as_ref().map_or(40, |t| t.reach);
+    let reach = town_reach(village);
     let turn = terrain::land().hash(reach, 9, 5021) * TAU;
     let mut best: Option<(usize, GroundPoint)> = None;
     for ring in 0..14 {

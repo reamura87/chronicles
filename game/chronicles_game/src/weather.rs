@@ -308,7 +308,8 @@ pub(super) fn update(
         w.next(keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]));
     }
     let p = view.landmark().unwrap_or(rig.target).xz();
-    let g=control.global(p.x.floor() as i32,p.y.floor() as i32);
+    let g = viewpoint::View::render_land(Some(&view), &control)
+        .global(p.x.floor() as i32, p.y.floor() as i32);
     if keys.just_pressed(KeyCode::F12) || keys.just_pressed(KeyCode::F9) {
         w.preview = None;
         w.clear_grace_until = 0;
